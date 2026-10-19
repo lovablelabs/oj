@@ -7989,15 +7989,6 @@ fn warn_unsupported_build_options(config: &oj_config::OjConfig) {
     if b.write == Some(false) {
         warn("write: false", "oj always writes the bundle to outDir.");
     }
-    if b.watch
-        .as_ref()
-        .is_some_and(|w| !w.is_null() && *w != serde_json::Value::Bool(false))
-    {
-        warn(
-            "watch",
-            "Run `oj build` again after changes, or use `oj dev`.",
-        );
-    }
     if b.license
         .as_ref()
         .is_some_and(|l| *l != serde_json::Value::Bool(false))
@@ -8024,18 +8015,50 @@ fn terser_warning() -> &'static str {
     "oj build: (!) build.minify: \"terser\" is not supported by oj; the bundle is minified with oxc (Vite's default minifier) instead. build.terserOptions is ignored."
 }
 
+/// What one `build_once` produced, so the watch loop can decide whether to
+/// keep running and what it must not react to.
+struct BuildOutcome {
+    out_dir: PathBuf,
+    watch: Option<crate::build_watch::WatchOptions>,
+}
+
 pub async fn build(
     root: PathBuf,
     cli_mode: Option<&str>,
     rolldown: &tokio::runtime::Handle,
     cli: CliOptions,
 ) -> anyhow::Result<()> {
+    let rolldown = rolldown.clone();
     let root = root
         .canonicalize()
         .with_context(|| format!("app root not found: {}", root.display()))?;
-    if cli.watch {
-        bail!("oj build --watch is not supported yet; run `oj build` again after changes, or use `oj dev`");
-    }
+    let cli_mode = cli_mode.map(str::to_string);
+    // The first build fails fast, as Vite's does; the watch loop below logs a
+    // failed rebuild and keeps watching instead of exiting.
+    let outcome = build_once(root.clone(), cli_mode.clone(), &rolldown, cli.clone()).await?;
+    let Some(watch) = outcome.watch else {
+        return Ok(());
+    };
+    let out_dir = outcome.out_dir;
+    crate::build_watch::run(root.clone(), out_dir, watch, move || {
+        let root = root.clone();
+        let cli_mode = cli_mode.clone();
+        let cli = cli.clone();
+        let rolldown = rolldown.clone();
+        async move { build_once(root, cli_mode, &rolldown, cli).await.map(|_| ()) }
+    })
+    .await
+}
+
+async fn build_once(
+    root: PathBuf,
+    cli_mode: Option<String>,
+    rolldown: &tokio::runtime::Handle,
+    cli: CliOptions,
+) -> anyhow::Result<BuildOutcome> {
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("app root not found: {}", root.display()))?;
     // The plugin host's engine, before the config is read: a fresh evaluation
     // runs on it and the build's host takes the run over (the config and its
     // hooks run once, as in Vite).
@@ -8049,7 +8072,7 @@ pub async fn build(
     }
     let withdraw = Withdraw(&root);
 
-    let (mut config, mut mode_owned) = load_build_config(&root, cli_mode, &cli)?;
+    let (mut config, mut mode_owned) = load_build_config(&root, cli_mode.as_deref(), &cli)?;
     drop(withdraw);
     if let Some(warm) = warm {
         BUILD_PREWARM
@@ -8099,7 +8122,7 @@ pub async fn build(
             }
         };
         if reread {
-            match load_build_config(&root, cli_mode, &cli) {
+            match load_build_config(&root, cli_mode.as_deref(), &cli) {
                 Ok(read) => (config, mode_owned) = read,
                 Err(e) => {
                     host.shutdown();
@@ -8114,6 +8137,10 @@ pub async fn build(
             .insert(root.clone(), (host_env.to_string(), Arc::clone(host)));
     }
     warn_unsupported_build_options(&config);
+    let watch = crate::build_watch::resolve(
+        cli.watch,
+        config.build.as_ref().and_then(|b| b.watch.as_ref()),
+    );
     let mode: &str = &mode_owned;
     let build_cfg = config.build.clone().unwrap_or_default();
     let ro_opts = oj_config::rolldown_options(&config);
@@ -8137,15 +8164,16 @@ pub async fn build(
     // With both `build.lib` and `build.ssr` set, Vite builds the library
     // (build.ts resolves the lib's input ahead of `options.ssr`).
     if let Some(lib) = build_cfg.lib.clone() {
-        return build_library(
+        build_library(
             &root, &out_dir, &config, lib, &app_env, minify, sourcemap, rolldown, &cli, mode,
         )
-        .await;
+        .await?;
+        return Ok(BuildOutcome { out_dir, watch });
     }
 
     let ssr_entries = oj_config::build_ssr_entries(&config).map_err(|e| anyhow::anyhow!("{e}"))?;
     if let Some(entries) = ssr_entries {
-        return build_ssr_app(
+        build_ssr_app(
             &root,
             &out_dir,
             &entries,
@@ -8159,7 +8187,8 @@ pub async fn build(
             &cli,
             rolldown,
         )
-        .await;
+        .await?;
+        return Ok(BuildOutcome { out_dir, watch });
     }
 
     let base = decoded_base(config.base.as_deref().unwrap_or("/"))?;
@@ -9554,7 +9583,7 @@ pub async fn build(
         },
         &mut emitted,
     );
-    Ok(())
+    Ok(BuildOutcome { out_dir, watch })
 }
 
 /// What the build log reports, as Vite 8's native reporter

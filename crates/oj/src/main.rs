@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Raphael Amorim
 
 mod build;
+mod build_watch;
 mod lint;
 mod ssr_dev;
 mod ssr_host;
@@ -205,7 +206,7 @@ enum Command {
         /// Emit the ssr manifest json (optionally under this file name).
         #[arg(long = "ssrManifest", num_args = 0..=1, default_missing_value = "true")]
         ssr_manifest: Option<String>,
-        /// Rebuild on changes (Vite's -w); not supported by oj yet.
+        /// Rebuild on changes (Vite's -w).
         #[arg(short = 'w', long)]
         watch: bool,
         /// Vite's `--app` (builder mode). oj's build already covers every
@@ -898,6 +899,11 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                 config,
             };
             if oj_server::is_tanstack_start_app(&root) {
+                if watch {
+                    anyhow::bail!(
+                        "oj build --watch is not supported for TanStack Start apps yet; run `oj build` again after changes, or use `oj dev`"
+                    );
+                }
                 let mode = mode.unwrap_or_else(|| "production".to_string());
                 start_dev::start_build(root, &mode, cli, rolldown).await
             } else {
