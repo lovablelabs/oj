@@ -526,7 +526,7 @@ struct ServerState {
     /// (`start_client_compile`).
     start_native_compile: bool,
     /// The processed dev stylesheet (see [`stylex::DevSheet`]).
-    stylex_css: stylex::DevSheet,
+    stylex_css: Arc<stylex::DevSheet>,
     /// The `import.meta.env` / `define` replacements every dev compile applies.
     import_meta_env: Arc<oj_compiler::ImportMetaEnv>,
     /// The keys `import_meta_env` redirects to `/@oj/env.js`, with their
@@ -2815,7 +2815,7 @@ impl DevServer {
             jsx,
             stylex,
             start_native_compile: is_start && (plugin_host.is_none() || start_plugin_stand_in),
-            stylex_css: stylex::DevSheet::default(),
+            stylex_css: Arc::default(),
             import_meta_env,
             runtime_env,
             host_policy: HostPolicy::from_config(&server_cfg, self.host.as_deref()),
