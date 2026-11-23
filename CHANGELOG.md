@@ -9,7 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `fru` / `oj stylex`: the compile cache is stored in a binary format (schema 3). An existing cache directory misses once and is rewritten.
+- `fru serve`: a request line that is not valid UTF-8 gets a `malformed request line` error reply; the daemon used to exit.
+- StyleX dev: recording a module's rules and polling `/virtual:stylex.css` no longer contend on the stylesheet assembly lock, and concurrent tab refetches share one rebuild off the async runtime workers.
 - StyleX: assembling the stylesheet no longer scales with rules × `defineConsts` constants, and a module that is added or removed is spliced into the dev sheet instead of rebuilding it. The sheet is byte for byte the same. On a 20,000-rule project with 300 constants, adding or removing a module goes from 41 ms to 1.0 ms, an edit from 1.6 ms to 1.0 ms, a full assembly from 29 ms to 12 ms, and an edit in an app whose sheet cannot be assembled incrementally from 67 ms to 14 ms.
+
+### Fixed
+
+- StyleX dev: a `.ts`/`.tsx` module that no plugin transforms and that imports no CommonJS value is compiled from one parse, so its dev JSX `lineNumber`/`columnNumber` point at the file's own lines, and its source map is built from them directly.
 
 ## [0.5.18] - 2026-12-16
 
