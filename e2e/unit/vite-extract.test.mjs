@@ -206,14 +206,16 @@ test("warnUnsupported reports only options the user's config sets", () => {
   const userSets = captureStderr(() =>
     warnUnsupported(
       {
-        worker: { format: "es" },
+        worker: { format: "es", plugins: () => [] },
         esbuild: { charset: "ascii" },
         build: { terserOptions: { compress: true } },
       },
       true,
     ),
   );
-  assert.match(userSets, /worker config is not applied/);
+  // `worker.format` is applied (a build's worker bundles are wrapped and
+  // started as it says); the rest of the block is not.
+  assert.match(userSets, /worker config other than worker\.format is not applied/);
   // Dev bundles no worker and the Start build applies `worker`: no warning.
   assert.doesNotMatch(
     captureStderr(() => warnUnsupported({ worker: { format: "es" } })),

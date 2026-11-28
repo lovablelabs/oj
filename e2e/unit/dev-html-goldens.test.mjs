@@ -56,7 +56,10 @@ viteTest("the dev HTML goldens are Vite's output", async () => {
       for (const page of pages) {
         const html = await server.transformIndexHtml(page.url, page.html, page.originalUrl);
         const proxies = {};
-        for (const [, url] of html.matchAll(/src="([^"]*html-proxy[^"]*)"/g)) {
+        for (const [, attr] of html.matchAll(/src="([^"]*html-proxy[^"]*)"/g)) {
+          // The attribute is HTML-escaped (Vite 8.4's escapeHTML); the module
+          // id is the decoded URL.
+          const url = attr.replace(/&amp;/g, "&");
           const base = server.config.base;
           const u = base !== "/" && url.startsWith(base) ? url.slice(base.length - 1) : url;
           const id = u.startsWith("/@id/") ? u.slice(5).replace("__x00__", "\0") : u;

@@ -463,7 +463,8 @@ async fn an_inline_page_module_reads_through_the_global() {
         .unwrap()
         .captures(&html)
         .unwrap_or_else(|| panic!("no html-proxy module in the page:\n{html}"))[1]
-        .to_string();
+        // The attribute is HTML-escaped; the browser requests the decoded URL.
+        .replace("&amp;", "&");
     let module = server.text(&proxy).await;
     assert_eq!(
         first_statement(&module),

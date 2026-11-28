@@ -19,6 +19,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { asset, repo } from "./harness.mjs";
@@ -117,7 +118,22 @@ maybe("an app with a start entry gets the framework's startInstance footer", () 
 // internals: a TanStack upgrade that changes the footer or the start-entry
 // lookup fails here instead of flipping committed route trees under `oj dev`.
 // A moved internal file fails too, on purpose.
-const spc = join(fixture, "node_modules/@tanstack/start-plugin-core/dist/esm");
+// Where the installed react-start resolves it (npm may nest the package under
+// react-start's own node_modules rather than hoist it).
+const spc = (() => {
+  try {
+    return join(
+      dirname(
+        createRequire(join(fixture, "node_modules/@tanstack/react-start/package.json")).resolve(
+          "@tanstack/start-plugin-core/package.json",
+        ),
+      ),
+      "dist/esm",
+    );
+  } catch {
+    return join(fixture, "node_modules/@tanstack/start-plugin-core/dist/esm");
+  }
+})();
 async function upstreamFooter(dir, generatedRouteTree) {
   const { buildRouteTreeFileFooterFromConfig } = await import(join(spc, "start-router-plugin/route-tree-footer.js"));
   const { resolveStartEntryPlan } = await import(join(spc, "planning.js"));

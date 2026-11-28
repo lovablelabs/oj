@@ -193,7 +193,9 @@ viteTest("the dev HTML transform matches Vite's byte for byte", async () => {
         assert.ok(await server.environments.client.moduleGraph.getModuleByUrl(id), `${page.name}: ${id}`);
       }
       // Each lifted module loads the same code from both caches.
-      const ids = [...actual.matchAll(/src="([^"]*html-proxy[^"]*)"/g)].map((m) => m[1]);
+      // The attribute is HTML-escaped (Vite 8.4's escapeHTML): the module ids
+      // are the decoded URLs.
+      const ids = [...actual.matchAll(/src="([^"]*html-proxy[^"]*)"/g)].map((m) => m[1].replace(/&amp;/g, "&"));
       assert.ok(ids.length > 0, `${page.name}: inline modules were lifted`);
       for (const url of ids) {
         const id = url.startsWith("/@id/") ? url.slice(5).replace("__x00__", "\0") : url;

@@ -1802,6 +1802,9 @@ impl PluginHost {
         // Only a successful fetch is cached; a failure leaves the fail-open
         // default in place to be retried on the next call.
         if let Some(v) = self.call_json("getBuildHookPlan").await {
+            if super::hook_gate_debug() {
+                eprintln!("oj: hook plan: {v}");
+            }
             let plan = BuildHookPlan {
                 transform: HookFilterPlan::from_json(v.get("transform")),
                 load: HookFilterPlan::from_json(v.get("load")),

@@ -105,12 +105,25 @@ function checkExports(mode, styles, theme, css) {
       () => false,
     );
     if (!up) throw new Error(`dev server did not start:\n${log}`);
+    // The module is Vite's dev shape (dataToEsm: a const per class, the
+    // default object naming them): evaluated with the client's helpers
+    // stubbed, as a browser would run it.
+    const defaultExport = async (mod) => {
+      const code = mod.replace(
+        /^import \{[^}]*\} from "\/@oj\/client\.js";\n/m,
+        "const __oj_hot = () => ({ prune() {} }); const __oj_updateStyle = () => {}; const __oj_removeStyle = () => {};\n",
+      );
+      if (code === mod || !/^export default \{/m.test(code)) return null;
+      try {
+        return (await import("data:text/javascript," + encodeURIComponent(code))).default;
+      } catch {
+        return null;
+      }
+    };
     const wrapper = await (await fetch(`http://localhost:${port}/src/app.module.css?import`)).text();
-    const map = wrapper.match(/export default (\{.*?\});?\s*$/m);
-    const styles = map ? JSON.parse(map[1]) : null;
+    const styles = await defaultExport(wrapper);
     const themeWrapper = await (await fetch(`http://localhost:${port}/src/theme.global.module.css?import`)).text();
-    const themeMap = themeWrapper.match(/export default (\{.*?\});?\s*$/m);
-    const theme = themeMap ? JSON.parse(themeMap[1]) : null;
+    const theme = await defaultExport(themeWrapper);
     const css = await (await fetch(`http://localhost:${port}/src/theme.global.module.css?direct`)).text();
     check("dev: module wrapper carries a default export map", !!styles, wrapper);
     if (styles) checkExports("dev", styles, theme, css);

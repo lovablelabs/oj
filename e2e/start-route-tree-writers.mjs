@@ -14,6 +14,7 @@ import { execFileSync, execSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { settles, sleep, waitUp } from "./util.mjs";
 
@@ -23,7 +24,19 @@ const fixture = path.join(here, "fixtures", "start-app");
 const oj = process.env.OJ_BIN ?? path.join(repo, "target", "debug", "oj");
 const PORT = 6875;
 
-const spc = path.join(fixture, "node_modules", "@tanstack", "start-plugin-core");
+// start-plugin-core as the installed react-start resolves it (npm may nest
+// it under react-start's own node_modules rather than hoist it).
+const spc = (() => {
+  try {
+    return path.dirname(
+      createRequire(path.join(fixture, "node_modules", "@tanstack", "react-start", "package.json")).resolve(
+        "@tanstack/start-plugin-core/package.json",
+      ),
+    );
+  } catch {
+    return path.join(fixture, "node_modules", "@tanstack", "start-plugin-core");
+  }
+})();
 if (!fs.existsSync(path.join(fixture, "node_modules", "@tanstack", "react-start"))) {
   console.log("SKIP start route tree writers: fixture deps not installed");
   console.log("  enable with: (cd e2e/fixtures/start-app && npm install)");

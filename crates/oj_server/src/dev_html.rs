@@ -1028,11 +1028,16 @@ async fn dev_html_hook<H: DevHtmlHost>(
                 inline_index += 1;
                 host.proxy()
                     .add(&proxy_cache_url, inline_index as usize, code.clone());
+                // Vite 8.4 writes the attribute escaped (`escapeHTML(browserUrl)`):
+                // the query's `&` is `&amp;` in the page.
                 s.update(
                     node.loc.start,
                     node.loc.end,
                     format!(
-                        "<script type=\"module\" src=\"{proxy_module_url}?html-proxy&index={inline_index}.js\"></script>"
+                        "<script type=\"module\" src=\"{}\"></script>",
+                        escape_html(&format!(
+                            "{proxy_module_url}?html-proxy&index={inline_index}.js"
+                        ))
                     ),
                 );
             } else if let Some((code, loc)) = &node.text {

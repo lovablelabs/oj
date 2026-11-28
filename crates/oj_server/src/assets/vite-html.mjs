@@ -751,10 +751,12 @@ export function createDevHtmlHook({ config, proxy, moduleGraph, clientTags, comp
       const contentNode = node.childNodes[0];
       proxy.add(proxyCacheUrl, inlineModuleIndex, { code: contentNode.value });
       const modulePath = `${proxyModuleUrl}?html-proxy&index=${inlineModuleIndex}.${ext}`;
+      // Vite 8.4 writes the attribute escaped (`src="${escapeHTML(browserUrl)}"`):
+      // the `&` of the query is `&amp;` in the page.
       s.update(
         node.sourceCodeLocation.startOffset,
         node.sourceCodeLocation.endOffset,
-        `<script type="module" src="${modulePath}"></script>`,
+        `<script type="module" src="${escapeHtml(modulePath)}"></script>`,
       );
     };
     for (const node of scanHtml(html)) {
