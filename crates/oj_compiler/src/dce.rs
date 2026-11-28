@@ -25,8 +25,11 @@
 //!   declarations; any pattern left empty in a declarator goes, as Babel's
 //!   pattern visitors remove it; classes stay; repeated until nothing goes.
 //!
-//! Edits only delete (a removed statement that is not in a statement list
-//! becomes `;`) and keep the module's line count. A nested binding is known
+//! Edits only delete and keep the module's line count. A removed statement
+//! leaves nothing where the statements around it stay apart without it, and
+//! `;` where an expression would continue into the next (`foo()` and
+//! `[1].forEach()` must not meet); Babel's printer writes the semicolons
+//! itself, oj splices the text as written. A nested binding is known
 //! by its offset, carried through each pass's edits; a module one by name,
 //! as Babel's program scope holds one binding per name.
 
@@ -777,41 +780,44 @@ fn strip_type_exports(code: &str, path: &str) -> Option<(String, Vec<Applied>)> 
         return None;
     }
     let mut edits: Vec<Edit> = Vec::new();
-    let whole = |span: Span| Edit {
-        start: span.start as usize,
-        end: span.end as usize,
-        with: ";",
-    };
-    let specifier_list =
-        |specifiers: &[oxc_ast::ast::ExportSpecifier], span: Span, edits: &mut Vec<Edit>| {
-            let removed: Vec<bool> = specifiers.iter().map(|s| s.export_kind.is_type()).collect();
-            if !removed.iter().any(|r| *r) {
-                return;
-            }
-            if removed.iter().all(|r| *r) {
-                return edits.push(whole(span));
-            }
-            let spans: Vec<Span> = specifiers.iter().map(|s| s.span).collect();
-            for (start, end) in list_deletions(&spans, &removed) {
-                edits.push(Edit {
-                    start,
-                    end,
-                    with: "",
-                });
-            }
-        };
+    // A whole statement removed: what it leaves is decided once every
+    // removal is known (see `removed_statement_text`), `;` for now.
+    let mut whole_statements: Vec<(usize, u32)> = Vec::new();
+    fn whole(edits: &mut Vec<Edit>, whole_statements: &mut Vec<(usize, u32)>, span: Span) {
+        whole_statements.push((edits.len(), span.start));
+        edits.push(Edit {
+            start: span.start as usize,
+            end: span.end as usize,
+            with: ";",
+        });
+    }
+    fn specifier_list(
+        specifiers: &[oxc_ast::ast::ExportSpecifier],
+        span: Span,
+        edits: &mut Vec<Edit>,
+        whole_statements: &mut Vec<(usize, u32)>,
+    ) {
+        let removed: Vec<bool> = specifiers.iter().map(|s| s.export_kind.is_type()).collect();
+        if !removed.iter().any(|r| *r) {
+            return;
+        }
+        if removed.iter().all(|r| *r) {
+            return whole(edits, whole_statements, span);
+        }
+        let spans: Vec<Span> = specifiers.iter().map(|s| s.span).collect();
+        for (start, end) in list_deletions(&spans, &removed) {
+            edits.push(Edit {
+                start,
+                end,
+                with: "",
+            });
+        }
+    }
     for statement in &parsed.program.body {
         match statement {
             Statement::ImportDeclaration(i) => {
-                // A type import leaves nothing, as a removed import does
-                // (see `Removals::remove_import`).
-                let gone = |span: Span| Edit {
-                    start: span.start as usize,
-                    end: span.end as usize,
-                    with: removed_import_text(code, &parsed.program.body, span),
-                };
                 if i.import_kind.is_type() {
-                    edits.push(gone(i.span));
+                    whole(&mut edits, &mut whole_statements, i.span);
                     continue;
                 }
                 let Some(specifiers) = &i.specifiers else {
@@ -825,7 +831,7 @@ fn strip_type_exports(code: &str, path: &str) -> Option<(String, Vec<Applied>)> 
                     continue;
                 }
                 if removed.iter().all(|r| *r) {
-                    edits.push(gone(i.span));
+                    whole(&mut edits, &mut whole_statements, i.span);
                     continue;
                 }
                 for (start, end) in import_deletions(code, i, &removed) {
@@ -838,20 +844,20 @@ fn strip_type_exports(code: &str, path: &str) -> Option<(String, Vec<Applied>)> 
             }
             Statement::ExportNamedDeclaration(e) => {
                 if e.export_kind.is_type() {
-                    edits.push(whole(e.span));
+                    whole(&mut edits, &mut whole_statements, e.span);
                 } else {
-                    specifier_list(&e.specifiers, e.span, &mut edits);
+                    specifier_list(&e.specifiers, e.span, &mut edits, &mut whole_statements);
                 }
             }
             Statement::ExportFromDeclaration(e) => {
                 if e.export_kind.is_type() {
-                    edits.push(whole(e.span));
+                    whole(&mut edits, &mut whole_statements, e.span);
                 } else {
-                    specifier_list(&e.specifiers, e.span, &mut edits);
+                    specifier_list(&e.specifiers, e.span, &mut edits, &mut whole_statements);
                 }
             }
             Statement::ExportAllDeclaration(e) if e.export_kind.is_type() => {
-                edits.push(whole(e.span));
+                whole(&mut edits, &mut whole_statements, e.span);
             }
             Statement::ExportDeclaration(e)
                 if matches!(
@@ -859,7 +865,7 @@ fn strip_type_exports(code: &str, path: &str) -> Option<(String, Vec<Applied>)> 
                     Declaration::TSTypeAliasDeclaration(_) | Declaration::TSInterfaceDeclaration(_)
                 ) =>
             {
-                edits.push(whole(e.span));
+                whole(&mut edits, &mut whole_statements, e.span);
             }
             _ => {}
         }
@@ -867,41 +873,56 @@ fn strip_type_exports(code: &str, path: &str) -> Option<(String, Vec<Applied>)> 
     if edits.is_empty() {
         return None;
     }
+    let edges = stmt_edges(code, &parsed.program.body);
+    let removed: HashSet<u32> = whole_statements.iter().map(|(_, start)| *start).collect();
+    for (edit, start) in whole_statements {
+        if let Some(at) = edges.iter().position(|e| e.start == start) {
+            edits[edit].with = removed_statement_text(&edges, at, &removed);
+        }
+    }
     Some(apply_edits(code, edits))
 }
 
-/// `code` with `edits` applied (an edit inside an earlier one is skipped),
-/// each padded with the newlines it removed, and what each one did.
-/// What a removed import leaves in `body`: nothing when the statements
-/// around it stay apart without it (none before it, or one ending in `;` or
-/// `}`, or an import or export after it, which no expression continues
-/// into, so ASI ends the one before), else `;`, as any removed statement
-/// leaves (`foo()` and `[1].forEach()` must not meet). Babel's printer
-/// writes the semicolons itself; oj splices the text as written.
-fn removed_import_text(
-    code: &str,
-    body: &[oxc_ast::ast::Statement<'_>],
-    span: Span,
-) -> &'static str {
+/// How a statement of a list meets its neighbours, for
+/// [`removed_statement_text`].
+#[derive(Debug, Clone, Copy)]
+struct StmtEdge {
+    start: u32,
+    /// The statement ends in `;`, or in a `}` that ends it: a declaration's
+    /// or a block's (`const f = function () {}` and `export default {}` end
+    /// in an expression `(g)()` would continue).
+    ends_safe: bool,
+    /// An import or export, which no expression continues into, so ASI ends
+    /// the statement before.
+    starts_safe: bool,
+}
+
+/// What a removed statement, the `at`th of a list, leaves: nothing when the
+/// statements around it stay apart without it (none before it, or one that
+/// ends safe, or one after it that starts safe), else `;` (`foo()` and
+/// `[1].forEach()` must not meet). The statements in `removed` go with it,
+/// so a run of them is looked past as one. Babel's printer writes the
+/// semicolons itself; oj splices the text as written.
+fn removed_statement_text(edges: &[StmtEdge], at: usize, removed: &HashSet<u32>) -> &'static str {
+    let next_safe = edges[at + 1..]
+        .iter()
+        .find(|e| !removed.contains(&e.start))
+        .is_none_or(|e| e.starts_safe);
+    let prev_safe = edges[..at]
+        .iter()
+        .rev()
+        .find(|e| !removed.contains(&e.start))
+        .is_none_or(|e| e.ends_safe);
+    if next_safe || prev_safe {
+        ""
+    } else {
+        ";"
+    }
+}
+
+/// The edges of a statement list's statements, in order.
+fn stmt_edges(code: &str, body: &[oxc_ast::ast::Statement<'_>]) -> Vec<StmtEdge> {
     use oxc_ast::ast::{Declaration, ExportDefaultDeclarationKind, Statement};
-    let Some(at) = body.iter().position(|s| s.span() == span) else {
-        return ";";
-    };
-    // An import or export starts a statement no expression continues.
-    let next_safe = body.get(at + 1).is_none_or(|s| {
-        matches!(
-            s,
-            Statement::ImportDeclaration(_)
-                | Statement::ExportAllDeclaration(_)
-                | Statement::ExportDefaultDeclaration(_)
-                | Statement::ExportDeclaration(_)
-                | Statement::ExportNamedDeclaration(_)
-                | Statement::ExportFromDeclaration(_)
-        )
-    });
-    // A `}` ends the statement before only when that statement is a
-    // declaration or a block (`const f = function () {}` and
-    // `export default {}` end in an expression `(g)()` would continue).
     let block_declaration = |d: &Declaration<'_>| {
         matches!(
             d,
@@ -914,45 +935,57 @@ fn removed_import_text(
                 | Declaration::TSExternalModuleDeclaration(_)
         )
     };
-    let prev_safe = at == 0 || {
-        let prev = &body[at - 1];
-        let text = code[..prev.span().end as usize].trim_end();
-        text.ends_with(';')
-            || (text.ends_with('}')
-                && match prev {
-                    Statement::FunctionDeclaration(_)
-                    | Statement::ClassDeclaration(_)
-                    | Statement::BlockStatement(_)
-                    | Statement::IfStatement(_)
-                    | Statement::ForStatement(_)
-                    | Statement::ForInStatement(_)
-                    | Statement::ForOfStatement(_)
-                    | Statement::WhileStatement(_)
-                    | Statement::TryStatement(_)
-                    | Statement::SwitchStatement(_)
+    body.iter()
+        .map(|stmt| {
+            let starts_safe = matches!(
+                stmt,
+                Statement::ImportDeclaration(_)
+                    | Statement::ExportAllDeclaration(_)
+                    | Statement::ExportDefaultDeclaration(_)
+                    | Statement::ExportDeclaration(_)
                     | Statement::ExportNamedDeclaration(_)
-                    | Statement::TSEnumDeclaration(_)
-                    | Statement::TSInterfaceDeclaration(_)
-                    | Statement::TSNamespaceDeclaration(_)
-                    | Statement::TSGlobalDeclaration(_)
-                    | Statement::TSExternalModuleDeclaration(_) => true,
-                    Statement::ExportDeclaration(d) => block_declaration(&d.declaration),
-                    Statement::ExportDefaultDeclaration(d) => matches!(
-                        d.declaration,
-                        ExportDefaultDeclarationKind::FunctionDeclaration(_)
-                            | ExportDefaultDeclarationKind::ClassDeclaration(_)
-                            | ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
-                    ),
-                    _ => false,
-                })
-    };
-    if next_safe || prev_safe {
-        ""
-    } else {
-        ";"
-    }
+                    | Statement::ExportFromDeclaration(_)
+            );
+            let text = code[..stmt.span().end as usize].trim_end();
+            let ends_safe = text.ends_with(';')
+                || (text.ends_with('}')
+                    && match stmt {
+                        Statement::FunctionDeclaration(_)
+                        | Statement::ClassDeclaration(_)
+                        | Statement::BlockStatement(_)
+                        | Statement::IfStatement(_)
+                        | Statement::ForStatement(_)
+                        | Statement::ForInStatement(_)
+                        | Statement::ForOfStatement(_)
+                        | Statement::WhileStatement(_)
+                        | Statement::TryStatement(_)
+                        | Statement::SwitchStatement(_)
+                        | Statement::ExportNamedDeclaration(_)
+                        | Statement::TSEnumDeclaration(_)
+                        | Statement::TSInterfaceDeclaration(_)
+                        | Statement::TSNamespaceDeclaration(_)
+                        | Statement::TSGlobalDeclaration(_)
+                        | Statement::TSExternalModuleDeclaration(_) => true,
+                        Statement::ExportDeclaration(d) => block_declaration(&d.declaration),
+                        Statement::ExportDefaultDeclaration(d) => matches!(
+                            d.declaration,
+                            ExportDefaultDeclarationKind::FunctionDeclaration(_)
+                                | ExportDefaultDeclarationKind::ClassDeclaration(_)
+                                | ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+                        ),
+                        _ => false,
+                    });
+            StmtEdge {
+                start: stmt.span().start,
+                ends_safe,
+                starts_safe,
+            }
+        })
+        .collect()
 }
 
+/// `code` with `edits` applied (an edit inside an earlier one is skipped),
+/// each padded with the newlines it removed, and what each one did.
 fn apply_edits(code: &str, mut edits: Vec<Edit>) -> (String, Vec<Applied>) {
     edits.sort_by_key(|e| (e.start, std::cmp::Reverse(e.end)));
     let mut out = String::with_capacity(code.len());
@@ -1026,10 +1059,13 @@ fn drop_pass(
             labels: HashMap::new(),
             block_slots: HashSet::new(),
             heads: HashSet::new(),
+            lists: Vec::new(),
+            list_of: HashMap::new(),
+            whole_statements: Vec::new(),
             edits: Vec::new(),
         };
         walk.visit_program(a.program);
-        walk.edits
+        walk.settle_whole_statements()
     })?;
     if edits.is_empty() {
         return None;
@@ -1051,10 +1087,31 @@ struct Removals<'r, 's, 'a> {
     block_slots: HashSet<u32>,
     /// `for…of` / `for…in` heads, by start.
     heads: HashSet<u32>,
+    /// The statement lists walked (the module's body, a block's, a
+    /// function's, a case's), each as its statements' edges.
+    lists: Vec<Vec<StmtEdge>>,
+    /// Each statement's list and index in it, by start.
+    list_of: HashMap<u32, (usize, usize)>,
+    /// The edits removing a whole statement, with the statement's start:
+    /// what each leaves is settled once every removal of the pass is known.
+    whole_statements: Vec<(usize, u32)>,
     edits: Vec<Edit>,
 }
 
 impl Removals<'_, '_, '_> {
+    /// The pass's edits, each whole-statement removal leaving what
+    /// [`removed_statement_text`] says, the removals of the pass looked past
+    /// as one; `;` for a statement in no list (an `else` branch).
+    fn settle_whole_statements(mut self) -> Vec<Edit> {
+        let removed: HashSet<u32> = self.whole_statements.iter().map(|(_, s)| *s).collect();
+        for &(edit, start) in &self.whole_statements {
+            if let Some(&(list, at)) = self.list_of.get(&start) {
+                self.edits[edit].with = removed_statement_text(&self.lists[list], at, &removed);
+            }
+        }
+        self.edits
+    }
+
     /// Babel's `shouldBeRemoved`.
     fn dead(
         &self,
@@ -1163,24 +1220,15 @@ impl Removals<'_, '_, '_> {
 
     /// Babel's `path.remove()` with its removal hooks: a labeled statement
     /// goes with its body; an `if` consequent or a loop body becomes `{}`; a
-    /// `for` head's declaration leaves nothing; anything else leaves `;`, so
-    /// the statements around it stay apart (`foo()` and `;[1].forEach()`).
-    /// An import declaration leaves nothing either (`import` starts no
-    /// continuation of the statement before it): Babel's printer drops the
-    /// node, and oxc's transformer adds the imports it needs (the JSX
-    /// runtime's) after the last import of the leading run, so a `;` among
-    /// them would put the new import before the rest, and the chunk's
-    /// modules in another order than under Vite.
+    /// `for` head's declaration leaves nothing; anything else leaves what
+    /// keeps the statements around it apart (see [`removed_statement_text`]):
+    /// nothing where they are apart already, else `;` (`foo()` and
+    /// `;[1].forEach()`). An import among the leading run leaves nothing in
+    /// particular: oxc's transformer adds the imports it needs (the JSX
+    /// runtime's) after the last import of that run, so a `;` among them
+    /// would put the new import before the rest, and the chunk's modules in
+    /// another order than under Vite.
     fn remove_statement(&mut self, span: Span) {
-        self.remove_statement_with(span, ";");
-    }
-
-    fn remove_import(&mut self, span: Span) {
-        let with = removed_import_text(self.a.code, &self.a.program.body, span);
-        self.remove_statement_with(span, with);
-    }
-
-    fn remove_statement_with(&mut self, span: Span, plain: &'static str) {
         let mut span = span;
         while let Some(&label) = self.labels.get(&span.start) {
             span = label;
@@ -1190,7 +1238,8 @@ impl Removals<'_, '_, '_> {
         } else if self.block_slots.contains(&span.start) {
             "{}"
         } else {
-            plain
+            self.whole_statements.push((self.edits.len(), span.start));
+            ";"
         };
         self.edits.push(Edit {
             start: span.start as usize,
@@ -1201,6 +1250,16 @@ impl Removals<'_, '_, '_> {
 }
 
 impl<'a> Visit<'a> for Removals<'_, '_, 'a> {
+    fn visit_statements(&mut self, stmts: &oxc_allocator::Vec<'a, oxc_ast::ast::Statement<'a>>) {
+        let edges = stmt_edges(self.a.code, stmts);
+        let list = self.lists.len();
+        for (at, edge) in edges.iter().enumerate() {
+            self.list_of.insert(edge.start, (list, at));
+        }
+        self.lists.push(edges);
+        walk::walk_statements(self, stmts);
+    }
+
     fn visit_import_declaration(&mut self, import: &oxc_ast::ast::ImportDeclaration<'a>) {
         if import.import_kind.is_type() {
             return;
@@ -1216,7 +1275,7 @@ impl<'a> Visit<'a> for Removals<'_, '_, 'a> {
             return;
         }
         if removed.iter().all(|r| *r) {
-            return self.remove_import(import.span);
+            return self.remove_statement(import.span);
         }
         for (start, end) in import_deletions(self.a.code, import, &removed) {
             self.edits.push(Edit {
@@ -1340,6 +1399,35 @@ mod tests {
         );
         assert_eq!(out.lines().count(), before.lines().count(), "lines:\n{out}");
         out
+    }
+
+    // Babel's printer writes no empty statement for a removed one; oj splices
+    // the text as written, so a removed statement leaves nothing where the
+    // statements around it stay apart without it, and a run of removed
+    // statements is looked past as one. Start's output for the first module
+    // (a probe run through its compiler) is
+    //   import { createServerFn } from '@tanstack/react-start';
+    //   import './polyfill';
+    //   import { other } from './lib';
+    //   export const fn = createServerFn().handler(createClientRpc("…"));
+    //   console.log(other);
+    // with no `;` line, where oj wrote three. The second keeps the
+    // statements apart: `foo()` and `(0, g)()` must not meet.
+    #[test]
+    fn a_removed_statement_leaves_no_stray_semicolon() {
+        let before = "import { createServerFn } from '@tanstack/react-start'\nimport './polyfill'\nimport def, { named, other } from './lib'\nimport * as ns from './ns'\nconst a = () => b()\nconst b = () => a()\nfunction helper() { return ns.thing(named) }\nexport const fn = createServerFn().handler(() => helper() + a() + def)\nconsole.log(other)\n";
+        let out = dce(before, "() => helper() + a() + def");
+        assert!(!out.lines().any(|l| l.trim() == ";"), "{out}");
+        assert!(out.contains("import { other } from './lib'\n"), "{out}");
+        assert!(!out.contains("helper") && !out.contains("* as ns"), "{out}");
+        let before = "export const s = keep(() => helper)\nfoo()\nfunction helper() { return 1 }\n(0, g)()\n";
+        let out = dce(before, "() => helper");
+        assert!(out.contains("foo()\n;\n(0, g)()"), "{out}");
+        // Nested statements too, and the type exports the pass strips.
+        let before = "export function make() {\n  const h = () => 1\n  foo()\n  return keep(() => h)\n}\nexport type T = string\nexport interface I {}\n";
+        let out = dce(before, "() => h");
+        assert!(!out.lines().any(|l| l.trim() == ";"), "{out}");
+        assert!(!out.contains("const h") && !out.contains("type T"), "{out}");
     }
 
     // The reviewer's cases, each with what babel-dead-code-elimination

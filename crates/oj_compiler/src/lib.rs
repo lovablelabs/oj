@@ -4,6 +4,7 @@
 pub mod assets;
 pub mod bundle;
 pub mod cjs;
+pub mod client_only_jsx;
 mod compile;
 mod dce;
 mod env;

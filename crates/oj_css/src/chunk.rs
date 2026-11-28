@@ -5,22 +5,27 @@
 //! concatenated, with `@import` and `@charset` hoisted to the top, minified
 //! as one sheet under `build.cssMinify`, and ending in a linebreak (Vite adds
 //! the one lightningcss leaves out, so every emitted asset ends with one).
+//! A sheet of nothing but whitespace, before or after minifying, is `''`.
 
 use crate::{minify_css, CssResolve};
 
 /// The finished asset text for a chunk's concatenated CSS.
 pub fn finalize_chunk_css(css: &str, resolve: &CssResolve<'_>) -> Result<String, String> {
-    let css = if css.contains("@import") || css.contains("@charset") {
+    let mut css = if css.contains("@import") || css.contains("@charset") {
         hoist_at_rules(css)
     } else {
         css.to_string()
     };
-    if !resolve.minify {
-        return Ok(css);
+    if resolve.minify {
+        css = minify_css("style.css", &css, resolve.targets, resolve.lightning)?;
+        css.push('\n');
     }
-    let mut out = minify_css("style.css", &css, resolve.targets, resolve.lightning)?;
-    out.push('\n');
-    Ok(out)
+    // `if (!css.trim()) return ''`: the asset is then emitted for a CSS
+    // entry alone, and without the hash marker.
+    if css.trim().is_empty() {
+        return Ok(String::new());
+    }
+    Ok(css)
 }
 
 /// Vite's hoistAtRules: every `@import` moves to the top in its original
@@ -147,6 +152,26 @@ mod tests {
             finalize_chunk_css(css, &resolve(false, &m, &l)).unwrap(),
             css,
             "no cssMinify, no rewrite"
+        );
+    }
+
+    #[test]
+    fn a_sheet_that_finishes_empty_is_the_empty_string() {
+        let (m, l) = (CssModulesOptions::default(), LightningOptions::default());
+        // Minified to nothing (an empty rule) or nothing to begin with: `''`,
+        // not the linebreak the minifier's output would end in.
+        assert_eq!(
+            finalize_chunk_css(".empty {}", &resolve(true, &m, &l)).unwrap(),
+            ""
+        );
+        assert_eq!(
+            finalize_chunk_css("  \n", &resolve(false, &m, &l)).unwrap(),
+            ""
+        );
+        assert_eq!(
+            finalize_chunk_css(".empty {}", &resolve(false, &m, &l)).unwrap(),
+            ".empty {}",
+            "unminified, an empty rule is text"
         );
     }
 

@@ -680,13 +680,13 @@ impl Module {
         }
     }
 
-    /// What a local name stands for: the factory's own name, an import
-    /// (the factory from a package, or what the app's module exports under
-    /// the imported name), or a variable's initializer. Resolved once.
+    /// What a local name stands for: an import (the factory from a
+    /// package, or what the app's module exports under the imported name),
+    /// or a variable's initializer. Resolved once. The name alone decides
+    /// nothing, as the compiler's `resolveIdentifierKind` reads the binding
+    /// and not the name: a module's own `function createServerFn()` is no
+    /// factory, and a call on it is left as written.
     fn kind_of_name(&self, resolver: &Resolver, name: &str) -> Kind {
-        if name == FACTORY {
-            return Kind::Factory;
-        }
         if let Some(kind) = self.kinds.borrow().get(name) {
             return *kind;
         }
@@ -768,7 +768,11 @@ impl Module {
     /// is rooted at the factory or at a builder: how many of the links
     /// belong to the root (`start.createServerFn()` reads as the name
     /// `start` with a first link `createServerFn`, which is the factory's
-    /// call, not a link of the chain), or None when it is not rooted.
+    /// call, not a link of the chain), or None when it is not rooted. A
+    /// called builder is a builder (the compiler's `resolveExprKind`: a call
+    /// whose callee is the root or a builder is a builder), so a factory
+    /// held in a variable (`const withAuth = createServerFn().middleware([m])`)
+    /// roots `withAuth().handler(..)` and `withAuth().middleware([..])`.
     fn rooted(
         &self,
         resolver: &Resolver,
@@ -777,7 +781,8 @@ impl Module {
         links: &[&str],
     ) -> Option<usize> {
         if called {
-            return self.is_factory(resolver, root).then_some(0);
+            return (self.is_factory(resolver, root) || self.is_builder(resolver, root))
+                .then_some(0);
         }
         if self.is_builder(resolver, root) {
             return Some(0);
@@ -900,6 +905,11 @@ impl<'m> Resolver<'m> {
     /// `createServerFn`, re-exported by the app's module, is the factory, as
     /// a direct import of it is.
     fn exported_kind(&self, from: &str, specifier: &str, name: &str) -> Kind {
+        // The compiler's `knownRootImports` fast path: the factory imported
+        // from a TanStack package is it, and no module is read for it.
+        if specifier.starts_with("@tanstack/") && name == FACTORY {
+            return Kind::Factory;
+        }
         let Some(module) = self.resolve(from, specifier) else {
             return if !specifier.starts_with('.') && name == FACTORY {
                 Kind::Factory
@@ -982,16 +992,20 @@ pub fn rewrite_server(code: &str, rel: &str, modules: &dyn Modules) -> Option<St
 /// only exports. Each handler call's arguments become the sibling and the
 /// handler alone, as the compiler sets them (`[extractedFnIdentifier,
 /// serverFnNode]`). Lines stay where they were.
-pub fn rewrite_server_provider(code: &str, rel: &str, modules: &dyn Modules) -> Option<String> {
+pub fn rewrite_server_provider(
+    code: &str,
+    rel: &str,
+    modules: &dyn Modules,
+) -> Result<Option<String>, ClientRewriteError> {
     use oxc_ast::ast::{Declaration, ExportDefaultDeclarationKind};
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, code, source_type(rel)).parse();
     if parsed.fatal_error {
-        return None;
+        return Ok(None);
     }
     let fns = find_in(&parsed.program, code, rel, modules);
     if fns.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut handlers: Vec<String> = Vec::new();
@@ -1016,11 +1030,16 @@ pub fn rewrite_server_provider(code: &str, rel: &str, modules: &dyn Modules) -> 
         ));
         // The handler is a deep clone in the compiler's output (new nodes),
         // so nothing declared inside it is a dead-code candidate any more:
-        // the whole argument list is replaced, carrying nothing over.
-        let args = match first_arg {
-            Some((start, end)) => format!("{handler}, {}", &code[*start..*end]),
-            None => handler.clone(),
+        // the whole argument list is replaced, carrying nothing over. A
+        // `.handler()` with nothing to clone fails on this side as on the
+        // callers' (the compiler's `createServerFn must be called with a
+        // "handler" property!`, thrown whatever the environment).
+        let Some((start, end)) = first_arg else {
+            return Err(ClientRewriteError(format!(
+                "oj: server function {name} in {rel}: createServerFn must be called with a \"handler\" property!"
+            )));
         };
+        let args = format!("{handler}, {}", &code[*start..*end]);
         edits.push((*args_at, *args_end, args));
         handlers.push(handler);
     }
@@ -1107,11 +1126,11 @@ pub fn rewrite_server_provider(code: &str, rel: &str, modules: &dyn Modules) -> 
     } else {
         ""
     };
-    Some(format!(
+    Ok(Some(format!(
         "{}{sep}import {{ createServerRpc }} from \"@tanstack/react-start/server-rpc\"; {}",
         &out[..at],
         &out[at..]
-    ))
+    )))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1315,7 +1334,9 @@ mod tests {
     }
 
     fn provider(code: &str, rel: &str) -> String {
-        super::rewrite_server_provider(code, rel, &()).expect("has a server fn")
+        super::rewrite_server_provider(code, rel, &())
+            .expect("rewrites")
+            .expect("has a server fn")
     }
 
     fn ssr(code: &str, rel: &str) -> String {
@@ -1456,6 +1477,11 @@ mod tests {
 
     const CLIENT_IMPORT: &str =
         "import { createClientRpc } from \"@tanstack/react-start/client-rpc\"; ";
+
+    /// The factory's import, which every server-function module has: the
+    /// name alone is no factory (see `Module::kind_of_name`).
+    const IMPORT_LINE: &str = "import { createServerFn } from \"@tanstack/react-start\";";
+    const IMPORT: &str = "import { createServerFn } from \"@tanstack/react-start\";\n";
 
     fn client(code: &str, rel: &str) -> String {
         rewrite_client(code, rel)
@@ -1613,6 +1639,7 @@ mod tests {
     #[test]
     fn brackets_in_strings_templates_and_regexes_are_part_of_the_handler() {
         let code = [
+            IMPORT_LINE,
             "export const run = createServerFn()",
             "  .handler(async () => {",
             "    const a = \")((\";",
@@ -1638,6 +1665,7 @@ mod tests {
     #[test]
     fn a_division_after_a_template_literal_in_a_validator_keeps_the_chain() {
         let code = [
+            IMPORT_LINE,
             "export const half = createServerFn({ method: `GET` })",
             "  .inputValidator((n: number) => `${n}`.length / 2)",
             "  .handler(async ({ data }) => data);",
@@ -1662,7 +1690,7 @@ mod tests {
     #[test]
     fn only_the_first_handler_argument_becomes_the_stub() {
         let out = client(
-            "export const x = createServerFn().handler(async () => 1, extra);",
+            &format!("{IMPORT}export const x = createServerFn().handler(async () => 1, extra);"),
             "src/x.ts",
         );
         assert!(
@@ -1674,6 +1702,7 @@ mod tests {
     #[test]
     fn validator_and_middleware_chains_find_their_handler() {
         let code = [
+            IMPORT_LINE,
             "export const getUser = createServerFn({",
             "  method: \"GET\",",
             "})",
@@ -1708,9 +1737,10 @@ mod tests {
 
     #[test]
     fn input_validator_is_stripped_like_validator() {
-        let code =
-            "export const v = createServerFn().inputValidator((d) => d).handler(async () => 1);\n";
-        let out = client(code, "src/v.ts");
+        let code = format!(
+            "{IMPORT}export const v = createServerFn().inputValidator((d) => d).handler(async () => 1);\n"
+        );
+        let out = client(&code, "src/v.ts");
         assert!(
             out.contains(&format!(
                 "createServerFn().handler({});",
@@ -1726,7 +1756,7 @@ mod tests {
     // factory variable itself is not one.
     #[test]
     fn a_factory_held_in_a_variable_is_resolved_on_both_sides() {
-        let split = "const factory = createServerFn({ method: \"POST\" });\nexport const doIt = factory.handler(async () => 1);\n";
+        let split = &format!("{IMPORT}const factory = createServerFn({{ method: \"POST\" }});\nexport const doIt = factory.handler(async () => 1);\n");
         let names = |code: &str| -> Vec<String> {
             find_server_fns(code, "src/split.ts")
                 .into_iter()
@@ -1755,13 +1785,13 @@ mod tests {
             !server.contains("factory_createServerFn_handler"),
             "{server}"
         );
-        let asi = "const factory = createServerFn({ method: \"POST\" })\nexport const doIt = factory.handler(async () => 1)\n";
+        let asi = &format!("{IMPORT}const factory = createServerFn({{ method: \"POST\" }})\nexport const doIt = factory.handler(async () => 1)\n");
         assert_eq!(names(asi), ["doIt"]);
 
         // A chain through two variables, declared after their use. The
         // compiler's method-chain walk stops at the variable, so a validator
         // link on the way stays, as it does in Start.
-        let chained = "export const doIt = checked.handler(async () => 1);\nconst checked = factory.validator((d) => d);\nconst factory = createServerFn();\n";
+        let chained = &format!("{IMPORT}export const doIt = checked.handler(async () => 1);\nconst checked = factory.validator((d) => d);\nconst factory = createServerFn();\n");
         assert_eq!(names(chained), ["doIt"]);
         let out = client(chained, "src/chained.ts");
         assert!(
@@ -1776,7 +1806,7 @@ mod tests {
             "{out}"
         );
 
-        let mixed = "const factory = createServerFn({ method: \"POST\" });\nexport const real = createServerFn({ method: \"GET\" }).handler(async () => 2);\nexport const viaFactory = factory.handler(async () => 3);\n";
+        let mixed = &format!("{IMPORT}const factory = createServerFn({{ method: \"POST\" }});\nexport const real = createServerFn({{ method: \"GET\" }}).handler(async () => 2);\nexport const viaFactory = factory.handler(async () => 3);\n");
         assert_eq!(names(mixed), ["real", "viaFactory"]);
         let server = rewrite_server(mixed, "src/mixed.ts").unwrap();
         assert!(server.contains(".handler(real_createServerFn_handler, async () => 2)"));
@@ -1996,6 +2026,90 @@ mod tests {
         );
     }
 
+    // Start's `resolveExprKind`: a call whose callee is the root or a
+    // builder is a builder, so a factory held in a variable is called like
+    // the factory. Its compiler's client output for the probe (ids for
+    // `/test/src/p10_called_builder.ts`):
+    //   const withAuth = createServerFn().middleware([mw]);
+    //   export const x = withAuth().handler(createClientRpc("c4a36134…"));
+    //   const deeper = withAuth().middleware([mw]);
+    //   export const w = deeper().handler(createClientRpc("21a31832…"));
+    // and the provider grows `x_createServerFn_handler` and
+    // `w_createServerFn_handler`. oj left both as written, their handlers
+    // bound for the browser.
+    #[test]
+    fn a_called_builder_is_a_builder() {
+        let code = format!("{IMPORT}import {{ createMiddleware }} from \"@tanstack/react-start\";\nconst mw = createMiddleware({{ type: 'function' }}).server(({{ next }}) => next());\nconst withAuth = createServerFn().middleware([mw]);\nexport const x = withAuth().handler(() => 'x');\nconst deeper = withAuth().middleware([mw]);\nexport const w = deeper().handler(() => 'w');\n");
+        let names: Vec<String> = find_server_fns(&code, "src/b.ts")
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(names, ["x", "w"]);
+        let out = client(&code, "src/b.ts");
+        assert!(
+            out.contains(&format!("withAuth().handler({});", rpc("src/b.ts", "x"))),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("deeper().handler({});", rpc("src/b.ts", "w"))),
+            "{out}"
+        );
+        assert!(!out.contains("'x'") && !out.contains("'w'"), "{out}");
+        let server = provider(&code, "src/b.ts");
+        assert!(
+            server.contains("withAuth().handler(x_createServerFn_handler, () => 'x')"),
+            "{server}"
+        );
+        assert!(
+            server.contains("deeper().handler(w_createServerFn_handler, () => 'w')"),
+            "{server}"
+        );
+    }
+
+    // The compiler resolves a name through its binding, not by its spelling:
+    // a module's own `function createServerFn()` is no factory. Start leaves
+    // this module alone (`no-transform` on every side); with the factory
+    // imported as `real` beside it, only `realFn` compiles, and the provider
+    // (its exports made local) drops the function and `local` as unread:
+    //   import { createServerFn as real } from '@tanstack/react-start';
+    //   const realFn_createServerFn_handler = createServerRpc({ … });
+    //   const realFn = real().handler(realFn_createServerFn_handler, () => 'real');
+    //   export { realFn_createServerFn_handler };
+    #[test]
+    fn a_local_declaration_named_like_the_factory_is_not_it() {
+        let local = "function createServerFn() {\n  return { handler: (f: any) => f }\n}\nexport const local = createServerFn().handler(() => 'not a server fn')\n";
+        assert!(find_server_fns(local, "src/l.ts").is_empty());
+        assert_eq!(rewrite_client(local, "src/l.ts").unwrap(), None);
+        assert_eq!(
+            super::rewrite_server_provider(local, "src/l.ts", &()).unwrap(),
+            None
+        );
+        let both = format!("import {{ createServerFn as real }} from '@tanstack/react-start'\n{local}export const realFn = real().handler(() => 'real')\n");
+        let names: Vec<String> = find_server_fns(&both, "src/l.ts")
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(names, ["realFn"]);
+        let out = client(&both, "src/l.ts");
+        assert!(
+            out.contains("export const local = createServerFn().handler(() => 'not a server fn')"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("real().handler({})", rpc("src/l.ts", "realFn"))),
+            "{out}"
+        );
+        let server = provider(&both, "src/l.ts");
+        assert!(
+            !server.contains("function createServerFn") && !server.contains("local"),
+            "{server}"
+        );
+        assert!(
+            server.contains("real().handler(realFn_createServerFn_handler, () => 'real')"),
+            "{server}"
+        );
+    }
+
     #[test]
     fn a_commented_out_server_fn_is_not_one() {
         let code =
@@ -2023,7 +2137,7 @@ mod tests {
 
     #[test]
     fn adjacent_server_fns_rewrite_independently() {
-        let code = "export const a = createServerFn({ method: \"GET\" }).handler(async () => 1);\nexport const b = createServerFn({ method: \"POST\" }).handler(async () => 2);\n";
+        let code = &format!("{IMPORT}export const a = createServerFn({{ method: \"GET\" }}).handler(async () => 1);\nexport const b = createServerFn({{ method: \"POST\" }}).handler(async () => 2);\n");
         let out = rewrite_server(code, "src/two.ts").unwrap();
         for name in ["a", "b"] {
             let id = server_fn_id("src/two.ts", name);
@@ -2044,9 +2158,10 @@ mod tests {
 
     #[test]
     fn the_server_rewrite_keeps_a_commented_handler_body_intact() {
-        let code =
-            "export const k = createServerFn().handler(async () => {\n  // 1) chave\n  return 1;\n});\n";
-        let out = rewrite_server(code, "src/k.ts").unwrap();
+        let code = format!(
+            "{IMPORT}export const k = createServerFn().handler(async () => {{\n  // 1) chave\n  return 1;\n}});\n"
+        );
+        let out = rewrite_server(&code, "src/k.ts").unwrap();
         assert!(
             out.contains(
                 ".handler(k_createServerFn_handler, async () => {\n  // 1) chave\n  return 1;\n});"
@@ -2070,17 +2185,17 @@ mod tests {
             (
                 "src/re.ts",
                 "re",
-                "export const re = createServerFn().handler(async () => {\n  return /\\)/.test(\"x\");\n});\n",
+                "import { createServerFn } from \"@tanstack/react-start\";\nexport const re = createServerFn().handler(async () => {\n  return /\\)/.test(\"x\");\n});\n",
             ),
             (
                 "src/th.ts",
                 "th",
-                "export const th = createServerFn().handler(async ({ data }) => {\n  if (data) throw /x\\(/;\n  return 1;\n});\n",
+                "import { createServerFn } from \"@tanstack/react-start\";\nexport const th = createServerFn().handler(async ({ data }) => {\n  if (data) throw /x\\(/;\n  return 1;\n});\n",
             ),
             (
                 "src/jsx.tsx",
                 "jsx",
-                "export const jsx = createServerFn().handler(async () => {\n  return <p>(note</p>;\n});\n",
+                "import { createServerFn } from \"@tanstack/react-start\";\nexport const jsx = createServerFn().handler(async () => {\n  return <p>(note</p>;\n});\n",
             ),
         ];
         for (rel, name, code) in cases {
@@ -2099,16 +2214,19 @@ mod tests {
     // TanStack unshifts its import into the program body, after the directives.
     #[test]
     fn the_import_lands_after_the_directive_prologue_on_its_line() {
-        let code = "\"use client\";\nexport const d = createServerFn().handler(async () => 1);\n";
+        let code = &format!(
+            "\"use client\";\n{IMPORT}export const d = createServerFn().handler(async () => 1);\n"
+        );
         let out = client(code, "src/d.ts");
         assert!(
             out.starts_with(&format!("\"use client\"; {CLIENT_IMPORT}")),
             "{out}"
         );
         assert_eq!(lines(&out), lines(code));
-        let hashbang =
-            "#!/usr/bin/env node\nexport const h = createServerFn().handler(async () => 1);\n";
-        let out = client(hashbang, "src/h.ts");
+        let hashbang = format!(
+            "#!/usr/bin/env node\n{IMPORT}export const h = createServerFn().handler(async () => 1);\n"
+        );
+        let out = client(&hashbang, "src/h.ts");
         assert!(
             out.starts_with(&format!("#!/usr/bin/env node\n{CLIENT_IMPORT}")),
             "{out}"
@@ -2118,8 +2236,23 @@ mod tests {
     // Never left in place: an unrewritten server fn would ship its handler.
     #[test]
     fn a_server_fn_the_client_rewrite_cannot_handle_fails_loudly() {
-        let err = rewrite_client("export const e = createServerFn().handler();\n", "src/e.ts")
-            .unwrap_err();
+        let code = format!("{IMPORT}export const e = createServerFn().handler();\n");
+        let err = rewrite_client(&code, "src/e.ts").unwrap_err();
+        assert!(
+            err.0.contains("could not rewrite server function e"),
+            "{err}"
+        );
+        // The provider side too: Start throws `createServerFn must be
+        // called with a "handler" property!` on every side (verified with
+        // its compiler on `export const empty = createServerFn().handler()`
+        // as the client, the ssr caller and the provider).
+        let err = super::rewrite_server_provider(&code, "src/e.ts", &()).unwrap_err();
+        assert!(
+            err.0
+                .contains("createServerFn must be called with a \"handler\" property!"),
+            "{err}"
+        );
+        let err = super::rewrite_ssr_caller(&code, "src/e.ts", &()).unwrap_err();
         assert!(
             err.0.contains("could not rewrite server function e"),
             "{err}"
@@ -2130,8 +2263,10 @@ mod tests {
     // must not shift the matched call.
     #[test]
     fn multi_byte_source_before_the_handler_keeps_the_edit_aligned() {
-        let code = "// ação — 🚀\nexport const u = createServerFn().handler(async () => \"é\");\n";
-        let out = client(code, "src/u.ts");
+        let code = format!(
+            "{IMPORT}// ação — 🚀\nexport const u = createServerFn().handler(async () => \"é\");\n"
+        );
+        let out = client(&code, "src/u.ts");
         assert!(
             out.contains(&format!(".handler({});", rpc("src/u.ts", "u"))),
             "{out}"

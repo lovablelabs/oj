@@ -81,7 +81,7 @@ fn rebase_tailwind_paths(css: &str, base: &str) -> String {
         .into_owned()
 }
 
-type Rebase<'a> = dyn Fn(&str) -> Option<String> + 'a;
+pub type Rebase<'a> = dyn Fn(&str) -> Option<String> + 'a;
 
 /// Vite's `cssUrlRE` minus its lookbehinds, which are checked by hand.
 static URL_RE: LazyLock<Regex> =
@@ -185,6 +185,25 @@ fn rewrite_image_set_strings(css: &str, rebase: &Rebase<'_>) -> String {
         }
         changed.then(|| format!("image-set({out})"))
     })
+}
+
+/// Vite's url-rewrite PostCSS plugin as a build runs it (`cssUrlRE`,
+/// `rewriteCssUrls`, `rewriteCssImageSet`): every `url()` that is not an
+/// `@import`'s nor the tail of a longer name (`xurl(`), and every
+/// `image-set()` candidate, through `rebase`, which answers the new url for
+/// an unquoted, unescaped one (None keeps the original). Quoted as Vite's
+/// `doUrlReplace` quotes: the original quote kept, a bare url gaining `"`
+/// only when `encodeURI` would change it or it holds a `)`.
+pub fn rewrite_css_asset_urls(css: &str, rebase: &Rebase<'_>) -> String {
+    let mut out = if URL_RE.is_match(css) {
+        rewrite_css_urls(css, rebase)
+    } else {
+        css.to_string()
+    };
+    if IMAGE_SET_RE.is_match(&out) {
+        out = rewrite_css_image_set(&out, rebase);
+    }
+    out
 }
 
 /// Vite's `rewriteCssImageSet` (its url-rewrite PostCSS plugin): each

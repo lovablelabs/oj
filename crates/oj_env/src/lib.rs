@@ -19,7 +19,7 @@ pub use defines::{
     fold_env_keys_into_object, import_meta_env_defines, import_meta_env_defines_with,
     resolve_node_env, with_process_env,
 };
-pub use dotenv::{env_files, load, load_with, parse};
+pub use dotenv::{env_files, expand, load, load_with, parse, parse_env};
 pub use html::{html_env_map, replace_html_env};
 pub use knobs::Knobs;
 pub use runtime::parse_runtime_env_keys;
@@ -84,6 +84,8 @@ mod tests {
         BTreeMap::new()
     }
 
+    // Vite 8 reads .env through node's parseEnv, which drops the quotes
+    // before dotenv-expand runs: a single-quoted "$A" expands too.
     #[test]
     fn parses_basic_quotes_and_comments() {
         let src = "# comment\nexport A=1\nB=\"two words\"\nC='literal $A'\nD=trailing # note\n";
@@ -93,7 +95,7 @@ mod tests {
             vec![
                 ("A".into(), "1".into()),
                 ("B".into(), "two words".into()),
-                ("C".into(), "literal $A".into()),
+                ("C".into(), "literal 1".into()),
                 ("D".into(), "trailing".into()),
             ]
         );
@@ -122,13 +124,14 @@ mod tests {
     }
 
     #[test]
-    fn expands_prior_vars_but_not_in_single_quotes() {
+    fn expands_prior_vars_in_single_quotes_too() {
         let v = parse(
             "HOST=example.com\nURL=https://${HOST}/api\nRAW='${HOST}'\n",
             &base(),
         );
-        assert_eq!(v[1], ("URL".into(), "https://example.com/api".into()));
-        assert_eq!(v[2], ("RAW".into(), "${HOST}".into()));
+        // Sorted by key: HOST, RAW, URL.
+        assert_eq!(v[2], ("URL".into(), "https://example.com/api".into()));
+        assert_eq!(v[1], ("RAW".into(), "example.com".into()));
     }
 
     #[test]

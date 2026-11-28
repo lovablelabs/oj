@@ -502,6 +502,10 @@ pub(crate) fn chunk_sheet_stem(name: &str, is_entry: bool, facade_is_css: bool) 
 
 pub(crate) struct Emitter {
     assets_dir: PathBuf,
+    /// `build.assetsDir` as an outDir-relative directory (`assets` by
+    /// default): where the chunks' sheets and the emitted files go, and the
+    /// first segment of their output-relative names.
+    assets_sub: String,
     base: String,
     styles: Arc<Styles>,
     written: Mutex<std::collections::HashSet<String>>,
@@ -587,6 +591,7 @@ impl Emitter {
         let minify = styles.minify_client;
         Emitter {
             assets_dir: client_dir.join("assets"),
+            assets_sub: "assets".to_string(),
             base: base.to_string(),
             styles,
             written: Mutex::new(Default::default()),
@@ -634,6 +639,23 @@ impl Emitter {
 
     pub fn css_urls(&self) -> Vec<String> {
         self.css_urls.lock().unwrap().clone()
+    }
+
+    /// The environment's `build.assetsDir` (`static`), in place of Vite's
+    /// default `assets`: the emitted files and the chunks' sheets go there
+    /// (Vite's default `assetFileNames` is `<assetsDir>/[name]-[hash][extname]`).
+    pub fn with_assets_dir(mut self, dir: &str) -> Emitter {
+        let dir = dir.trim_matches('/');
+        if !dir.is_empty() && dir != self.assets_sub {
+            let out_dir = self
+                .assets_dir
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.assets_dir.clone());
+            self.assets_dir = out_dir.join(dir);
+            self.assets_sub = dir.to_string();
+        }
+        self
     }
 
     /// A server bundle's own emitter, writing under `server_dir` and
@@ -946,7 +968,7 @@ impl Emitter {
     /// answers for the asset.
     async fn asset_pattern(&self, name: &str, source: &str) -> Result<String, String> {
         let namer = match self.asset_namer.lock().unwrap().as_ref() {
-            None => return Ok("assets/[name]-[hash][extname]".to_string()),
+            None => return Ok(format!("{}/[name]-[hash][extname]", self.assets_sub)),
             Some(AssetNamer::Pattern(p)) => return Ok(p.clone()),
             Some(AssetNamer::Host(host, handle)) => (Arc::clone(host), *handle),
         };
@@ -1280,11 +1302,14 @@ impl Emitter {
             .renamed
             .lock()
             .unwrap()
-            .get(&format!("assets/{name}"))
+            .get(&format!("{}/{name}", self.assets_sub))
             .cloned();
+        let prefix = format!("{}/", self.assets_sub);
         let (name, bytes) = match &renamed {
             Some((file, source)) => (
-                file.strip_prefix("assets/").unwrap_or(file).to_string(),
+                file.strip_prefix(prefix.as_str())
+                    .unwrap_or(file)
+                    .to_string(),
                 source.as_bytes(),
             ),
             None => (name, bytes),
@@ -1292,7 +1317,7 @@ impl Emitter {
         // The same bytes written already under another name: that file
         // (see `by_source`), unless this name is the shorter, which the
         // emitter would have renamed the first to; it gets a file of its own.
-        let mine = format!("assets/{name}");
+        let mine = format!("{}/{name}", self.assets_sub);
         let file = {
             fn base(file: &str) -> &str {
                 file.rsplit('/').next().unwrap_or(file)
@@ -1550,7 +1575,7 @@ impl Emitter {
             Some((i, old)) if old != url => {
                 urls[i] = url;
                 // Nothing else links the placeholder sheet.
-                if let Some((_, file)) = old.rsplit_once("assets/") {
+                if let Some((_, file)) = old.rsplit_once(format!("{}/", self.assets_sub).as_str()) {
                     let _ = std::fs::remove_file(self.assets_dir.join(file));
                 }
             }

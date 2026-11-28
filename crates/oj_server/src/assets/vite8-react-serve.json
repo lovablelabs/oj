@@ -54,6 +54,32 @@
   "define": null,
   "envDir": null,
   "envPrefix": null,
+  "environments": {
+    "client": {
+      "build": {
+        "assetsDir": "assets",
+        "copyPublicDir": true,
+        "cssCodeSplit": true,
+        "emitAssets": true,
+        "manifest": false,
+        "minify": "oxc",
+        "outDir": "dist",
+        "sourcemap": false
+      }
+    },
+    "ssr": {
+      "build": {
+        "assetsDir": "assets",
+        "copyPublicDir": true,
+        "cssCodeSplit": true,
+        "emitAssets": false,
+        "manifest": false,
+        "minify": false,
+        "outDir": "dist",
+        "sourcemap": false
+      }
+    }
+  },
   "esbuild": null,
   "fsAllow": null,
   "fsStrict": true,
@@ -61,6 +87,11 @@
   "hmr": null,
   "host": null,
   "html": null,
+  "input": null,
+  "json": {
+    "namedExports": true,
+    "stringify": "auto"
+  },
   "mode": "development",
   "optimizeDeps": {
     "esbuildOptions": {

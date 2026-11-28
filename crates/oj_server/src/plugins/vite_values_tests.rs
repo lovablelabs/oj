@@ -1701,6 +1701,9 @@ fn merge_adopts_only_unset_fields() {
         css: None,
         env_prefix: None,
         env_dir: None,
+        input: None,
+        environments: None,
+        json: None,
         cors: None,
         allowed_hosts: None,
         preview: None,
@@ -1764,6 +1767,9 @@ fn merge_never_overrides_config() {
         css: None,
         env_prefix: None,
         env_dir: None,
+        input: None,
+        environments: None,
+        json: None,
         cors: None,
         allowed_hosts: None,
         preview: None,
@@ -2084,7 +2090,7 @@ fn merge_adopts_resolve_server_css_env_and_mode() {
         oj_config::env_prefixes(&config),
         vec!["VITE_".to_string(), "APP_".to_string()]
     );
-    assert_eq!(config.env_dir.as_deref(), Some("env"));
+    assert_eq!(config.env_dir, Some("env".into()));
 
     // oj.config values win.
     let mut config = oj_config::OjConfig {
@@ -2101,7 +2107,117 @@ fn merge_adopts_resolve_server_css_env_and_mode() {
         },
     );
     assert_eq!(config.mode.as_deref(), Some("qa"));
-    assert_eq!(config.env_dir.as_deref(), Some("cfg"));
+    assert_eq!(config.env_dir, Some("cfg".into()));
+}
+
+#[test]
+fn merge_adopts_env_dir_false_and_an_empty_env_prefix() {
+    let mut config = oj_config::OjConfig::default();
+    merge_vite_values(
+        &mut config,
+        ViteValues {
+            env_dir: Some(oj_config::BoolOrString::Bool(false)),
+            env_prefix: Some(Vec::new()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        oj_config::env_dir(&config, std::path::Path::new("/app")),
+        None,
+        "envDir: false reads no env file"
+    );
+    assert_eq!(
+        oj_config::resolve_env_prefix(&config).unwrap(),
+        Vec::<String>::new(),
+        "envPrefix: [] exposes nothing"
+    );
+    let plain = oj_config::OjConfig::default();
+    assert_eq!(
+        oj_config::env_dir(&plain, std::path::Path::new("/app")),
+        Some(std::path::PathBuf::from("/app"))
+    );
+}
+
+#[test]
+fn merge_adopts_the_top_level_input_the_environments_and_json() {
+    let mut config = oj_config::OjConfig::default();
+    merge_vite_values(
+        &mut config,
+        ViteValues {
+            input: Some(serde_json::json!({ "a": "/app/a.js", "index": "/app/index.html" })),
+            rollup_options: Some(serde_json::json!({ "preserveEntrySignatures": "strict" })),
+            environments: Some(
+                serde_json::json!({
+                    "client": { "build": { "sourcemap": false, "minify": "oxc", "emitAssets": true },
+                                "input": { "a": "/app/a.js", "index": "/app/index.html" } },
+                    "ssr": { "build": { "minify": false, "emitAssets": false } }
+                })
+                .as_object()
+                .cloned()
+                .unwrap(),
+            ),
+            json: Some(serde_json::json!({ "namedExports": false, "stringify": true })),
+            ..Default::default()
+        },
+    );
+    // The top-level input fills rolldownOptions.input, beside what was written.
+    assert_eq!(
+        oj_config::rolldown_options(&config),
+        Some(&serde_json::json!({
+            "preserveEntrySignatures": "strict",
+            "input": { "a": "/app/a.js", "index": "/app/index.html" }
+        }))
+    );
+    assert_eq!(
+        oj_config::build_inputs(&config),
+        vec!["/app/a.js".to_string(), "/app/index.html".to_string()]
+    );
+    assert_eq!(
+        oj_config::environment_build_bool(&config, "ssr", "minify"),
+        Some(false)
+    );
+    assert_eq!(
+        oj_config::environment_build_bool(&config, "client", "emitAssets"),
+        Some(true)
+    );
+    let json = oj_config::json_options(&config);
+    assert!(!json.named_exports);
+    assert_eq!(json.stringify, oj_config::JsonStringify::True);
+
+    // The config file's own environment values stay; the extraction fills the rest.
+    let mut own: oj_config::OjConfig = serde_json::from_str(
+        r#"{ "environments": { "ssr": { "build": { "minify": true }, "define": { "X": "1" } } },
+             "json": { "stringify": false } }"#,
+    )
+    .unwrap();
+    merge_vite_values(
+        &mut own,
+        ViteValues {
+            environments: Some(
+                serde_json::json!({ "ssr": { "build": { "minify": false, "sourcemap": true } } })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            ),
+            json: Some(serde_json::json!({ "namedExports": false, "stringify": true })),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        oj_config::environment_build_bool(&own, "ssr", "minify"),
+        Some(true)
+    );
+    assert_eq!(
+        oj_config::environment_build_bool(&own, "ssr", "sourcemap"),
+        Some(true)
+    );
+    assert_eq!(
+        oj_config::environment_defines(&own, "ssr"),
+        vec![("X".to_string(), "1".to_string())]
+    );
+    let json = oj_config::json_options(&own);
+    assert!(!json.named_exports);
+    assert_eq!(json.stringify, oj_config::JsonStringify::False);
 }
 
 #[test]

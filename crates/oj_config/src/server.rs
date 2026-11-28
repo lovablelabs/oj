@@ -116,14 +116,55 @@ pub fn server_strict_port(config: &OjConfig) -> bool {
         .unwrap_or(false)
 }
 
-/// `envPrefix` as a list; unset or empty means Vite's `VITE_`.
+/// `envDir`: the directory Vite's loadEnv reads the mode's `.env` files
+/// from, relative to the root (default the root itself); `None` for
+/// `envDir: false`, which reads no env file at all (env.ts
+/// getEnvFilesForMode).
+pub fn env_dir(config: &OjConfig, root: &Path) -> Option<PathBuf> {
+    match config.env_dir.as_ref() {
+        Some(BoolOrString::Bool(false)) => None,
+        Some(BoolOrString::Str(dir)) => Some(root.join(dir)),
+        Some(BoolOrString::Bool(true)) | None => Some(root.to_path_buf()),
+    }
+}
+
+/// Vite's `resolveEnvPrefix` (env.ts): `envPrefix` as a list, unset meaning
+/// `VITE_` (an empty list exposes nothing: the default is only a default),
+/// refusing a list with an empty prefix in it, which would expose every
+/// variable of the process to client code. Vite's resolveConfig throws on
+/// it, so a build or dev server never starts; an extraction of such a
+/// config fails the same way and hands oj the raw `envPrefix`, so oj
+/// refuses it here.
+pub fn resolve_env_prefix(config: &OjConfig) -> Result<Vec<String>, String> {
+    let prefixes = written_env_prefixes(config);
+    if prefixes.iter().any(|p| p.is_empty()) {
+        return Err(
+            "envPrefix option contains value '', which could lead unexpected exposure of sensitive information."
+                .to_string(),
+        );
+    }
+    Ok(prefixes)
+}
+
+/// [`resolve_env_prefix`] for a reader that cannot fail: an empty prefix is
+/// left out instead of matching every variable (a list of only empty ones
+/// exposes nothing). The server and build entry points reject the config
+/// through `resolve_env_prefix` first.
 pub fn env_prefixes(config: &OjConfig) -> Vec<String> {
+    written_env_prefixes(config)
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// `envPrefix` as written, a string as a list of one; unset means Vite's
+/// `VITE_` (env.ts: the default applies to `undefined` alone, so `[]` is
+/// an empty list).
+fn written_env_prefixes(config: &OjConfig) -> Vec<String> {
     config
         .env_prefix
         .as_ref()
-        .map(|p| p.to_vec())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| vec!["VITE_".to_string()])
+        .map_or_else(|| vec!["VITE_".to_string()], StringOrList::to_vec)
 }
 
 /// `server.fs.deny` as written (Vite's defaults are applied by the caller).
@@ -284,8 +325,81 @@ mod tests {
         // Absent (or empty) falls back to Vite's default VITE_.
         let none: OjConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(env_prefixes(&none), vec!["VITE_".to_string()]);
+        // Vite's default applies to an unset option alone: `[]` exposes
+        // nothing (resolveEnvPrefix's `envPrefix = 'VITE_'` parameter default).
         let empty: OjConfig = serde_json::from_str(r#"{"envPrefix":[]}"#).unwrap();
-        assert_eq!(env_prefixes(&empty), vec!["VITE_".to_string()]);
+        assert_eq!(env_prefixes(&empty), Vec::<String>::new());
+        assert_eq!(resolve_env_prefix(&empty).unwrap(), Vec::<String>::new());
+    }
+
+    // Vite's resolveEnvPrefix throws on an empty prefix: `"".startsWith`
+    // matches every key, so `envPrefix: ""` would bake the whole process
+    // environment into the client bundle.
+    #[test]
+    fn an_empty_env_prefix_is_refused_as_vite_refuses_it() {
+        for json in [
+            r#"{"envPrefix":""}"#,
+            r#"{"envPrefix":["VITE_",""]}"#,
+            r#"{"envPrefix":[""]}"#,
+        ] {
+            let cfg: OjConfig = serde_json::from_str(json).unwrap();
+            let err = resolve_env_prefix(&cfg).unwrap_err();
+            assert!(
+                err.starts_with("envPrefix option contains value ''"),
+                "{json}: {err}"
+            );
+            // The lenient reader never answers with the empty prefix.
+            assert!(
+                env_prefixes(&cfg).iter().all(|p| !p.is_empty()),
+                "{json}: {:?}",
+                env_prefixes(&cfg)
+            );
+        }
+        let only_empty: OjConfig = serde_json::from_str(r#"{"envPrefix":[""]}"#).unwrap();
+        assert_eq!(
+            env_prefixes(&only_empty),
+            Vec::<String>::new(),
+            "the lenient reader exposes nothing, never everything"
+        );
+        let mixed: OjConfig = serde_json::from_str(r#"{"envPrefix":["VITE_",""]}"#).unwrap();
+        assert_eq!(env_prefixes(&mixed), vec!["VITE_".to_string()]);
+        let fine: OjConfig = serde_json::from_str(r#"{"envPrefix":["VITE_","PUBLIC_"]}"#).unwrap();
+        assert_eq!(
+            resolve_env_prefix(&fine).unwrap(),
+            vec!["VITE_".to_string(), "PUBLIC_".to_string()]
+        );
+        let none: OjConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            resolve_env_prefix(&none).unwrap(),
+            vec!["VITE_".to_string()]
+        );
+    }
+
+    // Vite's define plugin writes a key defined `undefined` as the text
+    // `undefined` (handleDefineValue); extraction hands it over as that
+    // text, and a string define is its replacement verbatim.
+    #[test]
+    fn an_undefined_define_is_the_text_undefined() {
+        let cfg: OjConfig = serde_json::from_str(
+            r#"{"define":{"__X__":"undefined","__N__":null,"__S__":"\"s\"","__O__":{"a":1}},
+                "environments":{"client":{"define":{"__E__":"undefined"}}}}"#,
+        )
+        .unwrap();
+        let defines = config_defines(&cfg);
+        let of = |k: &str| {
+            defines
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(of("__X__"), Some("undefined"));
+        assert_eq!(of("__N__"), Some("null"), "a null define is JSON null");
+        assert_eq!(of("__S__"), Some("\"s\""));
+        assert_eq!(of("__O__"), Some("{\"a\":1}"));
+        assert_eq!(
+            environment_defines(&cfg, "client"),
+            vec![("__E__".to_string(), "undefined".to_string())]
+        );
     }
 
     #[test]

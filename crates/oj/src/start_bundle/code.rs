@@ -441,6 +441,14 @@ impl StartCodePlugin {
             CodeTarget::Client | CodeTarget::Worker { .. } => oj_compiler::env_fns::Env::Client,
         };
         let path = file.to_string_lossy();
+        // Start's `<ClientOnly>` pruning, a server-only lookup kind of its
+        // compiler: the element's children leave the server bundle, and
+        // what only they used with them.
+        if matches!(self.target, CodeTarget::Server) {
+            if let Some(out) = oj_compiler::client_only_jsx::prune_client_only_jsx(&code, &path) {
+                code = Cow::Owned(out);
+            }
+        }
         let reexported = self.reexported_factories(ctx, &code, &path, id).await?;
         let instances = self.start_instances(ctx, &code, &path, id).await?;
         if let Some(out) =
@@ -467,6 +475,7 @@ impl StartCodePlugin {
                 // `createSsrRpc`.
                 CodeTarget::Server if id.contains("tss-serverfn-split") => {
                     oj_compiler::server_fns::rewrite_server_provider(&code, &rel, &modules)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?
                 }
                 CodeTarget::Server => {
                     oj_compiler::server_fns::rewrite_ssr_caller(&code, &rel, &modules)

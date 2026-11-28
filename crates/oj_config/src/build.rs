@@ -42,13 +42,77 @@ pub enum Sourcemap {
 
 pub fn build_sourcemap(config: &OjConfig) -> Sourcemap {
     match build_opt(config, |b| b.sourcemap.as_ref()) {
-        None | Some(BoolOrString::Bool(false)) => Sourcemap::Off,
-        Some(BoolOrString::Bool(true)) => Sourcemap::File,
-        Some(BoolOrString::Str(s)) => match s.as_str() {
+        None => Sourcemap::Off,
+        Some(BoolOrString::Bool(b)) => sourcemap_setting(&serde_json::Value::Bool(*b)),
+        Some(BoolOrString::Str(s)) => sourcemap_setting(&serde_json::Value::String(s.clone())),
+    }
+}
+
+/// A `sourcemap` setting's value: `true`, `false`, `"inline"` or `"hidden"`
+/// (any other string means on).
+fn sourcemap_setting(v: &serde_json::Value) -> Sourcemap {
+    match v {
+        serde_json::Value::Bool(true) => Sourcemap::File,
+        serde_json::Value::String(s) => match s.as_str() {
             "inline" => Sourcemap::Inline,
             "hidden" => Sourcemap::Hidden,
             "false" => Sourcemap::Off,
             _ => Sourcemap::File,
+        },
+        _ => Sourcemap::Off,
+    }
+}
+
+/// `environments.<env_name>.build.sourcemap`, a boolean or Vite's
+/// `"inline"` / `"hidden"`; None when the environment leaves it unset.
+pub fn environment_build_sourcemap(config: &OjConfig, env_name: &str) -> Option<Sourcemap> {
+    config
+        .environments
+        .as_ref()
+        .and_then(|e| e.get(env_name))
+        .and_then(|e| e.get("build"))
+        .and_then(|b| b.get("sourcemap"))
+        .filter(|v| v.is_boolean() || v.is_string())
+        .map(sourcemap_setting)
+}
+
+/// Vite's `json.stringify`: `"auto"` (its default) stringifies a module
+/// over 10kB, `true` every one, `false` none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JsonStringify {
+    #[default]
+    Auto,
+    True,
+    False,
+}
+
+/// The `json` options rolldown's `builtin:vite-json` plugin takes
+/// (`rolldown_plugin_vite_json`: `named_exports`, `stringify`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsonOptions {
+    pub named_exports: bool,
+    pub stringify: JsonStringify,
+}
+
+impl Default for JsonOptions {
+    fn default() -> Self {
+        Self {
+            named_exports: true,
+            stringify: JsonStringify::Auto,
+        }
+    }
+}
+
+/// The config's `json` block as Vite resolves it: `namedExports` defaults
+/// to true, `stringify` to `"auto"`.
+pub fn json_options(config: &OjConfig) -> JsonOptions {
+    let json = config.json.as_ref();
+    JsonOptions {
+        named_exports: json.and_then(|j| j.named_exports).unwrap_or(true),
+        stringify: match json.and_then(|j| j.stringify.as_ref()) {
+            Some(serde_json::Value::Bool(true)) => JsonStringify::True,
+            Some(serde_json::Value::Bool(false)) => JsonStringify::False,
+            _ => JsonStringify::Auto,
         },
     }
 }
@@ -239,11 +303,57 @@ pub fn rolldown_options(config: &OjConfig) -> Option<&serde_json::Value> {
     })
 }
 
-/// `build.rolldownOptions.input` (else rollupOptions), as written: the dep
-/// scan's entries when `optimizeDeps.entries` is unset, before the html-glob
-/// fallback (Vite's computeEntries order).
+/// `environments.<env_name>.input`, as written.
+fn environment_input<'a>(config: &'a OjConfig, env_name: &str) -> Option<&'a serde_json::Value> {
+    config
+        .environments
+        .as_ref()
+        .and_then(|e| e.get(env_name))
+        .and_then(|e| e.get("input"))
+        .filter(|v| !v.is_null())
+}
+
+/// Vite 8's top-level `input` as the client environment sees it:
+/// `environments.client.input`, else the top level's (config.ts fills the
+/// client environment's from it).
+fn client_input(config: &OjConfig) -> Option<&serde_json::Value> {
+    environment_input(config, "client").or(config.input.as_ref().filter(|v| !v.is_null()))
+}
+
+/// Writes the build's entries into `build.rolldownOptions.input` where that
+/// names none: the client environment's `input`, else the top-level
+/// `input` (build.ts: `rolldownOptions.input || environment.config.input`).
+/// Into the block [`rolldown_options`] returns (`rollupOptions` when only
+/// that is written, a new `rolldownOptions` when neither is), so every
+/// reader of the merged options sees the entries `vite build` bundles. The
+/// loader and the vite.config adoption run it once the config is whole.
+pub fn resolve_build_input(config: &mut OjConfig) {
+    let Some(input) = client_input(config).cloned() else {
+        return;
+    };
+    let build = config.build.get_or_insert_with(Default::default);
+    let slot = if build.rolldown_options.is_none() && build.rollup_options.is_some() {
+        &mut build.rollup_options
+    } else {
+        &mut build.rolldown_options
+    };
+    let options = slot.get_or_insert_with(|| serde_json::Value::Object(Default::default()));
+    if let serde_json::Value::Object(o) = options {
+        if !o.get("input").is_some_and(|v| !v.is_null()) {
+            o.insert("input".to_string(), input);
+        }
+    }
+}
+
+/// The dep scan's entries when `optimizeDeps.entries` is unset, before the
+/// html-glob fallback (Vite's computeEntries order): the client
+/// environment's `input` (its own, else the top level's), else
+/// `build.rolldownOptions.input` (else rollupOptions), as written (scan.ts:
+/// `environment.config.input ?? build.rolldownOptions.input`).
 pub fn build_inputs(config: &OjConfig) -> Vec<String> {
-    let Some(input) = rolldown_options(config).and_then(|v| v.get("input")) else {
+    let Some(input) =
+        client_input(config).or_else(|| rolldown_options(config).and_then(|v| v.get("input")))
+    else {
         return Vec::new();
     };
     match input {
@@ -302,6 +412,60 @@ mod build_option_defaults_tests {
 
     fn cfg(json: &str) -> OjConfig {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn json_options_follow_vites_defaults() {
+        assert_eq!(json_options(&cfg("{}")), JsonOptions::default());
+        let set = json_options(&cfg(r#"{"json":{"namedExports":false,"stringify":true}}"#));
+        assert!(!set.named_exports);
+        assert_eq!(set.stringify, JsonStringify::True);
+        assert_eq!(
+            json_options(&cfg(r#"{"json":{"stringify":false}}"#)).stringify,
+            JsonStringify::False
+        );
+        assert_eq!(
+            json_options(&cfg(r#"{"json":{"stringify":"auto"}}"#)).stringify,
+            JsonStringify::Auto
+        );
+        let inject = cfg(r#"{"oxc":{"jsxInject":"import { h } from './h'"}}"#);
+        assert_eq!(
+            inject.jsx_inject().as_deref(),
+            Some("import { h } from './h'")
+        );
+        let legacy = cfg(r#"{"esbuild":{"jsxInject":"import React from 'react'"}}"#);
+        assert_eq!(
+            legacy.jsx_inject().as_deref(),
+            Some("import React from 'react'")
+        );
+        assert_eq!(cfg("{}").jsx_inject(), None);
+    }
+
+    #[test]
+    fn environment_sourcemap_takes_vites_strings() {
+        let env = |v: &str| {
+            cfg(&format!(
+                r#"{{"environments":{{"client":{{"build":{{"sourcemap":{v}}}}}}}}}"#
+            ))
+        };
+        assert_eq!(
+            environment_build_sourcemap(&env("true"), "client"),
+            Some(Sourcemap::File)
+        );
+        assert_eq!(
+            environment_build_sourcemap(&env("false"), "client"),
+            Some(Sourcemap::Off)
+        );
+        assert_eq!(
+            environment_build_sourcemap(&env("\"hidden\""), "client"),
+            Some(Sourcemap::Hidden)
+        );
+        assert_eq!(
+            environment_build_sourcemap(&env("\"inline\""), "client"),
+            Some(Sourcemap::Inline)
+        );
+        assert_eq!(environment_build_sourcemap(&env("true"), "ssr"), None);
+        assert_eq!(environment_build_sourcemap(&cfg("{}"), "client"), None);
     }
 
     #[test]
@@ -419,6 +583,68 @@ mod build_option_defaults_tests {
 #[cfg(test)]
 mod build_manifest_css_minify_tests {
     use super::*;
+
+    fn cfg(json: &str) -> OjConfig {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn the_top_level_input_feeds_the_rolldown_options_and_the_dep_scan() {
+        // The build's entries (build.ts): rolldownOptions.input, else the
+        // client environment's input, else the top level's.
+        let mut top = cfg(r#"{"input":{"a":"a.js","b":"b.html"}}"#);
+        resolve_build_input(&mut top);
+        assert_eq!(
+            rolldown_options(&top).and_then(|ro| ro.get("input")),
+            Some(&serde_json::json!({"a":"a.js","b":"b.html"}))
+        );
+        assert_eq!(
+            build_inputs(&top),
+            vec!["a.js".to_string(), "b.html".to_string()]
+        );
+
+        let mut list = cfg(r#"{"input":["a.js","b.js"]}"#);
+        resolve_build_input(&mut list);
+        assert_eq!(
+            build_inputs(&list),
+            vec!["a.js".to_string(), "b.js".to_string()]
+        );
+
+        let mut one = cfg(r#"{"input":"only.html","build":{"rollupOptions":{"output":{}}}}"#);
+        resolve_build_input(&mut one);
+        assert_eq!(
+            rolldown_options(&one),
+            Some(&serde_json::json!({"output":{},"input":"only.html"})),
+            "a rollupOptions block alone takes the entries"
+        );
+
+        let mut env = cfg(r#"{"input":"top.js","environments":{"client":{"input":"client.js"}}}"#);
+        resolve_build_input(&mut env);
+        assert_eq!(
+            rolldown_options(&env).and_then(|ro| ro.get("input")),
+            Some(&serde_json::json!("client.js")),
+            "the client environment's own input comes before the top level's"
+        );
+
+        let mut written =
+            cfg(r#"{"input":"top.js","build":{"rolldownOptions":{"input":{"main":"main.js"}}}}"#);
+        resolve_build_input(&mut written);
+        assert_eq!(
+            rolldown_options(&written).and_then(|ro| ro.get("input")),
+            Some(&serde_json::json!({"main":"main.js"})),
+            "rolldownOptions.input wins the build"
+        );
+        // The dep scan reads the environment's input first (scan.ts).
+        assert_eq!(build_inputs(&written), vec!["top.js".to_string()]);
+
+        let mut none = cfg(r#"{"build":{"outDir":"out"}}"#);
+        resolve_build_input(&mut none);
+        assert_eq!(rolldown_options(&none), None, "nothing to fill in");
+        assert!(build_inputs(&none).is_empty());
+        let mut null = cfg(r#"{"input":null}"#);
+        resolve_build_input(&mut null);
+        assert_eq!(rolldown_options(&null), None);
+    }
 
     #[test]
     fn an_environments_manifest_comes_before_the_top_levels() {

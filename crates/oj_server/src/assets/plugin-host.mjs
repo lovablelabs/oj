@@ -6562,6 +6562,8 @@ async function startFacts(c) {
           exclude: o.exclude ?? null,
           jsxRefreshInclude: o.jsxRefreshInclude ?? null,
           jsxRefreshExclude: o.jsxRefreshExclude ?? null,
+          // The text vite:oxc prepends to every module it lowers.
+          jsxInject: typeof o.jsxInject === "string" ? o.jsxInject : null,
         },
         fns,
       );
@@ -6649,23 +6651,18 @@ function chunkPolicy(output, build) {
   if (manualChunks != null) refuse(new TypeError("manualChunks is not a function"));
   return codeSplitting;
 }
-// A build's `output.entryFileNames` and `output.chunkFileNames` as rolldown
-// gets them under Vite: the environment's own (a string or a function of the
-// chunk) over Vite's `<assetsDir>/[name]-[hash].js`, then every plugin's
-// `outputOptions` hook in turn, each taking the options the last one
-// returned (a plugin wrapping `chunkFileNames` to place some chunks in a
-// directory of their own). Undefined where nothing names them: the bundle
-// keeps its own pattern.
+// A build's `output.entryFileNames`, `output.chunkFileNames` and
+// `output.assetFileNames` as rolldown gets them under Vite: the
+// environment's own (a string or a function of the chunk) over Vite's
+// `<assetsDir>/[name]-[hash].js`, then every plugin's `outputOptions` hook
+// in turn, each taking the options the last one returned (a plugin wrapping
+// `chunkFileNames` to place some chunks in a directory of their own). Always
+// the resolved patterns under a build: with nothing custom they are Vite's
+// defaults under the environment's `build.assetsDir`, which the bundle's own
+// fixed `assets/` pattern would not follow.
 async function outputFileNames(c, cfg, output) {
   if (command !== "build") return {};
   const hooks = pluginsWithHook(c, "outputOptions");
-  if (
-    output.entryFileNames === undefined &&
-    output.chunkFileNames === undefined &&
-    output.assetFileNames === undefined &&
-    hooks.length === 0
-  )
-    return {};
   const assetsDir = cfg.environments?.[c.environment.name]?.build?.assetsDir ?? cfg.build?.assetsDir ?? "assets";
   const pattern = [assetsDir, "[name]-[hash].js"].filter(Boolean).join("/");
   let options = { ...output };
@@ -7762,6 +7759,10 @@ async function run(hook, args, c) {
         ...((c.ojConfig ?? c.resolvedConfig)?.environments?.[c.environment.name]?.define ?? {}),
         ...clientDefineEditsInPlace(c),
       };
+      // `define: { X: undefined }` replaces X with the text `undefined`
+      // (Vite's handleDefineValue); JSON would drop the key, so it travels
+      // as that text, which the Rust side takes verbatim as a string does.
+      for (const k of Object.keys(merged)) if (merged[k] === undefined) merged[k] = "undefined";
       define = Object.keys(merged).length ? JSON.parse(JSON.stringify(merged)) : null;
     } catch {}
     return JSON.stringify({ define });

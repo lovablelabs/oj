@@ -13,6 +13,10 @@ pub struct OjConfig {
     /// the CLI's `--mode` wins over it.
     pub mode: Option<String>,
     pub base: Option<String>,
+    /// Vite 8's top-level `input`: the build's entries (a string, list or
+    /// name-to-file object) when `build.rolldownOptions.input` names none.
+    /// See `resolve_build_input`.
+    pub input: Option<serde_json::Value>,
     /// Vite's `publicDir`: a directory (default `public`), or `false` for no
     /// public directory at all. See `public_dir`.
     pub public_dir: Option<BoolOrString>,
@@ -30,7 +34,10 @@ pub struct OjConfig {
     pub css: Option<CssConfig>,
     pub define: Option<BTreeMap<String, serde_json::Value>>,
     pub env_prefix: Option<StringOrList>,
-    pub env_dir: Option<String>,
+    /// Vite's `envDir`: the directory the mode's `.env` files are read
+    /// from (default the root), or `false` for no env files at all. See
+    /// `env_dir`.
+    pub env_dir: Option<BoolOrString>,
     pub build: Option<BuildConfig>,
     pub preview: Option<PreviewConfig>,
     /// Vite's `appType`: `spa` (default, html fallback to index.html), `mpa`
@@ -51,6 +58,8 @@ pub struct OjConfig {
     pub ssr: Option<serde_json::Value>,
     /// Vite's `html` block (`cspNonce`).
     pub html: Option<HtmlConfig>,
+    /// Vite's `json` block (`namedExports`, `stringify`); see `json_options`.
+    pub json: Option<JsonConfig>,
     /// Vite's `worker` block: `format` (see [`WorkerConfig`]).
     pub worker: Option<WorkerConfig>,
     /// Vite's `assetsInclude`: files beyond the known asset types whose
@@ -97,6 +106,28 @@ pub fn worker_is_module(config: &OjConfig) -> bool {
         .as_ref()
         .and_then(|w| w.format.as_deref())
         .is_some_and(|f| f == "es")
+}
+
+impl OjConfig {
+    /// Vite's `oxc.jsxInject` (its `esbuild.jsxInject` before it): the
+    /// text the transform prepends to every module it lowers.
+    pub fn jsx_inject(&self) -> Option<String> {
+        [self.oxc.as_ref(), self.esbuild.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|block| block.get("jsxInject"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    }
+}
+
+/// Vite's `json` block: `namedExports` (default true) and `stringify`
+/// (`true`, `false`, or Vite's default `"auto"`).
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct JsonConfig {
+    pub named_exports: Option<bool>,
+    pub stringify: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]

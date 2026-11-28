@@ -1,0 +1,5 @@
+{
+  "name": "golden-sourcemap-inline",
+  "private": true,
+  "type": "module"
+}

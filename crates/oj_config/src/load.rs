@@ -56,9 +56,12 @@ pub fn load_in(
     let value: serde_json::Value = serde_json::from_str(&json)
         .map_err(|e| ConfigError::Schema(path.clone(), e.to_string()))?;
     match &value {
-        serde_json::Value::Object(_) => {
-            serde_json::from_value(value).map_err(|e| ConfigError::Schema(path, e.to_string()))
-        }
+        serde_json::Value::Object(_) => serde_json::from_value(value)
+            .map(|mut config: OjConfig| {
+                crate::build::resolve_build_input(&mut config);
+                config
+            })
+            .map_err(|e| ConfigError::Schema(path, e.to_string())),
         serde_json::Value::Null => Err(ConfigError::Eval(
             path,
             "no config was exported; a config file must `export default` an object".into(),

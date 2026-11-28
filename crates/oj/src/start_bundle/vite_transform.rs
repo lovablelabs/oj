@@ -42,6 +42,10 @@ pub(crate) struct ViteTransform {
     /// transformed as well, whatever the module type.
     jsx_refresh_include: Vec<StringOrRegex>,
     jsx_refresh_exclude: Vec<StringOrRegex>,
+    /// `oxc.jsxInject`: text the plugin puts ahead of every module it
+    /// lowers (`jsx_inject + ";" + code`, after the codegen, so the map's
+    /// first line is off by it as under rolldown's plugin).
+    jsx_inject: Option<String>,
 }
 
 /// A lowered module: the printed code and its map (JSON), when asked for.
@@ -78,7 +82,15 @@ impl ViteTransform {
             exclude: Vec::new(),
             jsx_refresh_include: Vec::new(),
             jsx_refresh_exclude: Vec::new(),
+            jsx_inject: None,
         }
+    }
+
+    /// The config's `oxc.jsxInject` (a host fact naming one wins; see
+    /// [`Self::with_filters`]).
+    pub fn with_jsx_inject(mut self, inject: Option<String>) -> Self {
+        self.jsx_inject = inject.filter(|s| !s.is_empty());
+        self
     }
 
     /// The filters off the host's `oxc` fact (`Facts::oxc_filters`): each a
@@ -138,6 +150,9 @@ impl ViteTransform {
         }
         self.jsx_refresh_include = patterns("jsxRefreshInclude");
         self.jsx_refresh_exclude = patterns("jsxRefreshExclude");
+        if let Some(inject) = facts.get("jsxInject").and_then(|v| v.as_str()) {
+            self.jsx_inject = Some(inject.to_string()).filter(|s| !s.is_empty());
+        }
         self
     }
 
@@ -303,8 +318,12 @@ impl ViteTransform {
                 ..CodegenOptions::default()
             })
             .build(&program);
+        let code = match &self.jsx_inject {
+            Some(inject) => format!("{inject};{}", out.code),
+            None => out.code,
+        };
         Ok(Lowered {
-            code: out.code,
+            code,
             map: out.map.map(|m| m.to_json_string()),
         })
     }
@@ -359,6 +378,48 @@ mod tests {
         let src = "export const r = (c: unknown) =>\n  typeof c === \"function\" ? ((...a: unknown[]) => <>{a}</>) : <>{c}</>;\n";
         let out = transform().lower("/app/src/p.tsx", src, false).unwrap();
         assert!(out.code.contains("((...a) =>"), "{}", out.code);
+    }
+
+    /// `oxc.jsxInject` leads every lowered module, `.ts` ones included, as
+    /// rolldown's `builtin:vite-transform` writes it (`inject + ";" + code`).
+    #[test]
+    fn jsx_inject_leads_the_lowered_module() {
+        let t = transform().with_jsx_inject(Some("import { h } from './h.js'".to_string()));
+        let out = t
+            .lower("/app/src/a.tsx", "export const a = <b/>;\n", false)
+            .unwrap();
+        assert!(
+            out.code.starts_with("import { h } from './h.js';import"),
+            "{}",
+            out.code
+        );
+        let ts = t
+            .lower("/app/src/t.ts", "export const t: number = 1;\n", false)
+            .unwrap();
+        assert!(
+            ts.code.starts_with("import { h } from './h.js';"),
+            "{}",
+            ts.code
+        );
+        // A host fact naming the inject wins over the config's.
+        let facts = serde_json::json!({ "jsxInject": "import React from 'react'" });
+        let t = transform()
+            .with_jsx_inject(Some("x".to_string()))
+            .with_filters(Some(&facts));
+        let out = t
+            .lower("/app/src/a.tsx", "export const a = 1;\n", false)
+            .unwrap();
+        assert!(
+            out.code.starts_with("import React from 'react';"),
+            "{}",
+            out.code
+        );
+        assert!(transform()
+            .with_jsx_inject(Some(String::new()))
+            .lower("/app/src/a.tsx", "export const a = 1;\n", false)
+            .unwrap()
+            .code
+            .starts_with("export"));
     }
 
     /// With plugin-react's refresh include (`/\.[tj]sx?$/`), a `.js` module

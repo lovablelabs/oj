@@ -554,6 +554,82 @@ fn arguments_that_are_not_literals_count_for_nothing() {
 // `**`, `./` nor `../`-led and that the resolver (oj: the alias) cannot
 // make absolute warns and leaves the call as written. The call still
 // counts in the eager binding numbering of the calls after it.
+/// A virtual module (`\0`-led id) globs from the root and imports
+/// root-relative paths; its keys are root-relative, or base-relative with a
+/// `base` (the native plugin's `is_virtual_module`).
+#[test]
+fn a_virtual_module_globs_from_the_root_with_root_relative_imports() {
+    let dir = fixture();
+    let r = root(&dir);
+    let out = glob(
+        "export const v = import.meta.glob('/content/*.md');\nexport const vb = import.meta.glob('./*.md', { base: '/content' });",
+        Path::new("\0virtual:globs"),
+        &r,
+    );
+    assert!(
+        re(r#""/content/a\.md":\s*\(\)\s*=>\s*import\("/content/a\.md"\)"#).is_match(&out),
+        "{out}"
+    );
+    assert!(
+        re(r#""\./a\.md":\s*\(\)\s*=>\s*import\("/content/a\.md"\)"#).is_match(&out),
+        "{out}"
+    );
+    assert!(!out.contains(".//"), "{out}");
+}
+
+/// An alias replacement ending in `/` meets a `/`-led tail: the `//` folds.
+#[test]
+fn an_alias_replacement_with_a_trailing_slash_still_matches() {
+    let dir = fixture();
+    let r = root(&dir);
+    let content = format!("{}/", r.join("content").display());
+    let entries = vec![("~c".to_string(), content)];
+    let alias = |spec: &str| crate::glob::string_alias(&entries, spec);
+    let out = transform_glob(
+        "const m = import.meta.glob('~c/*.md');",
+        &r.join("index.ts"),
+        &r,
+        &alias,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(
+        out.contains("\"/content/a.md\": () => import(\"./content/a.md\")"),
+        "{out}"
+    );
+}
+
+/// A `#`-led pattern maps through the nearest package.json `imports`.
+#[test]
+fn a_subpath_imports_pattern_resolves_through_the_package_json() {
+    let dir = fixture();
+    let r = root(&dir);
+    fs::write(
+        r.join("package.json"),
+        r##"{ "name": "app", "imports": { "#content/*": "./content/*", "#pages": "./pages" } }"##,
+    )
+    .unwrap();
+    let out = glob(
+        "const m = import.meta.glob('#content/*.md', { eager: true });",
+        &r.join("src/index.ts"),
+        &r,
+    );
+    assert!(
+        out.contains("\"/content/a.md\": __import_glob__0_0_"),
+        "{out}"
+    );
+    assert!(out.contains("from \"../content/a.md\""), "{out}");
+    assert_eq!(
+        crate::glob::subpath_imports_glob(&r.join("src"), "#pages/*/page.tsx").as_deref(),
+        None,
+        "an exact key takes no tail"
+    );
+    assert_eq!(
+        crate::glob::subpath_imports_glob(&r.join("src"), "#content/x/*.md"),
+        Some(r.join("content/x/*.md").to_string_lossy().into_owned())
+    );
+}
+
 #[test]
 fn an_unresolvable_bare_pattern_leaves_the_call_as_written() {
     let dir = fixture();

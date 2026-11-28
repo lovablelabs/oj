@@ -98,6 +98,12 @@ const CASES: &[&str] = &[
     "base-external",
     "lib-esbuild",
     "builtins-plain",
+    "sourcemap-inline",
+    "sourcemap-debugid",
+    "glob-virtual",
+    "lib-output-options",
+    "treeshake-object",
+    "resolve-defaults",
 ];
 
 /// The part of a case's output that is compared, when not all of it: oj's
@@ -536,6 +542,12 @@ golden! {
     an_external_url_base => "base-external",
     library_under_esbuild_without_identifier_mangling => "lib-esbuild",
     node_builtins_in_a_browser_build => "builtins-plain",
+    an_inline_source_map_after_the_preload_rewrite => "sourcemap-inline",
+    debug_ids_and_the_dependency_ignore_list => "sourcemap-debugid",
+    a_virtual_modules_glob_and_postfixed_imports => "glob-virtual",
+    library_output_options_externals_and_an_absolute_entry => "lib-output-options",
+    treeshake_minify_and_comments_as_objects => "treeshake-object",
+    resolution_defaults_of_a_browser_build => "resolve-defaults",
 }
 
 /// A TanStack Start app's client bundle. The HTML, the manifest and every

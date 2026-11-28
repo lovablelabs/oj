@@ -260,6 +260,7 @@ fn client_plugins(
                     false,
                     start.transform_options(),
                 )
+                .with_jsx_inject(start.config.jsx_inject())
                 .with_filters(h.facts.oxc_filters.as_ref()),
             ),
         ));
@@ -362,8 +363,17 @@ pub(crate) async fn build(
 ) -> anyhow::Result<()> {
     let start = Arc::new(start);
     let dist = out.out_dir.clone();
-    let client_dir = dist.join("client");
-    // The caller emptied the outDir under Vite's emptyOutDir rule.
+    // The client environment writes where Start's config hook declared
+    // (`environments.client.build.outDir`, else `<outDir>/client`). The
+    // caller emptied the outDir under Vite's emptyOutDir rule; a client
+    // directory outside it is prepared under the same rule here, as Vite's
+    // prepareOutDir runs per environment.
+    let client_dir = start.client_out_dir(&dist);
+    if !client_dir.starts_with(&dist) {
+        let empty = oj_config::environment_build_bool(&start.config, "client", "emptyOutDir")
+            .or_else(|| start.config.build.as_ref().and_then(|b| b.empty_out_dir));
+        crate::build::prepare_out_dir(&start.root, &client_dir, empty)?;
+    }
     std::fs::create_dir_all(&client_dir)?;
 
     // TanStack Start's config hook sets Vite's `builder.sharedPlugins`, so
@@ -389,7 +399,10 @@ pub(crate) async fn build(
     };
 
     let styles = Arc::new(Styles::new(&start));
-    let emitter = Arc::new(Emitter::new(&client_dir, &start.base, Arc::clone(&styles)));
+    let emitter = Arc::new(
+        Emitter::new(&client_dir, &start.base, Arc::clone(&styles))
+            .with_assets_dir(&start.assets_dir("client")),
+    );
     let emit = Arc::new(EmitState::new(start.root.clone()));
     let empty_facts = Facts::default();
     let client_facts = client_host.as_ref().map_or(&empty_facts, |h| &h.facts);
@@ -509,9 +522,13 @@ pub(crate) async fn build(
 
     // Vite's prepareOutDir copies `public/` into the client's output before
     // its bundle writes, so a file the bundle emits under the same name
-    // (@cloudflare/vite-plugin's `.assetsignore`) replaces the copy.
-    if let Some(public_dir) = oj_config::public_dir(&start.config, &start.root) {
-        copy_dir_over(&public_dir, &client_dir)?;
+    // (@cloudflare/vite-plugin's `.assetsignore`) replaces the copy. Only
+    // when the environment's `build.copyPublicDir` (default true) and
+    // `publicDir` are both on, as prepareOutDir gates it.
+    if start.client_copies_public_dir() {
+        if let Some(public_dir) = oj_config::public_dir(&start.config, &start.root) {
+            copy_dir_over(&public_dir, &client_dir)?;
+        }
     }
 
     let build_all = async {
@@ -554,19 +571,29 @@ pub(crate) async fn build(
                 // Vite declares every top-level binding with `var` (topLevelVar).
                 top_level_var: Some(true),
                 sourcemap: sourcemap(out.sourcemap),
+                // Vite's defaults go under the environment's `build.assetsDir`
+                // (`path.posix.join(assetsDir, "[name]-[hash].js")`); the host
+                // reports the resolved patterns when it ran, these stand in
+                // without one.
                 entry_filenames: Some(super::chunks::file_names(
                     "entryFileNames",
                     client_facts.entry_file_names.as_ref(),
                     client_host.as_ref().map(|h| &h.host),
-                    "assets/[name]-[hash].js",
+                    &start.assets_path("client", "[name]-[hash].js"),
                 )),
                 chunk_filenames: Some(super::chunks::file_names(
                     "chunkFileNames",
                     client_facts.chunk_file_names.as_ref(),
                     client_host.as_ref().map(|h| &h.host),
-                    "assets/[name]-[hash].js",
+                    &start.assets_path("client", "[name]-[hash].js"),
                 )),
-                asset_filenames: Some("assets/[name]-[hash][extname]".to_string().into()),
+                asset_filenames: Some(
+                    match client_facts.asset_file_names.as_ref() {
+                        Some(serde_json::Value::String(pattern)) => pattern.clone(),
+                        _ => start.assets_path("client", "[name]-[hash][extname]"),
+                    }
+                    .into(),
+                ),
                 code_splitting: policy.as_ref().and_then(|p| p.code_splitting.clone()),
                 preserve_entry_signatures: Some(
                     policy
@@ -833,6 +860,7 @@ pub(crate) async fn build(
                             true,
                             start.transform_options(),
                         )
+                        .with_jsx_inject(start.config.jsx_inject())
                         .with_filters(h.facts.oxc_filters.as_ref()),
                     ),
                 ));
@@ -945,8 +973,14 @@ pub(crate) async fn build(
                         experimental: Some(crate::build::vite_mode_experimental()),
                         sourcemap: sourcemap(out.sourcemap),
                         entry_filenames: Some("[name].js".to_string().into()),
-                        chunk_filenames: Some("assets/[name]-[hash].js".to_string().into()),
-                        asset_filenames: Some("assets/[name]-[hash][extname]".to_string().into()),
+                        chunk_filenames: Some(
+                            start.assets_path(&env.name, "[name]-[hash].js").into(),
+                        ),
+                        asset_filenames: Some(
+                            start
+                                .assets_path(&env.name, "[name]-[hash][extname]")
+                                .into(),
+                        ),
                         // The plugin declares `preserveEntrySignatures: "strict"`. The
                         // rolldown oj bundles with (1.3, Vite 8.4's) enforces it with a
                         // facade, `index.js` re-exporting `assets/worker-entry-*.js`, as
@@ -1255,10 +1289,28 @@ async fn bundle_worker(
             top_level_var: None,
             experimental: Some(crate::build::vite_mode_experimental()),
             sourcemap: sourcemap(options.sourcemap),
-            entry_filenames: Some(name(&worker.entry_file_names, "assets/[name]-[hash].js").into()),
-            chunk_filenames: Some(name(&worker.chunk_file_names, "assets/[name]-[hash].js").into()),
+            // Vite's bundleWorkerEntry names a worker's files under the
+            // environment's `build.assetsDir` too.
+            entry_filenames: Some(
+                name(
+                    &worker.entry_file_names,
+                    &start.assets_path("client", "[name]-[hash].js"),
+                )
+                .into(),
+            ),
+            chunk_filenames: Some(
+                name(
+                    &worker.chunk_file_names,
+                    &start.assets_path("client", "[name]-[hash].js"),
+                )
+                .into(),
+            ),
             asset_filenames: Some(
-                name(&worker.asset_file_names, "assets/[name]-[hash][extname]").into(),
+                name(
+                    &worker.asset_file_names,
+                    &start.assets_path("client", "[name]-[hash][extname]"),
+                )
+                .into(),
             ),
             preserve_entry_signatures: Some(rolldown_common::PreserveEntrySignatures::False),
             ..Default::default()

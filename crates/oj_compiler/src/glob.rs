@@ -27,7 +27,114 @@ pub fn no_alias(_: &str) -> Option<String> {
 /// takes the id (a string `find` as the id or a `find/` prefix, a RegExp as
 /// it tests), see [`oj_resolver::alias`].
 pub fn string_alias(entries: &[(String, String)], id: &str) -> Option<String> {
-    oj_resolver::alias::first_rewrite(entries, id)
+    oj_resolver::alias::first_rewrite(entries, id).map(|path| collapse_slashes(&path))
+}
+
+/// A path with its runs of `/` folded, as the native import-glob plugin
+/// normalizes what the resolver answers (`path_posix::normalize`): an alias
+/// replacement ending in `/` ahead of a `/`-led pattern tail gave `//`,
+/// which matches nothing.
+fn collapse_slashes(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if c == '/' && out.ends_with('/') {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Vite's virtual-module convention, as the native import-glob plugin reads
+/// an importer's id: `virtual:`-led, NUL-led, or without any `/`. Such a
+/// module's patterns resolve from the root and its entries import
+/// root-relative (`/src/x.ts`) paths.
+pub fn is_virtual_id(id: &str) -> bool {
+    id.starts_with("virtual:") || id.starts_with('\0') || !id.contains('/')
+}
+
+/// A `#`-led pattern through the nearest package.json `imports` above
+/// `importer_dir` (Vite's resolveSubpathImports for a glob, the native
+/// resolve plugin's sub-imports pattern): the key that matches, exact or
+/// with one `*`, maps the pattern onto its target, kept as a pattern (a
+/// `*` in the pattern's tail stays), and a `./` target is absolute under
+/// the package's directory. None when no key takes it or the target is
+/// not a path of the package.
+pub fn subpath_imports_glob(importer_dir: &Path, pattern: &str) -> Option<String> {
+    if !pattern.starts_with('#') {
+        return None;
+    }
+    let (pkg_dir, imports) = nearest_package_imports(importer_dir)?;
+    let target = subpath_imports_target(&imports, pattern)?;
+    let rel = target.strip_prefix("./")?;
+    Some(collapse_slashes(&pkg_dir.join(rel).to_string_lossy()))
+}
+
+/// The nearest package.json with an `imports` map, walking up from `dir`.
+fn nearest_package_imports(
+    dir: &Path,
+) -> Option<(PathBuf, serde_json::Map<String, serde_json::Value>)> {
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        let file = d.join("package.json");
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            if let Ok(serde_json::Value::Object(pkg)) =
+                serde_json::from_str::<serde_json::Value>(&text)
+            {
+                if let Some(serde_json::Value::Object(imports)) = pkg.get("imports") {
+                    return Some((d.to_path_buf(), imports.clone()));
+                }
+                // Node stops at the nearest package.json (no `imports`: unresolved).
+                return None;
+            }
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+/// Node's PACKAGE_IMPORTS_RESOLVE over a pattern: an exact key, else the
+/// longest `*` key whose prefix and suffix enclose the id, its target with
+/// `*` filled; a conditional target takes the first of `import`,
+/// `browser`, `default` (or its first string) that is a string.
+fn subpath_imports_target(
+    imports: &serde_json::Map<String, serde_json::Value>,
+    id: &str,
+) -> Option<String> {
+    fn target_string(v: &serde_json::Value) -> Option<String> {
+        match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Object(o) => ["import", "browser", "default"]
+                .iter()
+                .filter_map(|k| o.get(*k))
+                .chain(o.values())
+                .find_map(target_string),
+            _ => None,
+        }
+    }
+    if let Some(v) = imports.get(id) {
+        return target_string(v);
+    }
+    let mut best: Option<(usize, String)> = None;
+    for (key, v) in imports {
+        let Some((prefix, suffix)) = key.split_once('*') else {
+            continue;
+        };
+        if suffix.contains('*') || id.len() < prefix.len() + suffix.len() {
+            continue;
+        }
+        if !(id.starts_with(prefix) && id.ends_with(suffix)) {
+            continue;
+        }
+        if best.as_ref().is_some_and(|(len, _)| *len >= prefix.len()) {
+            continue;
+        }
+        let middle = &id[prefix.len()..id.len() - suffix.len()];
+        if let Some(target) = target_string(v) {
+            best = Some((prefix.len(), target.replace('*', middle)));
+        }
+    }
+    best.map(|(_, t)| t)
 }
 
 /// `root` is the app root (Vite's `config.root`) that `/` patterns resolve
@@ -1444,7 +1551,10 @@ impl<'a> DynImportVars<'a, '_, '_> {
         let (prefix, glob) = if glob.starts_with('.') || glob.starts_with('/') {
             (crate::lit_str(first_quasi.value.cooked?).to_string(), glob)
         } else {
-            let resolved = (self.alias)(&glob)?;
+            // The app's alias, else the nearest package.json `imports` for a
+            // `#`-led template (dynamicImportVars.ts: resolveSubpathImports
+            // ahead of the plain resolve).
+            let resolved = (self.alias)(&glob).or_else(|| subpath_imports_glob(self.dir, &glob))?;
             if !Path::new(&resolved).is_absolute() {
                 return None;
             }

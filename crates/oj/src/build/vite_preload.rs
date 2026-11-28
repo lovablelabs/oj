@@ -279,17 +279,6 @@ impl<'a> VisitJsMut<'a> for ImportAnalysisVisitor<'a> {
     }
 }
 
-/// The wrapped `import()` maps to nothing, as Vite's rewrite leaves it: a
-/// chunk map's segments for the statement end at the `__vitePreload` call.
-fn unmap_import(expr: &mut Expression<'_>) {
-    if let Expression::ImportExpression(import) = expr {
-        import.span = SPAN;
-        if let Expression::StringLiteral(source) = &mut import.source {
-            source.span = SPAN;
-        }
-    }
-}
-
 /// Only static urls are preloaded: `import('foo')` or `` import(`foo`) ``.
 fn is_static_import(expr: &Expression<'_>) -> bool {
     matches!(
@@ -372,7 +361,6 @@ impl<'a> ImportAnalysisVisitor<'a> {
             let Expression::StaticMemberExpression(callee) = &mut call_expr.callee else {
                 unreachable!();
             };
-            unmap_import(&mut callee.object);
             callee.object = self.preload_destructured(
                 object_pat,
                 Expression::new_await_expression(SPAN, callee.object.take_in(self), self),
@@ -381,7 +369,6 @@ impl<'a> ImportAnalysisVisitor<'a> {
             return true;
         }
         walk_js_mut::walk_arguments(self, &mut call_expr.arguments);
-        unmap_import(expr);
         let import_then = expr.take_in(self);
         *expr = self.preload_call(Argument::from(Expression::new_arrow_returning(
             import_then,
@@ -395,7 +382,6 @@ impl<'a> ImportAnalysisVisitor<'a> {
         if !is_static_import(expr) {
             return false;
         }
-        unmap_import(expr);
         *expr = self.preload_call(Argument::from(Expression::new_arrow_returning(
             expr.take_in(self),
             self,
@@ -794,6 +780,7 @@ pub(crate) fn shift_sourcemap(
     code: &str,
     spans: &[(usize, usize, usize)],
     inserted: Option<u32>,
+    keep_debug_id: bool,
 ) -> Option<String> {
     let map = oxc_sourcemap::SourceMap::from_json_string(map_json).ok()?;
     // (line, utf16 column of the span's start and end, column delta) per edit.
@@ -856,8 +843,15 @@ pub(crate) fn shift_sourcemap(
         .collect();
     parts.tokens = tokens.into_boxed_slice();
     parts.token_chunks = None;
+    // Vite puts the chunk's `debugId` back on the map it writes to the
+    // `.map` file (importAnalysisBuild.ts: `map.debugId = originalDebugId`),
+    // not on an inline one.
+    let debug_id = keep_debug_id
+        .then(|| parts.debug_id.as_ref().map(|id| id.to_string()))
+        .flatten();
     Some(vite_rewritten_map_json(
         oxc_sourcemap::SourceMap::from_parts(parts),
+        debug_id,
     ))
 }
 
@@ -876,8 +870,9 @@ pub(crate) fn shift_sourcemap(
 /// on the line goes, and so does a sourceless segment at a line's start or
 /// after another sourceless one. Under esbuild's minify the composed map
 /// carries such repeats (one at the end of a template literal, one at a
-/// `for` head), and Vite's map has none.
-fn vite_rewritten_map_json(map: oxc_sourcemap::SourceMap) -> String {
+/// `for` head), and Vite's map has none. A `debug_id` goes last, where
+/// Vite sets it after the remap.
+fn vite_rewritten_map_json(map: oxc_sourcemap::SourceMap, debug_id: Option<String>) -> String {
     let json = map.to_json();
     // The names the mappings use, numbered by first use and each text once
     // (gen-mapping keeps names in a set): a chunk's map from rolldown lists
@@ -991,6 +986,9 @@ fn vite_rewritten_map_json(map: oxc_sourcemap::SourceMap) -> String {
             .collect::<Vec<_>>()),
     );
     out.insert("file".into(), serde_json::json!(json.file));
+    if let Some(id) = debug_id {
+        out.insert("debugId".into(), serde_json::json!(id));
+    }
     serde_json::Value::Object(out).to_string()
 }
 
@@ -1049,6 +1047,21 @@ mod tests {
             "{out}"
         );
         assert!(table.unwrap().contains("[\"./lazy-a.css\"]"));
+    }
+
+    /// A `debugId` (`sourcemapDebugIds`) rides along to the `.map` file,
+    /// as Vite puts the chunk's back on the remapped map, and not to an
+    /// inline one.
+    #[test]
+    fn the_debug_id_survives_the_shift_for_a_map_file_only() {
+        let map = r#"{"version":3,"sources":["a.js"],"sourcesContent":["a"],"names":[],"mappings":"AAAA","debugId":"7f3a0000-0000-4000-8000-000000000001"}"#;
+        let kept = shift_sourcemap(map, "a", &[], None, true).unwrap();
+        assert!(
+            kept.ends_with(r#","file":null,"debugId":"7f3a0000-0000-4000-8000-000000000001"}"#),
+            "{kept}"
+        );
+        let inline = shift_sourcemap(map, "a", &[], None, false).unwrap();
+        assert!(!inline.contains("debugId"), "{inline}");
     }
 
     #[test]

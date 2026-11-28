@@ -576,6 +576,7 @@ pub async fn start_dev(
             public_dir.clone(),
             crate::start_bundle::assets::client_inline_limit(&config),
             init_env,
+            &crate::start_bundle::StartEntries::resolve(&config, &root),
         )?);
         (engine, public_dir, oj_config::html_csp_nonce(&config))
     };
@@ -1122,6 +1123,9 @@ struct RoutePaths {
     options: Option<String>,
     /// Start's generator ran with a `virtualRouteConfig`.
     virtual_config: bool,
+    /// The router and start entries the tree's footer imports its types
+    /// from (start-plugin-core's route-tree-footer), as Start resolved them.
+    entries: crate::start_bundle::StartEntries,
 }
 
 impl RoutePaths {
@@ -1132,6 +1136,7 @@ impl RoutePaths {
             tree: oj_config::start_route_tree(config, root),
             options: options.map(|o| serde_json::Value::Object(o.clone()).to_string()),
             virtual_config: options.is_some_and(|o| o.contains_key("virtualRouteConfig")),
+            entries: crate::start_bundle::StartEntries::resolve(config, root),
         }
     }
 
@@ -2748,15 +2753,11 @@ fn script_inputs(
         .map_err(|e| anyhow::anyhow!(e))?;
     // `.env` files come from `envDir` and only `envPrefix` variables are exposed
     // (Vite's loadEnv), not the root and `VITE_` unconditionally.
-    let env_dir = match config.env_dir.as_deref() {
-        Some(d) => root.join(d),
-        None => root.to_path_buf(),
-    };
-    let app_env = oj_env::AppEnv::resolve(
+    let app_env = oj_env::AppEnv::resolve_in(
         env,
-        &env_dir,
+        oj_config::env_dir(&config, root).as_deref(),
         mode,
-        oj_config::env_prefixes(&config),
+        oj_config::resolve_env_prefix(&config).map_err(|e| anyhow::anyhow!(e))?,
         "development",
     );
     Ok(ScriptInputs { config, app_env })
@@ -2887,15 +2888,11 @@ pub async fn start_build(
     // NODE_ENV=development makes a development build, else production. The
     // shell's NODE_ENV comes from the startup snapshot, so nothing an engine
     // writes process-wide can change the build's env rule.
-    let env_dir = match config.env_dir.as_deref() {
-        Some(d) => root.join(d),
-        None => root.to_path_buf(),
-    };
-    let app_env = oj_env::AppEnv::resolve(
+    let app_env = oj_env::AppEnv::resolve_in(
         oj_env::get(),
-        &env_dir,
+        oj_config::env_dir(&config, &root).as_deref(),
         mode,
-        oj_config::env_prefixes(&config),
+        oj_config::resolve_env_prefix(&config).map_err(|e| anyhow::anyhow!(e))?,
         "production",
     );
     // The route tree is generated under the build's own config and env, as
@@ -3172,9 +3169,22 @@ fn generate_route_tree(
     for (name, path) in [
         ("OJ_ROUTES_DIRECTORY", &routes.dir),
         ("OJ_GENERATED_ROUTE_TREE", &routes.tree),
+        ("OJ_ROUTER_ENTRY", &routes.entries.router),
     ] {
         script_env.push((name.to_string(), path.to_string_lossy().into_owned()));
     }
+    // The start entry the footer names, empty for the framework's default:
+    // the variable is always set, so generate.mjs never falls back to its
+    // own `src/start.*` probe under oj.
+    script_env.push((
+        "OJ_START_ENTRY".to_string(),
+        routes
+            .entries
+            .start
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    ));
     script_env.extend(
         routes
             .options

@@ -54,7 +54,18 @@ pub fn transform_glob(
     // Call sites are found on the literal-stripped code, so a call spelled
     // inside a string or a comment is none (Vite finds them in the AST).
     let clean = strip_literals(code);
-    let file_dir = file.parent().unwrap_or(file);
+    // A virtual module's patterns resolve from the root, and its entries
+    // import root-relative paths (the native plugin's `is_virtual_module`).
+    let virtual_module = crate::glob::is_virtual_id(&file.to_string_lossy());
+    let file_dir = if virtual_module {
+        root
+    } else {
+        file.parent().unwrap_or(file)
+    };
+    // A pattern that is no `/`, `./`, `../` or `**` goes through the app's
+    // alias, else a `#`-led one through the nearest package.json `imports`.
+    let resolve = |p: &str| alias(p).or_else(|| crate::glob::subpath_imports_glob(file_dir, p));
+    let alias: GlobAlias = &resolve;
     let mut prelude: Vec<String> = Vec::new();
     let mut out = String::with_capacity(code.len());
     let mut last = 0;
@@ -118,9 +129,10 @@ pub fn transform_glob(
             continue;
         }
 
-        let is_relative = patterns
-            .iter()
-            .all(|p| p.starts_with('.') || p.starts_with('!'));
+        let is_relative = !virtual_module
+            && patterns
+                .iter()
+                .all(|p| p.starts_with('.') || p.starts_with('!'));
         let resolved: Vec<String> = patterns
             .iter()
             .map(|p| to_absolute_glob(p, file_dir, root, opts.base.as_deref(), alias))
@@ -142,7 +154,16 @@ pub fn transform_glob(
         let import_name = opts.import.as_deref().filter(|i| *i != "*");
         let mut entries: Vec<String> = Vec::with_capacity(files.len());
         for (idx, f) in files.iter().enumerate() {
-            let spec = format!("{}{}", relative_import(file_dir, f), opts.query);
+            let import_path = if virtual_module {
+                let rel = relative_import(root, f);
+                match rel.strip_prefix("./") {
+                    Some(inside) => format!("/{inside}"),
+                    None => format!("/{rel}"),
+                }
+            } else {
+                relative_import(file_dir, f)
+            };
+            let spec = format!("{import_path}{}", opts.query);
             let key = json(&key_of(
                 f,
                 file_dir,

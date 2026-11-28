@@ -2094,17 +2094,17 @@ impl DevServer {
         let plugin_file =
             plugin_file.or_else(|| has_proxy.then(|| empty_plugin_file(&root)).flatten());
 
-        let env_dir = config
-            .env_dir
-            .as_deref()
-            .map(|d| root.join(d))
-            .unwrap_or_else(|| root.clone());
+        // Vite's resolveConfig refuses an `envPrefix` with an empty entry.
+        let env_prefixes =
+            oj_config::resolve_env_prefix(&config).map_err(|e| anyhow::anyhow!(e))?;
+        // None for `envDir: false`: no `.env` file is read.
+        let env_dir = oj_config::env_dir(&config, &root);
         let client_defines = ClientDefines {
-            app: oj_env::AppEnv::resolve(
+            app: oj_env::AppEnv::resolve_in(
                 oj_env::get(),
-                &env_dir,
+                env_dir.as_deref(),
                 &dev_mode,
-                oj_config::env_prefixes(&config),
+                env_prefixes.clone(),
                 "development",
             ),
             config: &config,
@@ -2215,17 +2215,17 @@ impl DevServer {
                 .and_then(|b| b.assets_inline_limit_envs.as_ref())
                 .and_then(|e| e.as_object())
                 .is_some_and(|e| e.values().any(|v| v == "fn"));
-        let env_dir = config
-            .env_dir
-            .as_deref()
-            .map(|d| root.join(d))
-            .unwrap_or_else(|| root.clone());
+        // Vite's resolveConfig refuses an `envPrefix` with an empty entry.
+        let env_prefixes =
+            oj_config::resolve_env_prefix(&config).map_err(|e| anyhow::anyhow!(e))?;
+        // None for `envDir: false`: no `.env` file is read.
+        let env_dir = oj_config::env_dir(&config, &root);
         let client_defines = ClientDefines {
-            app: oj_env::AppEnv::resolve(
+            app: oj_env::AppEnv::resolve_in(
                 oj_env::get(),
-                &env_dir,
+                env_dir.as_deref(),
                 &dev_mode,
-                oj_config::env_prefixes(&config),
+                env_prefixes.clone(),
                 "development",
             ),
             config: &config,
@@ -2541,7 +2541,12 @@ impl DevServer {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0),
             hmr_enabled: hmr.enabled,
-            restart_files: restart_files(&root, &env_dir, &dev_mode, config_file.as_deref()),
+            restart_files: restart_files(
+                &root,
+                env_dir.as_deref(),
+                &dev_mode,
+                config_file.as_deref(),
+            ),
             restarter: Arc::clone(&restarter),
             plugins: plugin_host.clone(),
             plugin_serve: Arc::clone(&plugin_serve),
@@ -2565,7 +2570,7 @@ impl DevServer {
             resolve_id_res: caps.resolve_id_res,
             plugins_have_transform_index_html: caps.have_transform_index_html,
             html_proxy: Default::default(),
-            env_prefixes: oj_config::env_prefixes(&config),
+            env_prefixes,
             html_env: installed.html_env,
             rt: tokio::runtime::Handle::current(),
             base: dev_base(config.base.as_deref()),

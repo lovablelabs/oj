@@ -406,6 +406,7 @@ fn rewrite_outermost(
     if bindings.is_empty() {
         return Ok(None);
     }
+    bindings.find_aliases(&parsed.program);
     for held in [Held::Instance, Held::Middleware, Held::Isomorphic] {
         bindings.find_held(&parsed.program, held);
     }
@@ -571,6 +572,36 @@ impl Bindings {
 
     fn is_empty(&self) -> bool {
         self.names.is_empty() && self.namespaces.is_empty() && self.instances.is_empty()
+    }
+
+    /// The module variables bound to a factory's local name (`const so =
+    /// createServerOnlyFn`), or to another such variable, to a fixed point:
+    /// the compiler's `resolveBindingKind` carries a kind through an alias
+    /// (an initializer that is an identifier, type wrappers aside) and
+    /// clears it for a call (`const fn = createServerOnlyFn(f)` holds the
+    /// result, not the factory). So `so(f)` compiles where the factory's
+    /// own call would, and `so` goes with the import once nothing else reads
+    /// it.
+    fn find_aliases(&mut self, program: &Program) {
+        let declarators: Vec<_> = module_declarators(program).collect();
+        loop {
+            let found: Vec<(String, Factory)> = declarators
+                .iter()
+                .filter(|(name, _)| !self.names.iter().any(|(n, _)| n == name))
+                .filter_map(|(name, init)| match init.get_inner_expression() {
+                    Expression::Identifier(id) => self
+                        .names
+                        .iter()
+                        .find(|(n, _)| *n == id.name.as_str())
+                        .map(|(_, factory)| (name.to_string(), *factory)),
+                    _ => None,
+                })
+                .collect();
+            if found.is_empty() {
+                return;
+            }
+            self.names.extend(found);
+        }
     }
 
     /// The module variables holding `held` (`createStart(..)`, a middleware,
@@ -914,12 +945,16 @@ impl Finder<'_> {
             _ if self.bindings.is_isomorphic(&m.object) => Chain::default(),
             _ => return None,
         };
+        // The innermost link of each side is the one, as the compiler's
+        // methodChain keeps it: `createIsomorphicFn().server(a).server(b)`
+        // is `a` on the server.
         let arg = first_arg(call);
-        if side == "server" {
-            chain.server = Some(arg);
+        let slot = if side == "server" {
+            &mut chain.server
         } else {
-            chain.client = Some(arg);
-        }
+            &mut chain.client
+        };
+        slot.get_or_insert(arg);
         Some(chain)
     }
 
@@ -2043,6 +2078,82 @@ mod tests {
         assert!(
             server.contains("export const d = (() => 1) as any;"),
             "{server}"
+        );
+    }
+
+    // The compiler's methodChain keeps the innermost link of each name, so
+    // a repeated side is the first one written. Start's output for
+    // `export const twiceServer = createIsomorphicFn().server(() => 'a').server(() => 'b')`
+    // is `export const twiceServer = () => 'a';` on the server and
+    // `export const twiceServer = () => {};` on the client; oj kept `'b'`.
+    #[test]
+    fn repeated_isomorphic_links_keep_the_innermost() {
+        let body = "export const twiceServer = createIsomorphicFn().server(() => 'a').server(() => 'b');\nexport const twiceClient = createIsomorphicFn().client(() => 'c').server(() => 's').client(() => 'd');\n";
+        let server = rewrite(body, Env::Server);
+        assert!(
+            server.contains("export const twiceServer = () => 'a';"),
+            "{server}"
+        );
+        assert!(
+            server.contains("export const twiceClient = () => 's';"),
+            "{server}"
+        );
+        let client = rewrite(body, Env::Client);
+        assert!(
+            client.contains("export const twiceServer = () => {};"),
+            "{client}"
+        );
+        assert!(
+            client.contains("export const twiceClient = () => 'c';"),
+            "{client}"
+        );
+    }
+
+    // `resolveBindingKind` carries a factory's kind through an alias (an
+    // initializer that is an identifier), so `so(f)` compiles where
+    // `createServerOnlyFn(f)` does, and the alias goes with the import once
+    // nothing else reads them. Start's output for
+    //   const so = createServerOnlyFn
+    //   export const viaAlias = so(() => 'alias')
+    // is `export const viaAlias = () => 'alias';` on the server and
+    // `export const viaAlias = () => { throw new Error("createServerOnlyFn()
+    // functions can only be called on the server!"); };` on the client, the
+    // import and `so` gone from both (here the import's other names, never
+    // read, are no candidates and stay); oj left the call and both bindings.
+    // Inside a function the alias is no candidate (Start's nested candidates
+    // go by the factory's name), so `so(f)` there stays, and `so` with it.
+    #[test]
+    fn an_alias_of_an_env_only_factory_compiles_and_goes() {
+        let body = "const so = createServerOnlyFn;\nconst so2 = so;\nexport const viaAlias = so(() => 'alias');\nexport const viaAlias2 = so2(() => 'alias2');\n";
+        let server = rewrite(body, Env::Server);
+        assert!(
+            server.contains("export const viaAlias = () => 'alias';"),
+            "{server}"
+        );
+        assert!(
+            server.contains("export const viaAlias2 = () => 'alias2';"),
+            "{server}"
+        );
+        assert!(
+            !server.contains("const so")
+                && server.contains("import { createIsomorphicFn, createClientOnlyFn } from"),
+            "{server}"
+        );
+        let client = rewrite(body, Env::Client);
+        assert!(
+            client.contains("export const viaAlias = () => { throw new Error(\"createServerOnlyFn() functions can only be called on the server!\"); };"),
+            "{client}"
+        );
+        assert!(
+            !client.contains("const so")
+                && client.contains("import { createIsomorphicFn, createClientOnlyFn } from"),
+            "{client}"
+        );
+        let nested =
+            "const so = createServerOnlyFn;\nexport function f() {\n  return so(() => 1);\n}\n";
+        assert_eq!(
+            rewrite_env_fns(&format!("{IMPORT}{nested}"), "a.ts", Env::Server).unwrap(),
+            None
         );
     }
 }

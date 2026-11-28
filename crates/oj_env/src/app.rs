@@ -25,7 +25,23 @@ impl AppEnv {
         prefixes: Vec<String>,
         default_node_env: &str,
     ) -> Self {
-        let loaded = load_with(env, dir, mode);
+        Self::resolve_in(env, Some(dir), mode, prefixes, default_node_env)
+    }
+
+    /// [`Self::resolve`] with the env directory as Vite resolves `envDir`:
+    /// `None` is `envDir: false`, under which no `.env` file is read at all
+    /// (env.ts getEnvFilesForMode), so NODE_ENV is the shell's or the
+    /// command's default.
+    pub fn resolve_in(
+        env: &Env,
+        env_dir: Option<&Path>,
+        mode: &str,
+        prefixes: Vec<String>,
+        default_node_env: &str,
+    ) -> Self {
+        let loaded = env_dir
+            .map(|dir| load_with(env, dir, mode))
+            .unwrap_or_default();
         let node_env = resolve_node_env(env.knobs.node_env.as_deref(), &loaded, default_node_env);
         AppEnv {
             mode: mode.to_string(),
@@ -140,6 +156,32 @@ mod tests {
         let none = Env::from_vars(Vec::<(String, String)>::new());
         let app = AppEnv::resolve(&none, dir.path(), "production", vec![], "production");
         assert_eq!(app.node_env(), "development", ".env NODE_ENV=development");
+    }
+
+    #[test]
+    fn env_dir_false_reads_no_file() {
+        let dir = dir_with(&[(".env", "VITE_A=file\nNODE_ENV=development\n")]);
+        let env = Env::from_vars([("VITE_B", "shell")]);
+        let app = AppEnv::resolve_in(&env, None, "production", vec!["VITE_".into()], "production");
+        assert!(app.loaded().is_empty(), "no env file is read");
+        assert_eq!(app.node_env(), "production", "the command's default stands");
+        assert_eq!(
+            app.exposed_vars(&env, &[]),
+            vec![("VITE_B".to_string(), "shell".to_string())],
+            "the process env still reaches client code"
+        );
+        let with = AppEnv::resolve_in(
+            &env,
+            Some(dir.path()),
+            "production",
+            vec!["VITE_".into()],
+            "production",
+        );
+        assert_eq!(
+            with.node_env(),
+            "development",
+            "the same files read through Some"
+        );
     }
 
     #[test]
