@@ -38,6 +38,8 @@ const CASES: &[&str] = &[
     "css",
     "assets",
     "asset-url",
+    "asset-html-url",
+    "html-vite-ignore-public",
     "worker",
     "worker-es",
     "manifest",
@@ -51,6 +53,7 @@ const CASES: &[&str] = &[
     "dynamic-vars",
     "base-relative",
     "base-path",
+    "base-encoded",
     "define",
     "typescript",
     "modulepreload-off",
@@ -111,6 +114,11 @@ const CASES: &[&str] = &[
     "page-without-scripts",
     "css-no-split-pure",
     "css-codesplit-playground",
+    "start-asset-names",
+    "css-modules-keyframes-global",
+    "css-modules-values",
+    "css-import-conditions",
+    "asset-inline-ico",
 ];
 
 /// The part of a case's output that is compared, when not all of it: oj's
@@ -492,6 +500,8 @@ macro_rules! golden {
 
 golden! {
     basic_entry_with_a_lazy_import => "basic",
+    a_small_html_file_imported_with_url_is_emitted_and_a_public_url_keeps_its_text => "asset-html-url",
+    a_vite_ignored_public_script_keeps_its_src_under_a_base => "html-vite-ignore-public",
     css_global_module_and_lazy_sheet => "css",
     assets_inlined_emitted_and_public => "assets",
     workers_module_inline_and_url => "worker",
@@ -508,6 +518,7 @@ golden! {
     dynamic_import_with_a_variable => "dynamic-vars",
     relative_base => "base-relative",
     base_path_with_assets_never_inlined => "base-path",
+    a_percent_encoded_base_is_joined_decoded => "base-encoded",
     define_and_env_replacements => "define",
     typescript_enums_and_a_jsx_pragma => "typescript",
     module_preload_off => "modulepreload-off",
@@ -543,6 +554,7 @@ golden! {
     start_svgr_base_path_and_public_assets => "start-svgr",
     start_react_lazy_dynamic_sheets_and_variable_imports => "start-lazy",
     start_esbuild_minify_and_an_older_target => "start-esbuild",
+    start_every_asset_named_through_asset_file_names => "start-asset-names",
     one_stylesheet_in_the_order_css_post_collects => "css-no-split-order",
     css_modules_unused_conventions_keyframes_and_a_composes_diamond => "css-modules-more",
     an_entry_with_exports_keeps_no_signature => "entry-exports",
@@ -562,6 +574,10 @@ golden! {
     a_page_without_scripts_under_a_base => "page-without-scripts",
     vites_css_no_codesplit_playground => "css-no-split-pure",
     vites_css_codesplit_playground => "css-codesplit-playground",
+    css_modules_global_and_local_keyframes_preludes => "css-modules-keyframes-global",
+    css_modules_at_value_definitions_and_imports => "css-modules-values",
+    postcss_import_conditions_on_kept_imports_layers_and_runs => "css-import-conditions",
+    an_inlined_favicon_ico_is_an_x_icon_data_url => "asset-inline-ico",
 }
 
 /// A TanStack Start app's client bundle. The HTML, the manifest and every
@@ -592,11 +608,11 @@ fn a_hooks_bundle_lists_sheets_pages_and_early_assets() {
 /// `new URL("./file", import.meta.url)`: Vite's asset-import-meta-url plugin
 /// rewrites the call in place to `new URL("/assets/file-HASH.ext", "" +
 /// import.meta.url)` (a `__VITE_ASSET__` placeholder resolved as the chunk
-/// renders); oj imports the file as an asset module and reads its URL from
-/// the module's binding, which hoists a `var` and reorders the chunk's
-/// declarations. A known gap, recorded here until the rewrite is in place.
+/// renders), its worker plugin bundles a `new Worker(new URL(...))` entry
+/// the same way, a template URL becomes an eager `?url` glob lookup, a
+/// public file its URL, a missing file stays as written and a `data:` URL
+/// is left alone.
 #[test]
-#[ignore = "new URL(file, import.meta.url) is an imported asset module in oj, not Vite's in-place rewrite"]
 fn asset_url_and_worker_url_from_import_meta_url() {
     check("asset-url");
 }

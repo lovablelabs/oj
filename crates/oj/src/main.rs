@@ -156,9 +156,10 @@ enum Command {
         /// Use this vite.config instead of the one found in the root.
         #[arg(short = 'c', long)]
         config: Option<PathBuf>,
-        /// Empty outDir even when it is outside the project root (Vite's --emptyOutDir).
-        #[arg(long = "emptyOutDir")]
-        empty_out_dir: bool,
+        /// Empty outDir even when it is outside the project root (Vite's
+        /// --emptyOutDir); `--emptyOutDir false` never empties it.
+        #[arg(long = "emptyOutDir", num_args = 0..=1, default_missing_value = "true")]
+        empty_out_dir: Option<String>,
         /// Public base path (default: /).
         #[arg(long)]
         base: Option<String>,
@@ -804,7 +805,8 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
             let cli = build::CliOptions {
                 out,
                 ssr,
-                empty_out_dir,
+                empty_out_dir: empty_out_dir.map(|v| v != "false"),
+                mode: mode.clone(),
                 base,
                 assets_dir,
                 assets_inline_limit,

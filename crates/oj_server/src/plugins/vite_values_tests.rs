@@ -1918,7 +1918,7 @@ fn merge_adopts_build_fields_only_when_unset() {
     assert_eq!(b.minify, Some(oj_config::BoolOrString::Bool(false)));
     assert_eq!(b.css_code_split, Some(false));
     assert_eq!(
-        b.target.as_ref().map(|t| t.to_vec()),
+        b.target.as_ref().and_then(|t| t.to_vec()),
         Some(vec!["es2020".to_string()])
     );
     assert_eq!(

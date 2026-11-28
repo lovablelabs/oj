@@ -247,7 +247,7 @@ async fn out_dir_outside_root_is_emptied_only_when_asked() {
     build_or_panic(
         &root,
         CliOptions {
-            empty_out_dir: true,
+            empty_out_dir: Some(true),
             ..Default::default()
         },
     )

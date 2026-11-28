@@ -2840,7 +2840,7 @@ fn prepare_start_out_dir(
     root: &Path,
     out: Option<PathBuf>,
     build_cfg: &oj_config::BuildConfig,
-    empty_out_dir: bool,
+    empty_out_dir: Option<bool>,
 ) -> anyhow::Result<PathBuf> {
     let out = out
         .or_else(|| build_cfg.out_dir.as_ref().map(PathBuf::from))
@@ -2850,11 +2850,8 @@ fn prepare_start_out_dir(
     } else {
         root.join(out)
     };
-    let empty = if empty_out_dir {
-        Some(true)
-    } else {
-        build_cfg.empty_out_dir
-    };
+    // The command line's `--emptyOutDir [false]` over the config's.
+    let empty = empty_out_dir.or(build_cfg.empty_out_dir);
     crate::build::prepare_out_dir(root, &out_dir, empty)?;
     Ok(out_dir)
 }
@@ -6178,20 +6175,20 @@ mod tests {
         let cfg = oj_config::BuildConfig::default();
 
         // Inside the root: emptied, `.git` kept.
-        let dist = prepare_start_out_dir(&root, None, &cfg, false).unwrap();
+        let dist = prepare_start_out_dir(&root, None, &cfg, None).unwrap();
         assert_eq!(dist, root.join("dist"));
         assert!(!dist.join("keep.txt").exists());
         assert!(dist.join(".git").is_dir());
 
         // Outside the root: left alone.
-        prepare_start_out_dir(&root, Some(outside.clone()), &cfg, false).unwrap();
+        prepare_start_out_dir(&root, Some(outside.clone()), &cfg, None).unwrap();
         assert!(
             outside.join("keep.txt").exists(),
             "an outside outDir was emptied"
         );
 
         // `--emptyOutDir` and `build.emptyOutDir: true` opt in.
-        prepare_start_out_dir(&root, Some(outside.clone()), &cfg, true).unwrap();
+        prepare_start_out_dir(&root, Some(outside.clone()), &cfg, Some(true)).unwrap();
         assert!(!outside.join("keep.txt").exists());
         std::fs::write(outside.join("keep.txt"), "x").unwrap();
         let opted = oj_config::BuildConfig {
@@ -6199,7 +6196,7 @@ mod tests {
             out_dir: Some(outside.display().to_string()),
             ..Default::default()
         };
-        prepare_start_out_dir(&root, None, &opted, false).unwrap();
+        prepare_start_out_dir(&root, None, &opted, None).unwrap();
         assert!(!outside.join("keep.txt").exists());
 
         // `build.emptyOutDir: false` keeps an inside outDir.
@@ -6208,12 +6205,12 @@ mod tests {
             empty_out_dir: Some(false),
             ..Default::default()
         };
-        prepare_start_out_dir(&root, None, &kept, false).unwrap();
+        prepare_start_out_dir(&root, None, &kept, None).unwrap();
         assert!(root.join("dist/keep.txt").exists());
 
         // The root itself is refused even when asked.
         std::fs::write(root.join("src.ts"), "x").unwrap();
-        assert!(prepare_start_out_dir(&root, Some(root.clone()), &cfg, true).is_err());
+        assert!(prepare_start_out_dir(&root, Some(root.clone()), &cfg, Some(true)).is_err());
         assert!(root.join("src.ts").exists());
     }
 

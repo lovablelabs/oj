@@ -356,11 +356,43 @@ pub fn env_files(dir: &Path, mode: &str) -> [std::path::PathBuf; 4] {
     ]
 }
 
+/// Vite's loadEnv refusal of `--mode local` (env.ts): the mode names the
+/// `.env.local` files, so it cannot be a mode. Err carries Vite's message.
+pub fn check_mode(mode: &str) -> Result<(), String> {
+    if mode == "local" {
+        return Err(
+            "\"local\" cannot be used as a mode name because it conflicts with \
+             the .local postfix for .env files."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// What one root's `.env` files hold for a mode, as Vite's loadEnv reads
+/// them: the variables after expansion, and the NODE_ENV they assign as
+/// written, which Vite reads before expanding (env.ts sets
+/// `VITE_USER_NODE_ENV` from `parsed.NODE_ENV` first, so `NODE_ENV=${A}` is
+/// the literal `${A}` to it).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadedEnv {
+    /// The expanded variables, sorted by key.
+    pub vars: Vec<(String, String)>,
+    /// The files' `NODE_ENV` before expansion, if any assigns it.
+    pub node_env: Option<String>,
+}
+
 /// [`env_files`] in order, tokenized and merged into one object (a later
 /// file's value replaces an earlier one's in place, a new key joins at the
 /// end), then expanded together against `env` (see [`expand`]); the
 /// result sorted by key.
 pub fn load_with(env: &Env, dir: &Path, mode: &str) -> Vec<(String, String)> {
+    load_parsed_with(env, dir, mode).vars
+}
+
+/// [`load_with`] keeping the pre-expansion NODE_ENV alongside the expanded
+/// variables (see [`LoadedEnv`]).
+pub fn load_parsed_with(env: &Env, dir: &Path, mode: &str) -> LoadedEnv {
     let process: BTreeMap<String, String> = env
         .vars()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -370,9 +402,16 @@ pub fn load_with(env: &Env, dir: &Path, mode: &str) -> Vec<(String, String)> {
             .iter()
             .filter_map(|file| std::fs::read_to_string(file).ok()),
     );
+    let node_env = parsed
+        .iter()
+        .find(|(k, _)| k == "NODE_ENV")
+        .map(|(_, v)| v.clone());
     expand(&mut parsed, &process);
     parsed.sort();
-    parsed
+    LoadedEnv {
+        vars: parsed,
+        node_env,
+    }
 }
 
 /// The files' assignments as one JS object (`Object.fromEntries` over every

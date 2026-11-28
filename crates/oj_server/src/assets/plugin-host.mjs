@@ -1893,11 +1893,19 @@ function hostedPlugins(list, userConfig, c = main) {
   });
   out.sort((a, b) => enforceRank(a) - enforceRank(b));
   // Vite's build post plugins come after the user's own post plugins. The
-  // minifier is the resolved config's (build.ts reads config.build.minify
-  // after the config hooks ran), else the user config's with the command
-  // line's over it.
-  const minify = main.resolvedConfig?.build?.minify ?? applyConfig.build?.minify;
-  if (env.command === "build" && minify === "esbuild") out.push(esbuildMinifyPlugin());
+  // minifier is the user config's with the command line's over it (what
+  // build.ts reads as config.build.minify once the config resolves); the
+  // host's own resolved config is only Vite's defaults at this point (the
+  // config hooks run after the plugins are listed), so it stands in only
+  // where the config says nothing.
+  // Vite's builder resolves each environment's plugins on that environment's
+  // `build` (patchConfig), so an environment whose own `build.minify` is
+  // esbuild gets the plugin too; its renderChunk checks per environment.
+  const minifies = [
+    applyConfig.build?.minify ?? main.resolvedConfig?.build?.minify,
+    ...Object.values(applyConfig.environments ?? {}).map((e) => e?.build?.minify),
+  ];
+  if (env.command === "build" && minifies.includes("esbuild")) out.push(esbuildMinifyPlugin());
   return out;
 }
 // Vite's vite:esbuild-transpile for `build.minify: "esbuild"`: every chunk
@@ -1965,6 +1973,10 @@ function esbuildMinifyPlugin() {
         compilerOptions.useDefineForClassFields = false;
       }
       const { transform } = await load();
+      // Vite reads the map only when its sourcemap option (the user's
+      // `esbuild.sourcemap` over `true`) is on and not inline (esbuild.ts
+      // transformWithEsbuild): esbuild writes none otherwise.
+      const sourcemapOn = (options.sourcemap ?? true) && options.sourcemap !== "inline";
       const result = await transform(code, {
         sourcemap: true,
         sourcefile: chunk.fileName,
@@ -1976,7 +1988,7 @@ function esbuildMinifyPlugin() {
         ...minifyOptions,
         tsconfigRaw: { ...raw, compilerOptions },
       });
-      return { code: result.code, map: JSON.parse(result.map) };
+      return { code: result.code, map: sourcemapOn && result.map ? JSON.parse(result.map) : { mappings: "" } };
     },
   };
 }
@@ -6537,12 +6549,17 @@ async function startFacts(c) {
     // build options, so for `ssr` the override reads the environment's own
     // declared value: `ssrEmitAssets || what the plugins' config hooks or
     // the config declared` (a Worker environment's hook declares true).
+    // (config.ts: an explicit `build.ssrEmitAssets` overrides the ssr
+    // environment's own value; without one the environment's own setting,
+    // else the top-level `build` every environment inherits, else off.)
     emitAssets:
       c.environment.name === "ssr"
-        ? (cfg.build?.ssrEmitAssets ?? false) ||
-          (pluginConfigDelta?.environments?.ssr?.build?.emitAssets ??
-            userViteConfig?.environments?.ssr?.build?.emitAssets ??
-            false)
+        ? (cfg.build?.ssrEmitAssets ??
+          pluginConfigDelta?.environments?.ssr?.build?.emitAssets ??
+          userViteConfig?.environments?.ssr?.build?.emitAssets ??
+          pluginConfigDelta?.build?.emitAssets ??
+          userViteConfig?.build?.emitAssets ??
+          false)
         : (self.build?.emitAssets ?? c.environment.name === "client"),
     alias: factValue(cfg.resolve?.alias ?? userResolveAlias ?? null, fns),
     external: external === undefined ? null : factValue(external, fns),
@@ -6685,15 +6702,46 @@ function chunkPolicy(output, build) {
 // the resolved patterns under a build: with nothing custom they are Vite's
 // defaults under the environment's `build.assetsDir`, which the bundle's own
 // fixed `assets/` pattern would not follow.
+// Vite's output extension for a server environment (build.ts
+// resolveOutputJsExtension): `js` under a `"type": "module"` package
+// (the nearest package.json above the root) or a webworker target, `mjs`
+// otherwise; a client's is always `js`.
+function outputJsExtension(c) {
+  if (c.environment?.config?.consumer !== "server") return "js";
+  if (c.environment?.config?.ssr?.target === "webworker") return "js";
+  let dir = c.resolvedConfig?.root ?? initial.config?.root ?? process.cwd();
+  for (;;) {
+    try {
+      const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+      return pkg.type === "module" ? "js" : "mjs";
+    } catch {}
+    const parent = dirname(dir);
+    if (parent === dir) return "mjs";
+    dir = parent;
+  }
+}
+// Vite's default output file names (build.ts buildOutputOptions): a server
+// environment's entry is `[name].<ext>` at the outDir root, its chunks and
+// every client file under `assetsDir`.
+function defaultOutputFileNames(c, assetsDir) {
+  const ext = outputJsExtension(c);
+  const server = c.environment?.config?.consumer === "server";
+  const under = (tail) => [assetsDir, tail].filter(Boolean).join("/");
+  return {
+    entryFileNames: server ? `[name].${ext}` : under(`[name]-[hash].${ext}`),
+    chunkFileNames: under(`[name]-[hash].${ext}`),
+    assetFileNames: under("[name]-[hash].[ext]"),
+  };
+}
 async function outputFileNames(c, cfg, output) {
   if (command !== "build") return {};
   const hooks = pluginsWithHook(c, "outputOptions");
   const assetsDir = cfg.environments?.[c.environment.name]?.build?.assetsDir ?? cfg.build?.assetsDir ?? "assets";
-  const pattern = [assetsDir, "[name]-[hash].js"].filter(Boolean).join("/");
+  const defaults = defaultOutputFileNames(c, assetsDir);
   let options = { ...output };
-  options.entryFileNames ??= pattern;
-  options.chunkFileNames ??= pattern;
-  options.assetFileNames ??= [assetsDir, "[name]-[hash][extname]"].filter(Boolean).join("/");
+  options.entryFileNames ??= defaults.entryFileNames;
+  options.chunkFileNames ??= defaults.chunkFileNames;
+  options.assetFileNames ??= defaults.assetFileNames;
   for (const { p, fn } of hooks) {
     const next = await fn.call(ctxFor(c, p), options);
     if (next != null) options = next;
@@ -7381,9 +7429,7 @@ function normalizedOutputOptions(c) {
     format: "es",
     exports: "auto",
     sourcemap: build.sourcemap ?? false,
-    entryFileNames: `${assetsDir}/[name]-[hash].js`,
-    chunkFileNames: `${assetsDir}/[name]-[hash].js`,
-    assetFileNames: `${assetsDir}/[name]-[hash][extname]`,
+    ...defaultOutputFileNames(c, assetsDir),
     ...output,
     dir: pathResolve(root, build.outDir ?? "dist"),
   };
@@ -7485,7 +7531,13 @@ function installLazyOutputText(c, bundle) {
       enumerable: true,
       get: () => {
         if (!state.fetched && !state.assigned) {
-          state.value = bundleRpc("bundleOutputText", [c.id, file]);
+          const text = bundleRpc("bundleOutputText", [c.id, file]);
+          // A binary asset travels base64-encoded: its `source` is a
+          // Uint8Array, as rolldown's (never null).
+          state.value =
+            typeof text === "string" && text.startsWith("\0base64:")
+              ? new Uint8Array(Buffer.from(text.slice("\0base64:".length), "base64"))
+              : text;
           state.fetched = true;
         }
         return state.value;
@@ -7693,16 +7745,17 @@ async function run(hook, args, c) {
       // module-info map this.getModuleInfo()/getModuleIds() read, so a hook
       // that may call them later (the manifest-plugin shape) pins it too. A
       // bundle's getters read the bundle's own graph (bundleModuleInfo).
+      // generateBundle, renderChunk and writeBundle never fire on a dev
+      // server (command "serve"), so a plugin that has them pins nothing
+      // there; buildEnd does fire (the container's close) and keeps its pin.
       const inBundle = command === "build" || c.bundle;
+      const bundleHooks =
+        command === "build" ? ["generateBundle", "renderChunk", "writeBundle", "buildEnd"] : ["buildEnd"];
       if (
         name === "transform" &&
         withCode &&
         ((!bundleBuildOf(c) && anyModuleParsed(c)) ||
-          (!inBundle &&
-            (pluginsWithHook(c, "generateBundle").length > 0 ||
-              pluginsWithHook(c, "renderChunk").length > 0 ||
-              pluginsWithHook(c, "writeBundle").length > 0 ||
-              pluginsWithHook(c, "buildEnd").length > 0)))
+          (!inBundle && bundleHooks.some((hook) => pluginsWithHook(c, hook).length > 0)))
       ) {
         return { present: true, unfiltered: true, unfilteredBeforeAsset: true, plugins: [] };
       }

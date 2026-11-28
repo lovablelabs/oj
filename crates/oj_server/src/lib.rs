@@ -1962,6 +1962,7 @@ fn load_dev_config(
     config_file: Option<&Path>,
     dev_mode: &str,
 ) -> anyhow::Result<oj_config::OjConfig> {
+    oj_env::check_mode(dev_mode).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut config =
         oj_config::load_with(root, "serve", dev_mode).map_err(|e| anyhow::anyhow!("{e}"))?;
     plugins::adopt_vite_config_values(&mut config, root, config_file, "serve", dev_mode)

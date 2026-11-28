@@ -34,10 +34,16 @@
 //! memoizes a binding's `resolvedKind`, so the work grows with the modules
 //! reached, not with the paths the imports reach them by. TypeScript's
 //! `as`, `satisfies` and `!` around the chain are looked through
-//! (`unwrapExpression`). A `.handler(..)` call that is not a variable's
-//! initializer (a property of an object literal, a `return`) is not a server
-//! function, as the compiler's `getVariableDeclaratorForExpressionPath` finds
-//! none for it.
+//! (`unwrapExpression`). A module that names the factory alone is read by
+//! its top-level declarations (the compiler's fast scan,
+//! `areAllKindsTopLevelOnly`), so a chain anywhere else is left as written;
+//! one that also names another of Start's factories (`createMiddleware`,
+//! `createIsomorphicFn`, `createServerOnlyFn`, `createClientOnlyFn`) is
+//! walked whole (`babel.traverse`): a declarator at any depth is a server
+//! function, and a rooted `.handler(..)` call that is not a variable's
+//! initializer (a property of an object literal, a `return`, an `export
+//! default`) is the compiler's `createServerFn must be assigned to a
+//! variable!`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -47,13 +53,25 @@ use std::rc::Rc;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, BindingPattern, CallExpression, Declaration, Expression, ImportDeclarationSpecifier,
-    ModuleExportName, Program, Statement, VariableDeclaration,
+    ModuleExportName, Program, Statement, VariableDeclaration, VariableDeclarator,
 };
+use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
 /// The factory's name as Start exports it.
 const FACTORY: &str = "createServerFn";
+
+/// Start's other factories, as its `detectKindsInCode` finds them in a
+/// module's text (`KindDetectionPatterns`). A module naming none of them is
+/// read by its top-level declarations alone (`areAllKindsTopLevelOnly`);
+/// one naming any is walked whole.
+const OTHER_FACTORIES: [&str; 4] = [
+    "createMiddleware",
+    "createIsomorphicFn",
+    "createServerOnlyFn",
+    "createClientOnlyFn",
+];
 
 /// The name `export default <expression>` is bound under in its module: no
 /// identifier, so no variable of the module can take it.
@@ -67,6 +85,11 @@ const STRIPPED_LINKS: [&str; 2] = ["validator", "inputValidator"];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerFn {
     pub name: String,
+    /// The handler sibling's name, `<name>_createServerFn_handler`, or
+    /// `<name>_createServerFn_handler_<n>` when a declarator before it in
+    /// the module took the name (the compiler's `functionNameSet` and
+    /// `incrementFunctionNameVersion`). The function's id hashes this name.
+    pub handler: String,
     /// Byte offset of the declaration statement (`export const`, `let`, ...).
     pub decl_start: usize,
     /// Byte offset just past the handler call's `(`.
@@ -88,9 +111,31 @@ pub struct ServerFn {
 /// which oj kept, so a client built by one tool could not call a server
 /// built by the other.
 pub fn server_fn_id(rel: &str, name: &str) -> String {
+    handler_id(rel, &format!("{name}_createServerFn_handler"))
+}
+
+/// [`server_fn_id`] for a function whose handler sibling is `handler`
+/// ([`ServerFn::handler`]): the hex sha256 of `"<path>--<handler>"`. The two
+/// agree except for a name declared twice in one module, whose second
+/// handler is `<name>_createServerFn_handler_1`.
+pub fn handler_id(rel: &str, handler: &str) -> String {
     use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(format!("{rel}--{name}_createServerFn_handler").as_bytes());
+    let digest = sha2::Sha256::digest(format!("{rel}--{handler}").as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The compiler's `incrementFunctionNameVersion`: a `_<n>` suffix counts up,
+/// any other name takes `_1`.
+fn increment_name_version(name: &str) -> String {
+    let (base, count) = match name.rfind('_') {
+        Some(at)
+            if !name[at + 1..].is_empty() && name[at + 1..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (&name[..at], name[at + 1..].parse::<u64>().unwrap_or(0))
+        }
+        _ => (name, 0),
+    };
+    format!("{base}_{}", count + 1)
 }
 
 /// The id Start's own compiler gives the same function in Vite dev
@@ -346,7 +391,10 @@ fn slash(path: &Path) -> String {
 /// Every server function declared in `code`, in source order. `path`, the
 /// module's app-relative path, picks the parser's language and locates the
 /// modules a chain imports from, read through `modules`. A module the parser
-/// cannot read declares none.
+/// cannot read declares none, and so does one Start's compiler rejects (a
+/// chain assigned to no variable, a destructured one, a spread handler
+/// argument): the rewrites ([`rewrite_client`], [`rewrite_server_provider`],
+/// [`rewrite_ssr_caller`]) fail on it with the compiler's message.
 pub fn find_server_fns(code: &str, path: &str, modules: &dyn Modules) -> Vec<ServerFn> {
     if !may_declare(code) {
         return Vec::new();
@@ -356,66 +404,208 @@ pub fn find_server_fns(code: &str, path: &str, modules: &dyn Modules) -> Vec<Ser
     if parsed.fatal_error {
         return Vec::new();
     }
-    find_in(&parsed.program, code, path, modules)
+    find_in(&parsed.program, code, path, modules).unwrap_or_default()
 }
 
 fn source_type(path: &str) -> SourceType {
     SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx())
 }
 
-/// The server functions of a parsed module.
-fn find_in(program: &Program, code: &str, path: &str, modules: &dyn Modules) -> Vec<ServerFn> {
+/// The server functions of a parsed module, or the compiler's error for one
+/// it rejects (`handleCreateServerFn`, thrown on every side).
+fn find_in(
+    program: &Program,
+    code: &str,
+    path: &str,
+    modules: &dyn Modules,
+) -> Result<Vec<ServerFn>, ClientRewriteError> {
     let resolver = Resolver::new(modules);
     let module = resolver.load(path, program);
-    let mut out = Vec::new();
-    for (decl_start, var) in module_declarations(program) {
-        for d in &var.declarations {
-            let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) else {
-                continue;
-            };
-            let Expression::CallExpression(call) = init.get_inner_expression() else {
-                continue;
-            };
-            let chain = chain_of(call);
-            // Only a chain ending in `.handler(..)` declares a server
-            // function, so nothing is resolved for any other call: a
-            // `z.object(..)` or a `db.query()` reads no module and builds no
-            // resolver.
-            if chain.links.last().is_none_or(|last| last.name != "handler") {
-                continue;
+    let mut finder = ServerFnFinder {
+        code,
+        path,
+        module: &module,
+        resolver: &resolver,
+        export_start: None,
+        inits: HashSet::new(),
+        inner: HashSet::new(),
+        handlers: HashSet::new(),
+        out: Vec::new(),
+        error: None,
+    };
+    if OTHER_FACTORIES.iter().any(|name| code.contains(name)) {
+        finder.visit_program(program);
+    } else {
+        // The compiler's fast scan: the module's top-level declarations.
+        for (decl_start, var) in module_declarations(program) {
+            for d in &var.declarations {
+                finder.declare(decl_start, d);
             }
-            let names: Vec<&str> = chain.links.iter().map(|l| l.name).collect();
-            let Some(skip) = module.rooted(&resolver, &chain.root, chain.called, &names) else {
-                continue;
-            };
-            let Some((last, before)) = chain.links[skip..].split_last() else {
-                continue;
-            };
-            let Some(args_at) = args_start(code, call, last.name_end) else {
-                continue;
-            };
-            let first_arg = call.arguments.first().map(|a: &Argument| {
-                let span = a.span();
-                (span.start as usize, span.end as usize)
-            });
-            out.push(ServerFn {
-                name: id.name.to_string(),
-                decl_start,
-                args_at,
-                args_end: call.span.end as usize - 1,
-                first_arg,
-                // The `.validator(..)` / `.inputValidator(..)` links the
-                // client drops, as spans from each link's object end to its
-                // end.
-                stripped_links: before
-                    .iter()
-                    .filter(|l| STRIPPED_LINKS.contains(&l.name))
-                    .map(|l| (l.object_end, l.end))
-                    .collect(),
-            });
         }
     }
-    out
+    match finder.error {
+        Some(error) => Err(error),
+        None => Ok(finder.out),
+    }
+}
+
+/// The walk over a module for its server functions: every variable
+/// declarator (the compiler's `getVariableDeclaratorForExpressionPath`
+/// finds the declarator whose initializer a chain is, TypeScript's wrappers
+/// aside), and every `.handler(..)` call that is no declarator's initializer
+/// and no inner call of a longer chain (the compiler's `chainCallPaths`: a
+/// call that is the object of a member expression a call is made on).
+struct ServerFnFinder<'f, 'm> {
+    code: &'f str,
+    path: &'f str,
+    module: &'f Module,
+    resolver: &'f Resolver<'m>,
+    /// The `export` statement's start, while its declaration is visited.
+    export_start: Option<usize>,
+    /// The calls that initialize a declarator, as spans.
+    inits: HashSet<(u32, u32)>,
+    /// The calls inside a longer chain, as spans.
+    inner: HashSet<(u32, u32)>,
+    /// The handler siblings named so far (the compiler's `functionNameSet`).
+    handlers: HashSet<String>,
+    out: Vec<ServerFn>,
+    error: Option<ClientRewriteError>,
+}
+
+impl ServerFnFinder<'_, '_> {
+    /// `call` as a chain ending in `.handler(..)` and rooted at the factory
+    /// or a builder: how many of its links belong to the root, and the
+    /// chain. Only such a chain declares a server function, so nothing is
+    /// resolved for any other call: a `z.object(..)` or a `db.query()` reads
+    /// no module.
+    fn handler_chain<'c>(&self, call: &'c CallExpression<'c>) -> Option<(usize, Chain<'c>)> {
+        let chain = chain_of(call);
+        if chain.links.last().is_none_or(|last| last.name != "handler") {
+            return None;
+        }
+        let names: Vec<&str> = chain.links.iter().map(|l| l.name).collect();
+        let skip = self
+            .module
+            .rooted(self.resolver, &chain.root, chain.called, &names)?;
+        Some((skip, chain))
+    }
+
+    fn fail(&mut self, message: String) {
+        self.error.get_or_insert(ClientRewriteError(message));
+    }
+
+    /// The server function `d`, declared by the statement at `decl_start`,
+    /// initializes, when it does.
+    fn declare(&mut self, decl_start: usize, d: &VariableDeclarator<'_>) {
+        let Some(init) = &d.init else {
+            return;
+        };
+        let Expression::CallExpression(call) = init.get_inner_expression() else {
+            return;
+        };
+        let Some((skip, chain)) = self.handler_chain(call) else {
+            return;
+        };
+        let BindingPattern::BindingIdentifier(id) = &d.id else {
+            return self.fail(format!(
+                "oj: {}: createServerFn must be assigned to a simple identifier, not a destructuring pattern",
+                self.path
+            ));
+        };
+        let Some((last, before)) = chain.links[skip..].split_last() else {
+            return;
+        };
+        let Some(args_at) = args_start(self.code, call, last.name_end) else {
+            return;
+        };
+        let first_arg = match call.arguments.first() {
+            // `handler() must be called with an expression, not a
+            // SpreadElement`: a spread is no handler to replace or extract.
+            Some(Argument::SpreadElement(_)) => {
+                return self.fail(format!(
+                    "oj: server function {} in {}: handler() must be called with an expression, not a SpreadElement",
+                    id.name, self.path
+                ));
+            }
+            Some(a) => {
+                let span = a.span();
+                Some((span.start as usize, span.end as usize))
+            }
+            None => None,
+        };
+        let mut handler = format!("{}_createServerFn_handler", id.name);
+        while self.handlers.contains(&handler) {
+            handler = increment_name_version(&handler);
+        }
+        self.handlers.insert(handler.clone());
+        self.out.push(ServerFn {
+            name: id.name.to_string(),
+            handler,
+            decl_start,
+            args_at,
+            args_end: call.span.end as usize - 1,
+            first_arg,
+            // The `.validator(..)` / `.inputValidator(..)` links the
+            // client drops, as spans from each link's object end to its
+            // end.
+            stripped_links: before
+                .iter()
+                .filter(|l| STRIPPED_LINKS.contains(&l.name))
+                .map(|l| (l.object_end, l.end))
+                .collect(),
+        });
+    }
+}
+
+fn span_key(call: &CallExpression) -> (u32, u32) {
+    (call.span.start, call.span.end)
+}
+
+impl<'a> Visit<'a> for ServerFnFinder<'_, '_> {
+    fn visit_export_declaration(&mut self, it: &oxc_ast::ast::ExportDeclaration<'a>) {
+        if matches!(it.declaration, Declaration::VariableDeclaration(_)) {
+            self.export_start = Some(it.span.start as usize);
+        }
+        walk::walk_export_declaration(self, it);
+        self.export_start = None;
+    }
+
+    fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+        let decl_start = self.export_start.take().unwrap_or(it.span.start as usize);
+        for d in &it.declarations {
+            if let Some(Expression::CallExpression(call)) =
+                d.init.as_ref().map(Expression::get_inner_expression)
+            {
+                self.inits.insert(span_key(call));
+            }
+            self.declare(decl_start, d);
+        }
+        walk::walk_variable_declaration(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let Expression::StaticMemberExpression(m) = it.callee.without_parentheses() {
+            if let Expression::CallExpression(object) = m.object.without_parentheses() {
+                self.inner.insert(span_key(object));
+            }
+        }
+        // A rooted chain that initializes no variable: the compiler's
+        // `getVariableDeclaratorForExpressionPath` finds no declarator for
+        // a property's value, a `return`, an `export default`, and
+        // `handleCreateServerFn` throws.
+        let key = span_key(it);
+        if self.error.is_none()
+            && !self.inits.contains(&key)
+            && !self.inner.contains(&key)
+            && self.handler_chain(it).is_some()
+        {
+            self.fail(format!(
+                "oj: {}: createServerFn must be assigned to a variable!",
+                self.path
+            ));
+        }
+        walk::walk_call_expression(self, it);
+    }
 }
 
 /// The module's variable declarations, exported or not, each with the
@@ -910,12 +1100,13 @@ impl<'m> Resolver<'m> {
         if specifier.starts_with("@tanstack/") && name == FACTORY {
             return Kind::Factory;
         }
+        // A module that is not the app's (a package, a missing file) exports
+        // nothing the compiler knows: its `resolveKnownImportKind` answers
+        // for TanStack's packages alone, and `getModuleInfo` fails on a
+        // package it cannot load. A `createServerFn` from `some-lib` is no
+        // factory.
         let Some(module) = self.resolve(from, specifier) else {
-            return if !specifier.starts_with('.') && name == FACTORY {
-                Kind::Factory
-            } else {
-                Kind::None
-            };
+            return Kind::None;
         };
         let key = (module.path.clone(), name.to_string());
         if let Some(kind) = self.exported.borrow().get(&key) {
@@ -948,20 +1139,21 @@ pub fn rewrite_server(code: &str, rel: &str, modules: &dyn Modules) -> Option<St
     let mut edits: Vec<(usize, String)> = Vec::new();
     for ServerFn {
         name,
+        handler,
         decl_start,
         args_at,
         ..
     } in find_server_fns(code, rel, modules)
     {
-        let id = server_fn_id(rel, &name);
+        let id = handler_id(rel, &handler);
         let meta = format!("{{ id: {id:?}, name: {name:?}, filename: {rel:?} }}");
         edits.push((
             decl_start,
             format!(
-                "export const {name}_createServerFn_handler = createServerRpc({meta}, (opts) => {name}.__executeServer(opts)); "
+                "export const {handler} = createServerRpc({meta}, (opts) => {name}.__executeServer(opts)); "
             ),
         ));
-        edits.push((args_at, format!("{name}_createServerFn_handler, ")));
+        edits.push((args_at, format!("{handler}, ")));
     }
     if edits.is_empty() {
         return None;
@@ -1003,7 +1195,7 @@ pub fn rewrite_server_provider(
     if parsed.fatal_error {
         return Ok(None);
     }
-    let fns = find_in(&parsed.program, code, rel, modules);
+    let fns = find_in(&parsed.program, code, rel, modules)?;
     if fns.is_empty() {
         return Ok(None);
     }
@@ -1011,6 +1203,7 @@ pub fn rewrite_server_provider(
     let mut handlers: Vec<String> = Vec::new();
     for ServerFn {
         name,
+        handler,
         decl_start,
         args_at,
         args_end,
@@ -1018,9 +1211,9 @@ pub fn rewrite_server_provider(
         ..
     } in &fns
     {
-        let id = server_fn_id(rel, name);
+        let id = handler_id(rel, handler);
         let meta = format!("{{ id: {id:?}, name: {name:?}, filename: {rel:?} }}");
-        let handler = format!("{name}_createServerFn_handler");
+        let handler = handler.clone();
         edits.push((
             *decl_start,
             *decl_start,
@@ -1234,7 +1427,7 @@ fn rewrite_callers(
             "oj: could not parse {rel} to rewrite its server functions for the client"
         )));
     }
-    let fns = find_in(&parsed.program, code, rel, modules);
+    let fns = find_in(&parsed.program, code, rel, modules)?;
     if fns.is_empty() {
         return Ok(None);
     }
@@ -1250,7 +1443,7 @@ fn rewrite_callers(
         edits.push((
             arg_start,
             arg_end,
-            format!("{}({:?})", caller.stub(), server_fn_id(rel, &f.name)),
+            format!("{}({:?})", caller.stub(), handler_id(rel, &f.handler)),
         ));
         if matches!(caller, Caller::Client) {
             for &(start, end) in &f.stripped_links {
@@ -3232,5 +3425,223 @@ mod tests {
             ("src/lib/base.functions.ts", "export const base = 1;\n")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    const TWO_FACTORIES: &str =
+        "import { createServerFn, createMiddleware } from \"@tanstack/react-start\";\n";
+
+    // Start's compiler walks a module whole when it names another of its
+    // factories (`areAllKindsTopLevelOnly` is false), so a declarator inside
+    // a function is a server function, and a rooted chain that initializes
+    // no variable throws `createServerFn must be assigned to a variable!`.
+    // A module naming `createServerFn` alone is read by its top-level
+    // declarations, where neither is seen (verified against the installed
+    // compiler on all four forms, with and without `createMiddleware`).
+    #[test]
+    fn a_nested_declarator_compiles_when_another_factory_is_named() {
+        let nested = "export function make() { const x = createServerFn().handler(() => \"secret\"); return x }\n";
+        let code = format!("{TWO_FACTORIES}{nested}");
+        let out = client(&code, "src/n.ts");
+        assert!(
+            out.contains(&format!("handler({})", rpc("src/n.ts", "x"))),
+            "{out}"
+        );
+        assert!(!out.contains("\"secret\""), "{out}");
+        parses(&out, "src/n.ts");
+        let fns = find_server_fns(&code, "src/n.ts");
+        assert_eq!(fns.len(), 1);
+        assert_eq!(fns[0].name, "x");
+        assert_eq!(
+            &code[fns[0].decl_start..fns[0].decl_start + 7],
+            "const x",
+            "the declaration starts at its own statement"
+        );
+        // The provider and the ssr caller see it too.
+        let ssr = super::rewrite_ssr_caller(&code, "src/n.ts", &())
+            .unwrap()
+            .unwrap();
+        assert!(ssr.contains("createSsrRpc("), "{ssr}");
+        // The provider exports the sibling (its dead-code pass then drops
+        // the function nothing reads once its export is made local, as the
+        // compiler's does).
+        let provider = super::rewrite_server_provider(&code, "src/n.ts", &())
+            .unwrap()
+            .unwrap();
+        assert!(
+            provider.contains("export { x_createServerFn_handler };"),
+            "{provider}"
+        );
+
+        for loose in [
+            "export const api = { get: createServerFn().handler(() => 1) };\n",
+            "export default createServerFn().handler(() => 1);\n",
+            "export function make() { return createServerFn().handler(() => 1); }\n",
+        ] {
+            let code = format!("{TWO_FACTORIES}{loose}");
+            for err in [
+                rewrite_client(&code, "src/l.ts").unwrap_err(),
+                super::rewrite_server_provider(&code, "src/l.ts", &()).unwrap_err(),
+                super::rewrite_ssr_caller(&code, "src/l.ts", &()).unwrap_err(),
+            ] {
+                assert!(
+                    err.0.contains("must be assigned to a variable"),
+                    "{loose}: {err}"
+                );
+            }
+            // The scan has no error channel: a module the rewrite rejects
+            // declares nothing to it.
+            assert!(find_server_fns(&code, "src/l.ts").is_empty(), "{loose}");
+        }
+        // A chain that is a longer chain's inner call is no candidate, in a
+        // declarator or not (the compiler's `chainCallPaths`).
+        let inner = format!(
+            "{TWO_FACTORIES}export const x = createServerFn().handler(() => 1).extra();\nexport const api = {{ get: createServerFn().handler(() => 1).extra() }};\n"
+        );
+        assert_eq!(rewrite_client(&inner, "src/i.ts"), Ok(None));
+
+        // The factory alone: the fast scan over the top-level declarations.
+        for shape in [
+            nested,
+            "export const api = { get: createServerFn().handler(() => 1) };\n",
+            "export default createServerFn().handler(() => 1);\n",
+            "export function make() { return createServerFn().handler(() => 1); }\n",
+        ] {
+            let code = format!("{IMPORT}{shape}");
+            assert_eq!(rewrite_client(&code, "src/f.ts"), Ok(None), "{shape}");
+            assert!(find_server_fns(&code, "src/f.ts").is_empty(), "{shape}");
+        }
+    }
+
+    // `createServerFn must be assigned to a simple identifier, not a
+    // destructuring pattern`, thrown for a candidate found either way.
+    #[test]
+    fn a_destructured_declarator_is_an_error() {
+        for prefix in [IMPORT, TWO_FACTORIES] {
+            let code =
+                format!("{prefix}export const {{ a }} = createServerFn().handler(() => 1);\n");
+            let err = rewrite_client(&code, "src/d.ts").unwrap_err();
+            assert!(err.0.contains("not a destructuring pattern"), "{err}");
+        }
+        // One that is not rooted is nothing.
+        let code = format!("{IMPORT}export const {{ a }} = other().handler(() => 1);\n");
+        assert_eq!(rewrite_client(&code, "src/d.ts"), Ok(None));
+    }
+
+    // `handler() must be called with an expression, not a SpreadElement`:
+    // a spread handler argument is neither replaced on the callers nor
+    // extracted by the provider.
+    #[test]
+    fn a_spread_handler_argument_is_an_error() {
+        let code = format!("{IMPORT}export const x = createServerFn().handler(...args);\n");
+        for err in [
+            rewrite_client(&code, "src/s.ts").unwrap_err(),
+            super::rewrite_server_provider(&code, "src/s.ts", &()).unwrap_err(),
+            super::rewrite_ssr_caller(&code, "src/s.ts", &()).unwrap_err(),
+        ] {
+            assert!(err.0.contains("SpreadElement"), "{err}");
+        }
+        assert!(find_server_fns(&code, "src/s.ts").is_empty());
+    }
+
+    // `handleCreateServerFn` keeps a `functionNameSet` per module: a second
+    // declarator of the same name takes `<name>_createServerFn_handler_1`
+    // (`incrementFunctionNameVersion`), and its id hashes that name
+    // (`src/test.ts--a_createServerFn_handler_1`).
+    #[test]
+    fn a_name_declared_twice_gets_versioned_handlers() {
+        let code = format!(
+            "{IMPORT}var a = createServerFn().handler(async () => 1);\nvar a = createServerFn().handler(async () => 2);\n"
+        );
+        let fns = find_server_fns(&code, "src/test.ts");
+        let handlers: Vec<&str> = fns.iter().map(|f| f.handler.as_str()).collect();
+        assert_eq!(
+            handlers,
+            ["a_createServerFn_handler", "a_createServerFn_handler_1"]
+        );
+        let first = handler_id("src/test.ts", "a_createServerFn_handler");
+        let second = handler_id("src/test.ts", "a_createServerFn_handler_1");
+        assert_eq!(first, server_fn_id("src/test.ts", "a"));
+        assert_ne!(first, second);
+        let out = client(&code, "src/test.ts");
+        assert!(
+            out.contains(&format!("createClientRpc({first:?})")),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("createClientRpc({second:?})")),
+            "{out}"
+        );
+        let provider = super::rewrite_server_provider(&code, "src/test.ts", &())
+            .unwrap()
+            .unwrap();
+        assert!(
+            provider.contains("export { a_createServerFn_handler, a_createServerFn_handler_1 };"),
+            "{provider}"
+        );
+        assert!(
+            provider.contains(&format!(
+                "const a_createServerFn_handler_1 = createServerRpc({{ id: {second:?}, name: \"a\""
+            )),
+            "{provider}"
+        );
+        parses(&provider, "src/test.ts");
+        assert_eq!(
+            increment_name_version("a_createServerFn_handler_1"),
+            "a_createServerFn_handler_2"
+        );
+        assert_eq!(
+            increment_name_version("a_1_createServerFn_handler"),
+            "a_1_createServerFn_handler_1"
+        );
+    }
+
+    // The compiler's `resolveKnownImportKind` knows TanStack's packages
+    // alone; a package it cannot load throws `could not load module info`,
+    // so a `createServerFn` from `some-lib` is no factory (an earlier oj
+    // took any package's `createServerFn` as it).
+    #[test]
+    fn the_factory_from_a_package_that_is_not_tanstacks_is_none() {
+        let root = temp_app("some-lib", &[("package.json", "{ \"name\": \"app\" }\n")]);
+        let modules = FsModules::new(&root);
+        let code = "import { createServerFn } from \"some-lib\";\nexport const f = createServerFn().handler(() => 1);\n";
+        assert!(super::find_server_fns(code, "src/f.ts", &modules).is_empty());
+        assert_eq!(super::rewrite_client(code, "src/f.ts", &modules), Ok(None));
+        assert_eq!(super::rewrite_server(code, "src/f.ts", &modules), None);
+        // TanStack's own packages, under any name, still are.
+        let known = "import { createServerFn } from \"@tanstack/solid-start\";\nexport const f = createServerFn().handler(() => 1);\n";
+        assert_eq!(super::find_server_fns(known, "src/f.ts", &modules).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // A provider module the parser cannot read is left as it is (`Ok(None)`):
+    // Start's compiler throws its parse error instead. oj's choice: the
+    // module fails to parse in the bundler too, which reports the error
+    // where it is, and the client rewrite of the same module fails loudly
+    // when it names the factory.
+    #[test]
+    fn a_provider_that_does_not_parse_is_left_alone() {
+        let code = format!("{IMPORT}export const x = createServerFn().handler(\n");
+        assert_eq!(
+            super::rewrite_server_provider(&code, "src/p.ts", &()),
+            Ok(None)
+        );
+        assert!(rewrite_client(&code, "src/p.ts").is_err());
+    }
+
+    // Names resolve at module level, without scopes: the compiler's
+    // `resolveExprKind` reads the module's bindings (`extractModuleInfo`),
+    // so a parameter shadowing the factory inside a function does not hide
+    // a nested chain from it.
+    #[test]
+    fn a_name_is_resolved_at_module_level_without_scope() {
+        let code = format!(
+            "{TWO_FACTORIES}export function make(createServerFn: any) {{ const x = createServerFn().handler(() => \"secret\"); return x }}\n"
+        );
+        let out = client(&code, "src/sh.ts");
+        assert!(
+            out.contains(&format!("handler({})", rpc("src/sh.ts", "x"))),
+            "{out}"
+        );
+        assert!(!out.contains("\"secret\""), "{out}");
     }
 }

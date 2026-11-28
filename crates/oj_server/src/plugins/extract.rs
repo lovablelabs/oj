@@ -1256,6 +1256,14 @@ fn string_or_list(v: Option<&serde_json::Value>) -> Option<oj_config::StringOrLi
     }
 }
 
+/// `build.target` / `build.cssTarget`: engines, or `false` for no lowering.
+fn build_target(v: Option<&serde_json::Value>) -> Option<oj_config::BuildTarget> {
+    match v {
+        Some(serde_json::Value::Bool(false)) => Some(oj_config::BuildTarget::Off),
+        other => string_or_list(other).map(oj_config::BuildTarget::Targets),
+    }
+}
+
 #[inline]
 pub(crate) fn parse_vite_values(json: &serde_json::Value) -> ViteValues {
     ViteValues {
@@ -1824,7 +1832,7 @@ fn merge_build_block(
         build.css_code_split = bool_of("cssCodeSplit");
     }
     if build.target.is_none() {
-        build.target = string_or_list(vb.get("target"));
+        build.target = build_target(vb.get("target"));
     }
     if build.empty_out_dir.is_none() {
         build.empty_out_dir = bool_of("emptyOutDir");
@@ -1869,7 +1877,7 @@ fn merge_build_block(
         }
     }
     if build.css_target.is_none() {
-        build.css_target = string_or_list(vb.get("cssTarget"));
+        build.css_target = build_target(vb.get("cssTarget"));
     }
     if build.lib.is_none() {
         build.lib = vb

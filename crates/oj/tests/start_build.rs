@@ -2690,3 +2690,67 @@ fn a_plugins_generate_bundle_reads_and_changes_the_client_bundle() {
     );
     let _ = std::fs::remove_dir_all(&app);
 }
+
+/// Vite resolves `build.minify` per environment: a server consumer's default
+/// is `false` (build.ts), so the Node server bundle keeps its lines, its
+/// indentation and its annotation and JSDoc comments where the client's
+/// chunks lose them; a top-level `build.minify: true` reaches every
+/// environment and minifies the server bundle too. oj minified every bundle
+/// off the top-level default.
+#[test]
+fn the_server_bundle_is_minified_only_when_the_config_says_so() {
+    let Some(root) = app("server-minify-default") else {
+        return;
+    };
+    build(&root);
+    let server = std::fs::read_to_string(root.join("dist/server-bundle.mjs")).unwrap();
+    assert!(
+        server.contains("\n\t") && server.lines().count() > 200,
+        "the server bundle keeps its lines and indentation by default:\n{}",
+        &server[..server.len().min(400)]
+    );
+    assert!(
+        server.contains("/* @__PURE__ */") || server.contains("/**"),
+        "the server bundle keeps its annotation and JSDoc comments by default"
+    );
+    let client = std::fs::read_dir(root.join("dist/client/assets"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name().is_some_and(|f| {
+                let f = f.to_string_lossy();
+                f.starts_with("index-") && f.ends_with(".js")
+            })
+        })
+        .expect("the client entry chunk");
+    let client = std::fs::read_to_string(client).unwrap();
+    assert!(
+        !client.contains("\n\t") && !client.contains("/* @__PURE__ */"),
+        "the client's chunks stay minified by default"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+
+    let Some(root) = app("server-minify-on") else {
+        return;
+    };
+    let config = root.join("vite.config.ts");
+    let vite = std::fs::read_to_string(&config).unwrap().replacen(
+        "export default defineConfig({",
+        "export default defineConfig({\n  build: { minify: true },",
+        1,
+    );
+    assert!(
+        vite.contains("minify: true"),
+        "the fixture's vite.config.ts changed shape"
+    );
+    std::fs::write(&config, vite).unwrap();
+    build(&root);
+    let server = std::fs::read_to_string(root.join("dist/server-bundle.mjs")).unwrap();
+    assert!(
+        !server.contains("\n\t") && !server.contains("/* @__PURE__ */") && !server.contains("/**"),
+        "a top-level `build.minify: true` minifies the server bundle:\n{}",
+        &server[..server.len().min(400)]
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -1,0 +1,1 @@
+window.vendor = 1;

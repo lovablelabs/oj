@@ -151,10 +151,10 @@ fn ro_external(
                 None
             }
             serde_json::Value::String(s) => Some(StringOrRegex::String(s.clone())),
-            serde_json::Value::Object(o) => o
-                .get("__oj_regex__")
-                .and_then(|r| r.as_str())
-                .and_then(|src| rolldown_utils::js_regex::HybridRegex::new(src).ok())
+            serde_json::Value::Object(_) => oj_config::js_regex_of(v)
+                .and_then(|(src, flags)| {
+                    rolldown_utils::js_regex::HybridRegex::with_flags(&src, &flags).ok()
+                })
                 .map(StringOrRegex::Regex),
             _ => None,
         }
@@ -327,7 +327,7 @@ fn ro_output_overrides(ro: Option<&serde_json::Value>) -> OutputOverrides {
     ov.keep_names = out.get("keepNames").and_then(|v| v.as_bool());
     ov.minify = out
         .get("minify")
-        .filter(|v| v.is_boolean() || v.is_object())
+        .filter(|v| v.is_boolean() || v.is_object() || v.as_str() == Some("dce-only"))
         .cloned();
     ov.comments = out
         .get("comments")
@@ -347,11 +347,11 @@ fn ro_output_overrides(ro: Option<&serde_json::Value>) -> OutputOverrides {
 }
 
 /// `output.minify` over the build's own setting, as Vite resolves it
-/// (build.ts): unset keeps the build's; a boolean replaces it; an object
-/// merges over the build's when that is an object (the ES library's
-/// `{ compress, mangle, codegen: false }`), else replaces it, its
-/// `mangle`/`compress` off only when `false`, `codegen: false` keeping
-/// the whitespace.
+/// (build.ts): unset keeps the build's; a boolean or `'dce-only'` replaces
+/// it; an object merges over the build's when that is an object (the ES
+/// library's `{ compress, mangle, codegen: false }`), else replaces it, and
+/// is read as rolldown's binding reads a minify object (see
+/// [`minify_object`]).
 fn ro_output_minify(
     value: Option<&serde_json::Value>,
     resolved: RawMinifyOptions,
@@ -359,32 +359,139 @@ fn ro_output_minify(
     match value {
         None => resolved,
         Some(serde_json::Value::Bool(b)) => RawMinifyOptions::Bool(*b),
+        Some(serde_json::Value::String(s)) if s == "dce-only" => {
+            RawMinifyOptions::DeadCodeEliminationOnly
+        }
         Some(serde_json::Value::Object(o)) => {
-            let on = |key: &str, default: bool| -> bool {
-                match o.get(key) {
-                    Some(serde_json::Value::Bool(b)) => *b,
-                    Some(_) => true,
-                    None => default,
-                }
-            };
-            let base = match resolved {
-                RawMinifyOptions::Object(detailed) => Some(detailed),
-                _ => None,
-            };
-            RawMinifyOptions::Object(rolldown_common::RawMinifyOptionsDetailed {
-                mangle: on("mangle", base.as_ref().is_none_or(|b| b.mangle.is_some()))
-                    .then(rolldown_common::RawMangleOptions::default),
-                mangle_properties: None,
-                compress: on(
-                    "compress",
-                    base.as_ref().is_none_or(|b| b.compress.is_some()),
-                )
-                .then(rolldown_common::RawCompressOptions::default),
-                remove_whitespace: on("codegen", base.as_ref().is_none_or(|b| b.remove_whitespace)),
-                ascii_only: false,
-            })
+            let mut merged = serde_json::Map::new();
+            if let RawMinifyOptions::Object(base) = resolved {
+                merged.insert("mangle".into(), base.mangle.is_some().into());
+                merged.insert("compress".into(), base.compress.is_some().into());
+                merged.insert("codegen".into(), base.remove_whitespace.into());
+            }
+            merged.extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
+            RawMinifyOptions::Object(minify_object(&merged))
         }
         Some(_) => resolved,
+    }
+}
+
+/// A minify object as rolldown's binding reads one: `mangle` and
+/// `compress` off only under `false`, each a boolean or its own options
+/// (`toplevel`, `keepNames`, `reserved`; `target`, `dropConsole`,
+/// `dropDebugger`, `joinVars`, `sequences`, `unused`, `keepNames`,
+/// `dropLabels`, `maxIterations`), `codegen: false` or
+/// `codegen.removeWhitespace: false` keeping the whitespace and
+/// `codegen.asciiOnly` escaping the output. `compress.treeshake` and
+/// `mangleProps` are not supported and warned about.
+fn minify_object(
+    o: &serde_json::Map<String, serde_json::Value>,
+) -> rolldown_common::RawMinifyOptionsDetailed {
+    use serde_json::Value;
+    let keep_names_of = |k: &Value| -> (bool, bool) {
+        match k {
+            Value::Bool(b) => (*b, *b),
+            Value::Object(k) => (
+                k.get("function").and_then(Value::as_bool).unwrap_or(false),
+                k.get("class").and_then(Value::as_bool).unwrap_or(false),
+            ),
+            _ => (false, false),
+        }
+    };
+    fn strings(v: Option<&Value>) -> Option<Vec<&str>> {
+        v.and_then(Value::as_array)
+            .map(|list| list.iter().filter_map(Value::as_str).collect())
+    }
+    if o.contains_key("mangleProps") {
+        build_warning(
+            "oj build: (!) build.rollupOptions.output.minify.mangleProps is not supported by oj; the option is ignored."
+                .to_string(),
+        );
+    }
+    let mangle = match o.get("mangle") {
+        Some(Value::Bool(false)) => None,
+        Some(Value::Object(m)) => Some(rolldown_common::RawMangleOptions {
+            top_level: m.get("toplevel").and_then(Value::as_bool),
+            keep_names: m.get("keepNames").map(|k| {
+                let (function, class) = keep_names_of(k);
+                oxc_minifier::MangleOptionsKeepNames { function, class }
+            }),
+            reserved: strings(m.get("reserved"))
+                .map(|names| names.into_iter().map(Into::into).collect()),
+        }),
+        _ => Some(rolldown_common::RawMangleOptions::default()),
+    };
+    let compress = match o.get("compress") {
+        Some(Value::Bool(false)) => None,
+        Some(Value::Object(c)) => {
+            if c.contains_key("treeshake") {
+                build_warning(
+                    "oj build: (!) build.rollupOptions.output.minify.compress.treeshake is not supported by oj; the option is ignored."
+                        .to_string(),
+                );
+            }
+            let target = match c.get("target") {
+                Some(Value::String(s)) => Some(oxc_transformer::EngineTargets::from_target(s)),
+                Some(Value::Array(_)) => strings(c.get("target"))
+                    .map(|list| oxc_transformer::EngineTargets::from_target_list(&list)),
+                _ => None,
+            };
+            let target = match target {
+                Some(Ok(t)) => Some(t),
+                Some(Err(e)) => {
+                    build_warning(format!(
+                        "oj build: (!) build.rollupOptions.output.minify.compress.target: {e}; the option is ignored."
+                    ));
+                    None
+                }
+                None => None,
+            };
+            Some(rolldown_common::RawCompressOptions {
+                target,
+                drop_console: c.get("dropConsole").and_then(Value::as_bool),
+                drop_debugger: c.get("dropDebugger").and_then(Value::as_bool),
+                join_vars: c.get("joinVars").and_then(Value::as_bool),
+                sequences: c.get("sequences").and_then(Value::as_bool),
+                unused: c.get("unused").and_then(|u| match u {
+                    Value::Bool(true) => Some(oxc_minifier::CompressOptionsUnused::Remove),
+                    Value::Bool(false) => Some(oxc_minifier::CompressOptionsUnused::Keep),
+                    Value::String(s) if s == "keep_assign" => {
+                        Some(oxc_minifier::CompressOptionsUnused::KeepAssign)
+                    }
+                    _ => None,
+                }),
+                keep_names: c.get("keepNames").map(|k| {
+                    let (function, class) = keep_names_of(k);
+                    oxc_minifier::CompressOptionsKeepNames { function, class }
+                }),
+                treeshake: None,
+                drop_labels: strings(c.get("dropLabels"))
+                    .map(|labels| labels.into_iter().map(str::to_string).collect()),
+                max_iterations: c
+                    .get("maxIterations")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u8::try_from(n).ok()),
+            })
+        }
+        _ => Some(rolldown_common::RawCompressOptions::default()),
+    };
+    let codegen = o.get("codegen");
+    rolldown_common::RawMinifyOptionsDetailed {
+        mangle,
+        mangle_properties: None,
+        compress,
+        remove_whitespace: match codegen {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Object(c)) => c
+                .get("removeWhitespace")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            _ => true,
+        },
+        ascii_only: match codegen {
+            Some(Value::Object(c)) => c.get("asciiOnly").and_then(Value::as_bool).unwrap_or(false),
+            _ => false,
+        },
     }
 }
 
@@ -459,10 +566,10 @@ fn ro_sourcemap_options(ro: Option<&serde_json::Value>) -> SourcemapOverrides {
         Some(serde_json::Value::String(s)) => Some(SourceMapIgnoreList::StringOrRegex(
             StringOrRegex::String(s.clone()),
         )),
-        Some(serde_json::Value::Object(o)) => o
-            .get("__oj_regex__")
-            .and_then(|r| r.as_str())
-            .and_then(|src| rolldown_utils::js_regex::HybridRegex::new(src).ok())
+        Some(v @ serde_json::Value::Object(_)) => oj_config::js_regex_of(v)
+            .and_then(|(src, flags)| {
+                rolldown_utils::js_regex::HybridRegex::with_flags(&src, &flags).ok()
+            })
             .map(|re| SourceMapIgnoreList::StringOrRegex(StringOrRegex::Regex(re)))
             .or_else(default_ignore),
         Some(_) => default_ignore(),
@@ -833,21 +940,20 @@ fn advanced_chunks(adv: &serde_json::Value) -> Option<rolldown_common::CodeSplit
                 );
                 continue;
             }
-            Some(serde_json::Value::String(s)) => Some(s.clone()),
-            Some(serde_json::Value::Object(o)) => o
-                .get("__oj_regex__")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
+            Some(serde_json::Value::String(s)) => Some((s.clone(), String::new())),
+            Some(v @ serde_json::Value::Object(_)) => oj_config::js_regex_of(v),
             _ => None,
         };
         let test = match test {
-            Some(src) => match rolldown_utils::js_regex::HybridRegex::new(&src) {
-                Ok(re) => Some(rolldown_common::MatchGroupTest::Regex(re)),
-                Err(_) => {
-                    eprintln!("oj build: (!) codeSplitting group {name}: invalid test regex {src:?}; skipped");
-                    continue;
+            Some((src, flags)) => {
+                match rolldown_utils::js_regex::HybridRegex::with_flags(&src, &flags) {
+                    Ok(re) => Some(rolldown_common::MatchGroupTest::Regex(re)),
+                    Err(_) => {
+                        eprintln!("oj build: (!) codeSplitting group {name}: invalid test regex {src:?}; skipped");
+                        continue;
+                    }
                 }
-            },
+            }
             None => None,
         };
         let gf = |k: &str| g.get(k).and_then(|v| v.as_f64());
@@ -903,9 +1009,9 @@ fn transform_options(
     let jsx = oj_config::jsx_settings(config);
     let classic = jsx.runtime.as_deref() == Some("classic");
     Some(rolldown_common::BundlerTransformOptions {
-        target: Some(rolldown_common::Either::Right(oj_config::build_targets(
-            config,
-        ))),
+        // `build.target: false` hands rolldown no target (build.ts), so
+        // nothing is lowered.
+        target: oj_config::build_targets_opt(config).map(rolldown_common::Either::Right),
         // `runtime` stays None unless configured: rolldown only merges the
         // tsconfig `compilerOptions.jsx`/`jsxFactory`/`jsxImportSource` into the
         // transform when no runtime is set, and a project configured that way
@@ -1229,6 +1335,22 @@ pub(crate) fn public_file_module(
     base: &str,
     client: bool,
 ) -> anyhow::Result<String> {
+    Ok(format!(
+        "export default {}",
+        public_url_expr(public_dir, id, base, client)?
+    ))
+}
+
+/// The JavaScript expression a public file's URL is in a module (what
+/// [`public_file_module`] exports and a `new URL("/pub.png",
+/// import.meta.url)` is rewritten to): a string under the base, or the
+/// marker a relative base's chunk resolves when it renders.
+fn public_url_expr(
+    public_dir: &Path,
+    id: &str,
+    base: &str,
+    client: bool,
+) -> anyhow::Result<String> {
     let (rest, query) = id.split_once('?').unwrap_or((id, ""));
     let file = || {
         public_file(public_dir, rest).ok_or_else(|| anyhow::anyhow!("public file /{rest} is gone"))
@@ -1240,7 +1362,7 @@ pub(crate) fn public_file_module(
     match kind.as_deref() {
         Some("raw") => {
             let text = String::from_utf8_lossy(&read(&file()?)?).into_owned();
-            return Ok(export_default_url(&text));
+            return Ok(json_str(&text));
         }
         Some("inline") => {
             let bytes = read(&file()?)?;
@@ -1248,7 +1370,7 @@ pub(crate) fn public_file_module(
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("");
-            return Ok(export_default_url(&if ext == "svg" {
+            return Ok(json_str(&if ext == "svg" {
                 svg_data_url(&String::from_utf8_lossy(&bytes))
             } else {
                 format!("data:{};base64,{}", asset_mime(ext), b64(&bytes))
@@ -1261,19 +1383,19 @@ pub(crate) fn public_file_module(
     // `no-inline` stays, as only the emitted-asset branch drops it.
     let postfix = public_file_postfix(query);
     if !is_relative_base(base) {
-        return Ok(export_default_url(&encode_uri_path(&format!(
+        return Ok(json_str(&encode_uri_path(&format!(
             "{}{postfix}",
             with_base(rest, base)
         ))));
     }
     if !client {
-        return Ok(export_default_url(&encode_uri_path(&format!(
+        return Ok(json_str(&encode_uri_path(&format!(
             "{}{postfix}",
             with_base(rest, "/")
         ))));
     }
     // The chunk's own path is known only when it renders.
-    Ok(export_default_url(&public_asset_placeholder(&format!(
+    Ok(json_str(&public_asset_placeholder(&format!(
         "{rest}{postfix}"
     ))))
 }
@@ -1511,13 +1633,6 @@ fn partial_encode_uri_path(uri: &str) -> String {
     path.replace('%', "%25") + postfix
 }
 
-fn export_default_url(url: &str) -> String {
-    format!(
-        "export default {}",
-        serde_json::Value::String(url.to_string())
-    )
-}
-
 /// Vite's `svgToDataURL` (asset.ts), the dev server's copy: an SVG with
 /// `<text`, `<foreignObject` or nested quotes is base64 (any rewrite would
 /// be unsafe); otherwise the markup is trimmed, inter-tag whitespace dropped,
@@ -1540,7 +1655,7 @@ fn css_url_safe(url: String) -> String {
 /// `assetsInlineLimit`; `no_inline` (`?no-inline`, Vite's asset plugin) always
 /// emits.
 fn emit_or_inline(
-    ctx: &rolldown_plugin::SharedLoadPluginContext,
+    ctx: &PluginContext,
     root: &Path,
     file: &str,
     bytes: Vec<u8>,
@@ -1567,7 +1682,7 @@ fn emit_or_inline(
 /// file URL placeholder that `resolve_file_url` reads back.
 #[allow(clippy::too_many_arguments)]
 fn emit_asset_module(
-    ctx: &rolldown_plugin::SharedLoadPluginContext,
+    ctx: &PluginContext,
     root: &Path,
     file: &str,
     bytes: Vec<u8>,
@@ -1577,19 +1692,73 @@ fn emit_asset_module(
     postfix: &str,
     postfixes: Option<&UrlPostfixes>,
 ) -> anyhow::Result<String> {
+    // The module's text as Vite's asset plugin writes it (it is a chunk's
+    // sourcesContent): `export default "data:..."` for an inlined file,
+    // `export default import.meta.ROLLUP_FILE_URL_<ref>;` for an emitted one.
+    match asset_url_expr(
+        ctx,
+        root,
+        file,
+        bytes,
+        inline_limit,
+        no_inline,
+        force_inline,
+        postfix,
+        postfixes,
+    )? {
+        AssetUrl::Inline(url) => Ok(export_default_url(&url)),
+        AssetUrl::Reference(expr) => Ok(format!("export default {expr};")),
+    }
+}
+
+/// An asset's built URL as vite:asset's fileToUrl gives it in a build.
+enum AssetUrl {
+    /// The data URL of an inlined file.
+    Inline(String),
+    /// The file URL reference (`import.meta.ROLLUP_FILE_URL_<ref>`), which
+    /// the bundler fills in when the chunk renders (`resolve_file_url`).
+    Reference(String),
+}
+
+impl AssetUrl {
+    /// The URL as a JavaScript expression: what a `new URL(file,
+    /// import.meta.url)` is rewritten to in place.
+    fn expr(&self) -> String {
+        match self {
+            AssetUrl::Inline(url) => json_str(url),
+            AssetUrl::Reference(expr) => expr.clone(),
+        }
+    }
+}
+
+/// An asset's built URL (vite:asset's fileToUrl in a build): the file inlined
+/// as a data URL or emitted, with the postfix its import carries.
+#[allow(clippy::too_many_arguments)]
+fn asset_url_expr(
+    ctx: &PluginContext,
+    root: &Path,
+    file: &str,
+    bytes: Vec<u8>,
+    inline_limit: u64,
+    no_inline: bool,
+    force_inline: bool,
+    postfix: &str,
+    postfixes: Option<&UrlPostfixes>,
+) -> anyhow::Result<AssetUrl> {
     let path = std::path::Path::new(file);
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    // Vite's shouldInline: `?no-inline` never, `?inline` always, else
-    // strictly below the limit.
+    // Vite's shouldInline: `?no-inline` never, `?inline` always; else never
+    // for an .html file, an svg with a fragment (meant to be reused by id)
+    // or a Git LFS placeholder, and otherwise strictly below the limit.
     let inline = if no_inline {
         false
     } else if force_inline {
         true
     } else {
-        (bytes.len() as u64) < inline_limit
+        !never_inlined(file, postfix, &bytes) && (bytes.len() as u64) < inline_limit
     };
     if inline && ext != "svg" {
-        return Ok(export_default_url(&format!(
+        return Ok(AssetUrl::Inline(format!(
             "data:{};base64,{}",
             asset_mime(ext),
             b64(&bytes)
@@ -1597,7 +1766,7 @@ fn emit_asset_module(
     }
     if inline && ext == "svg" {
         let text = String::from_utf8_lossy(&bytes);
-        return Ok(export_default_url(&svg_data_url(&text)));
+        return Ok(AssetUrl::Inline(svg_data_url(&text)));
     }
     let name = path
         .file_name()
@@ -1626,13 +1795,33 @@ fn emit_asset_module(
         let mut postfixes = postfixes.lock().unwrap();
         let url_id = format!("q{}", postfixes.len());
         postfixes.insert(url_id.clone(), postfix.to_string());
-        return Ok(format!(
-            "export default import.meta.ROLLDOWN_FILE_URL_{reference}_{url_id};"
-        ));
+        return Ok(AssetUrl::Reference(format!(
+            "import.meta.ROLLDOWN_FILE_URL_{reference}_{url_id}"
+        )));
     }
-    Ok(format!(
-        "export default import.meta.ROLLUP_FILE_URL_{reference};"
-    ))
+    Ok(AssetUrl::Reference(format!(
+        "import.meta.ROLLUP_FILE_URL_{reference}"
+    )))
+}
+
+/// A JavaScript string literal of `text` (JSON's quoting).
+fn json_str(text: &str) -> String {
+    serde_json::Value::String(text.to_string()).to_string()
+}
+
+/// `export default "<url>"`: a URL module's text, as vite:asset writes one.
+fn export_default_url(url: &str) -> String {
+    format!("export default {}", json_str(url))
+}
+
+/// Vite's shouldInline exclusions short of the limit: an `.html` file, an
+/// svg whose id carries a fragment (`icons.svg#star` is reused by id) and a
+/// Git LFS pointer file (`isGitLfsPlaceholder`) are emitted whatever their
+/// size.
+fn never_inlined(file: &str, postfix: &str, bytes: &[u8]) -> bool {
+    file.ends_with(".html")
+        || (file.ends_with(".svg") && postfix.contains('#'))
+        || bytes.starts_with(b"version https://git-lfs.github.com")
 }
 
 /// Whether a query's params are all an asset import's: Vite's asset plugin
@@ -2105,10 +2294,24 @@ impl Plugin for ViteOxcSlot {
 /// `application/wasm`, a compile that reads a data URL, and `initWasm`.
 const WASM_HELPER_ID: &str = "\0vite/wasm-helper.js";
 
-/// The helper's text, as Vite 8.4 writes it (its functions' `toString()`).
-const WASM_HELPER_JS: &str = r#"
+/// The helper's text, as Vite 8.4 writes it (its functions' `toString()`):
+/// a server bundle's `compileFromUrl` reads the file next to the chunk
+/// (Vite's `compileFromFile` under `consumer === 'server'`), a browser's
+/// fetches it.
+fn wasm_helper_js(server: bool) -> String {
+    let compile_from = if server {
+        WASM_COMPILE_FROM_FILE_JS
+    } else {
+        WASM_COMPILE_FROM_URL_JS
+    };
+    format!("{WASM_HELPER_HEAD_JS}{compile_from}{WASM_HELPER_TAIL_JS}")
+}
+
+const WASM_HELPER_HEAD_JS: &str = r#"
 const wasmCompileOptions = {"builtins":["js-string"],"importedStringConstants":"wasm:js/string-constants"}
-const compileFromUrl = async (url) => {
+const compileFromUrl = "#;
+
+const WASM_COMPILE_FROM_URL_JS: &str = r#"async (url) => {
 	const response = await fetch(url);
 	const contentType = response.headers.get("Content-Type") || "";
 	if ("compileStreaming" in WebAssembly && contentType.startsWith("application/wasm")) return WebAssembly.compileStreaming(response, wasmCompileOptions);
@@ -2116,7 +2319,19 @@ const compileFromUrl = async (url) => {
 		const buffer = await response.arrayBuffer();
 		return WebAssembly.compile(buffer, wasmCompileOptions);
 	}
-}
+}"#;
+
+const WASM_COMPILE_FROM_FILE_JS: &str = r#"async (fileUrlString) => {
+	const { readFile } = await import("node:fs/promises");
+	const buffer = await readFile(new URL(
+		fileUrlString,
+		/** #__KEEP__ */
+		import.meta.url
+	));
+	return WebAssembly.compile(buffer, wasmCompileOptions);
+}"#;
+
+const WASM_HELPER_TAIL_JS: &str = r#"
 export const compileWasm = async (url) => {
 	if (url.startsWith("data:")) {
 		const urlContent = url.replace(/^data:.*?base64,/, "");
@@ -2171,7 +2386,7 @@ async fn bundle_worker_inline(
 
 /// [`bundle_worker_inline`] for a `?worker` entry emitted as its own chunks.
 async fn bundle_worker_entry(
-    ctx: &SharedLoadPluginContext,
+    ctx: &PluginContext,
     root: &Path,
     file: &str,
     opts: Option<&Arc<WorkerBundleOpts>>,
@@ -2243,7 +2458,7 @@ async fn bundle_worker_inline_with(
 /// Every output file is emitted into the importing bundle under its name;
 /// returns the entry's file reference.
 async fn bundle_worker_entry_with(
-    ctx: &SharedLoadPluginContext,
+    ctx: &PluginContext,
     root: &Path,
     file: &str,
     opts: Option<&Arc<WorkerBundleOpts>>,
@@ -2274,6 +2489,9 @@ async fn bundle_worker_entry_with(
     plugins.push(Pluginable::new_shared(nested));
     plugins.extend(opts.and_then(|o| tsconfig_paths_plugin(root, &o.config, "client", true)));
     plugins.extend(opts.and_then(|o| dedupe_plugin(root, oj_config::resolve_dedupe(&o.config))));
+    // Vite's load fallback (a post plugin of every build, a worker's
+    // included): a queried file no plugin loaded is read from disk.
+    plugins.push(Pluginable::new_shared(ViteLoadFallback));
     if !worker_is_module(opts) {
         plugins.push(Pluginable::new_shared(ClassicWorkerImportMeta));
     }
@@ -2332,11 +2550,12 @@ async fn bundle_worker_entry_with(
     entry.ok_or_else(|| anyhow::anyhow!("the worker bundle of {file} has no entry chunk"))
 }
 
-/// The `import.meta.glob` / variable dynamic import / `new URL(.., import.meta.url)`
-/// expansions oj applies in the transform hook. `None` when the module comes out
-/// byte-identical: the dynamic-import and new-URL expanders return a copy of their
-/// input when nothing matched (a plain `import("./x")`, a bare `import.meta.url`),
-/// and handing that copy to rolldown as `Some(code)` makes it push
+/// The `import.meta.glob` / variable dynamic import expansions oj applies
+/// in the transform hook, after the `new URL(.., import.meta.url)` rewrite
+/// ([`OjCssPlugin::rewrite_import_meta_urls`]). `None` when the module
+/// comes out byte-identical: the dynamic-import expander returns a copy of
+/// its input when nothing matched (a plain `import("./x")`), and handing
+/// that copy to rolldown as `Some(code)` makes it push
 /// `SourcemapChainElement::Omitted`, which empties the module's mappings when
 /// `build.sourcemap` is on.
 #[cfg(test)]
@@ -2345,9 +2564,8 @@ fn expand_import_meta(
     code: &str,
     root: &Path,
     alias: &[(String, String)],
-    client: bool,
 ) -> Option<String> {
-    expand_import_meta_with(id, code, root, alias, client, None)
+    expand_import_meta_with(id, code, root, alias, None)
 }
 
 /// [`expand_import_meta`] with the resolver whose tsconfig `paths` an
@@ -2359,16 +2577,12 @@ fn expand_import_meta_with(
     code: &str,
     root: &Path,
     alias: &[(String, String)],
-    client: bool,
     paths: Option<&oj_resolver::OjResolver>,
 ) -> Option<String> {
     let has_glob = code.contains("import.meta.glob");
     // Vite's dynamicImportVarsOptions.exclude defaults to node_modules.
-    let has_dynamic = code.contains("import(") && !id.contains("/node_modules/");
-    // Vite's asset-import-meta-url is a client-environment plugin: a server
-    // bundle keeps `new URL(.., import.meta.url)` as written.
-    let has_new_url = client && code.contains("import.meta.url");
-    if !has_glob && !has_dynamic && !has_new_url {
+    let has_dynamic = oj_compiler::glob::has_dynamic_import(code) && !id.contains("/node_modules/");
+    if !has_glob && !has_dynamic {
         return None;
     }
     let path = Path::new(id);
@@ -2407,9 +2621,6 @@ fn expand_import_meta_with(
             Err(_) => oj_compiler::glob::expand_source_aliased(&expanded, path, Some(root), &alias),
         };
     }
-    if has_new_url {
-        expanded = oj_compiler::glob::expand_new_url_asset_source(&expanded, path);
-    }
     if expanded != code {
         Some(expanded)
     } else {
@@ -2418,6 +2629,211 @@ fn expand_import_meta_with(
 }
 
 impl OjCssPlugin {
+    /// The plugin a worker's own bundle runs (Vite's bundleWorkerEntry builds
+    /// a worker under the app's resolved config with `worker.plugins` alone):
+    /// this one's settings with no app plugin host, under `chain` (the
+    /// entries this bundle is nested in, the worker's own last).
+    fn worker_nested(&self, chain: Arc<Vec<String>>) -> OjCssPlugin {
+        OjCssPlugin {
+            collected: Arc::new(Mutex::new(Vec::new())),
+            root: self.root.clone(),
+            has_postcss: self.has_postcss,
+            client: true,
+            inline_limit: self.inline_limit,
+            host: None,
+            css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
+            css: self.css.clone(),
+            json: self
+                .worker
+                .as_ref()
+                .map(|w| oj_config::json_options(&w.config))
+                .unwrap_or_default(),
+            glob_paths: None,
+            html_inline: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            worker: self.worker.clone(),
+            resolve: self.resolve.clone(),
+            worker_bundles: Arc::clone(&self.worker_bundles),
+            worker_chain: chain,
+            base: self.base.clone(),
+            pages: Default::default(),
+            chunk_css_hashing: None,
+            url_sheets: None,
+            sheet_registry: None,
+            url_postfixes: Default::default(),
+            file_url_assets: Default::default(),
+            emit: None,
+            sheets_record: None,
+        }
+    }
+
+    /// Vite's worker-import-meta-url and asset-import-meta-url plugins, which
+    /// run on a client module ahead of the dynamic-import and glob passes:
+    /// each `new URL(file, import.meta.url)` is rewritten in place to the
+    /// file's built URL, `new URL(<url>, '' + import.meta.url)` (the `'' +`
+    /// keeps rolldown's own `new URL` rewrite off it); a `new Worker(new
+    /// URL(...))` bundles the worker as its own entry and adds
+    /// `/* @vite-ignore */`, or is `self.location.href` for a worker naming
+    /// itself; a template URL with substitutions becomes the eager `?url`
+    /// glob lookup the glob pass expands; a `/public` file is its URL under
+    /// the base; a file that is not there stays as its own text, with Vite's
+    /// warning; a `data:` URL is left alone. None when nothing changed; an
+    /// error for what Vite rejects (a template worker URL).
+    async fn rewrite_import_meta_urls(
+        &self,
+        ctx: &PluginContext,
+        id: &str,
+        code: &str,
+    ) -> anyhow::Result<Option<String>> {
+        use oj_compiler::meta_glob::{MetaUrlKind, MetaUrlTarget};
+        if !self.client || id.starts_with('\0') || !code.contains("import.meta.url") {
+            return Ok(None);
+        }
+        let sites = oj_compiler::meta_glob::scan_import_meta_urls(code, id)
+            .map_err(|e| anyhow::anyhow!("{id}: {e}"))?;
+        if sites.is_empty() {
+            return Ok(None);
+        }
+        let module_path = Path::new(id.split('?').next().unwrap_or(id));
+        let dir = module_path.parent().unwrap_or(&self.root);
+        let public_dir = &self.resolve.public_dir;
+        let mut targets = Vec::with_capacity(sites.len());
+        for site in &sites {
+            let (spec, postfix) = match &site.kind {
+                MetaUrlKind::Template { .. } => {
+                    targets.push(MetaUrlTarget::Unresolved);
+                    continue;
+                }
+                MetaUrlKind::Worker { file, postfix, .. }
+                | MetaUrlKind::Asset { file, postfix } => (file.as_str(), postfix.as_str()),
+            };
+            if oj_compiler::meta_glob::has_scheme(spec) {
+                targets.push(MetaUrlTarget::Unresolved);
+                continue;
+            }
+            // The file: a relative URL from the module's directory; a
+            // root-absolute one from the root, else the public dir; a bare
+            // one through the aliases, else relative (Vite's resolver here
+            // prefers relative).
+            let candidate = if let Some(rest) = spec.strip_prefix('/') {
+                let from_root = self.root.join(rest);
+                if from_root.is_file() {
+                    from_root
+                } else {
+                    public_file(public_dir, rest).unwrap_or(from_root)
+                }
+            } else if spec.starts_with('.') {
+                dir.join(spec)
+            } else {
+                match oj_compiler::glob::string_alias(&self.resolve.alias, spec) {
+                    Some(aliased) if Path::new(&aliased).is_absolute() => PathBuf::from(aliased),
+                    Some(aliased) => dir.join(aliased),
+                    None => dir.join(spec),
+                }
+            };
+            let candidate = normalize_path(&candidate);
+            if !candidate.is_file() {
+                // Vite's warning (a public URL naming no file included),
+                // and the URL's own text for the browser to resolve.
+                build_warning(format!(
+                    "\n{} doesn't exist at build time, it will remain unchanged to be resolved at runtime. If this is intended, you can use the /* @vite-ignore */ comment to suppress this warning.",
+                    &code[site.start..site.end]
+                ));
+                targets.push(MetaUrlTarget::Expr(json_str(&format!("{spec}{postfix}"))));
+                continue;
+            }
+            let file = candidate.to_string_lossy().into_owned();
+            let target = match &site.kind {
+                MetaUrlKind::Worker { .. } => {
+                    if self.worker_chain.last() == Some(&file) {
+                        MetaUrlTarget::SelfWorker
+                    } else {
+                        if self.worker_chain.contains(&file) {
+                            let names: Vec<String> = self
+                                .worker_chain
+                                .iter()
+                                .map(String::as_str)
+                                .chain([file.as_str()])
+                                .map(|w| {
+                                    Path::new(w).strip_prefix(&self.root).map_or_else(
+                                        |_| w.to_string(),
+                                        |r| r.to_string_lossy().replace('\\', "/"),
+                                    )
+                                })
+                                .collect();
+                            bail!(
+                                "Circular worker imports detected. Vite does not support it. Import chain: {}",
+                                names.join(" -> ")
+                            );
+                        }
+                        let mut chain = (*self.worker_chain).clone();
+                        chain.push(file.clone());
+                        let nested = self.worker_nested(Arc::new(chain));
+                        let cell = Arc::clone(
+                            self.worker_bundles
+                                .lock()
+                                .unwrap()
+                                .entry((file.clone(), Arc::clone(&self.worker_chain)))
+                                .or_default(),
+                        );
+                        let reference = cell
+                            .get_or_try_init(|| {
+                                bundle_worker_entry(
+                                    ctx,
+                                    &self.root,
+                                    &file,
+                                    self.worker.as_ref(),
+                                    nested,
+                                )
+                            })
+                            .await?
+                            .clone();
+                        MetaUrlTarget::Expr(format!("import.meta.ROLLUP_FILE_URL_{reference}"))
+                    }
+                }
+                MetaUrlKind::Asset { .. } => {
+                    let query = postfix
+                        .strip_prefix('?')
+                        .map_or("", |q| q.split('#').next().unwrap_or(""));
+                    if let Ok(rest) = candidate.strip_prefix(public_dir) {
+                        let rest = rest.to_string_lossy().replace('\\', "/");
+                        MetaUrlTarget::Expr(public_url_expr(
+                            public_dir,
+                            &format!("{rest}{postfix}"),
+                            &self.base,
+                            true,
+                        )?)
+                    } else {
+                        let bytes = std::fs::read(&candidate)
+                            .map_err(|e| anyhow::anyhow!("cannot read {file}: {e}"))?;
+                        let q = format!("?{query}");
+                        MetaUrlTarget::Expr(
+                            asset_url_expr(
+                                ctx,
+                                &self.root,
+                                &file,
+                                bytes,
+                                self.inline_limit,
+                                oj_server::has_word_param(&q, "no-inline"),
+                                oj_server::has_word_param(&q, "inline"),
+                                &format!(
+                                    "{}{}",
+                                    asset_import_postfix(query),
+                                    postfix.find('#').map_or("", |i| &postfix[i..])
+                                ),
+                                Some(&self.url_postfixes),
+                            )?
+                            .expr(),
+                        )
+                    }
+                }
+                MetaUrlKind::Template { .. } => unreachable!("handled above"),
+            };
+            targets.push(target);
+        }
+        let out = oj_compiler::meta_glob::apply_import_meta_urls(code, &sites, &targets);
+        Ok((out != code).then_some(out))
+    }
+
     /// The sheet of a chunk being rendered, as vite:css-post's renderChunk
     /// emits it: its CSS modules' sheets finished as one, named by content
     /// under the build's registry (a sheet of bytes another chunk's sheet
@@ -2751,7 +3167,7 @@ impl Plugin for OjCssPlugin {
 
     fn transform(
         &self,
-        _ctx: SharedTransformPluginContext,
+        ctx: SharedTransformPluginContext,
         args: &HookTransformArgs<'_>,
     ) -> impl std::future::Future<Output = HookTransformReturn> + Send {
         // Borrow, do not copy: `Pluginable::call_transform` boxes this future for
@@ -2763,15 +3179,18 @@ impl Plugin for OjCssPlugin {
             if json {
                 return vite_json_module_with(id, code, &self.json);
             }
-            Ok(expand_import_meta_with(
+            // Vite's order: the import-meta-url plugins, then
+            // dynamic-import-vars, then import-glob (which expands the glob a
+            // template URL became).
+            let urls = self.rewrite_import_meta_urls(&ctx, id, code).await?;
+            let expanded = expand_import_meta_with(
                 id,
-                code,
+                urls.as_deref().unwrap_or(code),
                 &self.root,
                 &self.resolve.alias,
-                self.client,
                 self.glob_paths.as_ref().map(|g| &*g.0),
-            )
-            .map(|out| {
+            );
+            Ok(expanded.or(urls).map(|out| {
                 // The rewrites keep every line: a line map, as Vite's
                 // native plugins return one (no map at all makes
                 // rolldown drop the module's mappings).
@@ -2832,7 +3251,7 @@ impl Plugin for OjCssPlugin {
                 return js(oj_compiler::glob::DYNAMIC_IMPORT_HELPER_JS.to_string());
             }
             if id == WASM_HELPER_ID {
-                return js(WASM_HELPER_JS.to_string());
+                return js(wasm_helper_js(!client));
             }
             if id == MODULEPRELOAD_POLYFILL_ID {
                 // Vite's polyfill module comes with an empty map: a chunk's
@@ -4391,11 +4810,13 @@ fn forward_emitted_html(ctx: &PluginContext, c: &oj_server::plugins::ChunkEmit, 
         .lock()
         .unwrap()
         .insert(c.ref_id.clone(), out_rel.clone());
+    let module_scripts_async = html_tags::module_script_async_flags(&content);
     emit.html_docs.lock().unwrap().push(HtmlDoc {
         out_rel,
         src_html: content,
         scripts,
         refs: Vec::new(),
+        module_scripts_async,
         dir: emit.root.clone(),
         entry: None,
     });
@@ -4957,7 +5378,9 @@ pub(crate) fn serialize_bundle_for_hooks(
         OutputText::Output(Output::Chunk(c)) => Some(c.code.clone()),
         OutputText::Output(Output::Asset(a)) => match &a.source {
             StrOrBytes::Str(s) => Some(s.clone()),
-            StrOrBytes::Bytes(_) => None,
+            // A binary asset's bytes, base64 behind a marker the host turns
+            // back into a Uint8Array (rolldown's `source` is never null).
+            StrOrBytes::Bytes(bytes) => Some(format!("\0base64:{}", b64(bytes))),
         },
         OutputText::Text(text) => Some(text.clone()),
     });
@@ -5586,6 +6009,7 @@ fn load_build_config(
     cli: &CliOptions,
 ) -> anyhow::Result<(oj_config::OjConfig, String)> {
     let mut mode_owned = cli_mode.unwrap_or("production").to_string();
+    oj_env::check_mode(&mode_owned).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut config =
         oj_config::load_with(root, "build", &mode_owned).map_err(|e| anyhow::anyhow!("{e}"))?;
     if cli_mode.is_none() {
@@ -5599,6 +6023,7 @@ fn load_build_config(
         .map_err(|e| anyhow::anyhow!(e))?;
         if let Some(m) = config.mode.clone().filter(|m| *m != mode_owned) {
             mode_owned = m;
+            oj_env::check_mode(&mode_owned).map_err(|e| anyhow::anyhow!("{e}"))?;
             config = oj_config::load_with(root, "build", &mode_owned)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             oj_server::plugins::adopt_vite_config_values(
@@ -5727,7 +6152,11 @@ async fn plugin_env_delta(host: &Option<Arc<PluginHost>>) -> Vec<(String, String
 pub struct CliOptions {
     pub out: Option<PathBuf>,
     pub ssr: Option<String>,
-    pub empty_out_dir: bool,
+    /// `--emptyOutDir` (`Some(true)`), `--emptyOutDir false` (`Some(false)`:
+    /// never emptied), or not given.
+    pub empty_out_dir: Option<bool>,
+    /// `--mode`, for the inline config the config hooks see.
+    pub mode: Option<String>,
     pub base: Option<String>,
     pub assets_dir: Option<String>,
     pub assets_inline_limit: Option<u64>,
@@ -5791,12 +6220,17 @@ impl CliOptions {
                 );
             }
         }
-        if self.empty_out_dir {
-            put("emptyOutDir", true.into());
+        if let Some(empty) = self.empty_out_dir {
+            put("emptyOutDir", empty.into());
         }
         let mut inline = serde_json::Map::new();
         if let Some(base) = &self.base {
             inline.insert("base".into(), base.clone().into());
+        }
+        // cli.ts passes `mode: options.mode`: a config hook reading
+        // `config.mode` under `--mode staging` sees it.
+        if let Some(mode) = &self.mode {
+            inline.insert("mode".into(), mode.clone().into());
         }
         // Always an object, as cli.ts hands `build: buildOptions` with no
         // flag given: a config hook's `config.build.outDir` reads a field
@@ -5839,7 +6273,7 @@ fn apply_cli_options(config: &mut oj_config::OjConfig, cli: &CliOptions) {
         || cli.minify.is_some()
         || cli.manifest.is_some()
         || cli.ssr_manifest.is_some()
-        || cli.empty_out_dir;
+        || cli.empty_out_dir.is_some();
     if !has_build_flags {
         return;
     }
@@ -5854,7 +6288,9 @@ fn apply_cli_options(config: &mut oj_config::OjConfig, cli: &CliOptions) {
         b.assets_inline_limit = Some(n);
     }
     if let Some(t) = &cli.target {
-        b.target = Some(oj_config::StringOrList::One(t.clone()));
+        b.target = Some(oj_config::BuildTarget::Targets(
+            oj_config::StringOrList::One(t.clone()),
+        ));
     }
     if let Some(s) = &cli.sourcemap {
         b.sourcemap = Some(cli_bool_or_str(s));
@@ -5868,8 +6304,8 @@ fn apply_cli_options(config: &mut oj_config::OjConfig, cli: &CliOptions) {
     if let Some(m) = &cli.ssr_manifest {
         b.ssr_manifest = Some(cli_bool_or_str(m));
     }
-    if cli.empty_out_dir {
-        b.empty_out_dir = Some(true);
+    if let Some(empty) = cli.empty_out_dir {
+        b.empty_out_dir = Some(empty);
     }
 }
 
@@ -6042,7 +6478,7 @@ pub async fn build(
         .await;
     }
 
-    let base = normalize_base(config.base.as_deref().unwrap_or("/"));
+    let base = decoded_base(config.base.as_deref().unwrap_or("/"))?;
     // Vite's default file names live under `build.assetsDir` (`assets/[name]-[hash].js`,
     // `assets/[name]-[hash][extname]`); an explicit `output.*FileNames` wins.
     let assets_dir = oj_config::build_assets_dir(&config);
@@ -6229,6 +6665,11 @@ pub async fn build(
                     PageRef::Style(_) => None,
                 })
                 .collect();
+            // html.ts counts every module script of the page (a public file's,
+            // an external URL's and an inline one included) for the polyfill
+            // and for the entry tag's `async`; only the bundled ones are the
+            // proxy's imports.
+            let module_scripts_async = html_tags::module_script_async_flags(&content);
             // The page itself is the rollup input, as in Vite: a proxy
             // module importing the modulepreload polyfill (when the page has
             // a module script) and then each module script and bundled
@@ -6241,7 +6682,7 @@ pub async fn build(
             // `isEntirelyImport` chunk, see below), and the page is emitted.
             {
                 let mut proxy = String::new();
-                if page_polyfill && !scripts.is_empty() {
+                if page_polyfill && !module_scripts_async.is_empty() {
                     proxy.push_str("import \"vite/modulepreload-polyfill\";\n");
                 }
                 for r in &refs {
@@ -6264,6 +6705,7 @@ pub async fn build(
                 src_html: content,
                 scripts,
                 refs,
+                module_scripts_async,
                 dir: html_dir,
                 entry: Some(abs.clone()),
             });
@@ -6407,7 +6849,7 @@ pub async fn build(
         inline_limit: assets_inline_limit_of(&config),
         client: true,
         resolve: css_resolve_of(&root, &config, "client", is_production),
-        base: normalize_base(config.base.as_deref().unwrap_or("/")),
+        base: decoded_base(config.base.as_deref().unwrap_or("/"))?,
         host: plugin_host.clone(),
         css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
         css: config.css.clone(),
@@ -6512,10 +6954,14 @@ pub async fn build(
             // Under `build.minify: "esbuild"` Vite hands rolldown `minify:
             // false` and the host's vite:esbuild-transpile minifies each chunk
             // in renderChunk; rolldown's own minifier on top would minify twice.
-            minify: Some(match client_minifier {
-                oj_config::Minifier::Esbuild => rolldown_common::RawMinifyOptions::Bool(false),
-                _ => ro_output_minify(out_ov.minify.as_ref(), rolldown_minify(client_minify)),
-            }),
+            // `output.minify` still overrides it, as under any minifier.
+            minify: Some(ro_output_minify(
+                out_ov.minify.as_ref(),
+                match client_minifier {
+                    oj_config::Minifier::Esbuild => rolldown_common::RawMinifyOptions::Bool(false),
+                    _ => rolldown_minify(client_minify),
+                },
+            )),
             sourcemap: env_sourcemap(&config, "client", sourcemap),
             sourcemap_ignore_list: sourcemap_ov.ignore_list,
             sourcemap_debug_ids: sourcemap_ov.debug_ids,
@@ -6815,6 +7261,7 @@ pub async fn build(
         css_split,
         &mut imports_map,
         &mut chunk_css,
+        &mut chunk_css_assets,
         &mut manifest_entries,
         &mut manifest_assets,
     )?;
@@ -6898,10 +7345,7 @@ pub async fn build(
         match doc.entry.as_ref().and_then(|e| facade_to_file.get(e)) {
             Some(file) => {
                 rewritten_html = html_tags::strip_page_refs(&rewritten_html, &doc.refs);
-                let is_async = doc.refs.iter().all(|r| match r {
-                    PageRef::Script { is_async, .. } => *is_async,
-                    PageRef::Style(_) => true,
-                });
+                let is_async = doc.module_scripts_async.iter().all(|a| *a);
                 let imports = imported_chunks(file, &imports_map);
                 // Vite's inlined entry: a chunk of nothing but side-effect
                 // imports (a page whose scripts only pull in CSS and shared
@@ -7030,11 +7474,10 @@ pub async fn build(
             }
         }
 
-        // The `vite-ignore` marker leaves the page's scripts (the element
-        // stays as written otherwise).
-        rewritten_html = strip_script_vite_ignore(&rewritten_html);
         // A `<script src>` naming a public file gets the base (html.ts: a
-        // module one is not bundled, its src rewritten).
+        // module one is not bundled, its src rewritten); one marked
+        // `vite-ignore` is left as written (the rewrite sits in html.ts's
+        // `else` of the ignore check), the marker alone removed.
         rewritten_html = rewrite_script_srcs(&rewritten_html, |src| {
             let (clean, query) = src.split_at(src.find(['?', '#']).unwrap_or(src.len()));
             let rest = clean.strip_prefix('/')?;
@@ -7044,6 +7487,9 @@ pub async fn build(
                 with_base(clean, &page_base)
             )))
         });
+        // The `vite-ignore` marker leaves the page's scripts (the element
+        // stays as written otherwise).
+        rewritten_html = strip_script_vite_ignore(&rewritten_html);
         // Every other asset the page references by attribute (img src/srcset,
         // link icon/manifest href, video/audio/source/track, meta og:image...)
         // is emitted hashed or inlined, and a publicDir reference gets the base
@@ -7353,6 +7799,11 @@ struct HtmlDoc {
     /// What the page's entry imports, which leave the built page (Vite's
     /// build-html moves them into the entry chunk's tags).
     refs: Vec<PageRef>,
+    /// The `async` of every module script on the page, in document order,
+    /// the ones the bundle leaves alone (public, external) included: the
+    /// entry tag is `async` when all of them are (html.ts
+    /// `everyScriptIsAsync`).
+    module_scripts_async: Vec<bool>,
     /// Directory of the source page; relative `<link href>`s resolve against it.
     dir: PathBuf,
     /// The page as the build's input (its proxy module's id); None for a page
@@ -7489,8 +7940,14 @@ fn resolve_html_ref(src: &str, html_dir: &Path, root: &Path) -> PathBuf {
     // Lexically resolve `..` so a page-relative `../src/x.js` matches the
     // normalized facade id rolldown reports for the chunk (and its `<script>`
     // tag gets rewritten).
+    normalize_path(&joined)
+}
+
+/// A path with its `.` and `..` components resolved lexically (no
+/// filesystem), as a module id rolldown reports.
+fn normalize_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for c in joined.components() {
+    for c in path.components() {
         match c {
             std::path::Component::ParentDir => {
                 out.pop();
@@ -7917,6 +8374,9 @@ fn rewrite_script_srcs(html: &str, mut to_public: impl FnMut(&str) -> Option<Str
         if start < last || !name.eq_ignore_ascii_case("script") {
             continue;
         }
+        if vite_ignore_attr_span(tag).is_some() {
+            continue;
+        }
         let Some(value) = html_attr(tag, "src") else {
             continue;
         };
@@ -8212,6 +8672,14 @@ fn html_asset_url(
     if let (Some(rest), Some(public_dir)) = (clean.strip_prefix('/'), public_dir) {
         if public_dir.join(rest).is_file() {
             let url = format!("{}{query}", with_base(clean, page_base));
+            // html.ts: a srcset candidate the base left as it was keeps its
+            // own text (`result !== decodedUrl ? encodeURIPath(result) : url`),
+            // so `/pub%20name.png 1x` is not re-encoded under `base: "/"`; a
+            // `src` is always written anew, partially encoded, so the same
+            // value comes out decoded (`/pub name.png`).
+            if srcset && url == value {
+                return None;
+            }
             return Some(if srcset {
                 encode_uri_path(&url)
             } else {
@@ -8316,11 +8784,17 @@ async fn transform_inline_styles(
                 continue;
             };
             let body = &html[body_start..body_start + close];
-            if body.trim().is_empty() {
+            // A body of whitespace alone is still processed: Vite's
+            // minifyCSS turns it into `<style></style>`; unminified it
+            // stays as written.
+            if body.trim().is_empty() && !resolve.as_ref().minify {
                 continue;
             }
-            let mut css =
-                compile_inline_css(body, &proxy, root, has_postcss, resolve, lowered).await?;
+            let mut css = if body.trim().is_empty() {
+                String::new()
+            } else {
+                compile_inline_css(body, &proxy, root, has_postcss, resolve, lowered).await?
+            };
             css = rebase_inline_css_urls(
                 &css,
                 html_dir,
@@ -8494,7 +8968,7 @@ pub(crate) async fn build_ssr(
 
     let node_env = app_env.node_env().to_string();
     let is_production = app_env.is_production();
-    let ssr_base = config.base.clone().unwrap_or_else(|| "/".into());
+    let ssr_base = vite_ssr_base_url(config.base.as_deref().unwrap_or("/"));
     let plugin_host = user_plugin_host(
         cli.config.as_deref(),
         root,
@@ -8585,7 +9059,7 @@ pub(crate) async fn build_ssr(
         inline_limit: assets_inline_limit_of(config),
         client: false,
         resolve: css_resolve_of(root, config, "ssr", is_production),
-        base: normalize_base(config.base.as_deref().unwrap_or("/")),
+        base: decoded_base(config.base.as_deref().unwrap_or("/"))?,
         host: plugin_host.clone(),
         css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
         css: config.css.clone(),
@@ -8605,39 +9079,64 @@ pub(crate) async fn build_ssr(
         sheets_record: None,
     }));
     oj_plugins.push(Pluginable::new_shared(ViteLoadFallback));
-    let sourcemap_ov = ro_sourcemap_options(oj_config::rolldown_options(config));
+    let ro_opts = oj_config::rolldown_options(config);
+    let out_ov = ro_output_overrides(ro_opts);
+    let ssr_entry_pattern = ro_output_str(ro_opts, "entryFileNames");
+    let sourcemap_ov = ro_sourcemap_options(ro_opts);
     // Vite's SSR output names: `[name].<js|mjs>` by the package's `type`
     // (resolveOutputJsExtension; `js` for a webworker target) and chunks
     // under `assetsDir` (build.ts: `entryFileNames`, `chunkFileNames`).
-    let pkg_type_module = fs::read_to_string(root.join("package.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|p| {
-            p.get("type")
-                .and_then(|t| t.as_str())
-                .map(|t| t == "module")
-        })
-        .unwrap_or(false);
+    let pkg_type_module = oj_config::nearest_package_type(root).as_deref() == Some("module");
     let js_ext = if externals.webworker() || pkg_type_module {
         "js"
     } else {
         "mjs"
     };
-    let ssr_entry_file = format!("{stem}.{js_ext}");
+    // The entry's file: Vite's `[name].{js_ext}` unless `output.entryFileNames`
+    // names it (a pattern of `[name]`/`[format]` is spelled out here; one
+    // with a hash is read back from the bundle's output below).
+    let ssr_entry_file = match &ssr_entry_pattern {
+        Some(pattern) => pattern.replace("[name]", &stem).replace(
+            "[format]",
+            match out_ov.format {
+                Some(OutputFormat::Cjs) => "cjs",
+                Some(OutputFormat::Iife) => "iife",
+                Some(OutputFormat::Umd) => "umd",
+                _ => "es",
+            },
+        ),
+        None => format!("{stem}.{js_ext}"),
+    };
     // Vite's server default is `minify: false`, but a `build.minify` the
     // config sets applies to the server environment as to the client
     // (resolveBuildEnvironmentOptions: the default is only a default).
-    let ssr_minify =
-        oj_config::environment_build_bool(config, "ssr", "minify").unwrap_or_else(|| {
-            config
-                .build
-                .as_ref()
-                .and_then(|b| b.minify.as_ref())
-                .is_some_and(|m| match m {
-                    oj_config::BoolOrString::Bool(b) => *b,
-                    oj_config::BoolOrString::Str(s) => s != "false",
-                })
-        });
+    // The environment's own value first (a boolean or a minifier's name),
+    // else the top level's; `"esbuild"` hands rolldown `minify: false` and
+    // lets the host's vite:esbuild-transpile minify each chunk, as on the
+    // client (build.ts resolvedMinify), so the output is not minified twice.
+    let ssr_minify_setting: Option<oj_config::BoolOrString> =
+        oj_config::environment_build_bool(config, "ssr", "minify")
+            .map(oj_config::BoolOrString::Bool)
+            .or_else(|| {
+                config
+                    .environments
+                    .as_ref()
+                    .and_then(|e| e.get("ssr"))
+                    .and_then(|e| e.get("build"))
+                    .and_then(|b| b.get("minify"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| oj_config::BoolOrString::Str(s.to_string()))
+            })
+            .or_else(|| config.build.as_ref().and_then(|b| b.minify.clone()));
+    let ssr_minify = ssr_minify_setting.as_ref().is_some_and(|m| match m {
+        oj_config::BoolOrString::Bool(b) => *b,
+        oj_config::BoolOrString::Str(s) => s != "false",
+    });
+    let ssr_esbuild =
+        matches!(&ssr_minify_setting, Some(oj_config::BoolOrString::Str(s)) if s == "esbuild");
+    // Vite's buildOutputOptions apply to every environment: the config's
+    // `rollupOptions.output` overrides (format, file names, banners,
+    // exports, minify) reach the SSR bundle as they reach the client's.
     let mut bundler = BundlerBuilder::default()
         .with_plugins(oj_plugins)
         .with_options(BundlerOptions {
@@ -8656,27 +9155,61 @@ pub(crate) async fn build_ssr(
                 Platform::Node
             }),
             external: Some(external),
-            format: Some(OutputFormat::Esm),
+            format: Some(out_ov.format.unwrap_or(OutputFormat::Esm)),
             preserve_entry_signatures: Some(
-                rolldown_common::PreserveEntrySignatures::AllowExtension,
+                ro_opts
+                    .and_then(|o| o.get("preserveEntrySignatures"))
+                    .and_then(preserve_entry_signatures_of)
+                    .unwrap_or(rolldown_common::PreserveEntrySignatures::AllowExtension),
             ),
-            entry_filenames: Some(format!("[name].{js_ext}").into()),
+            entry_filenames: Some(
+                ssr_entry_pattern
+                    .clone()
+                    .unwrap_or_else(|| format!("[name].{js_ext}"))
+                    .into(),
+            ),
             chunk_filenames: Some(
-                oj_config::assets_dir_path(
-                    &oj_config::build_assets_dir(config),
-                    &format!("[name]-[hash].{js_ext}"),
-                )
-                .into(),
+                ro_output_str(ro_opts, "chunkFileNames")
+                    .unwrap_or_else(|| {
+                        oj_config::assets_dir_path(
+                            &oj_config::build_assets_dir(config),
+                            &format!("[name]-[hash].{js_ext}"),
+                        )
+                    })
+                    .into(),
             ),
+            // A webworker-targeted server with one entry is one file
+            // (build.ts: `codeSplitting: false` then), as is a bundle whose
+            // output asks for `inlineDynamicImports`.
+            code_splitting: (out_ov.inline_dynamic_imports || externals.webworker())
+                .then_some(rolldown_common::CodeSplittingMode::Bool(false)),
+            banner: addon_option(out_ov.banner),
+            footer: addon_option(out_ov.footer),
+            intro: addon_option(out_ov.intro),
+            outro: addon_option(out_ov.outro),
+            globals: out_ov
+                .globals
+                .map(|g| rolldown_common::GlobalsOutputOption::FxHashMap(g.into_iter().collect())),
+            paths: out_ov
+                .paths
+                .map(|p| rolldown_common::PathsOutputOption::FxHashMap(p.into_iter().collect())),
+            name: out_ov.name,
+            extend: out_ov.extend,
+            exports: out_ov.exports,
+            hash_characters: out_ov.hash_characters,
+            external_live_bindings: out_ov.external_live_bindings,
+            keep_names: out_ov.keep_names,
             // Vite's `topLevelVar: true`, on every build's output.
             top_level_var: Some(true),
-            minify: Some(rolldown_minify(ssr_minify)),
+            minify: Some(if ssr_esbuild {
+                rolldown_common::RawMinifyOptions::Bool(false)
+            } else {
+                ro_output_minify(out_ov.minify.as_ref(), rolldown_minify(ssr_minify))
+            }),
             comments: Some(vite_output_comments_with(
                 ssr_minify,
                 false,
-                ro_output(oj_config::rolldown_options(config))
-                    .and_then(|o| o.get("comments"))
-                    .filter(|v| v.is_boolean() || v.is_object()),
+                out_ov.comments.as_ref(),
             )),
             sourcemap: env_sourcemap(config, "ssr", sourcemap),
             sourcemap_ignore_list: sourcemap_ov.ignore_list,
@@ -8842,7 +9375,7 @@ async fn build_server_fns(
             inline_limit: 4096,
             client: false,
             resolve: css_resolve_of(root, config, "ssr", is_production),
-            base: normalize_base(config.base.as_deref().unwrap_or("/")),
+            base: decoded_base(config.base.as_deref().unwrap_or("/"))?,
             host: None,
             css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
             css: config.css.clone(),
@@ -9237,7 +9770,7 @@ async fn build_client_entry(
 
     let node_env = app_env.node_env().to_string();
     let is_production = app_env.is_production();
-    let client_base = normalize_base(config.base.as_deref().unwrap_or("/"));
+    let client_base = decoded_base(config.base.as_deref().unwrap_or("/"))?;
     let assets_dir = oj_config::build_assets_dir(config);
     let plugin_host = user_plugin_host(
         cli.config.as_deref(),
@@ -9281,7 +9814,7 @@ async fn build_client_entry(
         inline_limit: u64::MAX,
         client: true,
         resolve: css_resolve_of(root, config, "client", is_production),
-        base: normalize_base(config.base.as_deref().unwrap_or("/")),
+        base: decoded_base(config.base.as_deref().unwrap_or("/"))?,
         host: plugin_host.clone(),
         css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
         css: config.css.clone(),
@@ -9630,7 +10163,7 @@ async fn build_library(
                 glob_paths: glob_paths_resolver(root, config, "client"),
                 client: true,
                 resolve: css_resolve_of(root, config, "client", is_production),
-                base: normalize_base(config.base.as_deref().unwrap_or("/")),
+                base: decoded_base(config.base.as_deref().unwrap_or("/"))?,
                 host: plugin_host.clone(),
                 css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
                 css: config.css.clone(),
@@ -9714,8 +10247,14 @@ async fn build_library(
                     // import.meta.env (a key the env has not: `undefined`) and the
                     // user's `define` apply.
                     define: Some({
-                        let mut pairs =
-                            app_env.import_meta_env_defines(oj_env::get(), &env_delta, "/", false);
+                        // `import.meta.env.BASE_URL` is the resolved base for a
+                        // library build too (config.ts: `BASE_URL: resolvedBase`).
+                        let mut pairs = app_env.import_meta_env_defines(
+                            oj_env::get(),
+                            &env_delta,
+                            &vite_base_url(config.base.as_deref().unwrap_or("/")),
+                            false,
+                        );
                         pairs.push(node_env_identity_define());
                         pairs.push(import_meta_hot_define());
                         pairs.push(("import.meta.env.*".into(), "undefined".into()));
@@ -9826,6 +10365,14 @@ fn normalize_base(base: &str) -> String {
     if base.is_empty() || base == "./" {
         return "./".to_string();
     }
+    // resolveBaseUrl: any other `.`-led value (`./sub/`, `../`) is invalid,
+    // warned about and resolved to `/`.
+    if base.starts_with('.') {
+        build_warning(format!(
+            "(!) invalid \"base\" option: {base}. The value can only be an absolute URL, \"./\", or an empty string."
+        ));
+        return "/".to_string();
+    }
     let mut b = base.to_string();
     // Vite's resolveBaseUrl: an external URL (`https://cdn.example.com/`,
     // `//cdn/`) is kept as written in a build; anything else is a path.
@@ -9841,16 +10388,39 @@ fn normalize_base(base: &str) -> String {
     b
 }
 
+/// Vite's `decodedBase`: the resolved base percent-decoded (`decodeURI`),
+/// which every URL the build joins (in JS, CSS and HTML) is built on, while
+/// `import.meta.env.BASE_URL` and the plugins' `config.base` keep the
+/// encoded value; a base that does not decode is refused with Vite's message.
+fn decoded_base(base: &str) -> anyhow::Result<String> {
+    let normalized = normalize_base(base);
+    decode_uri(&normalized).ok_or_else(|| {
+        anyhow::anyhow!(
+            "The value passed to \"base\" option was malformed. It should be a valid URL."
+        )
+    })
+}
+
 /// `import.meta.env.BASE_URL` as Vite defines it: its resolved base, which
 /// keeps the trailing slash only when the config wrote one (`/app` stays
 /// `/app`; the URLs oj joins take [`normalize_base`]'s), `./` for a
 /// relative base, an external URL as written.
 fn vite_base_url(base: &str) -> String {
     let normalized = normalize_base(base);
-    if normalized == "./" || base.ends_with('/') {
+    if normalized == "./" || normalized == "/" || base.ends_with('/') {
         return normalized;
     }
     normalized.trim_end_matches('/').to_string()
+}
+
+/// [`vite_base_url`] for an SSR build: Vite resolves the relative-base
+/// shortcut (`""`, `"./"`) to `/` when `build.ssr` is set (config.ts
+/// resolveBaseUrl: `!isBuild || isSsrBuild ? "/" : "./"`).
+fn vite_ssr_base_url(base: &str) -> String {
+    if base.is_empty() || base == "./" {
+        return "/".to_string();
+    }
+    vite_base_url(base)
 }
 
 pub(crate) fn is_relative_base(base: &str) -> bool {
@@ -10322,6 +10892,7 @@ fn drop_pure_css_chunks(
     css_split: bool,
     imports_map: &mut std::collections::HashMap<String, Vec<String>>,
     chunk_css: &mut Vec<(String, String)>,
+    chunk_css_assets: &mut Vec<(String, Vec<String>)>,
     manifest_entries: &mut Vec<ManifestEntry>,
     manifest_assets: &mut Vec<ManifestAsset>,
 ) -> anyhow::Result<std::collections::HashMap<String, Vec<String>>> {
@@ -10422,6 +10993,26 @@ fn drop_pure_css_chunks(
                     if !entry.css.contains(css) {
                         entry.css.push(css.clone());
                     }
+                }
+            }
+            // css-post's generateBundle moves the dropped chunk's
+            // `importedAssets` (its sheets' url() files) to the importer
+            // along with its `importedCss`, so the manifest row lists them.
+            let taken_assets: Vec<String> = chunk_css_assets
+                .iter()
+                .filter(|(c, _)| c == taken)
+                .flat_map(|(_, a)| a.iter().cloned())
+                .collect();
+            if !taken_assets.is_empty() {
+                match chunk_css_assets.iter_mut().find(|(c, _)| *c == file) {
+                    Some((_, assets)) => {
+                        for asset in taken_assets {
+                            if !assets.contains(&asset) {
+                                assets.push(asset);
+                            }
+                        }
+                    }
+                    None => chunk_css_assets.push((file.clone(), taken_assets)),
                 }
             }
         }
@@ -11670,7 +12261,9 @@ mod tests {
             "the text stays with the lookup: {note:?}"
         );
         assert_eq!(texts("assets/note.txt").as_deref(), Some("hello"));
-        assert_eq!(texts("assets/pic.png"), None, "a binary asset has no text");
+        // A binary asset's bytes travel base64 under the marker the host
+        // decodes to the Uint8Array a hook reads as `source`.
+        assert_eq!(texts("assets/pic.png").as_deref(), Some("\0base64:AQID"));
         assert_eq!(texts("assets/none.txt"), None);
         let eager: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&serialize_bundle(&bundle)).unwrap();
@@ -12007,7 +12600,6 @@ mod tests {
             "const m = import.meta.glob(\"@/assets/*.png\");\n",
             &dir,
             &alias,
-            true,
         )
         .expect("aliased glob expands");
         assert!(
@@ -12025,8 +12617,7 @@ mod tests {
                 "/app/src/a.ts",
                 "export const a = 1;\n",
                 Path::new("/app"),
-                &[],
-                true
+                &[]
             ),
             None
         );
@@ -12037,8 +12628,7 @@ mod tests {
                 "/app/src/r.tsx",
                 "const P = lazy(() => import(\"./pages/P\"));\n",
                 Path::new("/app"),
-                &[],
-                true
+                &[]
             ),
             None
         );
@@ -12048,8 +12638,7 @@ mod tests {
                 "/app/node_modules/x/index.js",
                 "export const c = (n) => import(`./c/${n}.js`);\n",
                 Path::new("/app"),
-                &[],
-                true
+                &[]
             ),
             None
         );
@@ -12064,7 +12653,6 @@ mod tests {
             "const load = (l) => import(`./locales/${l}.json`);\n",
             &dir,
             &[],
-            true,
         )
         .expect("matching variable dynamic import expands");
         // Vite's form: the helper over the glob's object, the template kept
@@ -12087,46 +12675,6 @@ mod tests {
         );
         assert!(!out.contains("import.meta.glob"), "glob expanded: {out}");
         fs::remove_dir_all(&dir).unwrap();
-
-        // `new URL(..., import.meta.url)` really changes.
-        let out = expand_import_meta(
-            "/app/src/main.js",
-            "const w = new Worker(new URL(\"./w.ts\", import.meta.url), { type: \"module\" });\nconst s = new SharedWorker(new URL(\"./w.ts\", import.meta.url));\n",
-            Path::new("/app"),
-            &[], true
-        )
-        .expect("new URL asset expands");
-        assert!(
-            out.contains("import __oj_worker_0 from \"./w.ts?worker&url&worker_type=module\""),
-            "{out}"
-        );
-        assert!(
-            out.contains(
-                "import __oj_worker_1 from \"./w.ts?sharedworker&url&worker_type=classic\""
-            ),
-            "{out}"
-        );
-        assert!(
-            out.contains("new Worker(__oj_worker_0, { type: \"module\" })"),
-            "{out}"
-        );
-        assert!(out.contains("new SharedWorker(__oj_worker_1)"), "{out}");
-        assert!(
-            !out.contains("w.ts?url"),
-            "the worker entry is not a plain asset: {out}"
-        );
-    }
-
-    // Vite's asset-import-meta-url is client-only: a server bundle keeps
-    // `new URL(.., import.meta.url)` (a directory one included) as written.
-    #[test]
-    fn a_server_bundle_keeps_new_url_as_written() {
-        let code = "const dir = new URL(\"./data/\", import.meta.url);\nconst png = new URL(\"./a.png\", import.meta.url);\n";
-        assert_eq!(
-            expand_import_meta("/app/src/server/g.ts", code, Path::new("/app"), &[], false),
-            None
-        );
-        assert!(expand_import_meta("/app/src/g.ts", code, Path::new("/app"), &[], true).is_some());
     }
 
     // The transform hook must answer `None` for a module it did not change: a
@@ -13483,6 +14031,21 @@ mod tests {
         assert_eq!(m["_gen-1.css"]["file"], "assets/gen-1.css");
     }
 
+    /// Vite's loadEnv refuses `--mode local`: the mode names the
+    /// `.env.local` files. The build fails before the config loads.
+    #[test]
+    fn mode_local_is_refused_with_vites_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = load_build_config(dir.path(), Some("local"), &CliOptions::default())
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            err.contains("\"local\" cannot be used as a mode name"),
+            "{err}"
+        );
+        assert!(load_build_config(dir.path(), Some("staging"), &CliOptions::default()).is_ok());
+    }
+
     #[test]
     fn the_command_line_is_the_inline_config_the_config_hooks_see() {
         // Vite's cli.ts: `base` at the top, the build flags under `build`,
@@ -13497,13 +14060,15 @@ mod tests {
             manifest: Some("true".into()),
             ssr_manifest: Some("ssr.json".into()),
             ssr: Some("src/entry-server.ts".into()),
-            empty_out_dir: true,
+            empty_out_dir: Some(true),
+            mode: Some("staging".into()),
             ..Default::default()
         };
         assert_eq!(
             cli.inline_config(),
             serde_json::json!({
                 "base": "/app/",
+                "mode": "staging",
                 "build": {
                     "outDir": "/tmp/out",
                     "ssr": "src/entry-server.ts",
@@ -13546,7 +14111,7 @@ mod tests {
             minify: Some("false".into()),
             manifest: Some("true".into()),
             ssr_manifest: Some("ssr.json".into()),
-            empty_out_dir: true,
+            empty_out_dir: Some(true),
             ..Default::default()
         };
         let mut config = oj_config::OjConfig {
@@ -13635,6 +14200,95 @@ mod tests {
     /// since the parity review: the sourcemap family (and rolldown's
     /// `/node_modules/` ignore-list default), hash characters, exports,
     /// `minify`/`comments` overrides, a treeshake object; an unknown key warns.
+    /// Vite's wasm helper reads the file beside the chunk in a server
+    /// bundle (`compileFromFile`) and fetches it in a browser's.
+    #[test]
+    fn the_wasm_helper_reads_the_file_on_the_server_and_fetches_it_in_the_browser() {
+        let browser = wasm_helper_js(false);
+        assert!(browser.contains(
+            "const compileFromUrl = async (url) => {\n\tconst response = await fetch(url);"
+        ));
+        assert!(!browser.contains("node:fs/promises"));
+        let server = wasm_helper_js(true);
+        assert!(server.contains("const compileFromUrl = async (fileUrlString) => {\n\tconst { readFile } = await import(\"node:fs/promises\");"));
+        assert!(server.contains("/** #__KEEP__ */\n\t\timport.meta.url"));
+        assert!(!server.contains("fetch(url)"));
+        for text in [&browser, &server] {
+            assert!(text.starts_with("\nconst wasmCompileOptions = {\"builtins\":[\"js-string\"]"));
+            assert!(text.contains("\nexport const compileWasm = async (url) => {"));
+            assert!(text.contains("\nexport const initWasm = async (url, opts = {}) => {"));
+        }
+    }
+
+    #[test]
+    fn output_minify_sub_options_are_read_as_rolldowns_binding_reads_them() {
+        let v = serde_json::json!({
+            "mangle": { "toplevel": false, "keepNames": true, "reserved": ["$", "jQuery"] },
+            "compress": {
+                "target": "es2020", "dropConsole": true, "dropDebugger": false,
+                "joinVars": false, "sequences": true, "unused": "keep_assign",
+                "keepNames": { "function": true, "class": false },
+                "dropLabels": ["DEV"], "maxIterations": 3
+            },
+            "codegen": { "removeWhitespace": false, "asciiOnly": true }
+        });
+        let RawMinifyOptions::Object(d) = ro_output_minify(Some(&v), rolldown_minify(true)) else {
+            panic!("an object");
+        };
+        let mangle = d.mangle.expect("mangle on");
+        assert_eq!(mangle.top_level, Some(false));
+        let keep = mangle.keep_names.expect("keepNames");
+        assert!(keep.function && keep.class);
+        let reserved = mangle.reserved.expect("reserved");
+        assert!(reserved.contains("$") && reserved.contains("jQuery") && reserved.len() == 2);
+        let compress = d.compress.expect("compress on");
+        assert!(compress.target.is_some());
+        assert_eq!(compress.drop_console, Some(true));
+        assert_eq!(compress.drop_debugger, Some(false));
+        assert_eq!(compress.join_vars, Some(false));
+        assert_eq!(compress.sequences, Some(true));
+        assert!(matches!(
+            compress.unused,
+            Some(oxc_minifier::CompressOptionsUnused::KeepAssign)
+        ));
+        let keep = compress.keep_names.expect("keepNames");
+        assert!(keep.function && !keep.class);
+        assert_eq!(compress.drop_labels.expect("dropLabels").len(), 1);
+        assert_eq!(compress.max_iterations, Some(3));
+        assert!(compress.treeshake.is_none());
+        assert!(!d.remove_whitespace);
+        assert!(d.ascii_only);
+        assert!(take_build_warnings().is_empty());
+
+        // `codegen: false` alone keeps the whitespace without escaping;
+        // `compress: true` is rolldown's default compress; a bad target and
+        // the unsupported keys warn and are dropped.
+        let v = serde_json::json!({
+            "mangle": true, "compress": { "target": "es1999", "treeshake": {} },
+            "codegen": false, "mangleProps": {}
+        });
+        let RawMinifyOptions::Object(d) = ro_output_minify(Some(&v), rolldown_minify(true)) else {
+            panic!("an object");
+        };
+        assert!(d.mangle.is_some() && !d.remove_whitespace && !d.ascii_only);
+        let compress = d.compress.expect("compress on");
+        assert!(compress.target.is_none());
+        let warnings = take_build_warnings().join("\n");
+        assert!(warnings.contains("minify.compress.target"), "{warnings}");
+        assert!(warnings.contains("minify.compress.treeshake"), "{warnings}");
+        assert!(warnings.contains("minify.mangleProps"), "{warnings}");
+
+        // Under `build.minify: "esbuild"` Vite hands rolldown `false`, and
+        // an `output.minify: true` still turns rolldown's minifier on.
+        assert!(matches!(
+            ro_output_minify(
+                Some(&serde_json::json!(true)),
+                RawMinifyOptions::Bool(false)
+            ),
+            RawMinifyOptions::Bool(true)
+        ));
+    }
+
     #[test]
     fn output_sourcemap_hash_minify_and_comments_options_are_forwarded() {
         let _ = take_build_warnings();
@@ -13700,6 +14354,27 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        // Over the ES library's object it merges key by key: the library's
+        // `codegen: false` stays when the user's object says nothing of it.
+        let lib = RawMinifyOptions::Object(rolldown_common::RawMinifyOptionsDetailed {
+            mangle: Some(Default::default()),
+            mangle_properties: None,
+            compress: Some(Default::default()),
+            remove_whitespace: false,
+            ascii_only: false,
+        });
+        match ro_output_minify(ov.minify.as_ref(), lib) {
+            RawMinifyOptions::Object(detailed) => {
+                assert!(detailed.mangle.is_none());
+                assert!(detailed.compress.is_some());
+                assert!(!detailed.remove_whitespace);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            ro_output_minify(Some(&serde_json::json!("dce-only")), rolldown_minify(true)),
+            RawMinifyOptions::DeadCodeEliminationOnly
+        ));
         assert!(matches!(
             ro_output_minify(Some(&serde_json::json!(false)), rolldown_minify(true)),
             RawMinifyOptions::Bool(false)
@@ -13769,6 +14444,39 @@ mod tests {
             group_of(serde_json::json!({ "output": { "codeSplitting": groups } })),
             ["vendor-react"]
         );
+        // A RegExp's flags cross with it: `/vendor/i` matches `VENDOR`.
+        let flagged = serde_json::json!({ "output": { "codeSplitting": { "groups": [
+            { "name": "v", "test": { "__oj_regex__": "vendor", "flags": "i" } }
+        ] } } });
+        match manual_chunks(Some(&flagged), Path::new("/app")) {
+            Some(rolldown_common::CodeSplittingMode::Advanced(m)) => {
+                let groups = m.groups.expect("groups");
+                let rolldown_common::MatchGroupTest::Regex(re) =
+                    groups[0].test.as_ref().expect("a test")
+                else {
+                    panic!("a regex test");
+                };
+                assert!(re.matches("node_modules/VENDOR/x.js"));
+            }
+            other => panic!("expected groups, got {}", other.is_some()),
+        }
+        let external = ro_external(Some(&serde_json::json!({
+            "external": [{ "__oj_regex__": "^@scope/", "flags": "i" }]
+        })));
+        let rolldown_utils::pattern_filter::StringOrRegex::Regex(re) = &external[0] else {
+            panic!("a regex external");
+        };
+        assert!(re.matches("@SCOPE/pkg") && !re.matches("x/@scope/pkg"));
+        let ignore = ro_sourcemap_options(Some(&serde_json::json!({
+            "output": { "sourcemapIgnoreList": { "__oj_regex__": "vendor", "flags": "i" } }
+        })));
+        let Some(rolldown_common::SourceMapIgnoreList::StringOrRegex(
+            rolldown_utils::pattern_filter::StringOrRegex::Regex(re),
+        )) = ignore.ignore_list
+        else {
+            panic!("a regex ignore list");
+        };
+        assert!(re.matches("VENDOR/a.js"));
         assert_eq!(
             group_of(serde_json::json!({ "output": { "advancedChunks": groups } })),
             ["vendor-react"]
@@ -13870,6 +14578,15 @@ mod tests {
 
     #[test]
     fn base_normalization_and_application() {
+        // decodedBase: the joins take the decoded base, BASE_URL the encoded.
+        assert_eq!(decoded_base("/my%20app/").unwrap(), "/my app/");
+        assert_eq!(decoded_base("my%20app").unwrap(), "/my app/");
+        assert_eq!(decoded_base("/a%2Fb/").unwrap(), "/a%2Fb/");
+        assert_eq!(vite_base_url("/my%20app/"), "/my%20app/");
+        assert!(decoded_base("/bad%zz/")
+            .unwrap_err()
+            .to_string()
+            .contains("malformed"));
         assert_eq!(normalize_base("/"), "/");
         assert_eq!(normalize_base(""), "./");
         assert_eq!(normalize_base("./"), "./");

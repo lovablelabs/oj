@@ -3,7 +3,10 @@
 use std::path::Path;
 
 use crate::defines::has_prefix;
-use crate::{import_meta_env_defines_with, load_with, resolve_node_env, with_process_env, Env};
+use crate::{
+    import_meta_env_defines_with, load_parsed_with, resolve_node_env_from, with_process_env, Env,
+    LoadedEnv,
+};
 
 /// The `.env` files of one root and mode, the NODE_ENV they resolve to, and
 /// the prefixes that decide which vars reach client code.
@@ -39,10 +42,17 @@ impl AppEnv {
         prefixes: Vec<String>,
         default_node_env: &str,
     ) -> Self {
-        let loaded = env_dir
-            .map(|dir| load_with(env, dir, mode))
+        let LoadedEnv {
+            vars: loaded,
+            node_env: file_node_env,
+        } = env_dir
+            .map(|dir| load_parsed_with(env, dir, mode))
             .unwrap_or_default();
-        let node_env = resolve_node_env(env.knobs.node_env.as_deref(), &loaded, default_node_env);
+        let node_env = resolve_node_env_from(
+            env.knobs.node_env.as_deref(),
+            file_node_env.as_deref(),
+            default_node_env,
+        );
         AppEnv {
             mode: mode.to_string(),
             loaded,
@@ -156,6 +166,28 @@ mod tests {
         let none = Env::from_vars(Vec::<(String, String)>::new());
         let app = AppEnv::resolve(&none, dir.path(), "production", vec![], "production");
         assert_eq!(app.node_env(), "development", ".env NODE_ENV=development");
+    }
+
+    /// Vite reads the file's NODE_ENV before dotenv-expand runs (env.ts sets
+    /// VITE_USER_NODE_ENV from `parsed.NODE_ENV` first), so `NODE_ENV=${A}`
+    /// is the literal `${A}` to it: not `development`, whatever `A` holds.
+    #[test]
+    fn node_env_is_the_files_raw_value_not_its_expansion() {
+        let dir = dir_with(&[(".env", "NODE_ENV=${A}\nA=development\n")]);
+        let none = Env::from_vars(Vec::<(String, String)>::new());
+        let app = AppEnv::resolve(&none, dir.path(), "production", vec![], "production");
+        assert_eq!(
+            app.node_env(),
+            "production",
+            "the raw `${{A}}` is not `development`"
+        );
+        assert!(
+            app.loaded()
+                .contains(&("NODE_ENV".to_string(), "development".to_string())),
+            "the expanded variable itself still reads as development"
+        );
+        let parsed = load_parsed_with(&none, dir.path(), "production");
+        assert_eq!(parsed.node_env.as_deref(), Some("${A}"));
     }
 
     #[test]

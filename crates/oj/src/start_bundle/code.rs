@@ -330,7 +330,7 @@ impl Plugin for StartCodePlugin {
         // block below expands (the plugin's exclude is node_modules). A
         // build's rewrite alone (the emitter marks one): the dev server has
         // no helper module to serve and expands its globs first.
-        if app && self.urls.is_some() && code.contains("import(") {
+        if app && self.urls.is_some() && oj_compiler::glob::has_dynamic_import(&code) {
             let out = oj_compiler::glob::expand_dynamic_import_vars_vite_source_aliased(
                 &code,
                 &file,

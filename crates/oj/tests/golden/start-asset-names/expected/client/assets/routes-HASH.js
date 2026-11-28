@@ -1,0 +1,1 @@
+import{t as e}from"./index-HASH.js";var t=`/assets/png/logo-HASH.png`,n=e(),r=()=>(0,n.jsxs)(`main`,{className:`hero`,children:[(0,n.jsx)(`img`,{src:t,alt:``,width:64,height:64}),(0,n.jsx)(`h1`,{children:`Named assets`})]});export{r as component};

@@ -8,6 +8,8 @@ pub struct CssModulesSettings {
     pub locals_convention: Option<String>,
     pub generate_scoped_name: Option<String>,
     pub global_scope: bool,
+    /// Regex sources for the Rust `regex` crate; a RegExp's `i`/`m`/`s` flags
+    /// are spelled inline (see `inline_flags`).
     pub global_module_paths: Vec<String>,
     pub hash_prefix: Option<String>,
 }
@@ -32,10 +34,8 @@ pub fn css_modules(config: &OjConfig) -> CssModulesSettings {
             .flatten()
             .filter_map(|v| match v {
                 serde_json::Value::String(s) => Some(s.clone()),
-                serde_json::Value::Object(o) => o
-                    .get("__oj_regex__")
-                    .and_then(|r| r.as_str())
-                    .map(str::to_string),
+                serde_json::Value::Object(_) => crate::js_regex::js_regex_of(v)
+                    .map(|(source, flags)| crate::js_regex::inline_flags(&source, &flags)),
                 _ => None,
             })
             .collect(),

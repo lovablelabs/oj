@@ -52,6 +52,65 @@ fn sourcemap(s: oj_config::Sourcemap) -> Option<SourceMapType> {
     }
 }
 
+/// rolldown's `minify` and `comments` for a bundle whose `build.minify`
+/// resolved to `minify` / `minifier`. With `"esbuild"` rolldown's minifier
+/// stays off and the plugin host's vite:esbuild-transpile minifies each
+/// chunk in renderChunk, as Vite's build does; `false` is rolldown's
+/// `'dce-only'`, as Vite maps it. Comments as Vite's output options set
+/// them: none survive a minified build, all three kinds stay otherwise.
+fn minify_options(
+    minify: bool,
+    minifier: oj_config::Minifier,
+) -> (
+    rolldown_common::RawMinifyOptions,
+    rolldown_common::CommentsOptions,
+) {
+    let options = match minifier {
+        oj_config::Minifier::Esbuild => rolldown_common::RawMinifyOptions::Bool(false),
+        _ => crate::build::rolldown_minify(minify),
+    };
+    (options, crate::build::vite_output_comments(minify, false))
+}
+
+/// A server environment's `build.minify`, as Vite resolves it per
+/// environment (build.ts: a server consumer's default is `false`, the
+/// client's `'oxc'`, and a top-level `build.minify` the user set reaches
+/// every environment). The extracted config carries each environment's
+/// resolved value (`environments.<name>.build.minify`); without one, the
+/// user's own top-level `build.minify`, else off. oj minified every bundle
+/// off the top-level default, so the Node server bundle and the Cloudflare
+/// Worker lost their lines and comments where `vite build` keeps them.
+fn environment_minify(
+    start: &StartConfig,
+    env_name: &str,
+) -> (
+    rolldown_common::RawMinifyOptions,
+    rolldown_common::CommentsOptions,
+) {
+    let own = start
+        .config
+        .environments
+        .as_ref()
+        .and_then(|e| e.get(env_name))
+        .and_then(|e| e.get("build"))
+        .and_then(|b| b.get("minify"))
+        .and_then(|v| match v {
+            serde_json::Value::Bool(b) => Some(oj_config::BoolOrString::Bool(*b)),
+            serde_json::Value::String(s) => Some(oj_config::BoolOrString::Str(s.clone())),
+            _ => None,
+        });
+    let value = own.or_else(|| start.config.build.as_ref().and_then(|b| b.minify.clone()));
+    let (minify, minifier) = match value {
+        None | Some(oj_config::BoolOrString::Bool(false)) => (false, oj_config::Minifier::Off),
+        Some(oj_config::BoolOrString::Str(s)) if s == "false" => (false, oj_config::Minifier::Off),
+        Some(oj_config::BoolOrString::Str(s)) if s == "esbuild" => {
+            (true, oj_config::Minifier::Esbuild)
+        }
+        Some(_) => (true, oj_config::Minifier::Oxc),
+    };
+    minify_options(minify, minifier)
+}
+
 fn input(name: &str, path: &Path) -> InputItem {
     InputItem {
         name: Some(name.to_string()),
@@ -425,15 +484,10 @@ pub(crate) async fn build(
         start.client_main_fields(),
         Some(start.client_conditions()),
     );
-    // rolldown's minifier for the bundles. With `build.minify: "esbuild"` it
-    // stays off and the plugin host's vite:esbuild-transpile minifies each chunk
-    // in renderChunk, as Vite's build does. Comments as Vite's output options
-    // set them: none survive a minified build.
-    let minify = match out.minifier {
-        oj_config::Minifier::Esbuild => rolldown_common::RawMinifyOptions::Bool(false),
-        _ => crate::build::rolldown_minify(out.minify),
-    };
-    let comments = crate::build::vite_output_comments(out.minify, false);
+    // rolldown's minifier for the client bundle, off the top-level
+    // `build.minify` (the client environment's; Vite's default is on). A
+    // server environment resolves its own (see `environment_minify`).
+    let (minify, comments) = minify_options(out.minify, out.minifier);
 
     // `?worker` / `?worker&url` in a build: Vite's bundleWorkerEntry bundles
     // the worker entry on its own (the client's transform and define) with
@@ -914,6 +968,10 @@ pub(crate) async fn build(
             plugins
         };
         let mut server_aliases = start.server_aliases();
+        // The server environment's own `build.minify`: off by default where
+        // the client's is on (see `environment_minify`).
+        let server_env = cf_env.as_ref().map_or("ssr", |env| env.name.as_str());
+        let (server_minify, server_comments) = environment_minify(&start, server_env);
         let worker_dir = match &cf_env {
             Some(env) => {
                 let dir = server_out_dir.clone();
@@ -971,8 +1029,8 @@ pub(crate) async fn build(
                         ),
                         dir: Some(dir.to_string_lossy().into_owned()),
                         format: Some(OutputFormat::Esm),
-                        minify: Some(minify.clone()),
-                        comments: Some(comments),
+                        minify: Some(server_minify.clone()),
+                        comments: Some(server_comments),
                         // Vite declares every top-level binding with `var` (topLevelVar).
                         top_level_var: Some(true),
                         experimental: Some(crate::build::vite_mode_experimental()),
@@ -1085,8 +1143,8 @@ pub(crate) async fn build(
                         )),
                         dir: Some(dist.to_string_lossy().into_owned()),
                         format: Some(OutputFormat::Esm),
-                        minify: Some(minify.clone()),
-                        comments: Some(comments),
+                        minify: Some(server_minify.clone()),
+                        comments: Some(server_comments),
                         // Vite declares every top-level binding with `var` (topLevelVar).
                         top_level_var: Some(true),
                         experimental: Some(crate::build::vite_mode_experimental()),

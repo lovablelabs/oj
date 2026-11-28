@@ -1,0 +1,8 @@
+@import "./a.css" print;
+@import "./b.css" layer(x) supports(display: grid) screen;
+@import "./d.css" (min-width: 1px);
+@import url(https://x/y.css);
+
+.own {
+  color: blue;
+}

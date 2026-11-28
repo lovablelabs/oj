@@ -12,8 +12,8 @@ use lightningcss::stylesheet::{MinifyOptions, ParserFlags, ParserOptions, StyleS
 
 use crate::lightning::LightningOptions;
 use crate::modules::{
-    composed_sheet, is_css_module, module_exports, module_is_scoped, scoped_name_pattern,
-    ComposedSheet, ScopedNames,
+    composed_sheet, is_css_module, module_exports, module_is_scoped, prepare_module,
+    scoped_name_pattern, ComposedSheet, PreparedModule, ScopedNames,
 };
 use crate::rebase::{css_base_dir, dev_url_of, rewrite_css_image_set, rewrite_dependencies};
 use crate::resolve::CssResolve;
@@ -162,12 +162,18 @@ pub fn scope_css_module(
 ) -> Result<CssOutput, String> {
     let scoped = module_is_scoped(url, resolve);
     let modules = scoped.then(modules_config);
-    let stylesheet = parse_stylesheet(source, url, modules, ParserFlags::empty())?;
+    let mode = Mode::default();
+    let prepared = if scoped {
+        prepare_module(source, url, resolve, 0, mode)
+    } else {
+        PreparedModule::unchanged(source)
+    };
+    let stylesheet = parse_stylesheet(&prepared.css, url, modules, ParserFlags::empty())?;
     let result = stylesheet
         .to_css(PrinterOptions::default())
         .map_err(|err| format!("css print error in {url}: {err}"))?;
     let (exports, composed) = match result.exports {
-        Some(map) => module_exports(map, url, resolve, 0, &result.code),
+        Some(map) => module_exports(map, url, resolve, 0, &result.code, &prepared, mode),
         None => (Vec::new(), Vec::new()),
     };
     Ok(named_by_default(
@@ -176,6 +182,7 @@ pub fn scope_css_module(
             exports: Some(exports),
         },
         scoped.then(|| ScopedNames::new(scope_source, url, resolve)),
+        &prepared.globals,
     ))
 }
 
@@ -194,13 +201,18 @@ fn modules_config() -> css_modules::Config {
     }
 }
 
-/// A module's marked locals renamed in its sheet and class map.
-fn named_by_default(out: CssOutput, names: Option<ScopedNames<'_>>) -> CssOutput {
+/// A module's marked locals renamed in its sheet and class map; a
+/// `@keyframes` name in `globals` is left as written.
+fn named_by_default(
+    out: CssOutput,
+    names: Option<ScopedNames<'_>>,
+    globals: &std::collections::HashSet<String>,
+) -> CssOutput {
     let Some(names) = names else {
         return out;
     };
     CssOutput {
-        css: names.rename(&out.css),
+        css: names.rename(&out.css, globals),
         exports: out.exports.map(|exports| {
             exports
                 .into_iter()
@@ -342,11 +354,18 @@ pub(crate) fn compile_css_parts(
     let scoped = is_module_file && module_is_scoped(url, resolve);
     let modules = scoped.then(modules_config);
     let names = scoped.then(|| ScopedNames::new(scope_source.unwrap_or(source), url, resolve));
+    // The values and keyframes pre-pass; the default names still hash and
+    // look lines up in the source as written.
+    let prepared = if scoped {
+        prepare_module(source, url, resolve, depth, mode)
+    } else {
+        PreparedModule::unchanged(source)
+    };
     // `css.lightningcss` belongs to the build minify (Vite's minifyCSS), the
     // only lightningcss pass Vite runs under its default transformer.
     let lightning = mode.minify.then_some(resolve.lightning);
     let flags = lightning.map_or(ParserFlags::empty(), |l| l.parser_flags());
-    let mut stylesheet = parse_stylesheet(source, url, modules, flags)?;
+    let mut stylesheet = parse_stylesheet(&prepared.css, url, modules, flags)?;
 
     // Vite lowers to `build.cssTarget` only in its build minify (minifyCSS),
     // so an unminified build compile keeps the sheet's syntax. No targets (dev)
@@ -400,7 +419,7 @@ pub(crate) fn compile_css_parts(
     // The marked sheet, which the class map's order and contents follow.
     let mut marked = None;
     if let Some(names) = &names {
-        let renamed = names.rename(&css);
+        let renamed = names.rename(&css, &prepared.globals);
         marked = Some(std::mem::replace(&mut css, renamed));
     }
     if mode.source_map {
@@ -417,8 +436,15 @@ pub(crate) fn compile_css_parts(
     let mut composed = Vec::new();
     let exports = match result.exports {
         Some(map) => {
-            let (pairs, sheets) =
-                module_exports(map, url, resolve, depth, marked.as_deref().unwrap_or(""));
+            let (pairs, sheets) = module_exports(
+                map,
+                url,
+                resolve,
+                depth,
+                marked.as_deref().unwrap_or(""),
+                &prepared,
+                mode,
+            );
             composed = sheets;
             Some(
                 pairs

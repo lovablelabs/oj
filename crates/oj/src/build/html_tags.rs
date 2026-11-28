@@ -175,6 +175,24 @@ pub(super) fn page_refs(html: &str, is_css_request: impl Fn(&str) -> bool) -> Ve
     out
 }
 
+/// The `async` attribute of every `<script type="module">` of the page, in
+/// document order, a `vite-ignore`d one excepted: public and external
+/// scripts and inline modules count, as html.ts counts them for the
+/// modulepreload polyfill and the entry tag's `async`.
+pub(super) fn module_script_async_flags(html: &str) -> Vec<bool> {
+    let mut out = Vec::new();
+    for (_, tag, name) in tags(html) {
+        if !name.eq_ignore_ascii_case("script")
+            || !html_attr(tag, "type").is_some_and(|t| t.eq_ignore_ascii_case("module"))
+            || has_attr(tag, "vite-ignore")
+        {
+            continue;
+        }
+        out.push(has_attr(tag, "async"));
+    }
+    out
+}
+
 /// `html` without the elements of `refs` (Vite's transform removes them, with
 /// the whitespace before them when it is all that precedes them on the line,
 /// the line break included).

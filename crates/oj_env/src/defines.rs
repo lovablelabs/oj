@@ -28,13 +28,31 @@ pub fn with_process_env(
 /// carrying it), any other `.env` value is ignored with a warning as Vite does;
 /// otherwise the command's default (`production` for build, `development` for
 /// serve). `import.meta.env.DEV`/`PROD` and `process.env.NODE_ENV` follow it.
+///
+/// `loaded` is the expanded list; Vite reads the file's NODE_ENV before
+/// expansion (env.ts sets `VITE_USER_NODE_ENV` from the parsed files, then
+/// expands), so a caller holding a [`crate::LoadedEnv`] passes its
+/// `node_env` to [`resolve_node_env_from`] instead.
 pub fn resolve_node_env(shell: Option<&str>, loaded: &[(String, String)], default: &str) -> String {
+    let file = loaded
+        .iter()
+        .find(|(k, _)| k == "NODE_ENV")
+        .map(|(_, v)| v.as_str());
+    resolve_node_env_from(shell, file, default)
+}
+
+/// [`resolve_node_env`] over the NODE_ENV the `.env` files assign as
+/// written, before expansion (Vite env.ts: `parsed.NODE_ENV` is read into
+/// `VITE_USER_NODE_ENV` before `expand` runs, so `NODE_ENV=${A}` is the
+/// literal `${A}` to it, not what `A` holds). An empty value is unset, as
+/// `parsed.NODE_ENV &&` leaves it.
+pub fn resolve_node_env_from(shell: Option<&str>, file: Option<&str>, default: &str) -> String {
     if let Some(v) = shell.filter(|v| !v.is_empty()) {
         return v.to_string();
     }
-    if let Some((_, v)) = loaded.iter().find(|(k, _)| k == "NODE_ENV") {
+    if let Some(v) = file.filter(|v| !v.is_empty()) {
         if v == "development" {
-            return v.clone();
+            return v.to_string();
         }
         // The dev server recomputes its defines after the plugin host boots; warn once.
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

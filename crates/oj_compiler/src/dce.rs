@@ -166,7 +166,7 @@ struct Analysis<'s, 'a> {
     written: HashSet<SymbolId>,
     removable: HashSet<SymbolId>,
     by_at: HashMap<u32, usize>,
-    typeof_refs: HashSet<oxc_syntax::reference::ReferenceId>,
+    type_refs: HashSet<oxc_syntax::reference::ReferenceId>,
     program: &'s Program<'a>,
 }
 
@@ -186,7 +186,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
     fn new(code: &'s str, program: &'s Program<'a>, semantic: &'s Semantic<'a>) -> Self {
         let scoping = semantic.scoping();
         let root = scoping.root_scope_id();
-        let (spans, typeof_refs) = reference_spans(program);
+        let (spans, type_refs) = reference_spans(program);
         let mut collect = Collect {
             scoping,
             root,
@@ -213,10 +213,12 @@ impl<'s, 'a> Analysis<'s, 'a> {
                 if reference.is_write() {
                     written.insert(d.symbol);
                 }
-                // Babel's scope counts value references, and a `typeof x`
-                // type query's outside a type annotation (see
-                // `reference_spans`), not a type annotation's.
-                if reference.is_read() || typeof_refs.contains(&rid) {
+                // Babel's scope counts value references, and a type
+                // reference outside a type annotation (see
+                // `reference_spans`), not a type annotation's. A plain
+                // write (`cached = 1`) is a constant violation, no
+                // reference.
+                if reference.is_read() || (type_refs.contains(&rid) && !reference.is_write()) {
                     // An export specifier's local has no identifier node: it
                     // sits outside every binding and keeps it.
                     let span = spans
@@ -232,7 +234,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
             code,
             scoping,
             by_at,
-            typeof_refs,
+            type_refs,
             decls,
             reads,
             written,
@@ -253,7 +255,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
                 .iter()
                 .any(|&rid| {
                     let r = self.scoping.get_reference(rid);
-                    r.is_read() || self.typeof_refs.contains(&rid)
+                    r.is_read() || (self.type_refs.contains(&rid) && !r.is_write())
                 }),
         }
     }
@@ -582,14 +584,17 @@ impl<'a> Visit<'a> for Collect<'_> {
     }
 }
 
-/// Every identifier reference's span, by reference id, and the ones inside
-/// a `typeof` type query that Babel's scope counts as a reference (oxc
-/// resolves it to a plain type reference): a value read in a type alias, a
-/// type argument, an `as` / `satisfies` / `<T>` type, a type parameter's
-/// constraint, an `extends` clause. Not one under a type annotation (`: T`
-/// of a parameter, variable, return, property or method signature, a
-/// function type's parameter or return): Babel's scope collector skips every
-/// `TSTypeAnnotation`, so `typeof x` there reads nothing.
+/// Every identifier reference's span, by reference id, and the ones in a
+/// type position that Babel's scope counts as a reference (oxc resolves
+/// them as type references, not reads): a type reference (`type R = Role`,
+/// `z.infer<..>`'s `z`, `1 as Cls`, `implements A`, `interface I extends
+/// B`, `<T extends C>`) or a `typeof` query in a type alias, a type
+/// argument, an `as` / `satisfies` / `<T>` type, a type parameter's
+/// constraint, an `extends` clause. Babel's scope collector records every
+/// identifier but a qualified name's right side, and skips every
+/// `TSTypeAnnotation` (`: T` of a parameter, variable, return, property or
+/// method signature, a function type's parameter or return), so a type
+/// under an annotation reads nothing.
 fn reference_spans(
     program: &Program,
 ) -> (
@@ -600,23 +605,17 @@ fn reference_spans(
     #[derive(Default)]
     struct Spans {
         spans: HashMap<oxc_syntax::reference::ReferenceId, Span>,
-        typeof_refs: HashSet<oxc_syntax::reference::ReferenceId>,
-        in_query: usize,
+        type_refs: HashSet<oxc_syntax::reference::ReferenceId>,
         in_annotation: usize,
     }
     impl<'a> Visit<'a> for Spans {
         fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
             if let Some(id) = it.reference_id.get() {
                 self.spans.insert(id, it.span);
-                if self.in_query > 0 && self.in_annotation == 0 {
-                    self.typeof_refs.insert(id);
+                if self.in_annotation == 0 {
+                    self.type_refs.insert(id);
                 }
             }
-        }
-        fn visit_ts_type_query(&mut self, it: &oxc_ast::ast::TSTypeQuery<'a>) {
-            self.in_query += 1;
-            walk::walk_ts_type_query(self, it);
-            self.in_query -= 1;
         }
         fn visit_ts_type_annotation(&mut self, it: &oxc_ast::ast::TSTypeAnnotation<'a>) {
             self.in_annotation += 1;
@@ -626,7 +625,7 @@ fn reference_spans(
     }
     let mut s = Spans::default();
     s.visit_program(program);
-    (s.spans, s.typeof_refs)
+    (s.spans, s.type_refs)
 }
 
 /// The names a binding pattern declares (Babel's `findVariables`).
@@ -1599,6 +1598,33 @@ mod tests {
             out.starts_with("import { x, y, z } from \"./m\";\n"),
             "{out}"
         );
+    }
+
+    // Babel's scope records every identifier but a `TSQualifiedName`'s right
+    // side, so a type reference outside a type annotation (`type R = Role`,
+    // `z.infer<string>`'s `z`, `1 as Cls`, `implements A`, `interface I
+    // extends B`, `<T extends C>`) keeps its import as a `typeof` query
+    // does; one under an annotation (`let v: Role`) does not. Babel's output
+    // for both modules keeps the whole import (an earlier oj counted only
+    // value reads and `typeof` queries, and dropped the three).
+    #[test]
+    fn babel_a_type_reference_outside_an_annotation_keeps_its_import() {
+        let before = "import { Role, z, Cls } from \"./m\";\nexport const s = keep(() => [Role, z, Cls]);\ntype R = Role;\ntype V = z.infer<string>;\nexport const w = 1 as Cls;\n";
+        let out = dce(before, "() => [Role, z, Cls]");
+        assert!(
+            out.starts_with("import { Role, z, Cls } from \"./m\";\n"),
+            "{out}"
+        );
+        let before = "import { A, B, C } from \"./m\";\nexport const s = keep(() => [A, B, C]);\nclass K implements A {}\ninterface I extends B {}\nfunction g<T extends C>() {}\nexport { K, g };\n";
+        let out = dce(before, "() => [A, B, C]");
+        assert!(
+            out.starts_with("import { A, B, C } from \"./m\";\n"),
+            "{out}"
+        );
+        // Under an annotation alone: gone, as before.
+        let before = "import { Role } from \"./m\";\nexport const s = keep(() => [Role]);\nlet v: Role;\nexport function f(a: Role): Role { return a; }\n";
+        let out = dce(before, "() => [Role]");
+        assert!(!out.contains("import { Role }"), "{out}");
     }
 
     // Start's provider compile makes the module's exports local

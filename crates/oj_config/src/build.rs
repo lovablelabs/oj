@@ -211,22 +211,37 @@ fn expand_targets(raw: Vec<String>) -> Vec<String> {
 }
 
 /// `build.target` as the engine list oxc lowers to, presets expanded; unset
-/// means Vite's default baseline.
+/// means Vite's default baseline, and `false` (no lowering: Vite build.ts
+/// hands rolldown no transform target) is None.
+pub fn build_targets_opt(config: &OjConfig) -> Option<Vec<String>> {
+    let raw = match build_opt(config, |b| b.target.as_ref()) {
+        None => vec!["baseline-widely-available".into()],
+        Some(target) => target.to_vec()?,
+    };
+    Some(expand_targets(raw))
+}
+
+/// [`build_targets_opt`] with `build.target: false` flattened to an empty
+/// list. Callers that lower code should move to `build_targets_opt`, whose
+/// None says "do not lower" apart from an empty engine list.
 pub fn build_targets(config: &OjConfig) -> Vec<String> {
-    let raw = build_opt(config, |b| b.target.as_ref()).map_or_else(
-        || vec!["baseline-widely-available".into()],
-        StringOrList::to_vec,
-    );
-    expand_targets(raw)
+    build_targets_opt(config).unwrap_or_default()
 }
 
 /// `build.cssTarget` as an engine list for CSS lowering, presets expanded;
-/// unset follows `build.target` (Vite).
-pub fn build_css_targets(config: &OjConfig) -> Vec<String> {
+/// unset follows `build.target` (Vite build.ts `cssTarget ?? target`), and
+/// `false` (its own or the inherited one) is None.
+pub fn build_css_targets_opt(config: &OjConfig) -> Option<Vec<String>> {
     match build_opt(config, |b| b.css_target.as_ref()) {
-        Some(raw) => expand_targets(raw.to_vec()),
-        None => build_targets(config),
+        Some(raw) => raw.to_vec().map(expand_targets),
+        None => build_targets_opt(config),
     }
+}
+
+/// [`build_css_targets_opt`] with `false` flattened to an empty list; see
+/// [`build_targets`].
+pub fn build_css_targets(config: &OjConfig) -> Vec<String> {
+    build_css_targets_opt(config).unwrap_or_default()
 }
 
 /// `build.cssMinify` (Vite build.ts): unset follows `build.minify` for the
@@ -370,11 +385,27 @@ pub fn build_inputs(config: &OjConfig) -> Vec<String> {
     }
 }
 
-/// `build.outDir`, defaulted: the dep scan's html glob skips it.
+/// The output directory, defaulted to `dist`: `rollupOptions.output.dir`
+/// when set (Vite build.ts spreads `output` over `{ dir: outDir }`, so it
+/// wins, and getResolvedOutDirs empties it), else `build.outDir`. An
+/// `output` array takes its first member's `dir` (Vite builds every member;
+/// oj writes one bundle). The dep scan's html glob skips it too.
 pub fn build_out_dir(config: &OjConfig) -> String {
-    build_opt(config, |b| b.out_dir.as_ref())
-        .cloned()
-        .unwrap_or_else(|| "dist".to_string())
+    let output_dir = rolldown_options(config)
+        .and_then(|ro| ro.get("output"))
+        .and_then(|output| match output {
+            serde_json::Value::Array(outputs) => outputs.first(),
+            one => Some(one),
+        })
+        .and_then(|output| output.get("dir"))
+        .and_then(|dir| dir.as_str())
+        .filter(|dir| !dir.is_empty());
+    match output_dir {
+        Some(dir) => dir.to_string(),
+        None => build_opt(config, |b| b.out_dir.as_ref())
+            .cloned()
+            .unwrap_or_else(|| "dist".to_string()),
+    }
 }
 
 /// `build.manifest` of the `env_name` environment: its own
@@ -516,6 +547,65 @@ mod build_option_defaults_tests {
         );
     }
 
+    /// Vite build.ts: `target: false` turns the lowering off (rolldown gets
+    /// no transform target); `cssTarget` follows `target` unless set.
+    #[test]
+    fn target_false_loads_and_reads_as_none() {
+        let off = cfg(r#"{"build":{"target":false}}"#);
+        assert_eq!(off.build.as_ref().unwrap().target, Some(BuildTarget::Off));
+        assert_eq!(build_targets_opt(&off), None);
+        assert_eq!(
+            build_css_targets_opt(&off),
+            None,
+            "cssTarget follows target"
+        );
+        assert!(
+            build_targets(&off).is_empty(),
+            "the flat reader has no engines"
+        );
+        assert_eq!(
+            build_targets_opt(&cfg(r#"{"build":{"target":"es2015"}}"#)),
+            Some(vec!["es2015".to_string()])
+        );
+        assert_eq!(
+            build_targets_opt(&cfg("{}")),
+            Some(build_targets(&cfg("{}"))),
+            "unset is the baseline, through both readers"
+        );
+        let css_off = cfg(r#"{"build":{"target":"es2020","cssTarget":false}}"#);
+        assert_eq!(
+            build_targets_opt(&css_off),
+            Some(vec!["es2020".to_string()])
+        );
+        assert_eq!(build_css_targets_opt(&css_off), None);
+        let css_on = cfg(r#"{"build":{"target":false,"cssTarget":"safari14"}}"#);
+        assert_eq!(build_targets_opt(&css_on), None);
+        assert_eq!(
+            build_css_targets_opt(&css_on),
+            Some(vec!["safari14".to_string()])
+        );
+        let err = serde_json::from_str::<OjConfig>(r#"{"build":{"target":true}}"#).unwrap_err();
+        assert!(err.to_string().contains("`true` names none"), "{err}");
+    }
+
+    /// `build.minify: "terser"` picks terser in Vite; oj has no terser pass and
+    /// minifies with rolldown's own (oxc) minifier.
+    #[test]
+    fn terser_is_taken_as_oxc() {
+        assert_eq!(
+            build_minifier(&cfg(r#"{"build":{"minify":"terser"}}"#)),
+            Minifier::Oxc
+        );
+        assert_eq!(
+            build_minifier(&cfg(r#"{"build":{"minify":"esbuild"}}"#)),
+            Minifier::Esbuild
+        );
+        assert_eq!(
+            build_minifier(&cfg(r#"{"build":{"minify":false}}"#)),
+            Minifier::Off
+        );
+    }
+
     #[test]
     fn module_preload_polyfill_defaults_on() {
         assert!(module_preload_polyfill(&cfg("{}")));
@@ -565,6 +655,44 @@ mod build_option_defaults_tests {
     fn build_out_dir_defaults_to_dist() {
         assert_eq!(build_out_dir(&cfg("{}")), "dist");
         assert_eq!(build_out_dir(&cfg(r#"{"build":{"outDir":"out"}}"#)), "out");
+    }
+
+    /// Vite build.ts: `{ dir: outDir, ...output }`, so `output.dir` wins over
+    /// `build.outDir` (and getResolvedOutDirs empties it).
+    #[test]
+    fn rollup_output_dir_wins_over_out_dir() {
+        assert_eq!(
+            build_out_dir(&cfg(
+                r#"{"build":{"outDir":"a","rollupOptions":{"output":{"dir":"b"}}}}"#
+            )),
+            "b"
+        );
+        assert_eq!(
+            build_out_dir(&cfg(
+                r#"{"build":{"outDir":"a","rollupOptions":{"output":{"dir":"b"}},"rolldownOptions":{"output":{"dir":"c"}}}}"#
+            )),
+            "c",
+            "rolldownOptions before rollupOptions"
+        );
+        assert_eq!(
+            build_out_dir(&cfg(
+                r#"{"build":{"outDir":"a","rollupOptions":{"output":[{"dir":"b"},{"dir":"c"}]}}}"#
+            )),
+            "b",
+            "an output array's first member"
+        );
+        assert_eq!(
+            build_out_dir(&cfg(
+                r#"{"build":{"outDir":"a","rollupOptions":{"output":{"format":"es"}}}}"#
+            )),
+            "a",
+            "no output.dir: outDir stands"
+        );
+        assert_eq!(
+            build_out_dir(&cfg(r#"{"build":{"rollupOptions":{"output":{"dir":""}}}}"#)),
+            "dist",
+            "an empty dir is unset, as `dir ?` reads it"
+        );
     }
 
     #[test]

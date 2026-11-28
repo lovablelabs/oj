@@ -337,9 +337,8 @@ impl StartConfig {
         let jsx = oj_config::jsx_settings(&self.config);
         let classic = jsx.runtime.as_deref() == Some("classic");
         rolldown_common::BundlerTransformOptions {
-            target: Some(rolldown_common::Either::Right(oj_config::build_targets(
-                &self.config,
-            ))),
+            // `build.target: false` hands rolldown no target, as Vite does.
+            target: oj_config::build_targets_opt(&self.config).map(rolldown_common::Either::Right),
             jsx: Some(rolldown_common::Either::Right(
                 rolldown_common::JsxOptions {
                     runtime: Some(if classic { "classic" } else { "automatic" }.to_string()),
@@ -487,8 +486,10 @@ pub(crate) fn write_server_fn_resolver(
         // plugin gives it in Vite dev, which a file imported outside oj's
         // bundles calls under (a browser `import("/src/x.functions.ts")`).
         for f in fns {
-            let handler = json(&format!("{}_createServerFn_handler", f.name));
-            let mut ids = vec![oj_compiler::server_fns::server_fn_id(&rel, &f.name)];
+            // The handler sibling's name: `<name>_createServerFn_handler`,
+            // versioned (`_1`) for a name declared twice in one module.
+            let handler = json(&f.handler);
+            let mut ids = vec![oj_compiler::server_fns::handler_id(&rel, &f.handler)];
             if dev {
                 ids.push(oj_compiler::server_fns::vite_dev_server_fn_id(
                     &rel, &f.name,

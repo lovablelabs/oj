@@ -62,6 +62,16 @@ pub fn nearest_package_dir(dir: &Path) -> Option<&Path> {
         .find(|d| manifest_loads(&d.join("package.json")))
 }
 
+/// The `type` field of the package.json Vite's `findNearestPackageData(root)`
+/// answers with: the nearest at or above `root` that loads (an `app/` without
+/// a manifest under a `"type": "module"` package is `module`). None when no
+/// manifest is found or the nearest one has no `type`. The SSR output's
+/// extension follows it (build.ts: `.mjs`/`.cjs` against the package type).
+pub fn nearest_package_type(root: &Path) -> Option<String> {
+    let dir = nearest_package_dir(root)?;
+    manifest_type(&dir.join("package.json")).flatten()
+}
+
 /// Whether Vite's `loadPackageData` returns for this package.json.
 fn manifest_loads(path: &Path) -> bool {
     manifest_type(path).is_some()
@@ -278,7 +288,7 @@ mod public_dir_tests {
                 "localsConvention":"camelCaseOnly",
                 "generateScopedName":"__oj_fn__",
                 "scopeBehaviour":"global",
-                "globalModulePaths":[{"__oj_regex__":"global\\.css$"},"legacy"],
+                "globalModulePaths":[{"__oj_regex__":"global\\.css$"},"legacy",{"__oj_regex__":"\\.Global\\.css$","flags":"i"}],
                 "getJSON":"__oj_fn__"
             }}}"#,
         )
@@ -289,7 +299,12 @@ mod public_dir_tests {
         assert!(m.global_scope);
         assert_eq!(
             m.global_module_paths,
-            vec!["global\\.css$".to_string(), "legacy".to_string()]
+            vec![
+                "global\\.css$".to_string(),
+                "legacy".to_string(),
+                "(?i)\\.Global\\.css$".to_string()
+            ],
+            "a RegExp's `i` flag is kept inline for the regex crate"
         );
         assert_eq!(
             css_modules(&serde_json::from_str("{}").unwrap()),
@@ -579,5 +594,33 @@ mod cache_dir_tests {
         assert_eq!(cache_dir(&none, &root), root.join(".vite"));
         std::fs::create_dir_all(root.join("node_modules")).unwrap();
         assert_eq!(cache_dir(&none, &root), root.join("node_modules/.vite"));
+    }
+}
+
+#[cfg(test)]
+mod nearest_package_type_tests {
+    use super::*;
+
+    /// Vite's `findNearestPackageData(root)` walks up from the root: an `app/`
+    /// without a manifest under a `"type": "module"` package is `module`.
+    #[test]
+    fn walks_up_to_the_nearest_manifests_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("pkg");
+        let app = pkg.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(pkg.join("package.json"), r#"{ "type": "module" }"#).unwrap();
+        assert_eq!(nearest_package_type(&app).as_deref(), Some("module"));
+        assert_eq!(nearest_package_type(&pkg).as_deref(), Some("module"));
+
+        // The app's own manifest answers first, with or without a type.
+        std::fs::write(app.join("package.json"), r#"{ "name": "app" }"#).unwrap();
+        assert_eq!(nearest_package_type(&app), None, "the nearest has no type");
+        std::fs::write(app.join("package.json"), r#"{ "type": "commonjs" }"#).unwrap();
+        assert_eq!(nearest_package_type(&app).as_deref(), Some("commonjs"));
+
+        // A manifest Vite's loadPackageData throws on is walked past.
+        std::fs::write(app.join("package.json"), "not json").unwrap();
+        assert_eq!(nearest_package_type(&app).as_deref(), Some("module"));
     }
 }

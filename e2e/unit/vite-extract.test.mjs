@@ -12,10 +12,28 @@ import {
   extractProxy,
   extractResolve,
   extractSsr,
+  markFunctions,
   mergeConfigLite,
   startRouterOptions,
   warnUnsupported,
 } from "../../crates/oj_server/src/assets/vite-extract.mjs";
+
+// A RegExp in a rollup/rolldown option bag crosses to oj as JSON; its flags
+// must come along or `/^@scope\//i` is rebuilt case-sensitively
+// (oj_config::js_regex_of reads `{ __oj_regex__, flags }`).
+test("markFunctions keeps a RegExp's flags beside its source", () => {
+  assert.deepEqual(markFunctions(/^@scope\//i), { __oj_regex__: "^@scope\\/", flags: "i" });
+  assert.deepEqual(markFunctions(/plain/), { __oj_regex__: "plain", flags: "" });
+  assert.deepEqual(markFunctions({ external: [/^node:/gu, "left-pad", () => true], output: { dir: "b" } }), {
+    external: [{ __oj_regex__: "^node:", flags: "gu" }, "left-pad", "__oj_fn__"],
+    output: { dir: "b" },
+  });
+});
+
+test("extractSsr keeps a noExternal RegExp's flags", () => {
+  const out = extractSsr({ noExternal: [/^@Scope\//i, "left-pad"] });
+  assert.deepEqual(out.noExternal, [{ regex: "^@Scope\\/", flags: "i" }, "left-pad"]);
+});
 
 test("optimizeDeps carries needsInterop and force alongside the lists", () => {
   const out = extractOptimizeDeps({

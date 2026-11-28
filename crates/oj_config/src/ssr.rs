@@ -46,9 +46,10 @@ fn external_entries(v: Option<&serde_json::Value>) -> ExternalEntries {
     for item in items {
         match item {
             serde_json::Value::String(s) => out.names.push(s.clone()),
-            serde_json::Value::Object(o) => {
-                if let Some(src) = o.get("regex").and_then(|r| r.as_str()) {
-                    out.regexes.push(src.to_string());
+            serde_json::Value::Object(_) => {
+                if let Some((source, flags)) = crate::js_regex::js_regex_of(item) {
+                    out.regexes
+                        .push(crate::js_regex::inline_flags(&source, &flags));
                 }
             }
             _ => {}

@@ -1,6 +1,7 @@
 //! CSS modules: scoping options, `composes`, `localsConvention` and the JS
 //! module body, matching postcss-modules as Vite configures it.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -201,7 +202,11 @@ impl<'a> ScopedNames<'a> {
             Self::Default { css, hash } => {
                 // `css.substr(0, i).split(/[\r\n]/).length`: a missing name
                 // (i = -1) takes nothing, so line 1; `\r\n` counts twice.
-                let line = css.find(&format!(".{local}")).map_or(1, |i| {
+                // postcss-modules-scope hands generateScopedName the class
+                // as the selector spells it (selector-parser's raw value),
+                // escapes included: `.\31 x` is looked up as written.
+                let escaped = css_escape_ident(local);
+                let line = css.find(&format!(".{escaped}")).map_or(1, |i| {
                     css[..i]
                         .chars()
                         .filter(|c| matches!(c, '\r' | '\n'))
@@ -231,8 +236,9 @@ impl<'a> ScopedNames<'a> {
     /// as lightningcss printed it. Only what postcss-modules scopes is
     /// renamed (a class, an id, a `@keyframes` name and an animation's
     /// reference to one); another custom ident lightningcss marked
-    /// (`view-transition-name`, `@counter-style`) stays as written.
-    pub(crate) fn rename(&self, text: &str) -> String {
+    /// (`view-transition-name`, `@counter-style`) stays as written, and so
+    /// does a `@keyframes` name in `globals` (declared `:global(name)`).
+    pub(crate) fn rename(&self, text: &str, globals: &HashSet<String>) -> String {
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
         let mut before = 0;
@@ -244,7 +250,8 @@ impl<'a> ScopedNames<'a> {
             let local = css_unescape(token);
             let context = &text[..before + start];
             before += pos + DEFAULT_NAME_MARK.len();
-            if scope_of(context).is_none() {
+            let scope = scope_of(context);
+            if scope.is_none() || (scope == Some(Scope::Keyframes) && globals.contains(&local)) {
                 out.push_str(token);
                 rest = &rest[pos + DEFAULT_NAME_MARK.len()..];
                 continue;
@@ -276,8 +283,9 @@ impl<'a> ScopedNames<'a> {
 /// exporting the names not met yet. So `@keyframes spin {} .a { animation:
 /// spin 1s }` exports `a, spin`, and `.a {} @keyframes spin {} .b {}` exports
 /// `a, b, spin`. Another custom ident lightningcss marked (a `@counter-style`
-/// name) is not exported.
-pub(crate) fn export_order(text: &str) -> Vec<String> {
+/// name) is not exported, nor is a `@keyframes` name in `globals`
+/// (declared `:global(name)`), though a reference to it still is.
+pub(crate) fn export_order(text: &str, globals: &HashSet<String>) -> Vec<String> {
     let mut rules: Vec<String> = Vec::new();
     let mut keyframes: Vec<String> = Vec::new();
     let mut at = 0;
@@ -285,12 +293,13 @@ pub(crate) fn export_order(text: &str) -> Vec<String> {
         let end = at + pos;
         let start = ident_start(&text[..end]);
         at = end + DEFAULT_NAME_MARK.len();
+        let local = css_unescape(&text[start..end]);
         let list = match scope_of(&text[..start]) {
             Some(Scope::Local | Scope::Reference) => &mut rules,
+            Some(Scope::Keyframes) if globals.contains(&local) => continue,
             Some(Scope::Keyframes) => &mut keyframes,
             None => continue,
         };
-        let local = css_unescape(&text[start..end]);
         if !list.contains(&local) {
             list.push(local);
         }
@@ -419,6 +428,44 @@ fn css_unescape(token: &str) -> String {
     out
 }
 
+/// `name` as cssparser serializes an identifier, which is how lightningcss
+/// prints a class and how a selector spells an escaped one: a leading digit
+/// (or one after a leading `-`) and a control character as a hex escape
+/// with its closing space, another character outside the name set
+/// backslashed.
+fn css_escape_ident(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    if let Some(after) = name.strip_prefix("--") {
+        out.push_str("--");
+        rest = after;
+    } else if name == "-" {
+        return "\\-".to_string();
+    } else {
+        if let Some(after) = rest.strip_prefix('-') {
+            out.push('-');
+            rest = after;
+        }
+        if let Some(digit) = rest.chars().next().filter(char::is_ascii_digit) {
+            out.push_str(&format!("\\{:x} ", digit as u32));
+            rest = &rest[1..];
+        }
+    }
+    for c in rest.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii() {
+            out.push(c);
+        } else if c == '\0' {
+            out.push('\u{FFFD}');
+        } else if c.is_ascii_control() {
+            out.push_str(&format!("\\{:x} ", c as u32));
+        } else {
+            out.push('\\');
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The file a compile `url` names on disk: an absolute path as-is, else
 /// root-relative.
 fn module_file_path(url: &str, resolve: &CssResolve<'_>) -> Option<PathBuf> {
@@ -431,56 +478,232 @@ fn module_file_path(url: &str, resolve: &CssResolve<'_>) -> Option<PathBuf> {
     joined.is_file().then_some(joined)
 }
 
-/// lodash `camelCase`: words split on non-alphanumerics and lower-to-upper
-/// transitions, the first lowercased, the rest capitalized.
+/// lodash.camelcase 4.3.0: `words(deburr(s).replace(/['’]/g, ''))`, the
+/// first word lowercased and the rest capitalized (`upperFirst` of the
+/// lowercased word).
 fn camel_case(s: &str) -> String {
-    let mut words: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut prev_lower = false;
-    for c in s.chars() {
-        let boundary = !c.is_alphanumeric() || (c.is_uppercase() && prev_lower);
-        if boundary && !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
-        }
-        if !c.is_alphanumeric() {
-            prev_lower = false;
+    let deburred: String = deburr(s)
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '’'))
+        .collect();
+    let mut out = String::new();
+    for (i, word) in lodash_words(&deburred).iter().enumerate() {
+        let lower = word.to_lowercase();
+        if i == 0 {
+            out.push_str(&lower);
             continue;
         }
-        prev_lower = c.is_lowercase() || c.is_ascii_digit();
-        cur.push(c);
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    let mut out = String::new();
-    for (i, w) in words.iter().enumerate() {
-        let lower = w.to_lowercase();
         let mut chars = lower.chars();
-        match chars.next() {
-            Some(first) if i > 0 => {
-                out.extend(first.to_uppercase());
-                out.push_str(chars.as_str());
-            }
-            _ => out.push_str(&lower),
+        if let Some(first) = chars.next() {
+            out.extend(first.to_uppercase());
+        }
+        out.push_str(chars.as_str());
+    }
+    out
+}
+
+/// lodash `deburr`: Latin-1 Supplement and Latin Extended-A letters to
+/// basic Latin, combining marks removed.
+fn deburr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match deburr_letter(c) {
+            Some(plain) => out.push_str(plain),
+            None if matches!(c, '\u{300}'..='\u{36f}' | '\u{fe20}'..='\u{fe23}' | '\u{20d0}'..='\u{20f0}') =>
+                {}
+            None => out.push(c),
         }
     }
     out
 }
 
-/// postcss-modules' `dashesCamelCase`: only `-x` runs become `X`.
-fn dashes_camel_case(s: &str) -> String {
-    let mut out = String::new();
-    let mut upper_next = false;
-    for c in s.chars() {
-        if c == '-' {
-            upper_next = true;
-        } else if std::mem::take(&mut upper_next) {
-            out.extend(c.to_uppercase());
-        } else {
-            out.push(c);
+/// lodash's `deburredLetters` table.
+fn deburr_letter(c: char) -> Option<&'static str> {
+    Some(match c {
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' => "A",
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
+        'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => "C",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'Ð' | 'Ď' | 'Đ' => "D",
+        'ð' | 'ď' | 'đ' => "d",
+        'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => "E",
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => "G",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'Ĥ' | 'Ħ' => "H",
+        'ĥ' | 'ħ' => "h",
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => "I",
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'Ĵ' => "J",
+        'ĵ' => "j",
+        'Ķ' => "K",
+        'ķ' | 'ĸ' => "k",
+        'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => "L",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+        'Ñ' | 'Ń' | 'Ņ' | 'Ň' | 'Ŋ' => "N",
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŋ' => "n",
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ŏ' | 'Ő' => "O",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'Ŕ' | 'Ŗ' | 'Ř' => "R",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'Ś' | 'Ŝ' | 'Ş' | 'Š' => "S",
+        'ś' | 'ŝ' | 'ş' | 'š' => "s",
+        'Ţ' | 'Ť' | 'Ŧ' => "T",
+        'ţ' | 'ť' | 'ŧ' => "t",
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => "U",
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'Ŵ' => "W",
+        'ŵ' => "w",
+        'Ý' | 'Ŷ' | 'Ÿ' => "Y",
+        'ý' | 'ÿ' | 'ŷ' => "y",
+        'Ź' | 'Ż' | 'Ž' => "Z",
+        'ź' | 'ż' | 'ž' => "z",
+        'Æ' => "Ae",
+        'æ' => "ae",
+        'Þ' => "Th",
+        'þ' => "th",
+        'ß' | 'ſ' => "ss",
+        'Ĳ' => "IJ",
+        'ĳ' => "ij",
+        'Œ' => "Oe",
+        'œ' => "oe",
+        'ŉ' => "'n",
+        _ => return None,
+    })
+}
+
+/// lodash `words`: `asciiWords` (runs of ASCII alphanumerics and non-ASCII
+/// characters) unless the string has a case change, a letter next to a
+/// digit or a character outside `[a-zA-Z0-9 ]`, then `unicodeWords`.
+fn lodash_words(s: &str) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let has_unicode_word = bytes.windows(2).any(|w| {
+        (w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+            || (w[0].is_ascii_digit() && w[1].is_ascii_alphabetic())
+            || (w[0].is_ascii_alphabetic() && w[1].is_ascii_digit())
+    }) || bytes.windows(3).any(|w| {
+        w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase() && w[2].is_ascii_lowercase()
+    }) || s.chars().any(|c| !(c.is_ascii_alphanumeric() || c == ' '));
+    if !has_unicode_word {
+        return s
+            .split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+    unicode_words(s)
+}
+
+/// lodash's `reUnicodeWord`, alternative by alternative at each position:
+/// an optional upper then lowers before a break, an upper or the end; a
+/// run of uppers (and other letters) before a break, the end or an upper
+/// followed by a lower; an optional upper then lowers; uppers; digits; an
+/// emoji (here any astral character). The contractions the pattern allows
+/// never occur: the apostrophes are gone before `words` runs.
+fn unicode_words(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let is_upper = |c: char| matches!(c, 'A'..='Z' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{de}');
+    let is_lower = |c: char| matches!(c, 'a'..='z' | '\u{df}'..='\u{f6}' | '\u{f8}'..='\u{ff}');
+    let is_digit = |c: char| c.is_ascii_digit();
+    let is_break = |c: char| {
+        matches!(c, '\u{ac}' | '\u{b1}' | '\u{d7}' | '\u{f7}')
+            || matches!(c, '\0'..='\u{2f}' | '\u{3a}'..='\u{40}' | '\u{5b}'..='\u{60}' | '\u{7b}'..='\u{bf}')
+            || matches!(c, '\u{2000}'..='\u{206f}')
+            || matches!(
+                c,
+                '\u{1680}' | '\u{180e}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+            )
+    };
+    let is_dingbat = |c: char| matches!(c, '\u{2700}'..='\u{27bf}');
+    let is_astral = |c: char| c as u32 > 0xffff;
+    let is_misc = |c: char| {
+        !(is_astral(c) || is_break(c) || is_digit(c) || is_dingbat(c) || is_lower(c) || is_upper(c))
+    };
+    let is_lower_misc = |c: char| is_lower(c) || is_misc(c);
+    let is_upper_misc = |c: char| is_upper(c) || is_misc(c);
+    let run = |from: usize, pred: &dyn Fn(char) -> bool| -> usize {
+        chars[from..].iter().take_while(|c| pred(**c)).count()
+    };
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let mut end = None;
+        // rsUpper? rsLower+ (?= rsBreak | rsUpper | $)
+        {
+            let start = i + usize::from(is_upper(c));
+            let n = run(start, &is_lower);
+            if n > 0
+                && chars
+                    .get(start + n)
+                    .is_none_or(|&next| is_break(next) || is_upper(next))
+            {
+                end = Some(start + n);
+            }
+        }
+        // rsUpperMisc+ (?= rsBreak | rsUpper rsLowerMisc | $), backtracking
+        if end.is_none() {
+            let n = run(i, &is_upper_misc);
+            end = (1..=n)
+                .rev()
+                .find(|&k| {
+                    let at = i + k;
+                    match chars.get(at) {
+                        None => true,
+                        Some(&next) => {
+                            is_break(next)
+                                || (is_upper(next)
+                                    && chars.get(at + 1).is_some_and(|&c2| is_lower_misc(c2)))
+                        }
+                    }
+                })
+                .map(|k| i + k);
+        }
+        // rsUpper? rsLowerMisc+
+        if end.is_none() {
+            let start = i + usize::from(is_upper(c));
+            let n = run(start, &is_lower_misc);
+            if n > 0 {
+                end = Some(start + n);
+            }
+        }
+        // rsUpper+
+        if end.is_none() {
+            let n = run(i, &is_upper);
+            if n > 0 {
+                end = Some(i + n);
+            }
+        }
+        // rsDigits
+        if end.is_none() {
+            let n = run(i, &is_digit);
+            if n > 0 {
+                end = Some(i + n);
+            }
+        }
+        // rsEmoji
+        if end.is_none() && (is_dingbat(c) || is_astral(c)) {
+            end = Some(i + 1);
+        }
+        match end {
+            Some(end) => {
+                words.push(chars[i..end].iter().collect());
+                i = end;
+            }
+            None => i += 1,
         }
     }
-    out
+    words
+}
+
+/// postcss-modules' `dashesCamelCase`: `string.replace(/-+(\w)/g, (_, c)
+/// => c.toUpperCase())`, `\w` being ASCII: `a--b` is `aB`, `foo-` and
+/// `a-é` stay.
+fn dashes_camel_case(s: &str) -> String {
+    static DASHES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-+([A-Za-z0-9_])").unwrap());
+    DASHES
+        .replace_all(s, |caps: &regex::Captures<'_>| caps[1].to_ascii_uppercase())
+        .into_owned()
 }
 
 /// `localsConvention` on an export map, as postcss-modules'
@@ -517,6 +740,405 @@ fn apply_locals_convention(
     out
 }
 
+/// What postcss-modules-values and -local-by-default do to a module's
+/// source ahead of the scoping, done here before lightningcss parses it
+/// (which drops an `@value` rule, and a `@keyframes :global(x)` block on
+/// the `:`): the `@value` definitions and imports collected and removed,
+/// each name substituted for its value, whole words in every declaration
+/// value, selector and at-rule prelude (icss-utils' replaceSymbols), and a
+/// `@keyframes :global(x)` / `:local(x)` prelude unwrapped.
+pub(crate) struct PreparedModule<'a> {
+    pub css: Cow<'a, str>,
+    /// `@keyframes :global(name)` names: left as written and not exported.
+    /// An `animation: name` reference is still scoped and exported, as
+    /// local-by-default wraps every reference that is not an alias.
+    pub globals: HashSet<String>,
+    /// The `@value` definitions in order, substituted, imports included:
+    /// postcss-modules-values exports them ahead of the classes.
+    pub values: Vec<(String, String)>,
+    /// The files `@value … from "spec"` named, compiled: the loader writes
+    /// their sheets before the module's own, after the `composes` files'.
+    pub value_deps: Vec<(String, Option<ComposedModule>)>,
+}
+
+impl<'a> PreparedModule<'a> {
+    /// A plain sheet, or a module in global mode: nothing to do.
+    pub(crate) fn unchanged(css: &'a str) -> Self {
+        PreparedModule {
+            css: Cow::Borrowed(css),
+            globals: HashSet::new(),
+            values: Vec::new(),
+            value_deps: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn prepare_module<'a>(
+    source: &'a str,
+    url: &str,
+    resolve: &CssResolve<'_>,
+    depth: u8,
+    mode: Mode,
+) -> PreparedModule<'a> {
+    let mut prepared = PreparedModule::unchanged(source);
+    if source.contains("@value") {
+        prepared.css = Cow::Owned(collect_values(
+            source,
+            url,
+            resolve,
+            depth,
+            mode,
+            &mut prepared,
+        ));
+    }
+    if prepared.css.contains("keyframes") {
+        let css = unwrap_keyframes_scope(&prepared.css, &mut prepared.globals);
+        prepared.css = Cow::Owned(css);
+    }
+    prepared
+}
+
+/// local-by-default on a `@keyframes` prelude: `:global(x)` becomes `x`,
+/// left global; `:local(x)` becomes `x`, scoped as a bare name is.
+fn unwrap_keyframes_scope(css: &str, globals: &mut HashSet<String>) -> String {
+    static KEYFRAMES_SCOPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(@(?:-[a-z]+-)?keyframes)\s+:(global|local)\s*\(([^{)]+)\)\s*\{").unwrap()
+    });
+    KEYFRAMES_SCOPE
+        .replace_all(css, |caps: &regex::Captures<'_>| {
+            let name = caps[3].trim();
+            if caps[2].eq_ignore_ascii_case("global") {
+                globals.insert(name.to_string());
+            }
+            format!("{} {name} {{", &caps[1])
+        })
+        .into_owned()
+}
+
+/// postcss-modules-values: every `@value` rule removed; `name: value`
+/// defines (the value with the earlier names substituted), `a, b as c from
+/// "spec"` imports the file's exports (a `from` naming a defined value
+/// takes the value); then, with any definition, every name is substituted
+/// through the sheet. The exports are the definitions, in order.
+fn collect_values(
+    source: &str,
+    url: &str,
+    resolve: &CssResolve<'_>,
+    depth: u8,
+    mode: Mode,
+    prepared: &mut PreparedModule<'_>,
+) -> String {
+    static VALUE_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^(.+?|\([\s\S]+?\))\s+from\s+("[^"]*"|'[^']*'|[A-Za-z0-9_-]+)$"#).unwrap()
+    });
+    static VALUE_DEFINITION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:\s+|^)([A-Za-z0-9_-]+):?(.*?)$").unwrap());
+    static VALUE_ALIAS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^([A-Za-z0-9_-]+)(?:\s+as\s+([A-Za-z0-9_-]+))?").unwrap());
+    static PARENS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\(\s*([\s\S]+)\s*\)$").unwrap());
+    static COMMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*,\s*").unwrap());
+    static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/\*.*?\*/").unwrap());
+
+    let mut defs: Vec<(String, String)> = Vec::new();
+    let mut imports = 0;
+    let define = |defs: &mut Vec<(String, String)>, key: &str, value: String| match defs
+        .iter_mut()
+        .find(|(k, _)| k == key)
+    {
+        Some((_, v)) => *v = value,
+        None => defs.push((key.to_string(), value)),
+    };
+    let stripped = rewrite_parts(source, &mut |name, params| {
+        if !name.eq_ignore_ascii_case("@value") {
+            return false;
+        }
+        let params = params.trim();
+        if let Some(m) = VALUE_IMPORT.captures(params) {
+            let mut path = m[2].to_string();
+            if let Some((_, value)) = defs.iter().find(|(k, _)| *k == path) {
+                path = value.clone();
+            }
+            let spec = path.trim_matches(|c| c == '"' || c == '\'').to_string();
+            let at = match prepared.value_deps.iter().position(|(s, _)| *s == spec) {
+                Some(at) => at,
+                None => {
+                    let module = dependency_exports(&spec, url, resolve, depth, mode);
+                    prepared.value_deps.push((spec.clone(), module));
+                    prepared.value_deps.len() - 1
+                }
+            };
+            let aliases = PARENS.replace(&m[1], "$1");
+            for alias in COMMA.split(&aliases) {
+                let Some(a) = VALUE_ALIAS.captures(alias) else {
+                    eprintln!("oj: css module {url}: @value import \"{alias}\" is invalid");
+                    continue;
+                };
+                let theirs = &a[1];
+                let mine = a.get(2).map_or(theirs, |m| m.as_str());
+                let value = prepared.value_deps[at]
+                    .1
+                    .as_ref()
+                    .and_then(|module| module.exports.get(theirs).cloned());
+                let value = value.unwrap_or_else(|| {
+                    eprintln!("oj: css module {url}: cannot resolve `@value {theirs} from {path}`");
+                    let placeholder =
+                        mine.replace(|c: char| !(c.is_ascii_alphanumeric() || c == '_'), "_");
+                    format!("i__const_{placeholder}_{imports}")
+                });
+                imports += 1;
+                define(&mut defs, mine, value);
+            }
+            return true;
+        }
+        let Some(m) = VALUE_DEFINITION.captures(params) else {
+            return true;
+        };
+        let (key, value) = (&m[1], &m[2]);
+        let normalized = COMMENT.replace_all(value, "");
+        if normalized.is_empty() {
+            eprintln!("oj: css module {url}: invalid value definition: {params}");
+            return true;
+        }
+        let value = if normalized.trim().is_empty() {
+            value
+        } else {
+            value.trim()
+        };
+        let value = replace_value_symbols(value, &defs);
+        define(&mut defs, key, value);
+        true
+    });
+    prepared.values = defs;
+    if prepared.values.is_empty() {
+        return stripped;
+    }
+    let defs = &prepared.values;
+    rewrite_parts_mapped(&stripped, &|text| replace_value_symbols(text, defs))
+}
+
+/// icss-utils' replaceValueSymbols: each `[$]?[\w-]+` token (`\w` ASCII)
+/// that names a definition is replaced, once, left to right. A comment is
+/// left alone (postcss keeps it out of a value).
+fn replace_value_symbols(text: &str, defs: &[(String, String)]) -> String {
+    let bytes = text.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if text[i..].starts_with("/*") {
+            let end = text[i + 2..]
+                .find("*/")
+                .map_or(bytes.len(), |e| i + 2 + e + 2);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'$' || is_word(bytes[i]) {
+            let start = i;
+            i += usize::from(bytes[i] == b'$');
+            while i < bytes.len() && is_word(bytes[i]) {
+                i += 1;
+            }
+            let token = &text[start..i];
+            match defs.iter().find(|(k, _)| k == token) {
+                Some((_, value)) if token != "$" => out.push_str(value),
+                _ => out.push_str(token),
+            }
+            continue;
+        }
+        let c = text[i..].chars().next().expect("char at a byte boundary");
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// A stylesheet's statements at every depth, as postcss reads them, for a
+/// text rewrite that leaves comments and property names alone.
+enum Part<'a> {
+    /// Whitespace and comments between statements.
+    Gap(&'a str),
+    /// `@name` and its params (the text through the block's `{` or the
+    /// `;`, exclusive); `open` when a block follows.
+    AtRule {
+        name: &'a str,
+        params: &'a str,
+        open: bool,
+    },
+    /// A rule's selector; its block follows.
+    Rule(&'a str),
+    /// `prop: value` (the value from after the colon); `prop` alone when
+    /// there is no colon.
+    Decl {
+        prop: &'a str,
+        value: Option<&'a str>,
+    },
+    Semi,
+    Close,
+}
+
+fn parts(css: &str) -> Vec<Part<'_>> {
+    let bytes = css.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        loop {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if css[i..].starts_with("/*") {
+                i = css[i + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |e| i + 2 + e + 2);
+            } else {
+                break;
+            }
+        }
+        if i > start {
+            out.push(Part::Gap(&css[start..i]));
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'}' => {
+                out.push(Part::Close);
+                i += 1;
+                continue;
+            }
+            b';' => {
+                out.push(Part::Semi);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let (end, terminator) = statement_terminator(css, i);
+        let text = &css[i..end];
+        let open = terminator == Some(b'{');
+        if let Some(name) = text.strip_prefix('@') {
+            let name_len = 1 + name
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(name.len());
+            out.push(Part::AtRule {
+                name: &text[..name_len],
+                params: &text[name_len..],
+                open,
+            });
+        } else if open {
+            out.push(Part::Rule(text));
+        } else {
+            out.push(match text.find(':') {
+                Some(colon) => Part::Decl {
+                    prop: &text[..colon],
+                    value: Some(&text[colon + 1..]),
+                },
+                None => Part::Decl {
+                    prop: text,
+                    value: None,
+                },
+            });
+        }
+        i = end + usize::from(open);
+    }
+    out
+}
+
+/// Where the statement starting at `from` ends: the byte of its `;`, `{`
+/// or (not its own) `}` outside strings, parentheses and comments, or the
+/// end of `css`.
+fn statement_terminator(css: &str, from: usize) -> (usize, Option<u8>) {
+    let bytes = css.as_bytes();
+    let mut i = from;
+    let mut quote: Option<u8> = None;
+    let mut parens = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(_) if b == b'\\' => i += 1,
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None => match b {
+                b'\\' => i += 1,
+                b'"' | b'\'' => quote = Some(b),
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i = css[i + 2..]
+                        .find("*/")
+                        .map_or(bytes.len(), |e| i + 2 + e + 2);
+                    continue;
+                }
+                b'(' => parens += 1,
+                b')' => parens = parens.saturating_sub(1),
+                b';' | b'{' | b'}' if parens == 0 => return (i, Some(b)),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    (bytes.len(), None)
+}
+
+/// `css` with each blockless at-rule `drop(name, params)` says to removed
+/// (its `;` with it), the rest as written.
+fn rewrite_parts(css: &str, drop: &mut dyn FnMut(&str, &str) -> bool) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut skip_semi = false;
+    for part in parts(css) {
+        match part {
+            Part::AtRule {
+                name,
+                params,
+                open: false,
+            } if drop(name, params) => {
+                skip_semi = true;
+                continue;
+            }
+            Part::Semi if skip_semi => {}
+            other => write_part(&mut out, &other, &|s| s.to_string()),
+        }
+        skip_semi = false;
+    }
+    out
+}
+
+/// `css` with every at-rule prelude, selector and declaration value passed
+/// through `map`.
+fn rewrite_parts_mapped(css: &str, map: &dyn Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(css.len());
+    for part in parts(css) {
+        write_part(&mut out, &part, map);
+    }
+    out
+}
+
+fn write_part(out: &mut String, part: &Part<'_>, map: &dyn Fn(&str) -> String) {
+    match part {
+        Part::Gap(s) => out.push_str(s),
+        Part::AtRule { name, params, open } => {
+            out.push_str(name);
+            out.push_str(&map(params));
+            if *open {
+                out.push('{');
+            }
+        }
+        Part::Rule(selector) => {
+            out.push_str(&map(selector));
+            out.push('{');
+        }
+        Part::Decl { prop, value } => {
+            out.push_str(prop);
+            if let Some(value) = value {
+                out.push(':');
+                out.push_str(&map(value));
+            }
+        }
+        Part::Semi => out.push(';'),
+        Part::Close => out.push('}'),
+    }
+}
+
 /// A sheet postcss-modules' loader writes before a module's own: a file a
 /// `composes: … from` names, compiled, by its resolved path.
 pub(crate) type ComposedSheet = (PathBuf, String);
@@ -541,27 +1163,44 @@ pub(crate) fn module_exports(
     resolve: &CssResolve<'_>,
     depth: u8,
     marked: &str,
+    prepared: &PreparedModule<'_>,
+    mode: Mode,
 ) -> (Vec<(String, String)>, Vec<ComposedSheet>) {
-    let order = export_order(marked);
+    let order = export_order(marked, &prepared.globals);
     let exports: Vec<(&str, &CssModuleExport)> = order
         .iter()
         .filter_map(|name| map.get_key_value(name.as_str()))
         .map(|(name, export)| (name.as_str(), export))
         .collect();
-    let specifiers = import_order(exports.iter().map(|(_, export)| *export));
-    let deps: HashMap<&str, Option<ComposedModule>> = specifiers
+    // extract-imports prepends its `:import`s to the values plugin's, so the
+    // loader fetches (and writes) the `composes` files first.
+    let mut specifiers = import_order(exports.iter().map(|(_, export)| *export));
+    let mut deps: HashMap<&str, Option<ComposedModule>> = specifiers
         .iter()
-        .map(|spec| (*spec, dependency_exports(spec, url, resolve, depth)))
+        .map(|spec| (*spec, dependency_exports(spec, url, resolve, depth, mode)))
         .collect();
+    for (spec, module) in &prepared.value_deps {
+        if !specifiers.contains(&spec.as_str()) {
+            specifiers.push(spec);
+            deps.insert(spec, module.clone());
+        }
+    }
     let composer = Composer {
         by_scoped: map.values().map(|e| (e.name.as_str(), e)).collect(),
         deps: &deps,
         url,
     };
-    let pairs: Vec<(String, String)> = exports
-        .iter()
-        .map(|(name, export)| (name.to_string(), composer.value(export, &mut Vec::new())))
-        .collect();
+    // The values plugin prepends its `:export`, so the parser reads the
+    // values before the classes; a class named like a value takes the
+    // value's place with the class's name, as a JS object assignment does.
+    let mut pairs: Vec<(String, String)> = prepared.values.clone();
+    for (name, export) in &exports {
+        let value = composer.value(export, &mut Vec::new());
+        match pairs.iter_mut().find(|(k, _)| k == name) {
+            Some((_, v)) => *v = value,
+            None => pairs.push((name.to_string(), value)),
+        }
+    }
     // FileSystemLoader.finalSource: the traced files sorted children first,
     // each written once.
     let mut sheets: Vec<ComposedSheet> = Vec::new();
@@ -633,7 +1272,8 @@ fn import_order<'a>(exports: impl Iterator<Item = &'a CssModuleExport>) -> Vec<&
 }
 
 /// A `composes: … from "spec"` file as compiled.
-struct ComposedModule {
+#[derive(Clone)]
+pub(crate) struct ComposedModule {
     exports: HashMap<String, String>,
     /// The file, resolved: the loader writes each file once.
     path: PathBuf,
@@ -695,12 +1335,15 @@ impl<'a> Composer<'a> {
 
 /// The module file a `composes: ... from "spec"` names (relative,
 /// root-absolute or aliased), compiled with the same settings: its export
-/// map, its own sheet and the sheets of its own `from` files.
+/// map, its own sheet and the sheets of its own `from` files. In dev its
+/// urls are rebased from its own directory (`mode.rebase`), the sheet
+/// being served from the composing module's url.
 fn dependency_exports(
     spec: &str,
     url: &str,
     resolve: &CssResolve<'_>,
     depth: u8,
+    mode: Mode,
 ) -> Option<ComposedModule> {
     if depth > 8 {
         return None;
@@ -724,8 +1367,12 @@ fn dependency_exports(
         Some(rel) => format!("/{}", rel.display()),
         None => dep.to_string_lossy().into_owned(),
     };
+    let dep_mode = Mode {
+        rebase: mode.rebase,
+        ..Mode::default()
+    };
     let (out, composed) =
-        compile_css_parts(&dep_url, &source, None, Mode::default(), resolve, depth + 1).ok()?;
+        compile_css_parts(&dep_url, &source, None, dep_mode, resolve, depth + 1).ok()?;
     Some(ComposedModule {
         exports: out.exports?.into_iter().collect(),
         path: dep,
@@ -1110,13 +1757,279 @@ mod tests {
             "{}",
             out.css
         );
-        // A hex escape (a leading digit) and its closing space stay whole.
+        // A hex escape (a leading digit) and its closing space stay whole,
+        // and the line is the selector's as written (`.\31 x`, line 2):
+        // postcss-modules-scope hands generateScopedName the raw class.
         assert!(
-            get("1x").starts_with("_1x_") && get("1x").ends_with("_1"),
+            get("1x").starts_with("_1x_") && get("1x").ends_with("_2"),
             "{exports:?}"
         );
         let tail = get("1x")["_1x".len()..].to_string();
         assert!(out.css.contains(&format!("._\\31 x{tail}")), "{}", out.css);
+        // Recorded from Vite 8.4: `.q` line 1, `.\31 x` line 2, `.a\:b`
+        // line 3, the map keys unescaped.
+        let out = compile_css(
+            "/src/e3.module.css",
+            ".q { color: red; }\n.\\31 x { color: blue; }\n.a\\:b { color: green; }\n",
+            false,
+        )
+        .unwrap();
+        let exports = out.exports.unwrap();
+        assert_eq!(
+            exports
+                .iter()
+                .map(|(k, v)| (k.as_str(), &v[v.len() - 2..]))
+                .collect::<Vec<_>>(),
+            [("q", "_1"), ("1x", "_2"), ("a:b", "_3")]
+        );
+        assert!(
+            out.css.contains("._\\31 x_") && out.css.contains("._a\\:b_"),
+            "{}",
+            out.css
+        );
+    }
+
+    /// local-by-default unwraps a `@keyframes :global(x)` prelude to `x`,
+    /// left global and not exported, and `:local(x)` to `x`, scoped; an
+    /// `animation: x` reference is wrapped `:local()` either way, so the
+    /// map still has `spin`, scoped at the declaration, as Vite 8.4's does
+    /// (`a, spin, b, pulse`), and the sheet keeps `@keyframes spin`.
+    #[test]
+    fn global_and_local_keyframes_preludes_follow_local_by_default() {
+        let src = "@keyframes :global(spin){to{opacity:1}} .a{animation:spin 1s}\n@keyframes :local(pulse){to{opacity:0}} .b{animation:pulse 1s}";
+        let out = compile_css("/a.module.css", src, true).unwrap();
+        let exports = out.exports.unwrap();
+        assert_eq!(
+            exports.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["a", "spin", "b", "pulse"]
+        );
+        let get = |k: &str| exports.iter().find(|(n, _)| n == k).unwrap().1.clone();
+        assert!(out.css.contains("@keyframes spin{"), "{}", out.css);
+        assert!(!out.css.contains("@keyframes _spin"), "{}", out.css);
+        assert!(
+            get("spin").starts_with("_spin_") && get("spin").ends_with("_1"),
+            "{exports:?}"
+        );
+        assert!(
+            out.css.contains(&format!("animation:1s {}", get("spin"))),
+            "{}",
+            out.css
+        );
+        assert!(get("pulse").starts_with("_pulse_"), "{exports:?}");
+        assert!(
+            out.css.contains(&format!("@keyframes {}{{", get("pulse"))),
+            "{}",
+            out.css
+        );
+        assert!(
+            !out.css.contains(":global") && !out.css.contains(":local"),
+            "{}",
+            out.css
+        );
+        // The two-step path (dev, the build's normal slot) agrees.
+        let cfg = CssResolveConfig::default();
+        let scoped = scope_css_module("/a.module.css", src, src, &cfg.as_ref()).unwrap();
+        assert_eq!(scoped.exports, Some(exports));
+        assert!(scoped.css.contains("@keyframes spin {"), "{}", scoped.css);
+    }
+
+    /// postcss-modules-values: `@value name: value;` defines, the names are
+    /// substituted whole-word through declaration values, selectors and
+    /// at-rule preludes (not property names), a later value may use an
+    /// earlier one, and the values lead the map (Vite 8.4: `primary, gap,
+    /// dark, a, b, tomato`).
+    #[test]
+    fn at_value_definitions_substitute_and_lead_the_exports() {
+        let src = "@value primary: tomato;\n@value gap: 4px;\n@value dark: color-mix(in srgb, primary, black);\n.a { color: primary; margin: gap; gap: gap; border: 1px solid dark }\n@media (min-width: gap) { .b { color: primary } }\n.primary { color: red }\n";
+        let out = compile_css("/v.module.css", src, true).unwrap();
+        let exports = out.exports.unwrap();
+        assert_eq!(
+            exports.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["primary", "gap", "dark", "a", "b", "tomato"]
+        );
+        let get = |k: &str| exports.iter().find(|(n, _)| n == k).unwrap().1.clone();
+        assert_eq!(get("primary"), "tomato");
+        assert_eq!(get("gap"), "4px");
+        assert_eq!(get("dark"), "color-mix(in srgb, tomato, black)");
+        assert!(
+            get("a").starts_with("_a_") && get("a").ends_with("_4"),
+            "{exports:?}"
+        );
+        // `.primary` is `.tomato` before the scoping; no `.tomato` in the
+        // source, so line 1.
+        assert!(
+            get("tomato").starts_with("_tomato_") && get("tomato").ends_with("_1"),
+            "{exports:?}"
+        );
+        // lightningcss reorders the declarations and lowers the color-mix.
+        for want in [
+            "color:tomato",
+            "margin:4px",
+            "gap:4px",
+            "@media (width>=4px)",
+            "._tomato_",
+        ] {
+            assert!(out.css.contains(want), "{want} in {}", out.css);
+        }
+        assert!(
+            !out.css.contains("@value") && !out.css.contains("primary"),
+            "{}",
+            out.css
+        );
+        // The reviewer's shape: two values and a class, in that order.
+        let out = compile_css(
+            "/w.module.css",
+            "@value primary: tomato;\n@value gap: 4px;\n.a { color: primary; margin: gap }",
+            true,
+        )
+        .unwrap();
+        let exports = out.exports.unwrap();
+        assert_eq!(exports.len(), 3);
+        assert_eq!(exports[0], ("primary".to_string(), "tomato".to_string()));
+        assert_eq!(exports[1], ("gap".to_string(), "4px".to_string()));
+        assert!(
+            exports[2].0 == "a" && exports[2].1.starts_with("_a_") && exports[2].1.ends_with("_3")
+        );
+        assert!(out.css.contains("color:tomato;margin:4px"), "{}", out.css);
+    }
+
+    /// `@value a as b, c from "./x.css"` imports another module's exports
+    /// (values or classes), and the file's sheet is written before the
+    /// module's own, once, like a `composes` file's (Vite 8.4: `p, gap, x`).
+    #[test]
+    fn at_value_imports_take_another_modules_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("v.module.css"),
+            "@value primary: tomato;\n@value gap: 4px;\n.a { color: primary }\n",
+        )
+        .unwrap();
+        let source = "@value primary as p, gap from \"./v.module.css\";\n.x { color: p; margin: gap; composes: a from \"./v.module.css\" }\n";
+        std::fs::write(src.join("v2.module.css"), source).unwrap();
+        let cfg = CssResolveConfig {
+            root: dir.path().to_path_buf(),
+            minify: true,
+            ..Default::default()
+        };
+        let out = compile_css_with("/src/v2.module.css", source, &cfg.as_ref()).unwrap();
+        let exports = out.exports.unwrap();
+        assert_eq!(
+            exports.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["p", "gap", "x"]
+        );
+        assert_eq!(exports[0].1, "tomato");
+        assert_eq!(exports[1].1, "4px");
+        let x: Vec<&str> = exports[2].1.split(' ').collect();
+        assert!(
+            x.len() == 2 && x[0].starts_with("_x_") && x[1].starts_with("_a_"),
+            "{exports:?}"
+        );
+        assert!(out.css.contains("color:tomato;margin:4px"), "{}", out.css);
+        assert_eq!(
+            out.css.matches(&format!(".{}", x[1])).count(),
+            1,
+            "the composed file once: {}",
+            out.css
+        );
+        assert!(
+            out.css.find(x[1]).unwrap() < out.css.find(x[0]).unwrap(),
+            "{}",
+            out.css
+        );
+    }
+
+    /// lodash.camelcase, as postcss-modules' `camelCase` convention runs it:
+    /// digit runs are words, an upper run stops before an upper followed by
+    /// a lower, letters are deburred.
+    #[test]
+    fn camel_case_is_lodashs() {
+        for (input, want) in [
+            ("text-2xl", "text2Xl"),
+            ("grid2col", "grid2Col"),
+            ("FOOBar", "fooBar"),
+            ("café-x", "cafeX"),
+            ("XMLHttpRequest", "xmlHttpRequest"),
+            ("foo_bar", "fooBar"),
+            ("Plain", "plain"),
+            ("my-class", "myClass"),
+            ("__FOO_BAR__", "fooBar"),
+            ("don't-stop", "dontStop"),
+            ("a1", "a1"),
+            ("1a", "1A"),
+        ] {
+            assert_eq!(camel_case(input), want, "{input}");
+        }
+    }
+
+    /// postcss-modules' `dashesCamelCase`: `string.replace(/-+(\w)/g, (_, c)
+    /// => c.toUpperCase())`.
+    #[test]
+    fn dashes_camel_case_is_postcss_modules() {
+        for (input, want) in [
+            ("foo-", "foo-"),
+            ("a--b", "aB"),
+            ("a-é", "a-é"),
+            ("my-class", "myClass"),
+            ("foo_bar", "foo_bar"),
+            ("text-2xl", "text2xl"),
+            ("-x", "X"),
+        ] {
+            assert_eq!(dashes_camel_case(input), want, "{input}");
+        }
+    }
+
+    /// A `composes: … from` file's sheet is served from the composing
+    /// module's url, so in dev its relative urls are rebased from its own
+    /// directory, not the module's; the build keeps them as written, as
+    /// Vite's does.
+    #[test]
+    fn a_composed_files_urls_rebase_from_its_own_directory_in_dev() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(
+            src.join("sub/b.module.css"),
+            ".b { background: url(./i.png) }\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("sub/i.png"), b"png").unwrap();
+        let source = ".a { composes: b from \"./sub/b.module.css\"; color: red }\n";
+        std::fs::write(src.join("a.module.css"), source).unwrap();
+        let cfg = CssResolveConfig {
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let dev = compile_css_dev("/src/a.module.css", source, false, &cfg.as_ref()).unwrap();
+        assert!(dev.css.contains("/src/sub/i.png"), "{}", dev.css);
+        assert!(!dev.css.contains("./i.png"), "{}", dev.css);
+        let built = compile_css_with("/src/a.module.css", source, &cfg.as_ref()).unwrap();
+        assert!(
+            built.css.contains("./i.png") && !built.css.contains("/src/"),
+            "{}",
+            built.css
+        );
+    }
+
+    /// postcss-modules-scope resolves `composes` as it walks the rules: a
+    /// class composed before its own rule is "referenced class name not
+    /// found", and Vite's build fails. lightningcss resolves it, so the
+    /// sheet compiles here: a known divergence, pinned.
+    #[test]
+    fn a_class_composed_before_its_rule_compiles_here_where_vite_errors() {
+        let out = compile_css(
+            "/f.module.css",
+            ".a { composes: b; color: red }\n.b { color: blue }\n",
+            true,
+        )
+        .unwrap();
+        let exports = out.exports.unwrap();
+        let a: Vec<&str> = exports[0].1.split(' ').collect();
+        assert!(
+            a.len() == 2 && a[0].starts_with("_a_") && a[1].starts_with("_b_"),
+            "{exports:?}"
+        );
     }
 
     // `css.modules.hashPrefix` salts the hash, as postcss-modules'.

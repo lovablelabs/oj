@@ -3,7 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::path::{is_external, node_modules_load_paths, read_package_json, strip_query, with_ext};
+use base64::Engine as _;
+
+use crate::path::{
+    is_external, node_modules_load_paths, normalize, read_package_json, strip_query, with_ext,
+};
 use crate::rebase::rebase_to_dir;
 use crate::resolve::CssResolve;
 
@@ -46,23 +50,26 @@ pub fn inline_imports_collecting(
     if !source.contains(IMPORT) {
         return Ok(source.to_string());
     }
+    // postcss-import's `from` starts empty and `importedFiles[root]` is set
+    // with no condition keys: the root is not on the import path, so a
+    // cycle back to it inlines it once more, under any condition chain.
     let mut inliner = Inliner {
-        stack: vec![file.to_path_buf()],
+        stack: Vec::new(),
         resolve,
         deps,
         inline: true,
-        imported: HashMap::new(),
+        imported: HashMap::from([(normalize(file), HashSet::new())]),
         hashed: HashMap::new(),
     };
-    let (statements, after) = parse_statements(source);
-    let bundle = inliner.bundle(statements, file, &[])?;
+    let (statements, after) = parse_statements(source, &[]);
+    let bundle = inliner.bundle(statements, file)?;
     Ok(print_bundle(bundle, &after))
 }
 
 const MAX_DEPTH: usize = 32;
 
 struct Inliner<'a, 'r> {
-    /// Files being inlined, for cycle detection.
+    /// Files being inlined, for cycle detection (postcss-import's `from`).
     stack: Vec<PathBuf>,
     resolve: &'a CssResolve<'r>,
     deps: &'a mut Vec<PathBuf>,
@@ -72,30 +79,168 @@ struct Inliner<'a, 'r> {
     /// so far, each under the condition chains (`formatImportPrelude` of
     /// every enclosing import, joined by `:`) it was inlined under; a
     /// second import of the file under the same chain is skipped, under
-    /// another (a layer, a media query) inlined again.
+    /// another (a layer, a media query) inlined again. Keyed by the
+    /// normalized path: `./t.css` from `src/` and `../t.css` from
+    /// `src/c/` are one file.
     imported: HashMap<PathBuf, HashSet<String>>,
     /// The same for a file's text, for a file with no `@import` of its own:
     /// two files of the same content are one.
     hashed: HashMap<String, HashSet<String>>,
 }
 
+/// An `@import`'s conditions, as postcss-import parses them: `layer` /
+/// `layer(x)`, then `supports(...)`, then a media query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cond {
+    /// `Some("")` for an anonymous `layer`.
+    layer: Option<String>,
+    supports: Option<String>,
+    media: Option<String>,
+}
+
+impl Cond {
+    /// postcss-import's formatImportPrelude: `layer` or `layer(x)`, then
+    /// `supports(...)`, then the media query, space-separated.
+    fn prelude(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(layer) = &self.layer {
+            parts.push(if layer.is_empty() {
+                "layer".to_string()
+            } else {
+                format!("layer({layer})")
+            });
+        }
+        if let Some(supports) = &self.supports {
+            parts.push(format!("supports({supports})"));
+        }
+        if let Some(media) = &self.media {
+            parts.push(media.clone());
+        }
+        parts.join(" ")
+    }
+
+    /// The at-rules applyConditions nests for the condition, outermost
+    /// first: media, then supports, then layer.
+    fn heads(&self, out: &mut Vec<String>) {
+        if let Some(media) = &self.media {
+            out.push(format!("@media {media}"));
+        }
+        if let Some(supports) = &self.supports {
+            out.push(format!("@supports ({supports})"));
+        }
+        if let Some(layer) = &self.layer {
+            out.push(format!("@layer {layer}").trim_end().to_string());
+        }
+    }
+}
+
+/// postcss-import's base64EncodedConditionalImport: an import kept under a
+/// condition chain carries the outermost condition on `prelude`, and each
+/// further condition wraps the import so far in a `data:` url.
+fn base64_conditional_import(prelude: &str, conditions: &[Cond]) -> String {
+    let Some(first) = conditions.first() else {
+        return prelude.to_string();
+    };
+    let mut params = format!("{prelude} {}", first.prelude());
+    for cond in conditions[1..].iter().rev() {
+        params = format!(
+            "'data:text/css;base64,{}' {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("@import {params}")),
+            cond.prelude()
+        );
+    }
+    params
+}
+
 /// A top-level node of a stylesheet: the whitespace before it (postcss's
 /// `raws.before`, None once postcss-import dropped it) and its text, from
-/// its first character through its `;`, `}` or `*/`.
+/// its first character through its `;`, `}` or `*/`; or, after
+/// [`apply_conditions`], a wrapper standing for a conditionally imported
+/// file's run of nodes, printed inside the conditions' at-rules.
 #[derive(Debug, Clone)]
 struct Node {
     before: Option<String>,
     text: String,
+    wrap: Option<Wrapper>,
+    /// Set on the first node of an inlined file: the whitespace before the
+    /// file's second node (None: the file has one node). When a wrapper is
+    /// inserted before the node, postcss's `Root.normalize` gives the node
+    /// that whitespace (its `prepend` case), or drops its own.
+    first_of_file: Option<Option<String>>,
+}
+
+/// applyConditions' at-rules around one run of nodes (or one `@layer`
+/// statement): the conditions of every enclosing import, outermost first.
+#[derive(Debug, Clone)]
+struct Wrapper {
+    conds: Vec<Cond>,
+    body: Vec<Node>,
+}
+
+impl Wrapper {
+    fn heads(&self) -> Vec<String> {
+        let mut heads = Vec::new();
+        for cond in &self.conds {
+            cond.heads(&mut heads);
+        }
+        heads
+    }
 }
 
 impl Node {
+    fn plain(before: String, text: String) -> Node {
+        Node {
+            before: Some(before),
+            text,
+            wrap: None,
+            first_of_file: None,
+        }
+    }
+
+    /// `run` inside `cond`'s at-rules; a run that is one wrapper already (a
+    /// grandchild's, wrapped by its own import) takes `cond` outermost.
+    fn wrapped(cond: Cond, mut run: Vec<Node>) -> Node {
+        if run.len() == 1 && run[0].wrap.is_some() {
+            let mut node = run.pop().expect("one node");
+            if let Some(wrap) = &mut node.wrap {
+                wrap.conds.insert(0, cond);
+            }
+            return node;
+        }
+        Node {
+            before: None,
+            text: String::new(),
+            wrap: Some(Wrapper {
+                conds: vec![cond],
+                body: run,
+            }),
+            first_of_file: None,
+        }
+    }
+
     fn is_comment(&self) -> bool {
-        self.text.starts_with("/*")
+        self.wrap.is_none() && self.text.starts_with("/*")
     }
 
     /// A rule or an at-rule with a block (postcss's `nodes`).
     fn has_block(&self) -> bool {
-        self.text.ends_with('}')
+        self.wrap.is_some() || self.text.ends_with('}')
+    }
+
+    /// A blockless at-rule (an `@import`, a `@layer` statement).
+    fn is_statement(&self) -> bool {
+        self.wrap.is_none() && self.text.starts_with('@') && !self.text.contains('{')
+    }
+
+    fn rebase(&mut self, from_dir: &Path, to_dir: &Path, resolve: &CssResolve<'_>) {
+        match &mut self.wrap {
+            Some(wrap) => {
+                for node in &mut wrap.body {
+                    node.rebase(from_dir, to_dir, resolve);
+                }
+            }
+            None => self.text = rebase_to_dir(&self.text, from_dir, to_dir, resolve),
+        }
     }
 }
 
@@ -103,18 +248,23 @@ impl Node {
 #[derive(Debug)]
 enum Stmt {
     Charset(Node),
-    /// `import` None: one postcss-import keeps for the browser (external).
+    /// `parsed` None: one postcss-import keeps for the browser (external,
+    /// unresolvable, or carrying a query).
     Import {
         node: Node,
-        import: Option<PlainImport>,
+        parsed: Option<ParsedImport>,
         /// The first statement of an inlined file (`child.parent`): the
         /// whitespace before it goes (applyRaws).
         first_of_child: bool,
+        /// The conditions of the enclosing imports and its own.
+        conditions: Vec<Cond>,
     },
     /// An empty `@layer a, b;`.
     Layer {
         node: Node,
         first_of_child: bool,
+        /// The conditions of the enclosing imports.
+        conditions: Vec<Cond>,
     },
     /// A run of anything else: rules, comments, at-rules with blocks.
     Nodes(Vec<Node>),
@@ -130,16 +280,28 @@ impl Stmt {
         }
     }
 
-    /// Every node's text with its urls rebased from `from_dir` to `to_dir`.
-    fn rebase(&mut self, from_dir: &Path, to_dir: &Path, resolve: &CssResolve<'_>) {
-        let nodes: &mut [Node] = match self {
+    fn nodes(&self) -> &[Node] {
+        match self {
+            Stmt::Charset(node) | Stmt::Import { node, .. } | Stmt::Layer { node, .. } => {
+                std::slice::from_ref(node)
+            }
+            Stmt::Nodes(nodes) => nodes,
+        }
+    }
+
+    fn nodes_mut(&mut self) -> &mut [Node] {
+        match self {
             Stmt::Charset(node) | Stmt::Import { node, .. } | Stmt::Layer { node, .. } => {
                 std::slice::from_mut(node)
             }
             Stmt::Nodes(nodes) => nodes,
-        };
-        for node in nodes {
-            node.text = rebase_to_dir(&node.text, from_dir, to_dir, resolve);
+        }
+    }
+
+    /// Every node's text with its urls rebased from `from_dir` to `to_dir`.
+    fn rebase(&mut self, from_dir: &Path, to_dir: &Path, resolve: &CssResolve<'_>) {
+        for node in self.nodes_mut() {
+            node.rebase(from_dir, to_dir, resolve);
         }
     }
 
@@ -154,14 +316,22 @@ impl Stmt {
 }
 
 /// The top-level statements of `css` as postcss-import reads them, and the
-/// sheet's trailing whitespace (the root's `after`).
-fn parse_statements(css: &str) -> (Vec<Stmt>, String) {
+/// sheet's trailing whitespace (the root's `after`). `chain` is the
+/// conditions of the imports the sheet is inlined under.
+fn parse_statements(css: &str, chain: &[Cond]) -> (Vec<Stmt>, String) {
     let mut statements = Vec::new();
     let mut run: Vec<Node> = Vec::new();
     // postcss-import's `encounteredNonImportNodes`: a node that is neither
     // a comment nor an at-rule (a rule). An empty `@layer` after one is a
     // plain node, not a layer statement to hoist.
     let mut saw_rule = false;
+    // parseImport walks back from an import over comments and imports,
+    // then over comments, `@charset`s and empty `@layer`s; anything else
+    // on the way (a rule, a block, or a layer or charset met after an
+    // import) makes the import a warning, and the statement goes.
+    let mut blocked = false;
+    let mut saw_import = false;
+    let mut first = true;
     let mut rest = css;
     loop {
         let trimmed = rest.trim_start();
@@ -173,27 +343,52 @@ fn parse_statements(css: &str) -> (Vec<Stmt>, String) {
             return (statements, before.to_string());
         }
         let len = node_len(trimmed);
-        let node = Node {
-            before: Some(before.to_string()),
-            text: trimmed[..len].to_string(),
-        };
+        let node = Node::plain(before.to_string(), trimmed[..len].to_string());
         rest = &trimmed[len..];
+        let is_first = std::mem::take(&mut first);
         let kind = blockless_at_rule(&node.text).map(str::to_string);
         if kind.is_none() && !node.is_comment() && !node.text.starts_with('@') {
             saw_rule = true;
         }
         // A statement of its own, or (Err) a node of the current run.
         let statement = match kind.as_deref() {
-            Some("charset") => Ok(Stmt::Charset(node)),
-            Some("import") => Ok(Stmt::Import {
-                import: PlainImport::parse(&node.text[IMPORT.len()..]),
-                node,
-                first_of_child: false,
-            }),
-            Some("layer") if !saw_rule => Ok(Stmt::Layer {
-                node,
-                first_of_child: false,
-            }),
+            Some("charset") => {
+                if !is_first {
+                    eprintln!(
+                        "oj: css warning: @charset must precede all other statements; `{}` dropped",
+                        node.text
+                    );
+                    continue;
+                }
+                Ok(Stmt::Charset(node))
+            }
+            Some("import") => {
+                if blocked {
+                    eprintln!(
+                        "oj: css warning: @import statements must precede all other statements (besides @charset or empty @layer) and be consecutive; `{}` dropped",
+                        node.text
+                    );
+                    continue;
+                }
+                saw_import = true;
+                let parsed = ParsedImport::parse(&node.text[IMPORT.len()..]);
+                let mut conditions = chain.to_vec();
+                conditions.extend(parsed.as_ref().and_then(|p| p.cond.clone()));
+                Ok(Stmt::Import {
+                    node,
+                    parsed,
+                    first_of_child: false,
+                    conditions,
+                })
+            }
+            Some("layer") if !saw_rule => {
+                blocked |= saw_import;
+                Ok(Stmt::Layer {
+                    node,
+                    first_of_child: false,
+                    conditions: chain.to_vec(),
+                })
+            }
             _ => Err(node),
         };
         match statement {
@@ -203,7 +398,10 @@ fn parse_statements(css: &str) -> (Vec<Stmt>, String) {
                 }
                 statements.push(statement);
             }
-            Err(node) => run.push(node),
+            Err(node) => {
+                blocked |= !node.is_comment();
+                run.push(node);
+            }
         }
     }
 }
@@ -252,10 +450,12 @@ fn node_len(s: &str) -> usize {
     s.len()
 }
 
-/// The name of a blockless at-rule statement (`@import …;`), else None.
+/// The name of a blockless at-rule statement (`@import …;`), else None. The
+/// last statement of a sheet may lack its `;`: postcss reads an at-rule
+/// that reaches the end of the input without a block all the same.
 fn blockless_at_rule(text: &str) -> Option<&str> {
     let name = text.strip_prefix('@')?;
-    if !text.ends_with(';') {
+    if !text.ends_with(';') && text.contains('{') {
         return None;
     }
     let end = name
@@ -269,19 +469,13 @@ impl Inliner<'_, '_> {
     /// inlinable `@import` replaced by its file's (recursively), ordered as
     /// the plugin orders them: the first `@charset`, then the imports it
     /// keeps and the empty `@layer`s (an inlined file's included), then the
-    /// rest. An `@import` after a rule is dropped with a warning, as the
-    /// plugin drops the statement it warns about.
-    fn bundle(
-        &mut self,
-        statements: Vec<Stmt>,
-        file: &Path,
-        conditions: &[String],
-    ) -> Result<Vec<Stmt>, String> {
+    /// rest. Each statement carries the conditions of the imports it is
+    /// inlined under (see [`parse_statements`]).
+    fn bundle(&mut self, statements: Vec<Stmt>, file: &Path) -> Result<Vec<Stmt>, String> {
         let dir = file.parent().unwrap_or(Path::new("."));
         let mut charset: Option<Stmt> = None;
         let mut before_bundle: Vec<Stmt> = Vec::new();
         let mut bundle: Vec<Stmt> = Vec::new();
-        let mut saw_other = false;
         for statement in statements {
             match statement {
                 Stmt::Charset(_) => {
@@ -290,44 +484,66 @@ impl Inliner<'_, '_> {
                     }
                 }
                 Stmt::Layer { .. } => before_bundle.push(statement),
-                Stmt::Nodes(nodes) => {
-                    saw_other |= nodes.iter().any(|n| !n.is_comment());
-                    bundle.push(Stmt::Nodes(nodes));
-                }
+                Stmt::Nodes(nodes) => bundle.push(Stmt::Nodes(nodes)),
                 Stmt::Import {
-                    node,
-                    import,
+                    mut node,
+                    parsed,
                     first_of_child,
+                    conditions: chain,
                 } => {
-                    if saw_other {
-                        eprintln!(
-                            "oj: css warning in {}: @import statements must precede all other statements (besides @charset or empty @layer) and be consecutive; `{}` dropped",
-                            file.display(),
-                            node.text
-                        );
-                        continue;
-                    }
-                    let target = match &import {
-                        Some(import) if self.inline && self.stack.len() <= MAX_DEPTH => {
+                    let target = match &parsed {
+                        Some(import)
+                            if import.processable
+                                && self.inline
+                                && self.stack.len() <= MAX_DEPTH =>
+                        {
+                            // Normalized, like the absolute path Vite's
+                            // resolver hands postcss-import.
                             resolve_css_import_with(&import.spec, dir, self.resolve)?
+                                .map(|target| normalize(&target))
                         }
                         _ => None,
                     };
-                    let (Some(import), Some(target)) = (import, target) else {
+                    let Some(target) = target else {
+                        // Kept for the browser. Under conditions its params
+                        // carry them (applyConditions on an import). Vite
+                        // fails the build on a relative import its resolver
+                        // cannot find; here it is kept as written.
+                        if let Some(import) = &parsed {
+                            if self.inline
+                                && import.processable
+                                && (import.spec.starts_with("./") || import.spec.starts_with("../"))
+                            {
+                                eprintln!(
+                                    "oj: css warning in {}: cannot resolve @import \"{}\"",
+                                    file.display(),
+                                    import.spec
+                                );
+                            }
+                            if !chain.is_empty() {
+                                node.text = format!(
+                                    "@import {}{}",
+                                    base64_conditional_import(&import.full_uri, &chain),
+                                    if import.terminated { ";" } else { "" }
+                                );
+                            }
+                        }
                         before_bundle.push(Stmt::Import {
                             node,
-                            import: None,
+                            parsed: None,
                             first_of_child,
+                            conditions: chain,
                         });
                         continue;
                     };
+                    let import = parsed.expect("a resolved import was parsed");
                     // The import's condition chain: the enclosing imports'
                     // and its own (postcss-import's `stmt.conditions`).
-                    let mut chain: Vec<String> = conditions.to_vec();
-                    if import.has_conditions() {
-                        chain.push(import.prelude());
-                    }
-                    let key = chain.join(":");
+                    let key = chain
+                        .iter()
+                        .map(Cond::prelude)
+                        .collect::<Vec<_>>()
+                        .join(":");
                     // loadImportContent: a file inlined under this chain
                     // already is skipped (marked before the cycle check and
                     // the read, as the plugin marks it); then a cycle; then
@@ -367,7 +583,8 @@ impl Inliner<'_, '_> {
                     }
                     self.stack.push(target.clone());
                     let child_dir = target.parent().unwrap_or(Path::new("."));
-                    let (child_statements, _) = parse_statements(&child);
+                    let (mut child_statements, _) = parse_statements(&child, &chain);
+                    tag_first_of_file(&mut child_statements);
                     if !child_statements
                         .iter()
                         .any(|s| matches!(s, Stmt::Import { .. }))
@@ -377,36 +594,22 @@ impl Inliner<'_, '_> {
                             .or_default()
                             .insert(key.clone());
                     }
-                    let mut children = self.bundle(child_statements, &target, &chain)?;
+                    let mut children = self.bundle(child_statements, &target)?;
                     self.stack.pop();
                     // The file's urls and kept imports, relative to this one.
                     for child in &mut children {
                         child.rebase(child_dir, dir, self.resolve);
                     }
-                    if import.has_conditions() {
-                        // postcss-import's applyConditions: the file's rules
-                        // inside the import's conditions, as one block; its
-                        // own kept imports and layers stay ahead of it.
-                        let mut body: Vec<Node> = Vec::new();
-                        let mut kept: Vec<Stmt> = Vec::new();
-                        for child in children {
-                            match child {
-                                Stmt::Nodes(nodes) => body.extend(nodes),
-                                other => kept.push(other),
+                    if let Some(cond) = &import.cond {
+                        // postcss-import's applyConditions: each run of the
+                        // file's nodes inside the import's conditions, a
+                        // block of its own; its kept imports and layers
+                        // stay ahead of it.
+                        for child in &mut children {
+                            if let Stmt::Nodes(run) = child {
+                                let run = std::mem::take(run);
+                                *child = Stmt::Nodes(vec![Node::wrapped(cond.clone(), run)]);
                             }
-                        }
-                        children = kept;
-                        if !body.is_empty() {
-                            let text: String = body
-                                .iter()
-                                .map(|n| {
-                                    format!("{}{}", n.before.as_deref().unwrap_or("\n"), n.text)
-                                })
-                                .collect();
-                            children.push(Stmt::Nodes(vec![Node {
-                                before: Some(String::new()),
-                                text: import.wrap(text.trim().to_string()),
-                            }]));
                         }
                     }
                     for (i, mut child) in children.into_iter().enumerate() {
@@ -434,6 +637,19 @@ impl Inliner<'_, '_> {
     }
 }
 
+/// The first node of an inlined file remembers the whitespace before the
+/// file's second node (see [`Node::first_of_file`]).
+fn tag_first_of_file(statements: &mut [Stmt]) {
+    let second_before = statements
+        .iter()
+        .flat_map(Stmt::nodes)
+        .nth(1)
+        .and_then(|node| node.before.clone());
+    if let Some(first) = statements.iter_mut().flat_map(Stmt::nodes_mut).next() {
+        first.first_of_file = Some(second_before);
+    }
+}
+
 /// postcss-import's applyRaws: after the first statement, a run of nodes
 /// loses the whitespace before its first node, and so does the first
 /// statement of an inlined file.
@@ -453,9 +669,90 @@ fn apply_raws(bundle: &mut [Stmt]) {
             | Stmt::Layer {
                 node,
                 first_of_child: true,
+                ..
             } => node.before = None,
             Stmt::Import { .. } | Stmt::Layer { .. } | Stmt::Charset(_) => {}
         }
+    }
+}
+
+/// postcss-import's applyConditions, after applyRaws: a `@layer` statement
+/// under conditions before the last kept import, or any one strictly
+/// between two kept imports, becomes an `@import` of itself as a `data:`
+/// url (the statement's text without its `;`, as `node.toString()` prints
+/// it) under its conditions; another `@layer` statement under conditions
+/// is wrapped like a run of nodes. A wrapper takes the whitespace of the
+/// node it is inserted before, which in turn takes the whitespace before
+/// its file's second node when it was the file's first, and a linebreak
+/// when it has none.
+fn apply_conditions(bundle: &mut [Stmt]) {
+    let first_import = bundle.iter().position(|s| matches!(s, Stmt::Import { .. }));
+    let last_import = bundle
+        .iter()
+        .rposition(|s| matches!(s, Stmt::Import { .. }));
+    for (index, stmt) in bundle.iter_mut().enumerate() {
+        if let Stmt::Layer {
+            node,
+            first_of_child,
+            conditions,
+        } = stmt
+        {
+            if conditions.is_empty() {
+                continue;
+            }
+            let before_last = last_import.is_some_and(|last| index < last);
+            let between = first_import.is_some_and(|first| index > first) && before_last;
+            if before_last || between {
+                let data = format!(
+                    "'data:text/css;base64,{}'",
+                    base64::engine::general_purpose::STANDARD
+                        .encode(node.text.trim_end_matches(';'))
+                );
+                node.text = format!("@import {};", base64_conditional_import(&data, conditions));
+                *stmt = Stmt::Import {
+                    node: std::mem::take(node),
+                    parsed: None,
+                    first_of_child: *first_of_child,
+                    conditions: std::mem::take(conditions),
+                };
+                continue;
+            }
+            let layer = std::mem::take(node);
+            let mut wrapper = Node::wrapped(conditions[0].clone(), vec![layer]);
+            if let Some(wrap) = &mut wrapper.wrap {
+                wrap.conds.extend(conditions[1..].iter().cloned());
+            }
+            *stmt = Stmt::Nodes(vec![wrapper]);
+        }
+        if let Stmt::Nodes(run) = stmt {
+            if let [node] = run.as_mut_slice() {
+                if let Some(wrap) = &mut node.wrap {
+                    let Some(first) = wrap.body.first_mut() else {
+                        continue;
+                    };
+                    if index == 0 {
+                        node.before = first.before.clone();
+                    } else {
+                        first.before = None;
+                    }
+                    let before = match first.first_of_file.take() {
+                        Some(second) => second,
+                        None => first.before.take(),
+                    };
+                    first.before = Some(
+                        before
+                            .filter(|b| !b.is_empty())
+                            .unwrap_or_else(|| "\n".to_string()),
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Node::plain(String::new(), String::new())
     }
 }
 
@@ -464,10 +761,14 @@ fn apply_raws(bundle: &mut [Stmt]) {
 /// takes the previous node's (`Root.normalize`), unless that is the root's
 /// first node; one still without gets what the stringifier detects from the
 /// sheet (`rawBeforeRule`, `rawBeforeComment`, `rawBeforeDecl`): the first
-/// rule's own whitespace, a linebreak when none has any. `after` is the
-/// sheet's trailing whitespace.
+/// rule's own whitespace, a linebreak when none has any. A wrapper's
+/// at-rules, having no raws of their own, take the detected ones too: the
+/// space before `{` (`rawBeforeOpen`), the whitespace before `}`
+/// (`rawBeforeClose`, indented per nesting level by `rawIndent`). `after`
+/// is the sheet's trailing whitespace.
 fn print_bundle(mut bundle: Vec<Stmt>, after: &str) -> String {
     apply_raws(&mut bundle);
+    apply_conditions(&mut bundle);
     let mut nodes: Vec<Node> = Vec::new();
     for statement in bundle {
         for mut node in statement.into_nodes() {
@@ -477,51 +778,312 @@ fn print_bundle(mut bundle: Vec<Stmt>, after: &str) -> String {
             nodes.push(node);
         }
     }
-    // A detected whitespace loses the indentation after its last linebreak.
-    let strip_indent = |ws: &str| -> String {
-        match ws.rfind('\n') {
-            Some(at) => ws[..=at].to_string(),
-            None => ws.to_string(),
-        }
-    };
-    let before_rule = nodes
-        .iter()
-        .skip(1)
-        .find(|n| n.has_block() && n.before.is_some())
-        .and_then(|n| n.before.as_deref())
-        .map(strip_indent)
-        .unwrap_or_else(|| "\n".to_string());
-    let before_comment = nodes
-        .iter()
-        .find(|n| n.is_comment() && n.before.is_some())
-        .and_then(|n| n.before.as_deref())
-        .map(strip_indent)
-        .or_else(|| first_declaration_before(&nodes).map(strip_indent))
-        .unwrap_or_else(|| before_rule.clone());
+    let detected = Detected::from(&nodes);
     let mut out = String::with_capacity(nodes.iter().map(|n| n.text.len() + 2).sum());
-    for (i, node) in nodes.iter().enumerate() {
-        match &node.before {
-            Some(before) => out.push_str(before),
-            None if i == 0 => {}
-            None if node.is_comment() => out.push_str(&before_comment),
-            None => out.push_str(&before_rule),
-        }
-        out.push_str(&node.text);
-    }
+    print_nodes(&mut out, &nodes, 0, &detected);
     out.push_str(after);
     out
 }
 
+/// What postcss's stringifier detects from the sheet for a raw a node
+/// lacks (its `raw*` methods), each the first found walking the sheet.
+struct Detected {
+    /// `rawBeforeRule`: a rule's or block at-rule's whitespace, not the
+    /// root's first node's.
+    before_rule: String,
+    /// `rawBeforeComment`: a comment's, else `rawBeforeDecl`, else
+    /// `before_rule`.
+    before_comment: String,
+    /// `rawBeforeOpen`: the whitespace between a prelude and its `{` or `;`
+    /// (a comment has none).
+    between: String,
+    /// `rawBeforeClose`: the whitespace before a non-empty block's `}`.
+    after: String,
+    /// `rawIndent`: the last line of the whitespace before a node two
+    /// levels down.
+    indent: String,
+    /// `rawSemicolon`: whether a block's last declaration ends in `;`.
+    semicolon: bool,
+}
+
+/// A node met walking the sheet depth first: a node at `depth` (and
+/// whether it is the root's first), or a wrapper's nested at-rule, which
+/// has no raws.
+enum Seen<'a> {
+    Node(&'a Node, usize, bool),
+    Head,
+}
+
+fn walk<'a>(nodes: &'a [Node], depth: usize, f: &mut dyn FnMut(Seen<'a>) -> bool) -> bool {
+    for (i, node) in nodes.iter().enumerate() {
+        if f(Seen::Node(node, depth, depth == 0 && i == 0)) {
+            return true;
+        }
+        if let Some(wrap) = &node.wrap {
+            let heads = wrap.heads();
+            for _ in 1..heads.len() {
+                if f(Seen::Head) {
+                    return true;
+                }
+            }
+            if walk(&wrap.body, depth + heads.len(), f) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `ws` without what follows its last linebreak (postcss's
+/// `value.replace(/[^\n]+$/, '')`, applied when the value has one).
+fn strip_indent(ws: &str) -> String {
+    match ws.rfind('\n') {
+        Some(at) => ws[..=at].to_string(),
+        None => ws.to_string(),
+    }
+}
+
+impl Detected {
+    fn from(nodes: &[Node]) -> Detected {
+        let mut before_rule = None;
+        walk(nodes, 0, &mut |seen| match seen {
+            Seen::Node(node, _, root_first)
+                if node.has_block() && !root_first && node.before.is_some() =>
+            {
+                before_rule = node.before.as_deref().map(strip_indent);
+                true
+            }
+            _ => false,
+        });
+        let before_rule = before_rule.unwrap_or_else(|| "\n".to_string());
+        let mut before_comment = None;
+        walk(nodes, 0, &mut |seen| match seen {
+            Seen::Node(node, _, _) if node.is_comment() && node.before.is_some() => {
+                before_comment = node.before.as_deref().map(strip_indent);
+                true
+            }
+            _ => false,
+        });
+        let before_comment = before_comment
+            .or_else(|| first_declaration_before(nodes).as_deref().map(strip_indent))
+            .unwrap_or_else(|| before_rule.clone());
+        let mut between = None;
+        walk(nodes, 0, &mut |seen| match seen {
+            Seen::Node(node, _, _) if node.wrap.is_none() && !node.is_comment() => {
+                between = Some(between_of(&node.text));
+                true
+            }
+            _ => false,
+        });
+        let mut after = None;
+        walk(nodes, 0, &mut |seen| match seen {
+            Seen::Node(node, _, _)
+                if node.wrap.is_none()
+                    && block_body(&node.text).is_some_and(|b| !b.trim().is_empty()) =>
+            {
+                let inner = &node.text[..node.text.len() - 1];
+                let ws = &inner[inner.trim_end().len()..];
+                after = Some(if ws.contains('\n') {
+                    strip_indent(ws)
+                } else {
+                    ws.to_string()
+                });
+                true
+            }
+            _ => false,
+        });
+        let mut indent = None;
+        walk(nodes, 0, &mut |seen| match seen {
+            Seen::Node(node, 0, _) if node.wrap.is_none() => match block_body(&node.text) {
+                Some(body) if !body.trim().is_empty() => {
+                    let lead = &body[..body.len() - body.trim_start().len()];
+                    indent = Some(lead.rsplit('\n').next().unwrap_or("").to_string());
+                    true
+                }
+                _ => false,
+            },
+            Seen::Node(node, 1, _) if node.before.is_some() => {
+                let before = node.before.as_deref().unwrap_or("");
+                indent = Some(before.rsplit('\n').next().unwrap_or("").to_string());
+                true
+            }
+            _ => false,
+        });
+        let mut semicolon = None;
+        walk(nodes, 0, &mut |seen| match seen {
+            Seen::Node(node, _, _) if node.wrap.is_none() => match block_semicolon(&node.text) {
+                Some(value) => {
+                    semicolon = Some(value);
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        });
+        Detected {
+            before_rule,
+            before_comment,
+            between: between.unwrap_or_else(|| " ".to_string()),
+            after: after.unwrap_or_else(|| "\n".to_string()),
+            indent: indent.unwrap_or_else(|| "    ".to_string()),
+            semicolon: semicolon.unwrap_or(false),
+        }
+    }
+
+    /// A detected `before` or `after` for a node `depth` levels down: with
+    /// a linebreak in it, the indent once per level (postcss's
+    /// `beforeAfter`).
+    fn indented(&self, value: &str, depth: usize) -> String {
+        if value.contains('\n') {
+            format!("{value}{}", self.indent.repeat(depth))
+        } else {
+            value.to_string()
+        }
+    }
+}
+
+fn print_nodes(out: &mut String, nodes: &[Node], depth: usize, d: &Detected) {
+    for (i, node) in nodes.iter().enumerate() {
+        match &node.before {
+            Some(before) => out.push_str(before),
+            None if depth == 0 && i == 0 => {}
+            None if node.is_comment() => out.push_str(&d.indented(&d.before_comment, depth)),
+            None => out.push_str(&d.indented(&d.before_rule, depth)),
+        }
+        match &node.wrap {
+            Some(wrap) => {
+                let heads = wrap.heads();
+                for (h, head) in heads.iter().enumerate() {
+                    if h > 0 {
+                        out.push_str(&d.indented(&d.before_rule, depth + h));
+                    }
+                    out.push_str(head);
+                    out.push_str(&d.between);
+                    out.push('{');
+                }
+                print_nodes(out, &wrap.body, depth + heads.len(), d);
+                for h in (0..heads.len()).rev() {
+                    out.push_str(&d.indented(&d.after, depth + h));
+                    out.push('}');
+                }
+            }
+            None => {
+                out.push_str(&node.text);
+                // A blockless at-rule is terminated unless it is the last
+                // node, which keeps the sheet's way (the detected
+                // `semicolon`): the last statement may lack its `;`.
+                if node.is_statement()
+                    && !node.text.trim_end().ends_with(';')
+                    && (i + 1 < nodes.len() || d.semicolon)
+                {
+                    out.push(';');
+                }
+            }
+        }
+    }
+}
+
+/// The whitespace between a node's prelude and its `{`, or before the `;`
+/// of a blockless at-rule (postcss's `raws.between`).
+fn between_of(text: &str) -> String {
+    let prelude = match block_open(text) {
+        Some(open) => &text[..open],
+        None => text.strip_suffix(';').unwrap_or(text),
+    };
+    prelude[prelude.trim_end().len()..].to_string()
+}
+
+/// The byte of the `{` opening `text`'s block, outside strings,
+/// parentheses and comments.
+fn block_open(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut parens = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(_) if b == b'\\' => i += 1,
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None => match b {
+                b'\\' => i += 1,
+                b'"' | b'\'' => quote = Some(b),
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i = text[i + 2..]
+                        .find("*/")
+                        .map_or(bytes.len(), |end| i + 2 + end + 2);
+                    continue;
+                }
+                b'(' => parens += 1,
+                b')' => parens = parens.saturating_sub(1),
+                b'{' if parens == 0 => return Some(i),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The text inside a block node's braces.
+fn block_body(text: &str) -> Option<&str> {
+    let inner = text.strip_suffix('}')?;
+    let open = block_open(inner)?;
+    Some(&inner[open + 1..])
+}
+
+/// Whether the last declaration of the block `text` ends in `;`, looking
+/// into the last nested block while the last child is one; None for a
+/// block without declarations.
+fn block_semicolon(text: &str) -> Option<bool> {
+    let mut body = block_body(text)?;
+    loop {
+        let trimmed = body.trim_end();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.ends_with(';') {
+            return Some(true);
+        }
+        if !trimmed.ends_with('}') {
+            return Some(false);
+        }
+        // The last child is a block: its opening brace is the last one at
+        // depth zero scanning back.
+        let mut depth = 0usize;
+        let open = trimmed.char_indices().rev().find(|&(_, c)| {
+            match c {
+                '}' => depth += 1,
+                '{' => depth -= 1,
+                _ => {}
+            }
+            c == '{' && depth == 0
+        })?;
+        body = &trimmed[open.0 + 1..trimmed.len() - 1];
+    }
+}
+
 /// The whitespace before the first declaration of the sheet (postcss's
 /// `rawBeforeDecl` walk): the first block's first node, when it is one.
-fn first_declaration_before(nodes: &[Node]) -> Option<&str> {
-    let block = nodes.iter().find(|n| n.has_block())?;
-    let inner = &block.text[block.text.find('{')? + 1..];
-    let trimmed = inner.trim_start();
-    let end = trimmed.find([';', '{', '}']).unwrap_or(trimmed.len());
-    let first = &trimmed[..end];
-    (!first.starts_with("/*") && first.contains(':') && !trimmed[end..].starts_with('{'))
-        .then(|| &inner[..inner.len() - trimmed.len()])
+fn first_declaration_before(nodes: &[Node]) -> Option<String> {
+    let mut found: Option<Option<String>> = None;
+    walk(nodes, 0, &mut |seen| match seen {
+        Seen::Node(node, _, _) if node.wrap.is_none() && node.has_block() => {
+            found = Some(block_body(&node.text).and_then(|inner| {
+                let trimmed = inner.trim_start();
+                let end = trimmed.find([';', '{', '}']).unwrap_or(trimmed.len());
+                let first = &trimmed[..end];
+                (!first.starts_with("/*")
+                    && first.contains(':')
+                    && !trimmed[end..].starts_with('{'))
+                .then(|| inner[..inner.len() - trimmed.len()].to_string())
+            }));
+            true
+        }
+        _ => false,
+    });
+    found.flatten()
 }
 
 /// The statements of `css` in postcss-import's order, nothing inlined: the
@@ -529,7 +1091,7 @@ fn first_declaration_before(nodes: &[Node]) -> Option<&str> {
 /// `@layer`s), and one after a rule is dropped.
 #[cfg(test)]
 fn hoist_imports(css: &str) -> String {
-    let (statements, after) = parse_statements(css);
+    let (statements, after) = parse_statements(css, &[]);
     let mut inliner = Inliner {
         stack: Vec::new(),
         resolve: &CssResolve::default(),
@@ -538,7 +1100,7 @@ fn hoist_imports(css: &str) -> String {
         imported: HashMap::new(),
         hashed: HashMap::new(),
     };
-    match inliner.bundle(statements, Path::new("style.css"), &[]) {
+    match inliner.bundle(statements, Path::new("style.css")) {
         Ok(bundle) => print_bundle(bundle, &after),
         Err(_) => css.to_string(),
     }
@@ -554,7 +1116,7 @@ fn quoted(s: &str) -> Option<(&str, usize)> {
 
 /// The `;` ending the statement `s` starts, skipping strings and parens (a
 /// Google Fonts url carries `;`s), as PostCSS's tokenizer does. None when a
-/// block opens or closes first.
+/// block opens or closes first, or the input ends.
 fn statement_end(s: &str) -> Option<usize> {
     let mut quote = None;
     let mut depth = 0usize;
@@ -621,33 +1183,37 @@ fn close_paren(s: &str) -> Option<usize> {
     None
 }
 
-/// An inlinable `@import` with its conditions, as postcss-import parses them:
-/// `layer` / `layer(x)`, then `supports(...)`, then a media query.
-#[derive(Debug, PartialEq, Eq)]
-struct PlainImport {
+/// An `@import` as postcss-import parses it: its url, its conditions, and
+/// whether the plugin inlines it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedImport {
     spec: String,
-    /// Bytes after `@import` through the closing `;`.
-    len: usize,
-    /// `Some("")` for an anonymous `layer`.
-    layer: Option<String>,
-    supports: Option<String>,
-    media: Option<String>,
+    /// The url as written (`"x"`, `url(x)`): postcss-import's `fullUri`.
+    full_uri: String,
+    cond: Option<Cond>,
+    /// Not external and without a query (`./x.css?inline`): postcss-import's
+    /// isProcessableURL leaves a URL with a search string alone.
+    processable: bool,
+    /// Ends in `;` (the last statement of a sheet may not).
+    terminated: bool,
 }
 
-impl PlainImport {
-    /// None for external urls, which stay for the browser, and for a spec
-    /// with a query (`./x.css?inline`): postcss-import's isProcessableURL
-    /// leaves a URL with a search string alone.
-    fn parse(after: &str) -> Option<PlainImport> {
+impl ParsedImport {
+    /// None for an import without a url, which stays as written.
+    fn parse(after: &str) -> Option<ParsedImport> {
         let (spec, used) = import_target(after)?;
-        let tail = &after[used..];
-        let semi = statement_end(tail)?;
-        if spec.is_empty()
-            || is_external(spec)
-            || spec.split_once('?').is_some_and(|(_, q)| !q.is_empty())
-        {
+        if spec.is_empty() {
             return None;
         }
+        let full_uri = after[..used].trim_start().to_string();
+        let tail = &after[used..];
+        let (semi, terminated) = match statement_end(tail) {
+            Some(semi) => (semi, true),
+            None if !tail.contains(['{', '}']) => (tail.len(), false),
+            None => return None,
+        };
+        let processable =
+            !is_external(spec) && !spec.split_once('?').is_some_and(|(_, q)| !q.is_empty());
         let mut cond = tail[..semi].trim();
         let mut layer = None;
         if let Some(inner) = cond.strip_prefix("layer(") {
@@ -667,53 +1233,19 @@ impl PlainImport {
             supports = Some(inner[..close].trim().to_string());
             cond = inner[close + 1..].trim_start();
         }
-        Some(PlainImport {
-            spec: spec.to_string(),
-            len: used + semi + 1,
+        let media = (!cond.is_empty()).then(|| cond.to_string());
+        let cond = (layer.is_some() || supports.is_some() || media.is_some()).then_some(Cond {
             layer,
             supports,
-            media: (!cond.is_empty()).then(|| cond.to_string()),
+            media,
+        });
+        Some(ParsedImport {
+            spec: spec.to_string(),
+            full_uri,
+            cond,
+            processable,
+            terminated,
         })
-    }
-
-    fn has_conditions(&self) -> bool {
-        self.layer.is_some() || self.supports.is_some() || self.media.is_some()
-    }
-
-    /// postcss-import's formatImportPrelude: `layer` or `layer(x)`, then
-    /// `supports(...)`, then the media query, space-separated.
-    fn prelude(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(layer) = &self.layer {
-            parts.push(if layer.is_empty() {
-                "layer".to_string()
-            } else {
-                format!("layer({layer})")
-            });
-        }
-        if let Some(supports) = &self.supports {
-            parts.push(format!("supports({supports})"));
-        }
-        if let Some(media) = &self.media {
-            parts.push(media.clone());
-        }
-        parts.join(" ")
-    }
-
-    /// `css` inside the import's conditions: media outermost, then supports,
-    /// then layer (postcss-import's applyConditions).
-    fn wrap(&self, mut css: String) -> String {
-        let block = |head: String, body: String| format!("{head} {{\n{body}\n}}");
-        if let Some(layer) = &self.layer {
-            css = block(format!("@layer {layer}").trim_end().to_string(), css);
-        }
-        if let Some(supports) = &self.supports {
-            css = block(format!("@supports ({supports})"), css);
-        }
-        if let Some(media) = &self.media {
-            css = block(format!("@media {media}"), css);
-        }
-        css
     }
 }
 
@@ -723,7 +1255,6 @@ pub fn resolve_css_import(spec: &str, dir: &Path) -> Option<PathBuf> {
     // No dedupe list, so nothing here can fail.
     resolve_css_import_with(spec, dir, &CssResolve::default()).unwrap_or(None)
 }
-
 /// `resolve_css_import` after Vite's alias and root-absolute steps. A path
 /// alias resolves there, a package alias continues as a bare specifier; `/x`
 /// is the public file, else a file under the root, else a real absolute path.
@@ -891,13 +1422,14 @@ fn first_css_file(base: &Path) -> Option<PathBuf> {
     css_file_candidates(base).into_iter().find(|c| c.is_file())
 }
 
-/// `base`, `base.css` (when extensionless), `base/index.css`.
+/// `base`, then `base.css` when extensionless. Not `base/index.css`:
+/// Vite's CSS resolver has `tryIndex: false`, so `@import "./dir"` with
+/// only `dir/index.css` resolves nowhere.
 fn css_file_candidates(base: &Path) -> Vec<PathBuf> {
     let mut v = vec![base.to_path_buf()];
     if base.extension().is_none() {
         v.push(with_ext(base, "css"));
     }
-    v.push(base.join("index.css"));
     v
 }
 
@@ -958,8 +1490,10 @@ mod tests {
             out.contains("@import url(https://cdn.test/x.css);"),
             "external import kept: {out}"
         );
+        // The `{` follows the first prelude's spacing in the sheet (postcss's
+        // rawBeforeOpen): the kept import's, which has none.
         assert!(
-            out.contains("@media print {\n.print { display: none; }"),
+            out.contains("@media print{\n.print { display: none; } }"),
             "media import inlined as @media: {out}"
         );
         assert!(
@@ -1105,9 +1639,12 @@ mod tests {
         std::fs::write(base.join("a.css"), "@import \"./b.css\";\n.a{}").unwrap();
         std::fs::write(base.join("b.css"), "@import \"./a.css\";\n.b{}").unwrap();
         let out = inline_imports("@import \"./b.css\";\n.a{}", &base.join("a.css")).unwrap();
-        assert!(out.contains(".b{}") && out.contains(".a{}"), "{out}");
-        // postcss-import: a file already on the import path (`from`) loads
-        // nothing, and the import that named it goes (its children are none).
+        // postcss-import's `from` starts empty (only `importedFiles[root]`
+        // is set, with no condition key), so b's import of the root inlines
+        // a once more; a's own import of b is then on the path, and goes.
+        // Recorded from postcss-import 16.2.0: a's `.a{}` keeps its
+        // linebreak as the first statement.
+        assert_eq!(out, "\n.a{}\n.b{}\n.a{}");
         assert!(
             !out.contains("@import"),
             "the cycle edge is dropped, as postcss-import drops it: {out}"
@@ -1273,19 +1810,215 @@ mod tests {
         std::fs::write(base.join("a.css"), ".a { color: red; }\n").unwrap();
         let src = "@layer base, components;\n@import \"./a.css\" layer(components) supports(display: grid) print;\n@import './a.css' layer;\n.own { color: blue; }\n";
         let out = inline_imports(src, &base.join("index.css")).unwrap();
-        assert!(
-            out.starts_with("@layer base, components;\n"),
-            "layer order statement first: {out}"
+        // postcss-import 16.2.0's output, byte for byte: the layer order
+        // statement first; media outermost, then supports, then layer; the
+        // wrapper at-rules take the sheet's detected raws (the `{` follows
+        // `@layer base, components;`'s spacing, none; the `}` the first
+        // non-empty rule's, a space); an anonymous layer is `@layer{`.
+        assert_eq!(
+            out,
+            "@layer base, components;\n@media print{\n@supports (display: grid){\n@layer components{\n.a { color: red; } } } }\n@layer{\n.a { color: red; } }\n.own { color: blue; }\n"
         );
-        assert!(
-            out.contains("@media print {\n@supports (display: grid) {\n@layer components {\n.a { color: red; }"),
-            "media outermost, then supports, then layer: {out}"
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// postcss-import's applyConditions wraps each run of a conditionally
+    /// imported file's nodes on its own (a child's import splits the runs),
+    /// closing each with the sheet's detected `after` (` }` after `.b {
+    /// color: blue; }`, `\n}` after a multi-line rule). Recorded from
+    /// postcss-import 16.2.0.
+    #[test]
+    fn each_run_of_a_conditional_import_is_wrapped_on_its_own() {
+        let base = scratch("per-run");
+        std::fs::write(
+            base.join("a.css"),
+            "@import \"./b.css\";\n.a { color: red; }\n",
+        )
+        .unwrap();
+        std::fs::write(base.join("b.css"), ".b { color: blue; }\n").unwrap();
+        let out = inline_imports("@import \"./a.css\" print;\n", &base.join("index.css")).unwrap();
+        assert_eq!(
+            out,
+            "@media print {\n.b { color: blue; } }\n@media print {\n.a { color: red; } }\n"
         );
-        assert!(
-            out.contains("@layer {\n.a { color: red; }"),
-            "anonymous layer: {out}"
+        // Multi-line rules: `\n}` closers, the inner condition's at-rule
+        // nested in the outer's.
+        std::fs::write(
+            base.join("a.css"),
+            "@import \"./b.css\" screen;\n.a {\n  color: red;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(base.join("b.css"), ".b {\n  color: blue;\n}\n").unwrap();
+        let out = inline_imports("@import \"./a.css\" print;\n", &base.join("index.css")).unwrap();
+        assert_eq!(
+            out,
+            "@media print {\n@media screen {\n.b {\n  color: blue;\n}\n}\n}\n@media print {\n.a {\n  color: red;\n}\n}\n"
         );
-        assert!(!out.contains("@import"), "{out}");
+        // A file whose first node opens the run: inserting the wrapper
+        // before it hands it the whitespace before the file's second node
+        // (postcss's Root.normalize on a prepend), here `\n\n`.
+        std::fs::write(
+            base.join("a.css"),
+            "/* lead */\n\n.a { color: red; }\n\n.a2 { color: red; }\n",
+        )
+        .unwrap();
+        let out = inline_imports(
+            "@import \"./a.css\" print;\n.own{}\n",
+            &base.join("index.css"),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "@media print {\n\n/* lead */\n\n.a { color: red; }\n\n.a2 { color: red; } }\n\n.own{}\n"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A kept `@import` inside a conditionally imported file carries the
+    /// conditions: the outermost on its params, each further one wrapping
+    /// the import so far in a `data:` url (base64EncodedConditionalImport);
+    /// a `@layer` statement under conditions before the last kept import
+    /// becomes such an import of itself (`@layer x`, no `;`). Recorded
+    /// from postcss-import 16.2.0.
+    #[test]
+    fn kept_imports_and_layers_under_conditions_carry_them() {
+        let base = scratch("kept-conditions");
+        std::fs::write(base.join("a.css"), "@import url(https://x/f.css);\n.a{}\n").unwrap();
+        let out = inline_imports("@import \"./a.css\" print;\n", &base.join("index.css")).unwrap();
+        assert_eq!(
+            out,
+            "@import url(https://x/f.css) print;\n@media print{\n.a{}\n}\n"
+        );
+
+        std::fs::write(
+            base.join("a.css"),
+            "@layer x;\n@import url(https://f) screen;\n.a{}\n",
+        )
+        .unwrap();
+        let out = inline_imports(
+            "@import \"./a.css\" print;\n@import url(https://z);\n.x{}\n",
+            &base.join("index.css"),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "@import 'data:text/css;base64,QGxheWVyIHg=' print;\n@import 'data:text/css;base64,QGltcG9ydCB1cmwoaHR0cHM6Ly9mKSBwcmludA==' screen;\n@import url(https://z);\n@media print{\n.a{}\n}\n.x{}\n"
+        );
+
+        std::fs::write(base.join("a.css"), "@import \"./b.css\" layer(x);\n.a{}\n").unwrap();
+        std::fs::write(base.join("b.css"), "@import url(https://f);\n.b{}\n").unwrap();
+        let out = inline_imports("@import \"./a.css\" print;\n", &base.join("index.css")).unwrap();
+        assert_eq!(
+            out,
+            "@import 'data:text/css;base64,QGltcG9ydCB1cmwoaHR0cHM6Ly9mKSBwcmludA==' layer(x);\n@media print{\n@layer x{\n.b{}\n}\n}\n@media print{\n.a{}\n}\n"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// parseImport walks back over comments and imports, then over
+    /// comments, `@charset`s and empty `@layer`s: an import after a layer
+    /// that follows an import meets that import and is dropped with a
+    /// warning (so a root-level layer never becomes a `data:` import).
+    #[test]
+    fn an_import_after_a_layer_that_follows_an_import_is_dropped() {
+        let out =
+            hoist_imports("@import url(https://a);\n@layer x;\n@import url(https://b);\n.x{}\n");
+        assert_eq!(out, "@import url(https://a);\n@layer x;\n.x{}\n");
+    }
+
+    /// postcss reads an at-rule that reaches the end of the input without
+    /// a `;` all the same: a final `@import` is inlined, or kept as written
+    /// (no `;` added while it stays last); one after a rule is dropped as
+    /// any misplaced import is; one hoisted above other nodes gets its `;`.
+    #[test]
+    fn a_final_import_without_a_semicolon_is_a_statement() {
+        let base = scratch("no-semicolon");
+        std::fs::write(base.join("a.css"), ".a{}").unwrap();
+        assert_eq!(
+            inline_imports("@import \"./a.css\"", &base.join("index.css")).unwrap(),
+            ".a{}"
+        );
+        assert_eq!(
+            inline_imports("@import url(https://x/y.css)", &base.join("index.css")).unwrap(),
+            "@import url(https://x/y.css)"
+        );
+        assert_eq!(hoist_imports(".a{}\n@import 'z.css'"), ".a{}");
+        assert_eq!(
+            hoist_imports("/* c */\n@import 'z.css'"),
+            "\n@import 'z.css';\n/* c */"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// skipDuplicates keys on the resolved file: `./t.css` from `src/` and
+    /// `../t.css` from `src/c/` are one file, inlined once.
+    #[test]
+    fn skip_duplicates_keys_on_the_normalized_path() {
+        let base = scratch("normalized");
+        std::fs::create_dir_all(base.join("c")).unwrap();
+        std::fs::write(base.join("c/b.css"), "@import \"../t.css\";\n.b{}\n").unwrap();
+        std::fs::write(base.join("t.css"), "@import \"./f.css\";\n.t{}\n").unwrap();
+        std::fs::write(base.join("f.css"), ".f{}\n").unwrap();
+        let out = inline_imports(
+            "@import \"./t.css\";\n@import \"./c/b.css\";\n",
+            &base.join("index.css"),
+        )
+        .unwrap();
+        assert_eq!(out, ".f{}\n.t{}\n.b{}\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// parseCharset: a `@charset` that is not its file's first node (a
+    /// comment before it counts) is a warning, and goes.
+    #[test]
+    fn a_charset_after_another_node_is_dropped() {
+        let base = scratch("charset-late");
+        std::fs::write(base.join("a.css"), ".a{}\n").unwrap();
+        let out = inline_imports(
+            "/* c */\n@charset \"utf-8\";\n@import \"./a.css\";\n",
+            &base.join("index.css"),
+        )
+        .unwrap();
+        assert_eq!(out, "/* c */\n.a{}\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Pins of where this inliner parts from Vite: Vite's CSS resolver has
+    /// `tryIndex: false` (`./components` with only `components/index.css`
+    /// resolves nowhere, and its build fails); postcss-import loads a
+    /// `data:text/css` import, which Vite's `load` (a file read) then
+    /// fails on, where it is kept here; a url inside a comment of an
+    /// inlined file is not rebased, as Vite rewrites declarations only.
+    #[test]
+    fn pins_against_vites_css_resolver_and_loader() {
+        let base = scratch("pins");
+        std::fs::create_dir_all(base.join("components")).unwrap();
+        std::fs::write(base.join("components/index.css"), ".c{}\n").unwrap();
+        assert_eq!(resolve_css_import("./components", &base), None);
+        std::fs::write(base.join("components.css"), ".c{}\n").unwrap();
+        assert_eq!(
+            resolve_css_import("./components", &base),
+            Some(base.join("components.css")),
+            "the extension is probed"
+        );
+        let data = "@import \"data:text/css;base64,LmQge30=\";\n.x{}\n";
+        assert_eq!(inline_imports(data, &base.join("index.css")).unwrap(), data);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(
+            base.join("sub/c.css"),
+            "/* url(./x.png) */\n.c { background: url(./x.png) }\n",
+        )
+        .unwrap();
+        let out = inline_imports("@import \"./sub/c.css\";\n", &base.join("index.css")).unwrap();
+        // The rebase is text-based (shared with the preprocessor path, where
+        // Vite's own rebaseUrls is text-based too), so the comment's url is
+        // rewritten as well; Vite's postcss url rewrite, walking
+        // declarations, would leave the comment alone. A known divergence,
+        // visible only with `cssMinify: false`.
+        assert_eq!(
+            out,
+            "/* url(./sub/x.png) */\n.c { background: url(./sub/x.png) }\n"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

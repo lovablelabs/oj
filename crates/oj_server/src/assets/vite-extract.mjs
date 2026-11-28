@@ -1493,10 +1493,11 @@ function extractBuild(b) {
 
 // rollup/rolldown options travel as JSON. A function (manualChunks, *FileNames,
 // external) or RegExp cannot; mark them so oj warns instead of silently
-// dropping the option.
+// dropping the option. A RegExp keeps its flags: `/^@scope\//i` must still
+// match case-insensitively once oj rebuilds it (oj_config::js_regex_of).
 function markFunctions(v) {
   if (typeof v === "function") return "__oj_fn__";
-  if (v instanceof RegExp) return { __oj_regex__: v.source };
+  if (v instanceof RegExp) return { __oj_regex__: v.source, flags: v.flags };
   if (Array.isArray(v)) return v.map(markFunctions);
   if (v && typeof v === "object") {
     const out = {};
@@ -1598,7 +1599,7 @@ function extractSsr(ssr, ssrEnvironment) {
     const out = [];
     for (const e of arr) {
       if (typeof e === "string") out.push(e);
-      else if (e instanceof RegExp) out.push({ regex: e.source });
+      else if (e instanceof RegExp) out.push({ regex: e.source, flags: e.flags });
     }
     return out;
   };
@@ -2015,6 +2016,7 @@ export {
   extractResolve,
   extractEnvironmentDedupe,
   extractSsr,
+  markFunctions,
   mergeConfigLite,
   startRouterOptions,
   warnUnsupported,

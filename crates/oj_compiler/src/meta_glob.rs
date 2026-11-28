@@ -62,6 +62,10 @@ pub fn transform_glob(
     } else {
         file.parent().unwrap_or(file)
     };
+    // The arguments parse as the file does (`import.meta.glob('./x' as
+    // const)` in a TypeScript module); a module of no known language, a
+    // virtual one, as TypeScript, which reads every JavaScript argument.
+    let source_type = SourceType::from_path(file).unwrap_or_else(|_| SourceType::ts());
     // A pattern that is no `/`, `./`, `../` or `**` goes through the app's
     // alias, else a `#`-led one through the nearest package.json `imports`.
     let resolve = |p: &str| alias(p).or_else(|| crate::glob::subpath_imports_glob(file_dir, p));
@@ -92,18 +96,27 @@ pub fn transform_glob(
         let Some(args_end) = matching_paren(code, args_start) else {
             continue;
         };
-        let Some((patterns, opts)) = glob_args(&code[args_start..args_end]) else {
+        let Some(args) = glob_args(&code[args_start..args_end], source_type) else {
             continue;
         };
         from = args_end + 1;
         let call_end = args_end + 1;
+        // `import.meta.glob()` with no argument is left as written and is
+        // no call of the plugin's (it returns before collecting one), so
+        // the calls after it are numbered as if it were not there.
+        let Some((patterns, opts)) = args else {
+            continue;
+        };
         // The plugin numbers every call it collected, a call it then leaves
         // as written included.
         let call_index = calls;
         calls += 1;
-        // Vite's objectKeysRE / objectValuesRE on the code before the call:
-        // `Object.keys(import.meta.glob(…))` gets the keys alone (`"k": 0`,
-        // nothing imported), `Object.values(…)` the values in an array.
+        // The plugin's `Object.keys(import.meta.glob(…))` /
+        // `Object.values(…)` forms, read off the code around the call: the
+        // keys alone (`"k": 0`, nothing imported), or the values in an
+        // array. The glob call must be the method's one argument (the
+        // plugin matches `[arg]`); with another argument after it, it is
+        // an ordinary call.
         let before = clean[..head].trim_end();
         let ends_with_call = |callee: &str| {
             before.strip_suffix(callee).is_some_and(|rest| {
@@ -113,8 +126,9 @@ pub fn transform_glob(
                     .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
             })
         };
-        let only_keys = ends_with_call("Object.keys(");
-        let only_values = !only_keys && ends_with_call("Object.values(");
+        let only_argument = clean[call_end..].trim_start().starts_with(')');
+        let only_keys = only_argument && ends_with_call("Object.keys(");
+        let only_values = only_argument && !only_keys && ends_with_call("Object.values(");
 
         let opts = GlobOpts::normalize(&opts)
             .map_err(|e| GlobError(format!("{e} (import.meta.glob in {})", file.display())))?;
@@ -129,10 +143,21 @@ pub fn transform_glob(
             continue;
         }
 
-        let is_relative = !virtual_module
-            && patterns
-                .iter()
-                .all(|p| p.starts_with('.') || p.starts_with('!'));
+        // Every affirmed pattern is `.`-led (vacuously, with none).
+        let all_relative = patterns
+            .iter()
+            .all(|p| p.starts_with('.') || p.starts_with('!'));
+        // The plugin's `In virtual modules, all globs must start with '/'`:
+        // a virtual module has no directory for a relative pattern to
+        // resolve from, unless `base` gives it one. A call with no pattern
+        // at all is an empty object before the check.
+        if virtual_module && all_relative && opts.base.is_none() && !patterns.is_empty() {
+            return Err(GlobError(format!(
+                "In virtual modules, all globs must start with '/' (import.meta.glob in {})",
+                file.display()
+            )));
+        }
+        let is_relative = !virtual_module && all_relative;
         let resolved: Vec<String> = patterns
             .iter()
             .map(|p| to_absolute_glob(p, file_dir, root, opts.base.as_deref(), alias))
@@ -142,15 +167,21 @@ pub fn transform_glob(
             exhaustive: opts.exhaustive,
             case_sensitive: opts.case_sensitive,
         };
-        let files: Vec<PathBuf> = call.files().into_iter().filter(|f| f != file).collect();
+        let files: Vec<PathBuf> = call
+            .files_in(root)
+            .into_iter()
+            .filter(|f| f != file)
+            .collect();
         scopes.push(call);
 
         // The replacement is the native import-glob plugin's, text for text
         // (rolldown sizes a module by this text when it splits chunks):
         // `/* #__PURE__ */ Object.assign({"k": () => import("s"),…})`, a
-        // named import through `.then(m => m["name"])`, an eager entry a
+        // named import through `.then((m) => m["name"])`, an eager entry a
         // `__import_glob__<call>_<file>_` binding its static import
-        // declares.
+        // declares (`import { "foo-bar" as __import_glob__0_0_ }` for a
+        // name that is no identifier, the plugin's
+        // `to_module_import_export_name_with_ascii`).
         let import_name = opts.import.as_deref().filter(|i| *i != "*");
         let mut entries: Vec<String> = Vec::with_capacity(files.len());
         for (idx, f) in files.iter().enumerate() {
@@ -179,14 +210,17 @@ pub fn transform_glob(
             let value = if opts.eager {
                 let id = format!("__import_glob__{call_index}_{idx}_");
                 prelude.push(match import_name {
-                    Some(name) => format!("import {{ {name} as {id} }} from {spec_json}"),
+                    Some(name) => format!(
+                        "import {{ {} as {id} }} from {spec_json}",
+                        module_export_name(name)
+                    ),
                     None => format!("import * as {id} from {spec_json}"),
                 });
                 id
             } else {
                 match import_name {
                     Some(name) => {
-                        format!("() => import({spec_json}).then(m => m[{}])", json(name))
+                        format!("() => import({spec_json}).then((m) => m[{}])", json(name))
                     }
                     None => format!("() => import({spec_json})"),
                 }
@@ -244,75 +278,97 @@ struct GlobOpts {
 }
 
 impl GlobOpts {
+    /// The native plugin's `update_options`: the properties are read in
+    /// order and the last of the right type wins (`{ eager: false, eager:
+    /// true }` is eager); one of another type is skipped (a template literal
+    /// `query`, a template literal in a query object, a number `eager`). A
+    /// `base` may be a string or a template literal, and any non-empty text
+    /// (`"content"` joins the importer's directory as `./content` would);
+    /// Vite's JS plugin, which required a `/`, `./` or `../` start, is not
+    /// what a build runs.
     fn normalize(opts: &[(String, Value)]) -> Result<GlobOpts, String> {
-        let get = |k: &str| opts.iter().find(|(key, _)| key == k).map(|(_, v)| v);
-        let mut import = match get("import") {
-            Some(Value::Str(s)) => Some(s.clone()),
-            _ => None,
+        let mut out = GlobOpts {
+            case_sensitive: true,
+            ..GlobOpts::default()
         };
-        let mut query = match get("query") {
-            Some(Value::Str(s)) => s.clone(),
-            // The native plugin's query object: `key=value` pairs joined by
-            // `&`, written raw (no URL encoding), a string, boolean, number
-            // or `null` value as its text and any other value skipped; no
-            // query at all when nothing is left.
-            Some(Value::Object(pairs)) => {
-                let mut query = String::from("?");
-                for (k, v) in pairs {
-                    let Some(v) = v.as_native_query_value() else {
-                        continue;
-                    };
-                    if query.len() != 1 {
-                        query.push('&');
+        let mut as_: Option<String> = None;
+        let mut query_set = false;
+        for (key, value) in opts {
+            match (key.as_str(), value) {
+                ("base", Value::Str(b) | Value::Template(b)) if !b.is_empty() => {
+                    out.base = Some(b.clone());
+                }
+                ("import", Value::Str(s)) => out.import = Some(s.clone()),
+                ("eager", Value::Bool(b)) => out.eager = *b,
+                ("exhaustive", Value::Bool(b)) => out.exhaustive = *b,
+                ("caseSensitive", Value::Bool(b)) => out.case_sensitive = *b,
+                ("query", Value::Str(s)) => {
+                    out.query = s.clone();
+                    query_set = true;
+                }
+                // The native plugin's query object: `key=value` pairs joined
+                // by `&`, written raw (no URL encoding), a string, boolean,
+                // number or `null` value as its text and any other value
+                // skipped; no query at all when nothing is left.
+                ("query", Value::Object(pairs)) => {
+                    query_set = true;
+                    let mut query = String::from("?");
+                    for (k, v) in pairs {
+                        let Some(v) = v.as_native_query_value() else {
+                            continue;
+                        };
+                        if query.len() != 1 {
+                            query.push('&');
+                        }
+                        query.push_str(k);
+                        query.push('=');
+                        query.push_str(&v);
                     }
-                    query.push_str(k);
-                    query.push('=');
-                    query.push_str(&v);
+                    if query.len() != 1 {
+                        out.query = query;
+                    }
                 }
-                if query.len() != 1 {
-                    query
-                } else {
-                    String::new()
-                }
+                ("as", Value::Str(s)) => as_ = Some(s.clone()),
+                _ => {}
             }
-            _ => String::new(),
-        };
-        if let Some(Value::Str(as_)) = get("as") {
-            if matches!(get("query"), Some(Value::Str(_)) | Some(Value::Object(_))) {
+        }
+        if let Some(as_) = as_ {
+            if query_set {
                 return Err("Options \"as\" and \"query\" cannot be used together".into());
             }
             if as_ == "raw" || as_ == "url" {
-                if let Some(i) = import.as_deref().filter(|i| *i != "default" && *i != "*") {
+                if let Some(i) = out
+                    .import
+                    .as_deref()
+                    .filter(|i| *i != "default" && *i != "*")
+                {
                     return Err(format!(
                         "Option \"import\" can only be \"default\" or \"*\" when \"as\" is \"{as_}\", but got \"{i}\""
                     ));
                 }
-                import.get_or_insert_with(|| "default".into());
+                out.import.get_or_insert_with(|| "default".into());
             }
-            query = as_.clone();
+            out.query = as_;
         }
-        if !query.is_empty() && !query.starts_with('?') {
-            query.insert(0, '?');
+        if !out.query.is_empty() && !out.query.starts_with('?') {
+            out.query.insert(0, '?');
         }
-        let base = match get("base") {
-            Some(Value::Str(b)) => {
-                if !(b.starts_with('/') || b.starts_with("./") || b.starts_with("../")) {
-                    return Err(format!(
-                        "Option \"base\" must start with '/', './' or '../', but got \"{b}\""
-                    ));
-                }
-                Some(b.clone())
-            }
-            _ => None,
-        };
-        Ok(GlobOpts {
-            eager: matches!(get("eager"), Some(Value::Bool(true))),
-            import,
-            query,
-            exhaustive: matches!(get("exhaustive"), Some(Value::Bool(true))),
-            case_sensitive: !matches!(get("caseSensitive"), Some(Value::Bool(false))),
-            base,
-        })
+        Ok(out)
+    }
+}
+
+/// An import's name as a module specifier spells it: as written when it is
+/// an identifier name, else as a string literal (`import { "foo-bar" as x }`).
+fn module_export_name(name: &str) -> String {
+    let mut chars = name.chars();
+    let identifier = chars
+        .next()
+        .is_some_and(oxc_syntax::identifier::is_identifier_start)
+        && chars.all(oxc_syntax::identifier::is_identifier_part);
+    if identifier {
+        name.to_string()
+    } else {
+        json(name)
     }
 }
 
@@ -418,7 +474,11 @@ fn matching_paren(code: &str, from: usize) -> Option<usize> {
 /// evaluates to for the static forms Vite accepts.
 #[derive(Debug, Clone, PartialEq)]
 enum Value {
+    /// A string literal.
     Str(String),
+    /// A template literal without substitutions: a pattern or a `base`
+    /// (the plugin's `glob_values`, `update_options`), nothing else.
+    Template(String),
     Num(f64),
     Bool(bool),
     Null,
@@ -427,16 +487,17 @@ enum Value {
 }
 
 impl Value {
-    /// The value as the native plugin's query object writes it: a string as
-    /// is, a boolean as `true`/`false`, a number as Rust prints the f64,
-    /// `null`; an array or object is skipped (`None`).
+    /// The value as the native plugin's query object writes it: a string
+    /// literal as is, a boolean as `true`/`false`, a number as Rust prints
+    /// the f64, `null`; a template, an array or an object is skipped
+    /// (`None`, the plugin's `_ => continue`).
     fn as_native_query_value(&self) -> Option<String> {
         match self {
             Value::Str(s) => Some(s.clone()),
             Value::Num(n) => Some(n.to_string()),
             Value::Bool(b) => Some(b.to_string()),
             Value::Null => Some("null".into()),
-            Value::Array(_) | Value::Object(_) => None,
+            Value::Template(_) | Value::Array(_) | Value::Object(_) => None,
         }
     }
 }
@@ -446,19 +507,34 @@ impl Value {
 /// and substitution-free templates, alone or as an array's elements, and
 /// the options the second argument's literal properties; anything else (a
 /// variable, a call, a spread) counts for nothing, so `import.meta.glob(p)`
-/// is an empty object. `None` only when the arguments do not parse.
-fn glob_args(src: &str) -> Option<(Vec<String>, GlobOptionPairs)> {
+/// is an empty object. `Some(None)` for no argument at all (the plugin
+/// leaves the call as written), `None` only when the arguments do not
+/// parse as the file's language (`source_type`).
+#[allow(clippy::type_complexity)]
+fn glob_args(src: &str, source_type: SourceType) -> Option<Option<(Vec<String>, GlobOptionPairs)>> {
     let wrapped = format!("[{src}]");
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse_expression();
+    let parsed = Parser::new(&allocator, &wrapped, source_type).parse_expression();
     let Expression::ArrayExpression(args) = parsed.ok()? else {
         return None;
     };
+    if args.elements.is_empty() {
+        return Some(None);
+    }
     let string_of = |expr: &Expression| match static_value(expr) {
-        Some(Value::Str(s)) => Some(s),
+        Some(Value::Str(s) | Value::Template(s)) => Some(s),
         _ => None,
     };
-    let patterns = match args.elements.first().and_then(|el| el.as_expression()) {
+    // TypeScript's `as const` and its kin around an argument are looked
+    // through: the plugin runs after the TypeScript transform stripped
+    // them.
+    let argument = |at: usize| {
+        args.elements
+            .get(at)
+            .and_then(|el| el.as_expression())
+            .map(Expression::get_inner_expression)
+    };
+    let patterns = match argument(0) {
         Some(Expression::ArrayExpression(items)) => items
             .elements
             .iter()
@@ -467,7 +543,7 @@ fn glob_args(src: &str) -> Option<(Vec<String>, GlobOptionPairs)> {
         Some(expr) => string_of(expr).into_iter().collect(),
         None => Vec::new(),
     };
-    let opts = match args.elements.get(1).and_then(|el| el.as_expression()) {
+    let opts = match argument(1) {
         Some(Expression::ObjectExpression(obj)) => obj
             .properties
             .iter()
@@ -485,13 +561,13 @@ fn glob_args(src: &str) -> Option<(Vec<String>, GlobOptionPairs)> {
             .collect(),
         _ => Vec::new(),
     };
-    Some((patterns, opts))
+    Some(Some((patterns, opts)))
 }
 
 fn static_value(expr: &Expression) -> Option<Value> {
     Some(match expr {
         Expression::StringLiteral(s) => Value::Str(crate::lit_str(s.value).to_string()),
-        Expression::TemplateLiteral(t) if t.expressions.is_empty() => Value::Str(
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() => Value::Template(
             t.quasis
                 .iter()
                 .map(|q| q.value.cooked.map_or(q.value.raw.as_str(), crate::lit_str))
@@ -939,6 +1015,11 @@ pub enum MetaUrlTarget {
     Literal(String),
     /// A worker starting its own entry: `self.location.href`.
     SelfWorker,
+    /// The built URL as a JavaScript expression the bundler fills in when
+    /// the chunk renders (a file URL reference, a data URL string), spliced
+    /// as it is: Vite's `__VITE_ASSET__` placeholder in a string, which its
+    /// asset plugin's renderChunk replaces.
+    Expr(String),
     Unresolved,
 }
 
@@ -1013,6 +1094,16 @@ pub fn apply_import_meta_urls(code: &str, sites: &[MetaUrl], targets: &[MetaUrlT
             // The built URL as Vite's plugins leave it (the worker plugin's
             // `/* @vite-ignore */`, the asset plugin's not): a string in the
             // call, nothing hoisted.
+            (MetaUrlKind::Worker { .. }, MetaUrlTarget::Expr(expr)) => edits.push((
+                site.start,
+                site.end,
+                format!("new URL(/* @vite-ignore */ {expr}, '' + import.meta.url)"),
+            )),
+            (MetaUrlKind::Asset { .. }, MetaUrlTarget::Expr(expr)) => edits.push((
+                site.start,
+                site.end,
+                format!("new URL({expr}, '' + import.meta.url)"),
+            )),
             (MetaUrlKind::Worker { .. }, MetaUrlTarget::Literal(url)) => edits.push((
                 site.start,
                 site.end,

@@ -6333,6 +6333,7 @@ dependencies = [
  "oxc_ast_visit",
  "oxc_codegen",
  "oxc_diagnostics",
+ "oxc_minifier",
  "oxc_parser",
  "oxc_resolver",
  "oxc_semantic",

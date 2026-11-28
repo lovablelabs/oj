@@ -64,6 +64,16 @@ enum RefreshFilter {
 }
 
 impl ViteTransform {
+    /// `transform_options` are the bundle's (the environment's `oxc` and
+    /// its `build.target`); the slot keeps the `oxc` part and drops the
+    /// target. Vite's vite:oxc hands the native plugin `environment.config.oxc`
+    /// alone, which Vite resolves as `{ ...oxc, jsx }` with no target in
+    /// it, and rolldown reads a missing target as ESNext: the slot lowers
+    /// TypeScript and JSX, and `build.target` reaches only the bundler's
+    /// `transform.target`, which lowers the chunks at the end. oj lowered
+    /// at the slot with the target too, so under `safari16` a module lost
+    /// its class static blocks and regex lookbehinds before rolldown's
+    /// passes read it.
     pub fn new(
         root: PathBuf,
         is_server_consumer: bool,
@@ -72,7 +82,10 @@ impl ViteTransform {
         Self {
             root,
             is_server_consumer,
-            transform_options,
+            transform_options: BundlerTransformOptions {
+                target: None,
+                ..transform_options
+            },
             resolver: Resolver::new(ResolveOptions {
                 tsconfig: Some(TsconfigDiscovery::Auto),
                 ..ResolveOptions::default()
@@ -420,6 +433,33 @@ mod tests {
             .unwrap()
             .code
             .starts_with("export"));
+    }
+
+    /// The slot lowers without `build.target`, as Vite hands its native
+    /// plugin the environment's `oxc` alone: under `safari16` a class
+    /// static block and a lookbehind regex leave the slot as written (the
+    /// bundler's own `transform.target` lowers the chunks later).
+    #[test]
+    fn the_slot_lowers_without_the_build_target() {
+        let jsx = rolldown_common::JsxOptions {
+            runtime: Some("automatic".to_string()),
+            development: Some(false),
+            ..Default::default()
+        };
+        let t = ViteTransform::new(
+            PathBuf::from("/app"),
+            false,
+            BundlerTransformOptions {
+                target: Some(Either::Right(vec!["safari16".to_string()])),
+                jsx: Some(Either::Right(jsx)),
+                ..Default::default()
+            },
+        );
+        let src = "class A { static { A.x = 1 } }\nconst r = /(?<=a)b/;\nexport { A, r };\n";
+        let out = t.lower("/app/src/a.ts", src, false).unwrap();
+        assert!(out.code.contains("static {"), "{}", out.code);
+        assert!(out.code.contains("/(?<=a)b/"), "{}", out.code);
+        assert!(!out.code.contains("RegExp"), "{}", out.code);
     }
 
     /// With plugin-react's refresh include (`/\.[tj]sx?$/`), a `.js` module

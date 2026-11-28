@@ -185,5 +185,11 @@ mod tests {
             "@charset \"utf-8\";@import url(\"x;y.css\");@import 'z.css';.a{}\n\n\n\
              /* @import \"no.css\"; ü */.b{}\n\n\n"
         );
+        // Vite's atImportRE matches through a `;`: a final `@import`
+        // without one is not hoisted.
+        assert_eq!(
+            hoist_at_rules(".a{}\n@import 'z.css'"),
+            ".a{}\n@import 'z.css'"
+        );
     }
 }

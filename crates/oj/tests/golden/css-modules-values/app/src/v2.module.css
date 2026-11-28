@@ -1,0 +1,9 @@
+@value primary as p, gap from "./v.module.css";
+.x {
+  color: p;
+  margin: gap;
+  composes: a from "./v.module.css";
+}
+.text-xl {
+  font-size: gap;
+}

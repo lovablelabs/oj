@@ -575,6 +575,14 @@ mod tests {
     fn mime_is_case_insensitive_with_octet_stream_fallback() {
         assert_eq!(asset_mime("SVG"), "image/svg+xml");
         assert_eq!(asset_mime("jfif"), "application/octet-stream");
+        // mrmime 2.0.1 lacks these four; Vite's asset plugin adds them to
+        // its table (asset.ts: `mrmime.mimes.ico = 'image/x-icon'` and the
+        // rest), so a `?inline` favicon.ico is `data:image/x-icon;base64,…`
+        // (Vite 8.4).
+        assert_eq!(asset_mime("ico"), "image/x-icon");
+        assert_eq!(asset_mime("cur"), "image/x-icon");
+        assert_eq!(asset_mime("eot"), "application/vnd.ms-fontobject");
+        assert_eq!(asset_mime("flac"), "audio/flac");
         assert_eq!(asset_mime("m4a"), "audio/mp4");
         assert_eq!(asset_mime("webmanifest"), "application/manifest+json");
         assert_eq!(asset_mime("xyz"), "application/octet-stream");

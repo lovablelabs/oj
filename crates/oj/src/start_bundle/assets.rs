@@ -558,6 +558,10 @@ pub(crate) struct Emitter {
     /// Every asset written, with its source file: the manifest's asset rows
     /// (Vite emits them through rolldown; oj writes them itself).
     asset_rows: Mutex<Vec<(PathBuf, String)>>,
+    /// Each client chunk renderChunk saw, by preliminary file name, with
+    /// its module ids in order: how the manifest orders a chunk's assets
+    /// (see `manifest_module_assets`).
+    chunk_modules: Mutex<Vec<(String, Vec<String>)>>,
     /// The sheets a generateBundle hook replaced (see `rename_sheet`): by
     /// the file oj wrote, the file that took its place and its text. Shared
     /// with the server's emitter, whose `?url` import of the same sheet
@@ -615,6 +619,7 @@ impl Emitter {
             emitted_css: Mutex::new(Vec::new()),
             module_assets: Mutex::new(HashMap::new()),
             asset_rows: Mutex::new(Vec::new()),
+            chunk_modules: Mutex::new(Vec::new()),
             renamed: Arc::default(),
             by_source: Mutex::new(HashMap::new()),
             worker_bundler: Mutex::new(None),
@@ -722,7 +727,7 @@ impl Emitter {
         crate::build::ChunkSheets::new(self.sheet_files())
             .with_inherited(self.inherited.lock().unwrap().clone())
             .with_assets(
-                self.module_assets.lock().unwrap().clone(),
+                self.manifest_module_assets(),
                 self.asset_rows.lock().unwrap().clone(),
             )
             .with_workers(self.worker_manifest_rows(), self.worker_asset_files())
@@ -790,6 +795,69 @@ impl Emitter {
             }
         }
         files
+    }
+
+    /// The written assets by module, for the manifest's chunk rows, in the
+    /// order Vite's `importedAssets` collects them in a chunk's renderChunk:
+    /// vite:asset's hook first (the files the chunk's JS imports, in module
+    /// order), then css-post's for each `?url` sheet (the sheet's own
+    /// `url()` files, then the sheet), then the chunk sheet's `url()` files.
+    /// A chunk renderChunk saw holds its assets, so ordered, under its first
+    /// module; the manifest reads a chunk's modules in order (build.rs
+    /// `ChunkSheets::assets_of`), so a `?url` sheet stays ahead of the chunk
+    /// sheet's files whichever module came first. The map other readers use
+    /// (`assets_of_modules`) is left as noted.
+    fn manifest_module_assets(&self) -> HashMap<String, Vec<String>> {
+        let mut assets = self.module_assets.lock().unwrap().clone();
+        let chunks = self.chunk_modules.lock().unwrap().clone();
+        let sheets = self.chunk_sheets.lock().unwrap();
+        for (chunk, modules) in &chunks {
+            let Some(first) = modules.first() else {
+                continue;
+            };
+            let sheet_modules: Vec<String> = sheets
+                .iter()
+                .find(|s| s.chunk == *chunk)
+                .map(|s| {
+                    s.modules
+                        .iter()
+                        .map(|m| m.to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let url_sheet = |id: &str| {
+                let clean = id.split(['?', '#']).next().unwrap_or(id);
+                is_style_path(clean) && oj_server::has_word_param(id, "url")
+            };
+            let mut ordered: Vec<String> = Vec::new();
+            let mut push = |files: Option<&Vec<String>>| {
+                for file in files.into_iter().flatten() {
+                    if !ordered.contains(file) {
+                        ordered.push(file.clone());
+                    }
+                }
+            };
+            for id in modules {
+                if !url_sheet(id) && !sheet_modules.contains(id) {
+                    push(assets.get(id));
+                }
+            }
+            for id in modules {
+                if url_sheet(id) {
+                    push(assets.get(id));
+                }
+            }
+            for id in &sheet_modules {
+                push(assets.get(id));
+            }
+            for id in modules {
+                assets.remove(id);
+            }
+            if !ordered.is_empty() {
+                assets.insert(first.clone(), ordered);
+            }
+        }
+        assets
     }
 
     /// The output-relative file a URL this emitter returned names.
@@ -869,9 +937,7 @@ impl Emitter {
             .lock()
             .unwrap()
             .retain(|(_, file)| file != old);
-        if let Some(name) = new.rsplit('/').next() {
-            self.written.lock().unwrap().insert(name.to_string());
-        }
+        self.written.lock().unwrap().insert(new.to_string());
         self.by_source
             .lock()
             .unwrap()
@@ -967,17 +1033,20 @@ impl Emitter {
         out
     }
 
-    /// The pattern a sheet named `name` (with its `.css`) is written under:
-    /// Vite's default, the app's `assetFileNames`, or what its function
-    /// answers for the asset.
-    async fn asset_pattern(&self, name: &str, source: &str) -> Result<String, String> {
+    /// The pattern an asset named `name` (a sheet's with its `.css`, a
+    /// file's its base name) is written under: Vite's default, the app's
+    /// `assetFileNames`, or what its function answers for the asset, given
+    /// as Vite's `PreRenderedAsset` (its `originalFileName` the chunk
+    /// sheet's facade, the `?url` sheet's or the file's root-relative
+    /// path; binary `source` goes as text).
+    async fn asset_pattern(
+        &self,
+        name: &str,
+        original: Option<&str>,
+        source: &[u8],
+    ) -> Result<String, String> {
         let namer = match self.asset_namer.lock().unwrap().as_ref() {
-            None => {
-                return Ok(oj_config::assets_dir_path(
-                    &self.assets_sub,
-                    "[name]-[hash][extname]",
-                ))
-            }
+            None => return Ok(self.default_asset_pattern()),
             Some(AssetNamer::Pattern(p)) => return Ok(p.clone()),
             Some(AssetNamer::Host(host, handle)) => (Arc::clone(host), *handle),
         };
@@ -986,14 +1055,29 @@ impl Emitter {
             "type": "asset",
             "name": name,
             "names": [name],
-            "originalFileName": null,
-            "originalFileNames": [],
-            "source": source,
+            "originalFileName": original,
+            "originalFileNames": original.into_iter().collect::<Vec<_>>(),
+            "source": String::from_utf8_lossy(source),
         }]);
         let pattern = host.call_start_fn(handle, &asset).await?;
         pattern.as_str().map(str::to_string).ok_or_else(|| {
             format!("output.assetFileNames returned {pattern}, not a file name pattern")
         })
+    }
+
+    /// Vite's default `assetFileNames` under the environment's `assetsDir`.
+    fn default_asset_pattern(&self) -> String {
+        oj_config::assets_dir_path(&self.assets_sub, "[name]-[hash][extname]")
+    }
+
+    /// [`Self::asset_pattern`] where no host can be asked (a synchronous
+    /// caller): the config's pattern, or Vite's default where the app
+    /// named a function.
+    fn asset_pattern_sync(&self) -> String {
+        match self.asset_namer.lock().unwrap().as_ref() {
+            Some(AssetNamer::Pattern(p)) => p.clone(),
+            _ => self.default_asset_pattern(),
+        }
     }
 
     /// Vite's css-post renderChunk for `chunk`: its CSS modules' sheets as
@@ -1007,6 +1091,15 @@ impl Emitter {
         chunk: &rolldown_common::RollupRenderedChunk,
         js_empty: bool,
     ) -> Result<Option<String>, String> {
+        {
+            let mut chunks = self.chunk_modules.lock().unwrap();
+            if !chunks.iter().any(|(c, _)| c == chunk.filename.as_str()) {
+                chunks.push((
+                    chunk.filename.to_string(),
+                    chunk.module_ids.iter().map(|id| id.to_string()).collect(),
+                ));
+            }
+        }
         if let Some(file) = self.chunk_sheet_name(chunk.filename.as_str()) {
             return Ok(Some(file));
         }
@@ -1067,7 +1160,19 @@ impl Emitter {
         let file = match existing {
             Some(file) => file,
             None => {
-                let pattern = self.asset_pattern(&format!("{stem}.css"), &css).await?;
+                // Vite's css-post emits the sheet with the chunk's facade
+                // as `originalFileName` (getChunkOriginalFileName: the
+                // facade id root-relative, NULs dropped), none without one.
+                let original = chunk.facade_module_id.as_ref().and_then(|f| {
+                    let clean: String = f.as_str().chars().filter(|c| *c != '\0').collect();
+                    Path::new(&clean)
+                        .strip_prefix(self.styles.root())
+                        .ok()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                });
+                let pattern = self
+                    .asset_pattern(&format!("{stem}.css"), original.as_deref(), css.as_bytes())
+                    .await?;
                 let file = crate::build::render_asset_name(
                     Some(&pattern),
                     &sanitize_file_name(&stem),
@@ -1280,11 +1385,49 @@ impl Emitter {
         self.removed_pure.lock().unwrap().clone()
     }
 
-    /// Writes `bytes` as the file at `path` names it, content-hashed; its URL.
-    fn write(&self, path: &Path, bytes: &[u8]) -> Result<String, String> {
+    /// `path` relative to the app's root with `/` separators, as Vite
+    /// writes an emitted asset's `originalFileName`; None for a file
+    /// outside the root or a virtual one.
+    fn root_relative(&self, path: &Path) -> Option<String> {
+        let text = path.to_string_lossy();
+        if text.contains('\0') {
+            return None;
+        }
+        path.strip_prefix(self.styles.root())
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// The emitted name of the file at `path` as Vite's `emitFile` takes it
+    /// (`path.basename(file)`: the directory is not the name's).
+    fn emitted_name(path: &Path) -> String {
+        path.file_name()
+            .map(|n| n.to_string_lossy().trim_start_matches('\0').to_string())
+            .unwrap_or_default()
+    }
+
+    /// Writes `bytes` as the file at `path` names it, content-hashed and
+    /// named through `output.assetFileNames` (every emitted file goes
+    /// through it under Vite: an image, a font, a `?url` sheet, a sheet's
+    /// `url()` target); its URL. `original` is Vite's `originalFileName`
+    /// for the asset, which the app's `assetFileNames` function reads.
+    async fn write(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        original: Option<String>,
+    ) -> Result<String, String> {
+        let pattern = self
+            .asset_pattern(&Self::emitted_name(path), original.as_deref(), bytes)
+            .await?;
+        self.write_as(path, bytes, &pattern)
+    }
+
+    /// [`Self::write`] under `pattern`, already resolved.
+    fn write_as(&self, path: &Path, bytes: &[u8], pattern: &str) -> Result<String, String> {
         let ext = path
             .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
+            .map(|e| e.to_string_lossy().into_owned())
             .unwrap_or_default();
         // Through rolldown's sanitizeFileName (Rollup's), as every emitted
         // name goes: `@ ( ) ~ ! '` and a space stay.
@@ -1295,46 +1438,36 @@ impl Emitter {
                 .unwrap_or_default(),
         );
         // A stylesheet hashes as Vite names one (with its hash marker).
-        let hash = if ext == ".css" {
+        let hash = if ext == "css" {
             crate::build::css_asset_hash(&String::from_utf8_lossy(bytes))
         } else {
             crate::build::content_hash(bytes)
         };
-        let hash = &hash[..8];
-        let name = format!("{stem}-{hash}{ext}");
+        // The file under the output directory, as the pattern renders it
+        // (`assets/[name]-[hash][extname]` by default).
+        let rendered = crate::build::render_asset_name(Some(pattern), &stem, &hash, &ext);
+        fn base(file: &str) -> &str {
+            file.rsplit('/').next().unwrap_or(file)
+        }
         // A sheet a generateBundle hook replaced (`rename_sheet`), asked for
         // again by the same text (the server bundle's `?url` import of it):
         // the replacement, written here too when this emitter has its own
         // output (a server emitting its assets), as Vite's server bundle
         // ends with the client's name for it.
-        let renamed = self
-            .renamed
-            .lock()
-            .unwrap()
-            .get(&oj_config::assets_dir_path(&self.assets_sub, &name))
-            .cloned();
-        let prefix = oj_config::assets_dir_path(&self.assets_sub, "");
-        let (name, bytes) = match &renamed {
-            Some((file, source)) => (
-                file.strip_prefix(prefix.as_str())
-                    .unwrap_or(file)
-                    .to_string(),
-                source.as_bytes(),
-            ),
-            None => (name, bytes),
+        let renamed = self.renamed.lock().unwrap().get(&rendered).cloned();
+        let (mine, bytes) = match &renamed {
+            Some((file, source)) => (file.clone(), source.as_bytes()),
+            None => (rendered, bytes),
         };
         // The same bytes written already under another name: that file
         // (see `by_source`), unless this name is the shorter, which the
         // emitter would have renamed the first to; it gets a file of its own.
-        let mine = oj_config::assets_dir_path(&self.assets_sub, &name);
         let file = {
-            fn base(file: &str) -> &str {
-                file.rsplit('/').next().unwrap_or(file)
-            }
             let mut by_source = self.by_source.lock().unwrap();
             let key = source_hash(bytes);
+            let name = base(&mine);
             match by_source.get(&key) {
-                Some(first) if (base(first).len(), base(first)) <= (name.len(), name.as_str()) => {
+                Some(first) if (base(first).len(), base(first)) <= (name.len(), name) => {
                     first.clone()
                 }
                 _ => {
@@ -1347,16 +1480,19 @@ impl Emitter {
         // emits name and source alone), so its manifest row is keyed
         // `_<file>`, as the replacement's is on the client.
         let row_source = match &renamed {
-            Some(_) => PathBuf::from(format!("_{name}")),
+            Some(_) => PathBuf::from(format!("_{}", base(&mine))),
             None => path.to_path_buf(),
         };
         self.asset_rows
             .lock()
             .unwrap()
             .push((row_source, file.clone()));
-        if file == mine && self.written.lock().unwrap().insert(name.clone()) {
-            std::fs::create_dir_all(&self.assets_dir).map_err(|e| e.to_string())?;
-            std::fs::write(self.assets_dir.join(&name), bytes).map_err(|e| e.to_string())?;
+        if file == mine && self.written.lock().unwrap().insert(mine.clone()) {
+            let dest = self.out_dir.join(&mine);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&dest, bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
         }
         Ok(format!("{}{file}", self.base))
     }
@@ -1371,7 +1507,7 @@ impl Emitter {
         } else {
             css.to_string()
         };
-        self.write(&path, css.as_bytes())
+        self.write_as(&path, css.as_bytes(), &self.asset_pattern_sync())
     }
 
     /// Emits the file at `path`: a stylesheet compiled with its `url()`s
@@ -1393,7 +1529,9 @@ impl Emitter {
                 return self.css_asset(path, css, None).await;
             }
             let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            self.write(path, &bytes)
+            // vite:asset emits the file with its root-relative path as
+            // `originalFileName` and its base name as `name`.
+            self.write(path, &bytes, self.root_relative(path)).await
         })
     }
 
@@ -1462,7 +1600,7 @@ impl Emitter {
         css: String,
         slots: Option<oj_server::StyleSlots<'_>>,
     ) -> Result<String, String> {
-        self.sheet(path, css, slots, true).await
+        self.sheet(path, css, slots, true, None).await
     }
 
     /// [`Emitter::css`] for a `?url` import: the same file, which the page
@@ -1473,7 +1611,20 @@ impl Emitter {
         css: String,
         slots: Option<oj_server::StyleSlots<'_>>,
     ) -> Result<String, String> {
-        self.sheet(path, css, slots, false).await
+        self.sheet(path, css, slots, false, None).await
+    }
+
+    /// [`Emitter::css_asset`] for the `?url` module `id`: the sheet's own
+    /// `url()` files are its assets too (css-post adds them to the chunk's
+    /// `importedAssets` as it resolves the sheet's urls, before the sheet).
+    pub async fn css_asset_of(
+        &self,
+        path: &Path,
+        css: String,
+        slots: Option<oj_server::StyleSlots<'_>>,
+        id: &str,
+    ) -> Result<String, String> {
+        self.sheet(path, css, slots, false, Some(id)).await
     }
 
     async fn sheet(
@@ -1482,6 +1633,7 @@ impl Emitter {
         css: String,
         slots: Option<oj_server::StyleSlots<'_>>,
         link: bool,
+        owner: Option<&str>,
     ) -> Result<String, String> {
         self.emitting.lock().unwrap().insert(path.to_path_buf());
         let result = async {
@@ -1498,7 +1650,13 @@ impl Emitter {
             };
             let css = self.styles.tailwind(path, css).await?;
             let css = oj_server::style_slot(slots, css, "normal").await?;
-            let owner = link.then(|| path.to_string_lossy().into_owned());
+            // A linked sheet's `url()` files are its module's assets; a
+            // `?url` sheet's are its `?url` module's, when the caller names it.
+            let owner = if link {
+                Some(path.to_string_lossy().into_owned())
+            } else {
+                owner.map(str::to_string)
+            };
             let css = self
                 .rewrite_urls(&css, path.parent().unwrap_or(path), owner.as_deref())
                 .await?;
@@ -1512,8 +1670,16 @@ impl Emitter {
                 css
             };
             if !link {
-                // A compiled .scss/.less sheet ships as .css.
-                let url = self.write(&path.with_extension("css"), css.as_bytes())?;
+                // A compiled .scss/.less sheet ships as .css, named as
+                // css-post emits a `?url` sheet: `originalFileName` the
+                // sheet's own path (cleanUrl(id)), root-relative.
+                let url = self
+                    .write(
+                        &path.with_extension("css"),
+                        css.as_bytes(),
+                        self.root_relative(path),
+                    )
+                    .await?;
                 let mut emitted = self.emitted_css.lock().unwrap();
                 if !emitted.contains(&url) {
                     emitted.push(url.clone());
@@ -1577,17 +1743,18 @@ impl Emitter {
         } else {
             css.to_string()
         };
-        let url = self.write(&path.with_extension("css"), css.as_bytes())?;
+        let url = self.write_as(
+            &path.with_extension("css"),
+            css.as_bytes(),
+            &self.asset_pattern_sync(),
+        )?;
         let old = self.standalone.lock().unwrap().insert(path, url.clone());
         let mut urls = self.css_urls.lock().unwrap();
         match old.and_then(|old| urls.iter().position(|u| *u == old).map(|i| (i, old))) {
             Some((i, old)) if old != url => {
                 urls[i] = url;
                 // Nothing else links the placeholder sheet.
-                // The emitted names have no directory under the assets one.
-                if let Some(file) = old.rsplit('/').next() {
-                    let _ = std::fs::remove_file(self.assets_dir.join(file));
-                }
+                let _ = std::fs::remove_file(self.out_dir.join(self.file_of(&old)));
             }
             Some(_) => {}
             None if !urls.contains(&url) => urls.push(url),
@@ -2305,7 +2472,11 @@ impl StartAssetsPlugin {
                 } else {
                     source
                 };
-                let url = emitter.css_asset(path, css, slots).await?;
+                let url = emitter.css_asset_of(path, css, slots, id).await?;
+                // The sheet is an asset of this module's chunk (css-post's
+                // renderChunk adds it to `importedAssets` of the chunk that
+                // holds the `?url` module), listed on its manifest row.
+                emitter.note_module_asset(id, &url);
                 format!("import {};\nexport default {}", json(&only), json(&url))
             }
             AssetTag::Url => format!(

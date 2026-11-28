@@ -157,7 +157,7 @@ impl From<String> for BoolOrString {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum StringOrList {
     One(String),
@@ -169,6 +169,39 @@ impl StringOrList {
         match self {
             StringOrList::One(s) => vec![s.clone()],
             StringOrList::Many(v) => v.clone(),
+        }
+    }
+}
+
+/// Vite's `build.target` / `build.cssTarget`: an engine string or list, or
+/// `false` for no lowering at all (build.ts passes rolldown no transform
+/// target then). `true` is no target and is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildTarget {
+    Off,
+    Targets(StringOrList),
+}
+
+impl BuildTarget {
+    /// The engines named, as written; None for `false`.
+    pub fn to_vec(&self) -> Option<Vec<String>> {
+        match self {
+            BuildTarget::Off => None,
+            BuildTarget::Targets(t) => Some(t.to_vec()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BuildTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match serde_json::Value::deserialize(d)? {
+            serde_json::Value::Bool(false) => Ok(BuildTarget::Off),
+            serde_json::Value::Bool(true) => Err(serde::de::Error::custom(
+                "a build target is an engine string, a list of them, or `false`; `true` names none",
+            )),
+            other => serde_json::from_value(other)
+                .map(BuildTarget::Targets)
+                .map_err(serde::de::Error::custom),
         }
     }
 }
@@ -609,15 +642,16 @@ pub struct ResolveConfig {
 #[serde(default, rename_all = "camelCase")]
 pub struct BuildConfig {
     pub out_dir: Option<String>,
-    /// `build.target`: an esbuild/oxc target string or array, or Vite's
-    /// `"baseline-widely-available"` / `"modules"` names (see `build_targets`).
-    pub target: Option<StringOrList>,
+    /// `build.target`: an esbuild/oxc target string or array, Vite's
+    /// `"baseline-widely-available"` / `"modules"` names, or `false` for no
+    /// lowering (see `build_targets_opt`).
+    pub target: Option<BuildTarget>,
     /// `true`/`false`, or a minifier name (`"oxc"`, `"esbuild"`, `"terser"`),
     /// which all mean "minify" (oj minifies with oxc).
     pub minify: Option<BoolOrString>,
-    /// Vite's `build.cssTarget`: browser targets for CSS lowering; defaults to
-    /// `build.target` (see `build_css_targets`).
-    pub css_target: Option<StringOrList>,
+    /// Vite's `build.cssTarget`: browser targets for CSS lowering, or `false`;
+    /// defaults to `build.target` (see `build_css_targets_opt`).
+    pub css_target: Option<BuildTarget>,
     /// Vite's `build.cssMinify`: `true`/`false` or a minifier name (all mean
     /// "minify"); defaults to `build.minify` (see `build_css_minify`).
     pub css_minify: Option<BoolOrString>,

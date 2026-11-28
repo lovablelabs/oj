@@ -430,6 +430,7 @@ fn rewrite_outermost(
         kept: Vec::new(),
         error: None,
         chain_inner: HashSet::new(),
+        member_call_objects: HashSet::new(),
     };
     finder.visit_program(&parsed.program);
     if let Some(error) = finder.error {
@@ -783,6 +784,13 @@ struct Finder<'b> {
     error: Option<String>,
     /// The calls inside a middleware chain already seen, as spans.
     chain_inner: HashSet<(u32, u32)>,
+    /// The calls that are the object of a member expression a call is made
+    /// on (`createIsomorphicFn().server(s).client(c).bind(null)`'s
+    /// `.client(c)`), as spans: the compiler's `chainCallPaths`, a chain's
+    /// own inner calls, never candidates. The outer call is one when its
+    /// link is one of the chain's; `.bind(null)` is not, and the whole
+    /// chain stays as written.
+    member_call_objects: HashSet<(u32, u32)>,
 }
 
 /// The calls whose place needs parentheses around the function that takes
@@ -1122,7 +1130,22 @@ impl<'a> Visit<'a> for Finder<'_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         let span = call.span;
         let (start, end) = (span.start as usize, span.end as usize);
-        if let Some(chain) = self.chain(call) {
+        if let Expression::StaticMemberExpression(m) = call.callee.without_parentheses() {
+            if let Expression::CallExpression(object) = m.object.without_parentheses() {
+                self.member_call_objects
+                    .insert((object.span.start, object.span.end));
+            }
+        }
+        // The compiler's traversal marks a call whose parent is a member
+        // expression a call is made on as a chain's inner call and goes
+        // on: the isomorphic chain is a candidate only as the outermost
+        // `.server(..)` / `.client(..)` call.
+        let chain = if self.member_call_objects.contains(&(span.start, span.end)) {
+            None
+        } else {
+            self.chain(call)
+        };
+        if let Some(chain) = chain {
             let (side, name) = match self.env {
                 Env::Server => (chain.server, "server"),
                 Env::Client => (chain.client, "client"),
@@ -1255,6 +1278,34 @@ mod tests {
         let code = "import { createMiddleware } from \"@tanstack/react-start\";\n\
             export const m = createMiddleware().client(({ next }) => next());\n";
         assert_eq!(rewrite_env_fns(code, "a.ts", Env::Client).unwrap(), None);
+    }
+
+    // The compiler's traversal marks a call whose parent is a member
+    // expression a call is made on as a chain's inner call (compiler.ts
+    // `chainCallPaths`), so `.client(c)` under `.bind(null)` is no
+    // candidate and the whole chain stays as written; `.client(c)` called
+    // directly (`...client(c)()`) is the candidate.
+    #[test]
+    fn an_isomorphic_chain_under_another_member_call_is_left_alone() {
+        let bound = "export const v = createIsomorphicFn().server(() => 's').client(() => 'c').bind(null);\n";
+        for env in [Env::Client, Env::Server] {
+            assert_eq!(
+                rewrite_env_fns(&format!("{IMPORT}{bound}"), "a.ts", env).unwrap(),
+                None
+            );
+        }
+        let called =
+            "export const v = createIsomorphicFn().server(() => 's').client(() => 'c')();\n";
+        let client = rewrite(called, Env::Client);
+        assert!(
+            client.contains("export const v = (() => 'c')();"),
+            "{client}"
+        );
+        let server = rewrite(called, Env::Server);
+        assert!(
+            server.contains("export const v = (() => 's')();"),
+            "{server}"
+        );
     }
 
     #[test]

@@ -17,9 +17,11 @@ mod snapshot;
 pub use app::AppEnv;
 pub use defines::{
     fold_env_keys_into_object, import_meta_env_defines, import_meta_env_defines_with,
-    resolve_node_env, with_process_env,
+    resolve_node_env, resolve_node_env_from, with_process_env,
 };
-pub use dotenv::{env_files, expand, load, load_with, parse, parse_env};
+pub use dotenv::{
+    check_mode, env_files, expand, load, load_parsed_with, load_with, parse, parse_env, LoadedEnv,
+};
 pub use html::{html_env_map, replace_html_env};
 pub use knobs::Knobs;
 pub use runtime::parse_runtime_env_keys;
@@ -78,6 +80,46 @@ mod tests {
         );
         assert_eq!(resolve_node_env(None, &[], "production"), "production");
         assert_eq!(resolve_node_env(None, &[], "development"), "development");
+    }
+
+    #[test]
+    fn node_env_from_the_raw_file_value_follows_the_same_rule() {
+        assert_eq!(
+            resolve_node_env_from(None, Some("development"), "production"),
+            "development"
+        );
+        assert_eq!(
+            resolve_node_env_from(None, Some("${A}"), "production"),
+            "production",
+            "an unexpanded reference is not development"
+        );
+        assert_eq!(
+            resolve_node_env_from(None, Some(""), "production"),
+            "production",
+            "an empty assignment is unset, as `parsed.NODE_ENV &&` leaves it"
+        );
+        assert_eq!(
+            resolve_node_env_from(Some("test"), Some("development"), "production"),
+            "test"
+        );
+        assert_eq!(
+            resolve_node_env_from(None, None, "development"),
+            "development"
+        );
+    }
+
+    #[test]
+    fn mode_local_is_refused_with_vites_message() {
+        assert_eq!(
+            check_mode("local"),
+            Err(
+                "\"local\" cannot be used as a mode name because it conflicts with \
+                 the .local postfix for .env files."
+                    .to_string()
+            )
+        );
+        assert_eq!(check_mode("development"), Ok(()));
+        assert_eq!(check_mode("staging.local"), Ok(()), "only the exact name");
     }
 
     fn base() -> BTreeMap<String, String> {

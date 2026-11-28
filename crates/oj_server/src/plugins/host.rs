@@ -749,10 +749,16 @@ pub(crate) fn ctx_rpc(
             };
             Ok(match answer {
                 OptimizedAnswer::Id(id) => serde_json::Value::String(id),
-                // The file with its package.json (the nearest one above it),
-                // as rolldown's resolver answers: a plugin passing the answer
-                // on keeps the module's format with it.
-                OptimizedAnswer::File => match nearest_package_json(&p) {
+                // A bare import's file with its package.json (the nearest one
+                // above it), as Vite's resolve answers one (`tryNodeResolve`
+                // alone sets `moduleSideEffects`/`packageJsonPath`): a plugin
+                // passing the answer on keeps the package's side-effects
+                // verdict and format with it. A relative or absolute import
+                // is the bare id, as under Vite: rolldown then reads the
+                // app's own package.json itself (a `sideEffects` glob there
+                // keeps a pure module; a hook's `moduleSideEffects: true`
+                // would make rolldown analyze it instead).
+                OptimizedAnswer::File if is_bare_import(source) => match nearest_package_json(&p) {
                     Some(pkg) => {
                         let mut answer = serde_json::json!({
                             "id": p.display().to_string(),
@@ -765,6 +771,7 @@ pub(crate) fn ctx_rpc(
                     }
                     None => serde_json::Value::String(p.display().to_string()),
                 },
+                OptimizedAnswer::File => serde_json::Value::String(p.display().to_string()),
                 OptimizedAnswer::ScanPending => serde_json::json!({ "scanPending": true }),
             })
         }
@@ -3821,6 +3828,19 @@ struct PackageFacts {
     side_effects: Option<bool>,
 }
 
+/// Vite's `bareImportRE` (`/^(?![a-zA-Z]:)[\w@](?!.*:\/\/)/`): a specifier
+/// that names a package, not a path, a URL or a virtual id.
+pub(crate) fn is_bare_import(specifier: &str) -> bool {
+    let mut chars = specifier.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first.is_ascii_alphabetic() && chars.next() == Some(':') {
+        return false;
+    }
+    (first.is_ascii_alphanumeric() || first == '_' || first == '@') && !specifier.contains("://")
+}
+
 fn nearest_package_json(file: &Path) -> Option<PackageFacts> {
     let mut dir = file.parent()?;
     loop {
@@ -3906,5 +3926,40 @@ mod package_side_effects_tests {
             package_side_effects(&json!(["src/*.js"]), "src/deep/a.js"),
             Some(false)
         );
+    }
+}
+
+#[cfg(test)]
+mod bare_import_tests {
+    use super::is_bare_import;
+
+    /// Vite's bareImportRE (`/^(?![a-zA-Z]:)[\w@](?!.*:\/\/)/`): a package
+    /// name (scoped or not) is bare; a path, a Windows drive, a URL and a
+    /// virtual id are not. A `data:` URL passes the regex as it does in
+    /// Vite, where the resolver takes data URLs before asking it.
+    #[test]
+    fn a_bare_import_is_a_package_name() {
+        for bare in [
+            "react",
+            "@scope/pkg/sub",
+            "lodash/fp",
+            "_private",
+            "pkg?query",
+            "data:text/javascript,1",
+        ] {
+            assert!(is_bare_import(bare), "{bare}");
+        }
+        for not in [
+            "./a.js",
+            "../a.js",
+            "/abs/a.js",
+            "C:\\x\\a.js",
+            "\0virtual:x",
+            "https://x/y.js",
+            "éclair",
+            "",
+        ] {
+            assert!(!is_bare_import(not), "{not}");
+        }
     }
 }
