@@ -93,7 +93,10 @@ try {
   // script with its dynamic import inlined (rolldown's inlineDynamicImports),
   // so no `import(` and no lazy chunk of its own, as `vite build` writes it.
   assert.doesNotMatch(workerChunk, /import\(/, "the worker's dynamic import is inlined (iife worker)");
-  assert.ok(workerChunk.includes("suffix"), `the lazy module's code is in the worker chunk: ${workerChunk.slice(0, 300)}`);
+  assert.ok(
+    workerChunk.includes("suffix"),
+    `the lazy module's code is in the worker chunk: ${workerChunk.slice(0, 300)}`,
+  );
   assert.ok(!files.some((f) => /^w-lazy-[^.]+\.js$/.test(f)), `no worker-only lazy chunk is written: ${files}`);
 
   srv = spawn(oj, ["preview", app, "--port", String(PORT)], { stdio: "ignore" });
