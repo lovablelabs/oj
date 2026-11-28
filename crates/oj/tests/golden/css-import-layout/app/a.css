@@ -1,0 +1,10 @@
+/* c */
+@layer a, b;
+@import url(https://x/y.css);
+@import "./b.css";
+
+.x {
+}
+
+.y {
+}

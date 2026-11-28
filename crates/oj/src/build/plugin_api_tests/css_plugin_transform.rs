@@ -225,7 +225,13 @@ async fn a_pre_transform_that_returns_its_own_stylesheet_ships_it() {
         .filter(|(rel, _)| rel.ends_with(".css"))
         .map(|(_, code)| code.as_str())
         .collect();
-    assert_eq!(sheets.len(), 2, "the linked sheet and the `?url` one");
+    // The linked sheet and the `?url` one hold the same bytes: one file, as
+    // rolldown dedups the assets Vite emits by content.
+    assert_eq!(
+        sheets.len(),
+        1,
+        "the linked sheet and the `?url` one, deduped"
+    );
     for css in &sheets {
         assert!(
             css.contains(".generated") && !css.contains(".from-source"),

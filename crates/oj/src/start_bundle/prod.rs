@@ -315,6 +315,9 @@ fn client_plugins(
             is_production: start.is_production(),
         },
     ));
+    // Vite's last plugin, vite:load-fallback: a module with a `?query` or
+    // `#hash` no plugin loaded is read from the file.
+    plugins.push(Pluginable::new_shared(crate::build::ViteLoadFallback));
     plugins
 }
 
@@ -906,6 +909,7 @@ pub(crate) async fn build(
                     is_production: start.is_production(),
                 },
             ));
+            plugins.push(Pluginable::new_shared(crate::build::ViteLoadFallback));
             plugins
         };
         let mut server_aliases = start.server_aliases();

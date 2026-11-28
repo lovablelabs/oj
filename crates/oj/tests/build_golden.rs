@@ -104,6 +104,13 @@ const CASES: &[&str] = &[
     "lib-output-options",
     "treeshake-object",
     "resolve-defaults",
+    "css-entries",
+    "css-url-forms",
+    "css-import-layout",
+    "asset-queries",
+    "page-without-scripts",
+    "css-no-split-pure",
+    "css-codesplit-playground",
 ];
 
 /// The part of a case's output that is compared, when not all of it: oj's
@@ -548,6 +555,13 @@ golden! {
     library_output_options_externals_and_an_absolute_entry => "lib-output-options",
     treeshake_minify_and_comments_as_objects => "treeshake-object",
     resolution_defaults_of_a_browser_build => "resolve-defaults",
+    empty_and_styled_css_entry_points => "css-entries",
+    css_url_queries_encoding_and_public_files => "css-url-forms",
+    postcss_import_layout_of_inlined_sheets => "css-import-layout",
+    asset_imports_with_extra_queries => "asset-queries",
+    a_page_without_scripts_under_a_base => "page-without-scripts",
+    vites_css_no_codesplit_playground => "css-no-split-pure",
+    vites_css_codesplit_playground => "css-codesplit-playground",
 }
 
 /// A TanStack Start app's client bundle. The HTML, the manifest and every

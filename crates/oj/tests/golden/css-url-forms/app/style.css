@@ -1,0 +1,39 @@
+.a {
+  background: url(./small.png);
+}
+.b {
+  background: url("./small.png?no-inline");
+}
+.c {
+  background: url("./big.png?inline");
+}
+.d {
+  background: url(./big.png);
+}
+.e {
+  background: url(./100%.png);
+}
+.f {
+  background: url(./sp%20ace.png);
+}
+.g {
+  background: url(/icon.png);
+}
+.h {
+  background: url("/icon.png?v=1");
+}
+.i {
+  background: url(./frag.svg#a);
+}
+.j {
+  background: url(./big.png#frag);
+}
+.k {
+  background: url(./small.png#frag);
+}
+.l {
+  background-image: xurl(./big.png);
+}
+.m {
+  background: url("./big.png");
+}

@@ -14,14 +14,12 @@ const IMPORT: &str = "@import";
 /// external imports stay as written; inlined files' urls are rebased to
 /// `file`'s directory.
 ///
-/// Laid out as postcss-import (the copy Vite bundles) prints the result: an
-/// inlined file replaces its `@import` in place, the whitespace before the
-/// statement that follows it (and before the inlined rules themselves) a
-/// single linebreak, an inlined file's trailing whitespace gone; the first
-/// `@charset` goes to the top and the others go; an `@import` after a rule
-/// (anything but a comment, `@charset`, an empty `@layer` or an import) is
-/// dropped with a warning, as postcss-import drops the statement it warns
-/// about. A stylesheet without `@import` is left as it is, as Vite runs
+/// Laid out as postcss-import (the copy Vite bundles) prints the result,
+/// see [`Inliner::bundle`] and [`print_bundle`]: the first `@charset`, then
+/// the imports it keeps and the empty `@layer`s, then the rules, an inlined
+/// file's in place of its `@import`; an `@import` after a rule (anything but
+/// a comment, `@charset`, an empty `@layer` or an import) is dropped with a
+/// warning. A stylesheet without `@import` is left as it is, as Vite runs
 /// postcss-import only on one that has it.
 pub fn inline_imports(source: &str, file: &Path) -> Result<String, String> {
     inline_imports_with(source, file, &CssResolve::default())
@@ -44,22 +42,18 @@ pub fn inline_imports_collecting(
     resolve: &CssResolve<'_>,
     deps: &mut Vec<PathBuf>,
 ) -> Result<String, String> {
+    if !source.contains(IMPORT) {
+        return Ok(source.to_string());
+    }
     let mut inliner = Inliner {
         stack: vec![file.to_path_buf()],
         resolve,
         deps,
+        inline: true,
     };
-    let out = inliner.inline(source, file)?;
-    let out = if source.contains(IMPORT) && out.contains("@charset") {
-        hoist_charset(&out)
-    } else {
-        out
-    };
-    Ok(if out.contains(IMPORT) {
-        hoist_imports(&out)
-    } else {
-        out
-    })
+    let (statements, after) = parse_statements(source);
+    let bundle = inliner.bundle(statements, file)?;
+    Ok(print_bundle(bundle, &after))
 }
 
 const MAX_DEPTH: usize = 32;
@@ -69,320 +63,414 @@ struct Inliner<'a, 'r> {
     stack: Vec<PathBuf>,
     resolve: &'a CssResolve<'r>,
     deps: &'a mut Vec<PathBuf>,
+    /// Whether imports are inlined at all (`hoist_imports` only orders).
+    inline: bool,
+}
+
+/// A top-level node of a stylesheet: the whitespace before it (postcss's
+/// `raws.before`, None once postcss-import dropped it) and its text, from
+/// its first character through its `;`, `}` or `*/`.
+#[derive(Debug, Clone)]
+struct Node {
+    before: Option<String>,
+    text: String,
+}
+
+impl Node {
+    fn is_comment(&self) -> bool {
+        self.text.starts_with("/*")
+    }
+
+    /// A rule or an at-rule with a block (postcss's `nodes`).
+    fn has_block(&self) -> bool {
+        self.text.ends_with('}')
+    }
+}
+
+/// postcss-import's statements (its parse-statements.js).
+#[derive(Debug)]
+enum Stmt {
+    Charset(Node),
+    /// `import` None: one postcss-import keeps for the browser (external).
+    Import {
+        node: Node,
+        import: Option<PlainImport>,
+        /// The first statement of an inlined file (`child.parent`): the
+        /// whitespace before it goes (applyRaws).
+        first_of_child: bool,
+    },
+    /// An empty `@layer a, b;`.
+    Layer {
+        node: Node,
+        first_of_child: bool,
+    },
+    /// A run of anything else: rules, comments, at-rules with blocks.
+    Nodes(Vec<Node>),
+}
+
+impl Stmt {
+    fn into_nodes(self) -> Vec<Node> {
+        match self {
+            Stmt::Charset(node) | Stmt::Import { node, .. } | Stmt::Layer { node, .. } => {
+                vec![node]
+            }
+            Stmt::Nodes(nodes) => nodes,
+        }
+    }
+
+    /// Every node's text with its urls rebased from `from_dir` to `to_dir`.
+    fn rebase(&mut self, from_dir: &Path, to_dir: &Path, resolve: &CssResolve<'_>) {
+        let nodes: &mut [Node] = match self {
+            Stmt::Charset(node) | Stmt::Import { node, .. } | Stmt::Layer { node, .. } => {
+                std::slice::from_mut(node)
+            }
+            Stmt::Nodes(nodes) => nodes,
+        };
+        for node in nodes {
+            node.text = rebase_to_dir(&node.text, from_dir, to_dir, resolve);
+        }
+    }
+
+    fn mark_first_of_child(&mut self) {
+        match self {
+            Stmt::Import { first_of_child, .. } | Stmt::Layer { first_of_child, .. } => {
+                *first_of_child = true;
+            }
+            Stmt::Charset(_) | Stmt::Nodes(_) => {}
+        }
+    }
+}
+
+/// The top-level statements of `css` as postcss-import reads them, and the
+/// sheet's trailing whitespace (the root's `after`).
+fn parse_statements(css: &str) -> (Vec<Stmt>, String) {
+    let mut statements = Vec::new();
+    let mut run: Vec<Node> = Vec::new();
+    let mut rest = css;
+    loop {
+        let trimmed = rest.trim_start();
+        let before = &rest[..rest.len() - trimmed.len()];
+        if trimmed.is_empty() {
+            if !run.is_empty() {
+                statements.push(Stmt::Nodes(run));
+            }
+            return (statements, before.to_string());
+        }
+        let len = node_len(trimmed);
+        let node = Node {
+            before: Some(before.to_string()),
+            text: trimmed[..len].to_string(),
+        };
+        rest = &trimmed[len..];
+        let kind = blockless_at_rule(&node.text).map(str::to_string);
+        // A statement of its own, or (Err) a node of the current run.
+        let statement = match kind.as_deref() {
+            Some("charset") => Ok(Stmt::Charset(node)),
+            Some("import") => Ok(Stmt::Import {
+                import: PlainImport::parse(&node.text[IMPORT.len()..]),
+                node,
+                first_of_child: false,
+            }),
+            Some("layer") => Ok(Stmt::Layer {
+                node,
+                first_of_child: false,
+            }),
+            _ => Err(node),
+        };
+        match statement {
+            Ok(statement) => {
+                if !run.is_empty() {
+                    statements.push(Stmt::Nodes(std::mem::take(&mut run)));
+                }
+                statements.push(statement);
+            }
+            Err(node) => run.push(node),
+        }
+    }
+}
+
+/// The bytes of the node `s` starts with: a comment through its `*/`, a
+/// statement through its `;` (outside strings and parentheses) or its block's
+/// closing `}`; the rest of `s` when neither comes.
+fn node_len(s: &str) -> usize {
+    if let Some(body) = s.strip_prefix("/*") {
+        return body.find("*/").map_or(s.len(), |end| 2 + end + 2);
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut parens = 0usize;
+    let mut braces = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(_) if b == b'\\' => i += 1,
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i = s[i + 2..]
+                        .find("*/")
+                        .map_or(bytes.len(), |end| i + 2 + end + 2);
+                    continue;
+                }
+                b'(' => parens += 1,
+                b')' => parens = parens.saturating_sub(1),
+                b'{' => braces += 1,
+                b'}' => {
+                    braces = braces.saturating_sub(1);
+                    if braces == 0 {
+                        return i + 1;
+                    }
+                }
+                b';' if braces == 0 && parens == 0 => return i + 1,
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    s.len()
+}
+
+/// The name of a blockless at-rule statement (`@import …;`), else None.
+fn blockless_at_rule(text: &str) -> Option<&str> {
+    let name = text.strip_prefix('@')?;
+    if !text.ends_with(';') {
+        return None;
+    }
+    let end = name
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .unwrap_or(name.len());
+    Some(&name[..end])
 }
 
 impl Inliner<'_, '_> {
-    fn inline(&mut self, source: &str, file: &Path) -> Result<String, String> {
-        if !source.contains(IMPORT) || self.stack.len() > MAX_DEPTH {
-            return Ok(source.to_string());
-        }
+    /// postcss-import's parseStyles for one file: its statements, each
+    /// inlinable `@import` replaced by its file's (recursively), ordered as
+    /// the plugin orders them: the first `@charset`, then the imports it
+    /// keeps and the empty `@layer`s (an inlined file's included), then the
+    /// rest. An `@import` after a rule is dropped with a warning, as the
+    /// plugin drops the statement it warns about.
+    fn bundle(&mut self, statements: Vec<Stmt>, file: &Path) -> Result<Vec<Stmt>, String> {
         let dir = file.parent().unwrap_or(Path::new("."));
-        let mut out = String::with_capacity(source.len());
-        let mut rest = source;
-        // postcss-import's applyRaws: the first node of every statement after
-        // the first loses the whitespace before it, which prints as one
-        // linebreak. Set once an `@import` was replaced: the text that follows
-        // starts on a new line, unless nothing but whitespace follows (the
-        // file's trailing whitespace is its own).
-        let mut pending_break = false;
-        // A statement other than a comment, `@charset`, an empty `@layer` or
-        // an `@import` has gone by: an `@import` after it is misplaced.
+        let mut charset: Option<Stmt> = None;
+        let mut before_bundle: Vec<Stmt> = Vec::new();
+        let mut bundle: Vec<Stmt> = Vec::new();
         let mut saw_other = false;
-        while let Some(pos) = rest.find(IMPORT) {
-            let (before, at) = rest.split_at(pos);
-            let import = at_statement_start(before)
-                .then(|| PlainImport::parse(&at[IMPORT.len()..]))
-                .flatten();
-            let Some(import) = import else {
-                saw_other |= has_other_statements(before);
-                // An external import at a statement start stays for the
-                // browser, as written, the whitespace before it its own
-                // (postcss-import keeps the node).
-                if let Some(end) = at_statement_start(before)
-                    .then(|| statement_end(&at[IMPORT.len()..]))
-                    .flatten()
-                {
-                    if pending_break && before.trim().is_empty() {
-                        out.push_str(before);
-                        pending_break = false;
-                    } else {
-                        push_text(&mut out, before, &mut pending_break);
+        for statement in statements {
+            match statement {
+                Stmt::Charset(_) => {
+                    if charset.is_none() {
+                        charset = Some(statement);
                     }
-                    let statement = &at[..IMPORT.len() + end + 1];
-                    out.push_str(statement);
-                    rest = &at[statement.len()..];
-                    continue;
                 }
-                // Not a statement (inside a block or a string): text.
-                push_text(&mut out, before, &mut pending_break);
-                out.push_str(IMPORT);
-                pending_break = false;
-                rest = &at[IMPORT.len()..];
-                continue;
-            };
-            let statement = &at[..IMPORT.len() + import.len];
-            rest = &at[statement.len()..];
-            saw_other |= has_other_statements(before);
-            if saw_other {
-                eprintln!(
-                    "oj: css warning in {}: @import statements must precede all other statements (besides @charset or empty @layer) and be consecutive; `{}` dropped",
-                    file.display(),
-                    statement.trim()
-                );
-                replace_statement(&mut out, before, "", &mut pending_break);
-                continue;
+                Stmt::Layer { .. } => before_bundle.push(statement),
+                Stmt::Nodes(nodes) => {
+                    saw_other |= nodes.iter().any(|n| !n.is_comment());
+                    bundle.push(Stmt::Nodes(nodes));
+                }
+                Stmt::Import {
+                    node,
+                    import,
+                    first_of_child,
+                } => {
+                    if saw_other {
+                        eprintln!(
+                            "oj: css warning in {}: @import statements must precede all other statements (besides @charset or empty @layer) and be consecutive; `{}` dropped",
+                            file.display(),
+                            node.text
+                        );
+                        continue;
+                    }
+                    let target = match &import {
+                        Some(import) if self.inline && self.stack.len() <= MAX_DEPTH => {
+                            resolve_css_import_with(&import.spec, dir, self.resolve)?
+                                .filter(|t| !self.stack.contains(t))
+                        }
+                        _ => None,
+                    };
+                    let (Some(import), Some(target)) = (import, target) else {
+                        before_bundle.push(Stmt::Import {
+                            node,
+                            import: None,
+                            first_of_child,
+                        });
+                        continue;
+                    };
+                    let child = std::fs::read_to_string(&target).map_err(|e| {
+                        format!(
+                            "cannot read @import {} ({}): {e}",
+                            import.spec,
+                            target.display()
+                        )
+                    })?;
+                    self.deps.push(target.clone());
+                    self.stack.push(target.clone());
+                    let child_dir = target.parent().unwrap_or(Path::new("."));
+                    let (child_statements, _) = parse_statements(&child);
+                    let mut children = self.bundle(child_statements, &target)?;
+                    self.stack.pop();
+                    // The file's urls and kept imports, relative to this one.
+                    for child in &mut children {
+                        child.rebase(child_dir, dir, self.resolve);
+                    }
+                    if import.has_conditions() {
+                        // postcss-import's applyConditions: the file's rules
+                        // inside the import's conditions, as one block; its
+                        // own kept imports and layers stay ahead of it.
+                        let mut body: Vec<Node> = Vec::new();
+                        let mut kept: Vec<Stmt> = Vec::new();
+                        for child in children {
+                            match child {
+                                Stmt::Nodes(nodes) => body.extend(nodes),
+                                other => kept.push(other),
+                            }
+                        }
+                        children = kept;
+                        if !body.is_empty() {
+                            let text: String = body
+                                .iter()
+                                .map(|n| {
+                                    format!("{}{}", n.before.as_deref().unwrap_or("\n"), n.text)
+                                })
+                                .collect();
+                            children.push(Stmt::Nodes(vec![Node {
+                                before: Some(String::new()),
+                                text: import.wrap(text.trim().to_string()),
+                            }]));
+                        }
+                    }
+                    for (i, mut child) in children.into_iter().enumerate() {
+                        if i == 0 {
+                            child.mark_first_of_child();
+                        }
+                        match child {
+                            Stmt::Charset(_) => {
+                                if charset.is_none() {
+                                    charset = Some(child);
+                                }
+                            }
+                            Stmt::Import { .. } | Stmt::Layer { .. } => before_bundle.push(child),
+                            Stmt::Nodes(_) => bundle.push(child),
+                        }
+                    }
+                }
             }
-            let target = resolve_css_import_with(&import.spec, dir, self.resolve)?
-                .filter(|t| !self.stack.contains(t));
-            let Some(target) = target else {
-                // Kept for the browser (external, unresolved): the statement
-                // as written, the whitespace before it its own.
-                if pending_break && before.trim().is_empty() {
-                    out.push_str(before);
-                    pending_break = false;
-                } else {
-                    push_text(&mut out, before, &mut pending_break);
-                }
-                out.push_str(statement);
-                continue;
-            };
-            let child = std::fs::read_to_string(&target).map_err(|e| {
-                format!(
-                    "cannot read @import {} ({}): {e}",
-                    import.spec,
-                    target.display()
-                )
-            })?;
-            self.deps.push(target.clone());
-            self.stack.push(target.clone());
-            let child = self.inline(&child, &target)?;
-            self.stack.pop();
-            let child_dir = target.parent().unwrap_or(Path::new("."));
-            let rebased = rebase_to_dir(&child, child_dir, dir, self.resolve);
-            let body = if import.has_conditions() {
-                import.wrap(rebased.trim().to_string())
-            } else {
-                rebased
-            };
-            replace_statement(&mut out, before, &body, &mut pending_break);
         }
-        push_text(&mut out, rest, &mut pending_break);
+        let mut out = Vec::with_capacity(1 + before_bundle.len() + bundle.len());
+        out.extend(charset);
+        out.extend(before_bundle);
+        out.extend(bundle);
         Ok(out)
     }
 }
 
-/// Text following a replaced `@import` statement: on a new line once some
-/// content comes (`pending`), a whitespace-only tail as it is.
-fn push_text(out: &mut String, text: &str, pending: &mut bool) {
-    if *pending && !text.trim().is_empty() {
-        out.push('\n');
-        out.push_str(text.trim_start());
-    } else {
-        out.push_str(text);
-    }
-    if !text.trim().is_empty() {
-        *pending = false;
-    }
-}
-
-/// An `@import` statement preceded by `before` becomes `body` (an inlined
-/// file, or nothing for a dropped statement): the first statement of the
-/// file keeps the inlined file's own leading whitespace, any other starts
-/// on a new line; the inlined file's trailing whitespace goes.
-fn replace_statement(out: &mut String, before: &str, body: &str, pending: &mut bool) {
-    let first = out.trim().is_empty() && before.trim().is_empty();
-    if first {
-        out.clear();
-        out.push_str(body.trim_end());
-    } else {
-        if *pending {
-            if !before.trim().is_empty() {
-                out.push('\n');
-                out.push_str(before.trim());
-            }
-        } else {
-            out.push_str(before.trim_end());
-        }
-        let body = body.trim();
-        if !body.is_empty() {
-            out.push('\n');
-            out.push_str(body);
-        }
-    }
-    *pending = true;
-}
-
-/// Whether `text` holds a statement other than a comment, `@charset`, an
-/// empty `@layer a, b;` or an `@import` (postcss-import's "must precede all
-/// other statements" rule).
-fn has_other_statements(text: &str) -> bool {
-    let mut rest = text;
-    loop {
-        let trimmed = rest.trim_start();
-        if trimmed.is_empty() {
-            return false;
-        }
-        if let Some(comment) = trimmed.strip_prefix("/*") {
-            match comment.find("*/") {
-                Some(end) => rest = &comment[end + 2..],
-                None => return false,
-            }
-            continue;
-        }
-        let keyword = ["@charset", "@layer", "@import"]
-            .into_iter()
-            .find(|k| trimmed.starts_with(k));
-        match keyword {
-            Some(k) => match statement_end(&trimmed[k.len()..]) {
-                Some(end) => rest = &trimmed[k.len() + end + 1..],
-                None => return true,
-            },
-            None => return true,
-        }
-    }
-}
-
-/// postcss-import's `@charset` handling: the first one goes first, the
-/// others go (`handleCharset`), each removal leaving one linebreak between
-/// what was around it.
-fn hoist_charset(css: &str) -> String {
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut from = 0;
-    while let Some(found) = css[from..].find("@charset") {
-        let start = from + found;
-        let after = &css[start + "@charset".len()..];
-        match (at_statement_start(&css[..start]), statement_end(after)) {
-            (true, Some(end)) => {
-                let end = start + "@charset".len() + end + 1;
-                spans.push((start, end));
-                from = end;
-            }
-            _ => from = start + "@charset".len(),
-        }
-    }
-    let Some(&(first_start, first_end)) = spans.first() else {
-        return css.to_string();
-    };
-    let first = &css[first_start..first_end];
-    let mut body = String::with_capacity(css.len());
-    let mut last = 0;
-    let mut pending = false;
-    for (start, end) in spans {
-        push_text(&mut body, &css[last..start], &mut pending);
-        let trimmed = body.trim_end().len();
-        body.truncate(trimmed);
-        pending = true;
-        last = end;
-    }
-    push_text(&mut body, &css[last..], &mut pending);
-    if body.trim().is_empty() {
-        return format!("{first}{body}");
-    }
-    if body.starts_with('\n') {
-        format!("{first}{body}")
-    } else {
-        format!("{first}\n{body}")
-    }
-}
-
-/// Whether an `@import` after `before` starts a statement (and is not inside
-/// a string or a rule).
-fn at_statement_start(before: &str) -> bool {
-    before
-        .trim_end()
-        .chars()
-        .next_back()
-        .is_none_or(|c| matches!(c, ';' | '}' | '{' | '/'))
-}
-
-/// Move every `@import` left after inlining to the top, after `@charset` and
-/// leading `@layer a, b;` statements (postcss-import's order), as CSS
-/// requires imports to precede all other rules.
-fn hoist_imports(css: &str) -> String {
-    let mut imports: Vec<&str> = Vec::new();
-    let mut body = String::with_capacity(css.len());
-    let mut rest = css;
-    // A moved import leaves one linebreak where it stood (its neighbours'
-    // whitespace, see `push_text`).
-    let mut pending = false;
-    while let Some(pos) = rest.find(IMPORT) {
-        let (before, at) = rest.split_at(pos);
-        match at_statement_start(before)
-            .then(|| statement_end(at))
-            .flatten()
-        {
-            Some(end) => {
-                if pending {
-                    if !before.trim().is_empty() {
-                        body.push('\n');
-                        body.push_str(before.trim());
-                    }
-                } else {
-                    body.push_str(before.trim_end());
+/// postcss-import's applyRaws: after the first statement, a run of nodes
+/// loses the whitespace before its first node, and so does the first
+/// statement of an inlined file.
+fn apply_raws(bundle: &mut [Stmt]) {
+    for statement in bundle.iter_mut().skip(1) {
+        match statement {
+            Stmt::Nodes(nodes) => {
+                if let Some(first) = nodes.first_mut() {
+                    first.before = None;
                 }
-                pending = true;
-                imports.push(&at[..=end]);
-                rest = &at[end + 1..];
             }
-            None => {
-                push_text(&mut body, before, &mut pending);
-                body.push_str(IMPORT);
-                pending = false;
-                rest = &at[IMPORT.len()..];
+            Stmt::Import {
+                node,
+                first_of_child: true,
+                ..
             }
+            | Stmt::Layer {
+                node,
+                first_of_child: true,
+            } => node.before = None,
+            Stmt::Import { .. } | Stmt::Layer { .. } | Stmt::Charset(_) => {}
         }
     }
-    push_text(&mut body, rest, &mut pending);
-    if imports.is_empty() {
-        return body;
-    }
-    let mut out = String::with_capacity(css.len());
-    let mut body_rest = body.as_str();
-    if let Some(after) = body_rest.trim_start().strip_prefix("@charset") {
-        if let Some(end) = after.find(';') {
-            let stmt_end = body_rest.len() - after.len() + end + 1;
-            out.push_str(&body_rest[..stmt_end]);
-            out.push('\n');
-            body_rest = body_rest[stmt_end..].trim_start();
+}
+
+/// The bundle as postcss prints it once postcss-import appended its nodes
+/// to the emptied root (applyStyles): a node without whitespace before it
+/// takes the previous node's (`Root.normalize`), unless that is the root's
+/// first node; one still without gets what the stringifier detects from the
+/// sheet (`rawBeforeRule`, `rawBeforeComment`, `rawBeforeDecl`): the first
+/// rule's own whitespace, a linebreak when none has any. `after` is the
+/// sheet's trailing whitespace.
+fn print_bundle(mut bundle: Vec<Stmt>, after: &str) -> String {
+    apply_raws(&mut bundle);
+    let mut nodes: Vec<Node> = Vec::new();
+    for statement in bundle {
+        for mut node in statement.into_nodes() {
+            if node.before.is_none() && nodes.len() >= 2 {
+                node.before = nodes.last().and_then(|n| n.before.clone());
+            }
+            nodes.push(node);
         }
     }
-    let layers = leading_layer_statements(body_rest);
-    out.push_str(body_rest[..layers].trim_end());
-    if layers > 0 {
-        out.push('\n');
+    // A detected whitespace loses the indentation after its last linebreak.
+    let strip_indent = |ws: &str| -> String {
+        match ws.rfind('\n') {
+            Some(at) => ws[..=at].to_string(),
+            None => ws.to_string(),
+        }
+    };
+    let before_rule = nodes
+        .iter()
+        .skip(1)
+        .find(|n| n.has_block() && n.before.is_some())
+        .and_then(|n| n.before.as_deref())
+        .map(strip_indent)
+        .unwrap_or_else(|| "\n".to_string());
+    let before_comment = nodes
+        .iter()
+        .find(|n| n.is_comment() && n.before.is_some())
+        .and_then(|n| n.before.as_deref())
+        .map(strip_indent)
+        .or_else(|| first_declaration_before(&nodes).map(strip_indent))
+        .unwrap_or_else(|| before_rule.clone());
+    let mut out = String::with_capacity(nodes.iter().map(|n| n.text.len() + 2).sum());
+    for (i, node) in nodes.iter().enumerate() {
+        match &node.before {
+            Some(before) => out.push_str(before),
+            None if i == 0 => {}
+            None if node.is_comment() => out.push_str(&before_comment),
+            None => out.push_str(&before_rule),
+        }
+        out.push_str(&node.text);
     }
-    for imp in imports {
-        out.push_str(imp.trim_start());
-        out.push('\n');
-    }
-    out.push_str(body_rest[layers..].trim_start());
+    out.push_str(after);
     out
 }
 
-/// The bytes of `css`'s leading run of comments and empty `@layer a, b;`
-/// statements, which may precede imports.
-fn leading_layer_statements(css: &str) -> usize {
-    let mut at = 0;
-    loop {
-        let rest = &css[at..];
-        let trimmed = rest.trim_start();
-        let ws = rest.len() - trimmed.len();
-        if let Some(comment) = trimmed.strip_prefix("/*") {
-            match comment.find("*/") {
-                Some(end) => at += ws + 2 + end + 2,
-                None => return at,
-            }
-        } else if let Some(after) = trimmed
-            .strip_prefix("@layer")
-            .filter(|a| a.starts_with(char::is_whitespace))
-        {
-            match statement_end(after) {
-                Some(end) => at += ws + "@layer".len() + end + 1,
-                None => return at,
-            }
-        } else {
-            return at;
-        }
+/// The whitespace before the first declaration of the sheet (postcss's
+/// `rawBeforeDecl` walk): the first block's first node, when it is one.
+fn first_declaration_before(nodes: &[Node]) -> Option<&str> {
+    let block = nodes.iter().find(|n| n.has_block())?;
+    let inner = &block.text[block.text.find('{')? + 1..];
+    let trimmed = inner.trim_start();
+    let end = trimmed.find([';', '{', '}']).unwrap_or(trimmed.len());
+    let first = &trimmed[..end];
+    (!first.starts_with("/*") && first.contains(':') && !trimmed[end..].starts_with('{'))
+        .then(|| &inner[..inner.len() - trimmed.len()])
+}
+
+/// The statements of `css` in postcss-import's order, nothing inlined: the
+/// imports it keeps lead (after the first `@charset` and the empty
+/// `@layer`s), and one after a rule is dropped.
+#[cfg(test)]
+fn hoist_imports(css: &str) -> String {
+    let (statements, after) = parse_statements(css);
+    let mut inliner = Inliner {
+        stack: Vec::new(),
+        resolve: &CssResolve::default(),
+        deps: &mut Vec::new(),
+        inline: false,
+    };
+    match inliner.bundle(statements, Path::new("style.css")) {
+        Ok(bundle) => print_bundle(bundle, &after),
+        Err(_) => css.to_string(),
     }
 }
 
@@ -862,7 +950,11 @@ mod tests {
             "@charset \"utf-8\";\n.part { color: red; }\n\n",
         )
         .unwrap();
-        std::fs::write(base.join("sub/part2.css"), "/* c */\n.part2 { color: red; }\n").unwrap();
+        std::fs::write(
+            base.join("sub/part2.css"),
+            "/* c */\n.part2 { color: red; }\n",
+        )
+        .unwrap();
         let src = "@charset \"utf-8\";\n@import \"./sub/part.css\";\n\n.after { color: blue; }\n\n@import url(./sub/part2.css);\n.after2 { color: green; }\n";
         let out = inline_imports(src, &base.join("imp.css")).unwrap();
         assert_eq!(
@@ -877,9 +969,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "/* c */\n.part2 { color: red; }\n.x {}\n");
-        // An external import after an inlined one: kept, and hoisted above
-        // the rules (postcss-import's beforeBundle), the inlined rules on
-        // one line after it.
+        // An external import after an inlined one: kept, first (postcss-
+        // import's beforeBundle) with its own whitespace; the inlined file's
+        // comment, first after the root's first node, gets what postcss
+        // detects for a comment (the first declaration's space), the rules
+        // their own or the previous node's whitespace.
         let out = inline_imports(
             "@import \"./sub/part2.css\";\n\n@import url(https://x/y.css);\n.x {}\n",
             &base.join("imp.css"),
@@ -887,7 +981,19 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            "@import url(https://x/y.css);\n/* c */\n.part2 { color: red; }\n.x {}\n"
+            "\n\n@import url(https://x/y.css); /* c */\n.part2 { color: red; }\n.x {}\n"
+        );
+        // Rules spaced by blank lines: a dropped whitespace takes the
+        // previous node's.
+        std::fs::write(base.join("b.css"), "\n\n.b {}\n\n.b2 {}\n\n").unwrap();
+        let out = inline_imports(
+            "/* c */\n@layer a, b;\n@import url(https://x/y.css);\n@import \"./b.css\";\n\n.x {}\n\n.y {}\n",
+            &base.join("imp.css"),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "\n@layer a, b;\n@import url(https://x/y.css);\n/* c */\n.b {}\n\n.b2 {}\n\n.x {}\n\n.y {}\n"
         );
         // No `@import`: the sheet is not touched (Vite runs postcss-import
         // only on one that has it), `@charset` included.
@@ -1007,21 +1113,23 @@ mod tests {
 
     #[test]
     fn imports_after_a_comment_are_hoisted() {
-        let out = hoist_imports(".a{}\n/* c */\n@import url(https://x.test/a.css);\n");
-        assert!(
-            out.starts_with("@import url(https://x.test/a.css);"),
-            "{out}"
-        );
+        // A comment before an import is no statement (postcss-import lets
+        // it precede); the import leads and the comment follows it.
+        let out = hoist_imports("/* c */\n@import url(https://x.test/a.css);\n.a{}\n");
+        assert_eq!(out, "\n@import url(https://x.test/a.css);\n/* c */\n.a{}\n");
     }
 
     const FONTS: &str =
         "@import url('https://fonts.test/css2?family=X:wght@400;500;700&display=swap');";
 
     #[test]
-    fn remote_import_with_semicolons_hoists_whole() {
+    fn remote_import_with_semicolons_is_one_statement() {
+        let out = hoist_imports(&format!("{FONTS}\n.a{{}}\n"));
+        assert_eq!(out, format!("{FONTS}\n.a{{}}\n"));
+        // After a rule it is misplaced: dropped whole, as postcss-import
+        // drops the statement it warns about.
         let out = hoist_imports(&format!(".a{{}}\n{FONTS}\n.b{{}}\n"));
-        assert!(out.starts_with(&format!("{FONTS}\n")), "{out}");
-        assert!(out.contains(".a{}") && out.contains(".b{}"), "{out}");
+        assert_eq!(out, ".a{}\n.b{}\n");
     }
 
     #[test]
@@ -1085,12 +1193,11 @@ mod tests {
     }
 
     #[test]
-    fn kept_imports_hoist_below_leading_layer_statements() {
-        let out = hoist_imports(&format!("/* c */\n@layer a, b;\n.x{{}}\n{FONTS}\n"));
-        assert!(
-            out.starts_with(&format!("/* c */\n@layer a, b;\n{FONTS}\n")),
-            "{out}"
-        );
+    fn kept_imports_follow_the_leading_layer_statements() {
+        // postcss-import's order: the empty layers and the imports (each
+        // with its own whitespace), then the rest, a comment included.
+        let out = hoist_imports(&format!("/* c */\n@layer a, b;\n{FONTS}\n.x{{}}\n"));
+        assert_eq!(out, format!("\n@layer a, b;\n{FONTS}\n/* c */\n.x{{}}\n"));
     }
 
     #[test]

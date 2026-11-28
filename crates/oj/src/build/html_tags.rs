@@ -231,7 +231,7 @@ fn line_start_if_blank(html: &str, start: usize) -> usize {
 
 /// `<script` and `<link` tags: their offset, the text between `<` and `>`,
 /// and the tag name.
-fn tags(html: &str) -> impl Iterator<Item = (usize, &str, &str)> {
+pub(super) fn tags(html: &str) -> impl Iterator<Item = (usize, &str, &str)> {
     html.match_indices('<').filter_map(move |(start, _)| {
         let rest = &html[start + 1..];
         let name_len = rest

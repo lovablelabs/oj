@@ -1,0 +1,102 @@
+{
+  "/ROOT/chunk.css": {
+    "file": "assets/chunk-HASH.css",
+    "src": "/ROOT/chunk.css"
+  },
+  "_chunk-HASH.js": {
+    "file": "assets/chunk-HASH.js",
+    "name": "chunk",
+    "css": [
+      "assets/chunk-HASH.css"
+    ],
+    "assets": [
+      "assets/chunk-HASH.css"
+    ]
+  },
+  "_modulepreload-polyfill-HASH.js": {
+    "file": "assets/modulepreload-polyfill-HASH.js",
+    "name": "modulepreload-polyfill"
+  },
+  "_shared-css-theme-HASH.css": {
+    "file": "assets/shared-css-theme-HASH.css",
+    "src": "_shared-css-theme-HASH.css"
+  },
+  "async-js.js": {
+    "file": "assets/async-js-HASH.css",
+    "src": "async-js.js"
+  },
+  "async.css": {
+    "file": "assets/async-HASH.css",
+    "src": "async.css"
+  },
+  "index.html": {
+    "file": "assets/main-HASH.js",
+    "name": "main",
+    "src": "index.html",
+    "isEntry": true,
+    "imports": [
+      "_modulepreload-polyfill-HASH.js",
+      "_chunk-HASH.js"
+    ],
+    "dynamicImports": [
+      "inline.css?inline",
+      "mod.module.css"
+    ],
+    "css": [
+      "assets/main-HASH.css",
+      "assets/style2-HASH.css"
+    ]
+  },
+  "inline.css?inline": {
+    "file": "assets/inline-HASH.js",
+    "name": "inline",
+    "src": "inline.css?inline",
+    "isDynamicEntry": true
+  },
+  "mod.module.css": {
+    "file": "assets/mod.module-HASH.js",
+    "name": "mod.module",
+    "src": "mod.module.css",
+    "isDynamicEntry": true,
+    "css": [
+      "assets/mod-HASH.css"
+    ]
+  },
+  "order/dynamic.css": {
+    "file": "assets/dynamic-HASH.css",
+    "src": "order/dynamic.css"
+  },
+  "other.js": {
+    "file": "assets/other-HASH.js",
+    "name": "other",
+    "src": "other.js",
+    "isEntry": true,
+    "imports": [
+      "_chunk-HASH.js"
+    ],
+    "css": [
+      "assets/style2-HASH.css"
+    ]
+  },
+  "shared-css-with-js.html": {
+    "file": "assets/shared-css-with-js-HASH.js",
+    "name": "shared-css-with-js",
+    "src": "shared-css-with-js.html",
+    "isEntry": true,
+    "imports": [
+      "_modulepreload-polyfill-HASH.js"
+    ],
+    "css": [
+      "assets/shared-css-theme-HASH.css"
+    ]
+  },
+  "style2.js": {
+    "file": "assets/style2-HASH.js",
+    "name": "style2",
+    "src": "style2.js",
+    "isEntry": true,
+    "css": [
+      "assets/style2-HASH.css"
+    ]
+  }
+}
