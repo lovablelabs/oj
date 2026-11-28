@@ -40,7 +40,7 @@
 //! none for it.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
@@ -1043,6 +1043,7 @@ pub fn rewrite_server_provider(
         edits.push((*args_at, *args_end, args));
         handlers.push(handler);
     }
+    let mut whole: Vec<(u32, u32)> = Vec::new();
     for stmt in &parsed.program.body {
         match stmt {
             Statement::ExportDeclaration(d)
@@ -1059,12 +1060,11 @@ pub fn rewrite_server_provider(
                     String::new(),
                 ))
             }
-            Statement::ExportNamedDeclaration(d) => {
-                edits.push((d.span.start as usize, d.span.end as usize, String::new()));
-            }
-            Statement::ExportFromDeclaration(d) => {
-                edits.push((d.span.start as usize, d.span.end as usize, String::new()));
-            }
+            // Whole statements, removed under the dead-code pass's ASI rule:
+            // nothing left where the neighbours stay apart, `;` where an
+            // expression before would run into a `[` or `(` after.
+            Statement::ExportNamedDeclaration(d) => whole.push((d.span.start, d.span.end)),
+            Statement::ExportFromDeclaration(d) => whole.push((d.span.start, d.span.end)),
             Statement::ExportDefaultDeclaration(d) => {
                 let named = match &d.declaration {
                     ExportDefaultDeclarationKind::FunctionDeclaration(f) if f.id.is_some() => {
@@ -1080,6 +1080,20 @@ pub fn rewrite_server_provider(
                 }
             }
             _ => {}
+        }
+    }
+    if !whole.is_empty() {
+        let edges = crate::dce::stmt_edges(code, &parsed.program.body);
+        let leading = crate::dce::directives_end_safe(code, &parsed.program.directives);
+        let removed: HashSet<u32> = whole.iter().map(|(start, _)| *start).collect();
+        for (start, end) in whole {
+            let text = edges
+                .iter()
+                .position(|e| e.start == start)
+                .map_or(";", |at| {
+                    crate::dce::removed_statement_text(&edges, at, &removed, leading)
+                });
+            edits.push((start as usize, end as usize, text.to_string()));
         }
     }
     edits.push((

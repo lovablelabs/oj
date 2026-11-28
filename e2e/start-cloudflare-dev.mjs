@@ -144,9 +144,9 @@ function makeApp() {
       "",
     ].join("\n"),
   );
-  // The fixture reads the wrangler var through `@cloudflare/vite-plugin/server`,
-  // an alias oj itself provides; in the plugin's own worker pipeline the real
-  // API is the `cloudflare:workers` env import.
+  // The fixture reads the wrangler var through the `cloudflare:workers` env
+  // import, the plugin's own worker pipeline's API (oj's Node SSR shims it);
+  // written out here so the test holds the exact text it renders.
   fs.writeFileSync(
     path.join(app, "src", "server", "data.ts"),
     [

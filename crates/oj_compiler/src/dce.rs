@@ -874,10 +874,11 @@ fn strip_type_exports(code: &str, path: &str) -> Option<(String, Vec<Applied>)> 
         return None;
     }
     let edges = stmt_edges(code, &parsed.program.body);
+    let leading = directives_end_safe(code, &parsed.program.directives);
     let removed: HashSet<u32> = whole_statements.iter().map(|(_, start)| *start).collect();
     for (edit, start) in whole_statements {
         if let Some(at) = edges.iter().position(|e| e.start == start) {
-            edits[edit].with = removed_statement_text(&edges, at, &removed);
+            edits[edit].with = removed_statement_text(&edges, at, &removed, leading);
         }
     }
     Some(apply_edits(code, edits))
@@ -886,8 +887,8 @@ fn strip_type_exports(code: &str, path: &str) -> Option<(String, Vec<Applied>)> 
 /// How a statement of a list meets its neighbours, for
 /// [`removed_statement_text`].
 #[derive(Debug, Clone, Copy)]
-struct StmtEdge {
-    start: u32,
+pub(crate) struct StmtEdge {
+    pub(crate) start: u32,
     /// The statement ends in `;`, or in a `}` that ends it: a declaration's
     /// or a block's (`const f = function () {}` and `export default {}` end
     /// in an expression `(g)()` would continue).
@@ -898,12 +899,18 @@ struct StmtEdge {
 }
 
 /// What a removed statement, the `at`th of a list, leaves: nothing when the
-/// statements around it stay apart without it (none before it, or one that
-/// ends safe, or one after it that starts safe), else `;` (`foo()` and
-/// `[1].forEach()` must not meet). The statements in `removed` go with it,
-/// so a run of them is looked past as one. Babel's printer writes the
-/// semicolons itself; oj splices the text as written.
-fn removed_statement_text(edges: &[StmtEdge], at: usize, removed: &HashSet<u32>) -> &'static str {
+/// statements around it stay apart without it (none before it and the list
+/// `leading_safe`, or one before that ends safe, or one after it that starts
+/// safe), else `;` (`foo()` and `[1].forEach()` must not meet). The
+/// statements in `removed` go with it, so a run of them is looked past as
+/// one. Babel's printer writes the semicolons itself; oj splices the text as
+/// written.
+pub(crate) fn removed_statement_text(
+    edges: &[StmtEdge],
+    at: usize,
+    removed: &HashSet<u32>,
+    leading_safe: bool,
+) -> &'static str {
     let next_safe = edges[at + 1..]
         .iter()
         .find(|e| !removed.contains(&e.start))
@@ -912,7 +919,7 @@ fn removed_statement_text(edges: &[StmtEdge], at: usize, removed: &HashSet<u32>)
         .iter()
         .rev()
         .find(|e| !removed.contains(&e.start))
-        .is_none_or(|e| e.ends_safe);
+        .map_or(leading_safe, |e| e.ends_safe);
     if next_safe || prev_safe {
         ""
     } else {
@@ -920,8 +927,18 @@ fn removed_statement_text(edges: &[StmtEdge], at: usize, removed: &HashSet<u32>)
     }
 }
 
+/// Whether a list's directive prologue (which oxc keeps apart from its
+/// statements) lets its first statement go without a `;`: no directive, or
+/// the last one ends in `;` (`"use client"` then `[a].forEach()` after a
+/// removed import would read as a call on the string).
+pub(crate) fn directives_end_safe(code: &str, directives: &[oxc_ast::ast::Directive<'_>]) -> bool {
+    directives
+        .last()
+        .is_none_or(|d| code[..d.span.end as usize].trim_end().ends_with(';'))
+}
+
 /// The edges of a statement list's statements, in order.
-fn stmt_edges(code: &str, body: &[oxc_ast::ast::Statement<'_>]) -> Vec<StmtEdge> {
+pub(crate) fn stmt_edges(code: &str, body: &[oxc_ast::ast::Statement<'_>]) -> Vec<StmtEdge> {
     use oxc_ast::ast::{Declaration, ExportDefaultDeclarationKind, Statement};
     let block_declaration = |d: &Declaration<'_>| {
         matches!(
@@ -1106,7 +1123,11 @@ impl Removals<'_, '_, '_> {
         let removed: HashSet<u32> = self.whole_statements.iter().map(|(_, s)| *s).collect();
         for &(edit, start) in &self.whole_statements {
             if let Some(&(list, at)) = self.list_of.get(&start) {
-                self.edits[edit].with = removed_statement_text(&self.lists[list], at, &removed);
+                // A nested list's directive prologue (a function body's
+                // `"use strict"`) is taken as ending safe: a removed first
+                // statement before one led by `[` or `(` there is not met.
+                self.edits[edit].with =
+                    removed_statement_text(&self.lists[list], at, &removed, true);
             }
         }
         self.edits

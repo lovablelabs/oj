@@ -143,6 +143,11 @@ pub fn resolve_env_prefix(config: &OjConfig) -> Result<Vec<String>, String> {
                 .to_string(),
         );
     }
+    if prefixes.iter().any(|p| p.chars().any(char::is_whitespace)) {
+        eprintln!(
+            "[vite] Warning: envPrefix option contains values with whitespace, which does not work in practice."
+        );
+    }
     Ok(prefixes)
 }
 

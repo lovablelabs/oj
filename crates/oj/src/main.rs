@@ -801,31 +801,26 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
         } => {
             let root = root.unwrap_or_else(default_root);
             let config = resolve_config_arg(&root, config);
+            let cli = build::CliOptions {
+                out,
+                ssr,
+                empty_out_dir,
+                base,
+                assets_dir,
+                assets_inline_limit,
+                target,
+                sourcemap,
+                minify,
+                manifest,
+                ssr_manifest,
+                watch,
+                config,
+            };
             if oj_server::is_tanstack_start_app(&root) {
                 let mode = mode.unwrap_or_else(|| "production".to_string());
-                start_dev::start_build(root, config, &mode, out, empty_out_dir, rolldown).await
+                start_dev::start_build(root, &mode, cli, rolldown).await
             } else {
-                build::build(
-                    root,
-                    mode.as_deref(),
-                    &rolldown,
-                    build::CliOptions {
-                        out,
-                        ssr,
-                        empty_out_dir,
-                        base,
-                        assets_dir,
-                        assets_inline_limit,
-                        target,
-                        sourcemap,
-                        minify,
-                        manifest,
-                        ssr_manifest,
-                        watch,
-                        config,
-                    },
-                )
-                .await
+                build::build(root, mode.as_deref(), &rolldown, cli).await
             }
         }
         Command::Preview {

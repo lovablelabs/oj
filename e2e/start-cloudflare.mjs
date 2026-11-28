@@ -213,7 +213,7 @@ async function runInWorkerd() {
     const want = [
       ["#lib alias (shout)", "HOME!"],
       ["server function ran in the worker", "server-fn-marker"],
-      ["wrangler var via getCloudflareContext().env", "fixture-edition"],
+      ["wrangler var via the cloudflare:workers env", "fixture-edition"],
       ["tsconfig paths alias", "ALIAS!"],
       ["commonjs dep facade", "[INTEROP]"],
       ["commonjs subpath (extensionless)", "[deep:ok]"],

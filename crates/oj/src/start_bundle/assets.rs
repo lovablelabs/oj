@@ -501,10 +501,15 @@ pub(crate) fn chunk_sheet_stem(name: &str, is_entry: bool, facade_is_css: bool) 
 }
 
 pub(crate) struct Emitter {
+    /// The environment's output directory, which the output-relative names
+    /// (`<assetsDir>/x-HASH.css`) are written under.
+    out_dir: PathBuf,
+    /// `out_dir` under `assets_sub`: where the chunks' sheets and the
+    /// emitted files go.
     assets_dir: PathBuf,
     /// `build.assetsDir` as an outDir-relative directory (`assets` by
-    /// default): where the chunks' sheets and the emitted files go, and the
-    /// first segment of their output-relative names.
+    /// default, `static/js` nested, `` the output root): the leading
+    /// segments of the emitted files' output-relative names.
     assets_sub: String,
     base: String,
     styles: Arc<Styles>,
@@ -590,6 +595,7 @@ impl Emitter {
     pub fn new(client_dir: &Path, base: &str, styles: Arc<Styles>) -> Emitter {
         let minify = styles.minify_client;
         Emitter {
+            out_dir: client_dir.to_path_buf(),
             assets_dir: client_dir.join("assets"),
             assets_sub: "assets".to_string(),
             base: base.to_string(),
@@ -641,20 +647,18 @@ impl Emitter {
         self.css_urls.lock().unwrap().clone()
     }
 
-    /// The environment's `build.assetsDir` (`static`), in place of Vite's
-    /// default `assets`: the emitted files and the chunks' sheets go there
-    /// (Vite's default `assetFileNames` is `<assetsDir>/[name]-[hash][extname]`).
+    /// The environment's `build.assetsDir` (`static`, a nested `static/js`,
+    /// or `` for the output root), in place of Vite's default `assets`: the
+    /// emitted files and the chunks' sheets go there (Vite's default
+    /// `assetFileNames` is `path.posix.join(assetsDir, "[name]-[hash][extname]")`).
     pub fn with_assets_dir(mut self, dir: &str) -> Emitter {
         let dir = dir.trim_matches('/');
-        if !dir.is_empty() && dir != self.assets_sub {
-            let out_dir = self
-                .assets_dir
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| self.assets_dir.clone());
-            self.assets_dir = out_dir.join(dir);
-            self.assets_sub = dir.to_string();
-        }
+        self.assets_dir = if dir.is_empty() {
+            self.out_dir.clone()
+        } else {
+            self.out_dir.join(dir)
+        };
+        self.assets_sub = dir.to_string();
         self
     }
 
@@ -674,7 +678,7 @@ impl Emitter {
     /// A written stylesheet a generateBundle hook edited in place: the file
     /// takes the hook's text under its name.
     pub fn overwrite_sheet(&self, file: &str, text: &str) {
-        let out_dir = self.assets_dir.parent().unwrap_or(&self.assets_dir);
+        let out_dir = self.out_dir.as_path();
         let _ = std::fs::write(out_dir.join(file), text);
     }
 
@@ -797,7 +801,7 @@ impl Emitter {
     /// the `?url` ones, a plugin's own), by file under the output directory,
     /// sorted: the assets the generateBundle hooks' bundle carries for them.
     pub fn sheet_assets(&self) -> Vec<(String, String)> {
-        let out_dir = self.assets_dir.parent().unwrap_or(&self.assets_dir);
+        let out_dir = self.out_dir.as_path();
         let mut files = self.css_file_names();
         files.dedup();
         files
@@ -816,7 +820,7 @@ impl Emitter {
     /// The hook's asset stands in the manifest (Vite lists it under
     /// `_<file>`, the source's own row gone with the asset it named).
     pub fn rename_sheet(&self, old: &str, new: &str, source: &str) {
-        let out_dir = self.assets_dir.parent().unwrap_or(&self.assets_dir);
+        let out_dir = self.out_dir.as_path();
         self.renamed
             .lock()
             .unwrap()
@@ -968,7 +972,12 @@ impl Emitter {
     /// answers for the asset.
     async fn asset_pattern(&self, name: &str, source: &str) -> Result<String, String> {
         let namer = match self.asset_namer.lock().unwrap().as_ref() {
-            None => return Ok(format!("{}/[name]-[hash][extname]", self.assets_sub)),
+            None => {
+                return Ok(oj_config::assets_dir_path(
+                    &self.assets_sub,
+                    "[name]-[hash][extname]",
+                ))
+            }
             Some(AssetNamer::Pattern(p)) => return Ok(p.clone()),
             Some(AssetNamer::Host(host, handle)) => (Arc::clone(host), *handle),
         };
@@ -1065,7 +1074,7 @@ impl Emitter {
                     &crate::build::css_asset_hash(&css),
                     "css",
                 );
-                let out_dir = self.assets_dir.parent().unwrap_or(&self.assets_dir);
+                let out_dir = self.out_dir.as_path();
                 let dest = out_dir.join(&file);
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1302,9 +1311,9 @@ impl Emitter {
             .renamed
             .lock()
             .unwrap()
-            .get(&format!("{}/{name}", self.assets_sub))
+            .get(&oj_config::assets_dir_path(&self.assets_sub, &name))
             .cloned();
-        let prefix = format!("{}/", self.assets_sub);
+        let prefix = oj_config::assets_dir_path(&self.assets_sub, "");
         let (name, bytes) = match &renamed {
             Some((file, source)) => (
                 file.strip_prefix(prefix.as_str())
@@ -1317,7 +1326,7 @@ impl Emitter {
         // The same bytes written already under another name: that file
         // (see `by_source`), unless this name is the shorter, which the
         // emitter would have renamed the first to; it gets a file of its own.
-        let mine = format!("{}/{name}", self.assets_sub);
+        let mine = oj_config::assets_dir_path(&self.assets_sub, &name);
         let file = {
             fn base(file: &str) -> &str {
                 file.rsplit('/').next().unwrap_or(file)
@@ -1575,7 +1584,8 @@ impl Emitter {
             Some((i, old)) if old != url => {
                 urls[i] = url;
                 // Nothing else links the placeholder sheet.
-                if let Some((_, file)) = old.rsplit_once(format!("{}/", self.assets_sub).as_str()) {
+                // The emitted names have no directory under the assets one.
+                if let Some(file) = old.rsplit('/').next() {
                     let _ = std::fs::remove_file(self.assets_dir.join(file));
                 }
             }
@@ -1629,7 +1639,7 @@ impl Emitter {
         name: &str,
         css: &str,
     ) -> Result<(), String> {
-        let out_dir = self.assets_dir.parent().unwrap_or(&self.assets_dir);
+        let out_dir = self.out_dir.as_path();
         let file = match picked {
             Some(file) => out_dir.join(file),
             None => {
@@ -1795,7 +1805,7 @@ impl Emitter {
             .unwrap()
             .insert(bundle.file_name.clone())
         {
-            let assets = self.assets_dir.parent().unwrap_or(&self.assets_dir);
+            let assets = self.out_dir.as_path();
             let dest = assets.join(&bundle.file_name);
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;

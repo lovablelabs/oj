@@ -655,17 +655,20 @@ console.log(getGreeting, pages);
         ),
         ("src/pages/a.ts", "export const title = \"page-a\";"),
         ("src/pages/b.ts", "export const title = \"page-b\";"),
+        // The factory is the one imported from Start's package (the compiler
+        // looks it up by import source; a local function of the name is not
+        // one), and the client keeps that import, as Start's output does.
         (
             "src/server/data.ts",
-            "import { createServerFn } from \"./fake-start\";\nexport const getGreeting = createServerFn({ method: \"GET\" }).handler(async () => \"secret-server-only\");\n",
-        ),
-        (
-            "src/server/fake-start.ts",
-            "export const createServerFn = () => ({ handler: (fn: unknown) => fn });\n",
+            "import { createServerFn } from \"@tanstack/react-start\";\nexport const getGreeting = createServerFn({ method: \"GET\" }).handler(async () => \"secret-server-only\");\n",
         ),
         (
             "node_modules/@tanstack/react-start/package.json",
-            r#"{"name":"@tanstack/react-start","exports":{"./client-rpc":"./client-rpc.js"}}"#,
+            r#"{"name":"@tanstack/react-start","exports":{".":"./index.js","./client-rpc":"./client-rpc.js"}}"#,
+        ),
+        (
+            "node_modules/@tanstack/react-start/index.js",
+            "export const createServerFn = () => ({ handler: (fn) => fn });",
         ),
         (
             "node_modules/@tanstack/react-start/client-rpc.js",

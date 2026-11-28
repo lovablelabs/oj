@@ -409,15 +409,18 @@ impl Plugin for StartCodePlugin {
 
 impl StartCodePlugin {
     /// Whether [`StartCodePlugin::compile`] can change `code` at all: its
-    /// passes all start from a factory, `createServerFn` or (on the client) a
-    /// route factory call named in the source, so a module naming none takes
-    /// the plugins' whole chain in one call.
+    /// passes all start from a factory, `createServerFn`, (on the client) a
+    /// route factory call or (on the server) `ClientOnly` named in the
+    /// source (Start's compiler filters the server's modules on that name
+    /// too), so a module naming none takes the plugins' whole chain in one
+    /// call.
     pub(crate) fn may_compile(&self, id: &str, code: &str) -> bool {
         is_script(id)
             && (oj_compiler::env_fns::has_factory_name(code)
                 || oj_compiler::server_fns::may_declare(code)
                 || (matches!(self.target, CodeTarget::Client)
-                    && oj_compiler::route_options::names_a_route_factory(code)))
+                    && oj_compiler::route_options::names_a_route_factory(code))
+                || (matches!(self.target, CodeTarget::Server) && code.contains("ClientOnly")))
     }
 
     /// TanStack's start-compiler (`tanstack-start-core::server-fn:<env>`, an

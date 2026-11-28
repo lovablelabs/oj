@@ -1256,9 +1256,10 @@ pub(crate) fn public_file_module(
         }
         _ => {}
     }
-    // publicFileToBuiltUrl takes the id with its query (minus `url`):
-    // `/pub.png?foo=1` is `/base/pub.png?foo=1`.
-    let postfix = asset_import_postfix(query);
+    // publicFileToBuiltUrl takes the id with its query minus `url` alone
+    // (removeUrlQuery): `/pub.png?foo=1` is `/base/pub.png?foo=1`, and a
+    // `no-inline` stays, as only the emitted-asset branch drops it.
+    let postfix = public_file_postfix(query);
     if !is_relative_base(base) {
         return Ok(export_default_url(&encode_uri_path(&format!(
             "{}{postfix}",
@@ -1673,6 +1674,20 @@ fn asset_import_postfix(query: &str) -> String {
                     .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
             })
         })
+        .collect();
+    if rest.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", rest.join("&"))
+    }
+}
+
+/// A public file's query as its built URL carries it: Vite's removeUrlQuery
+/// drops `url` and keeps the rest.
+fn public_file_postfix(query: &str) -> String {
+    let rest: Vec<&str> = query
+        .split('&')
+        .filter(|p| !p.is_empty() && *p != "url")
         .collect();
     if rest.is_empty() {
         String::new()
@@ -5545,16 +5560,17 @@ static BUILD_PREWARM: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 
 /// Starts the plugin host's engine for a vite.config app and offers it to the
-/// config's first evaluation.
+/// config's first evaluation, under the command line's inline config.
 fn start_host_engine(
     root: &Path,
     config_file: Option<&Path>,
+    cli: &CliOptions,
 ) -> Option<oj_server::plugins::HostPrewarm> {
+    oj_server::plugins::set_cli_inline(root, cli.inline_config());
     match oj_server::plugins::plugin_source(root, config_file)? {
         oj_server::plugins::PluginSource::ViteConfig(_) => {}
         oj_server::plugins::PluginSource::OjPlugins(_) => return None,
     }
-    oj_server::plugins::set_cli_inline(root, serde_json::json!({}));
     let warm = PluginHost::prewarm(root, None)?;
     warm.offer_to_extraction(root);
     Some(warm)
@@ -5643,6 +5659,10 @@ async fn user_plugin_host(
         "env": { "command": "build", "mode": mode },
         "environment": { "name": env_name, "mode": "build" },
         "pluginsFormat": plugins_format,
+        // The command line's inline config, which the host's own resolve of
+        // the file merges over it before the config hooks, as Vite's CLI
+        // does (a host that takes the extraction's run over has it already).
+        "cliInline": oj_server::plugins::cli_inline_config(root),
     })
     .to_string();
     // A config whose plugins cannot load fails the build, as in Vite.
@@ -5723,6 +5743,75 @@ pub struct CliOptions {
     pub watch: bool,
     /// `--config`, resolved against the app root.
     pub config: Option<PathBuf>,
+}
+
+impl CliOptions {
+    /// The inline config Vite's CLI resolves a build under (cli.ts: `base`,
+    /// and the build flags as `build.*`), which the config file's plugins see
+    /// in their `config` hooks: Start's derives `environments.client.build.outDir`
+    /// from `build.outDir`, so `--outDir` must reach it. Its values are
+    /// cac's: a bare flag is `true`, `--sourcemap false` is converted to a
+    /// boolean (cleanGlobalCLIOptions converts that one alone), every other
+    /// value stays the string written (`--minify false` reaches the hooks as
+    /// `"false"`; build.ts turns it into `false` after them).
+    pub fn inline_config(&self) -> serde_json::Value {
+        let mut build = serde_json::Map::new();
+        let mut put = |key: &str, value: serde_json::Value| {
+            build.insert(key.to_string(), value);
+        };
+        if let Some(out) = &self.out {
+            put("outDir", out.display().to_string().into());
+        }
+        if let Some(d) = &self.assets_dir {
+            put("assetsDir", d.clone().into());
+        }
+        if let Some(n) = self.assets_inline_limit {
+            put("assetsInlineLimit", n.into());
+        }
+        if let Some(t) = &self.target {
+            put("target", t.clone().into());
+        }
+        if let Some(s) = &self.sourcemap {
+            put("sourcemap", cli_json(s));
+        }
+        for (key, value) in [
+            ("ssr", &self.ssr),
+            ("minify", &self.minify),
+            ("manifest", &self.manifest),
+            ("ssrManifest", &self.ssr_manifest),
+        ] {
+            if let Some(v) = value {
+                put(
+                    key,
+                    if v == "true" {
+                        true.into()
+                    } else {
+                        v.clone().into()
+                    },
+                );
+            }
+        }
+        if self.empty_out_dir {
+            put("emptyOutDir", true.into());
+        }
+        let mut inline = serde_json::Map::new();
+        if let Some(base) = &self.base {
+            inline.insert("base".into(), base.clone().into());
+        }
+        // Always an object, as cli.ts hands `build: buildOptions` with no
+        // flag given: a config hook's `config.build.outDir` reads a field
+        // of an empty object under Vite, not of undefined.
+        inline.insert("build".into(), serde_json::Value::Object(build));
+        serde_json::Value::Object(inline)
+    }
+}
+
+/// `cli_bool_or_str` as the inline config's JSON.
+fn cli_json(v: &str) -> serde_json::Value {
+    match cli_bool_or_str(v) {
+        oj_config::BoolOrString::Bool(b) => b.into(),
+        oj_config::BoolOrString::Str(s) => s.into(),
+    }
 }
 
 /// Vite's cac turns `--flag` into `true` and `--flag false` into `false`; a
@@ -5838,7 +5927,7 @@ pub async fn build(
     // The plugin host's engine, before the config is read: a fresh evaluation
     // runs on it and the build's host takes the run over (the config and its
     // hooks run once, as in Vite).
-    let warm = start_host_engine(&root, cli.config.as_deref());
+    let warm = start_host_engine(&root, cli.config.as_deref(), &cli);
     // The offer ends with the config read, an early return included.
     struct Withdraw<'a>(&'a Path);
     impl Drop for Withdraw<'_> {
@@ -13392,6 +13481,45 @@ mod tests {
         assert!(m["src/style.css"].get("name").is_none());
         assert!(m["src/style.css"].get("isEntry").is_none());
         assert_eq!(m["_gen-1.css"]["file"], "assets/gen-1.css");
+    }
+
+    #[test]
+    fn the_command_line_is_the_inline_config_the_config_hooks_see() {
+        // Vite's cli.ts: `base` at the top, the build flags under `build`,
+        // `--sourcemap` a boolean when it reads so, a bare `--manifest` true,
+        // `--minify false` the string cac read; a flag not given is absent
+        // (undefined), so the file's own value stands.
+        let cli = CliOptions {
+            out: Some(PathBuf::from("/tmp/out")),
+            base: Some("/app/".into()),
+            sourcemap: Some("true".into()),
+            minify: Some("false".into()),
+            manifest: Some("true".into()),
+            ssr_manifest: Some("ssr.json".into()),
+            ssr: Some("src/entry-server.ts".into()),
+            empty_out_dir: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            cli.inline_config(),
+            serde_json::json!({
+                "base": "/app/",
+                "build": {
+                    "outDir": "/tmp/out",
+                    "ssr": "src/entry-server.ts",
+                    "sourcemap": true,
+                    "minify": "false",
+                    "manifest": true,
+                    "ssrManifest": "ssr.json",
+                    "emptyOutDir": true,
+                },
+            })
+        );
+        assert_eq!(
+            CliOptions::default().inline_config(),
+            serde_json::json!({ "build": {} }),
+            "no flags: Vite's inline config still carries an empty build block"
+        );
     }
 
     #[test]

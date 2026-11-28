@@ -210,8 +210,9 @@ fn the_dev_server_never_optimizes_what_the_preseed_child_seeded() {
             settles(Duration::from_secs(30), || optimized(&root)
                 .iter()
                 .any(|id| id == INNER_DEP)),
-            "the workspace package's dep was never optimized: {:?}",
-            optimized(&root)
+            "the workspace package's dep was never optimized: {:?}\n{}",
+            optimized(&root),
+            server.output()
         );
         // Long enough for a rerun of the dev server's own optimizer to log.
         std::thread::sleep(Duration::from_secs(3));

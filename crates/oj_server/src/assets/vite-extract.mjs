@@ -91,6 +91,9 @@ let keepForHost = false;
 // The command line's inline config (`--port`, `--host`) the resolve runs
 // under, as Vite's CLI passes it: the config hooks see it.
 let cliInline = null;
+// Vite's isSsrBuild (config.ts, computed from the inline config before the
+// file loads): a build whose command line names `--ssr`.
+const inlineSsrBuild = () => command === "build" && !!(cliInline && cliInline.build && cliInline.build.ssr);
 // The kept run, published once the values are emitted.
 let keptRun = null;
 // Whether an extraction is running: the process wrappers below (stdio,
@@ -1019,8 +1022,9 @@ async function loadConfig() {
         try {
           // The configEnv Vite computes before the file loads: mode from the
           // inline config only, isSsrBuild from the inline config only (see
-          // the emit below for the isSsrBuild rule).
-          const configEnv = { mode, command, isSsrBuild: false, isPreview: false };
+          // the emit below for the isSsrBuild rule): `vite build --ssr` sets
+          // it, the file's own build.ssr never does.
+          const configEnv = { mode, command, isSsrBuild: inlineSsrBuild(), isPreview: false };
           loaded =
             (await asNode(() =>
               vite.loadConfigFromFile(configEnv, configPath, appRoot, undefined, quietNativeLoaderLogger(vite)),
@@ -1056,7 +1060,10 @@ async function loadConfig() {
             // The file's config as it evaluated, its plugins the instances
             // themselves, for a host that takes this run over.
             const pristine = keepForHost ? hostCopy(loaded.config) : null;
-            detect = detectionSentinel(loaded.config.build?.ssr);
+            // The file's build.ssr is reattached by the sentinel only when
+            // the command line set none: Vite merges the inline config over
+            // the file's, so `--ssr <entry>` wins over the file's value.
+            detect = detectionSentinel(cliInline?.build?.ssr === undefined ? loaded.config.build?.ssr : undefined);
             const inline = modeExplicit ? { root: appRoot, mode } : { root: appRoot };
             let merged = vite.mergeConfig(loaded.config, inline);
             merged.configFile = false;
@@ -2163,8 +2170,8 @@ async function extractValues(input) {
     // the INLINE config BEFORE the file loads (`config = inlineConfig`;
     // `isSsrBuild: command === "build" && !!config.build?.ssr`) and never
     // recomputes it, so a build.ssr that only the config FILE sets is invisible
-    // to config hooks under Vite too; oj has no inline build.ssr at extraction
-    // time, so it is false for serve AND build.
+    // to config hooks under Vite too; the command line's `--ssr` is the one
+    // inline build.ssr, so it is true for a build with that flag alone.
     const ssrRunnerBacked =
       typeof runnerBacked === "boolean"
         ? runnerBacked
@@ -2173,7 +2180,7 @@ async function extractValues(input) {
             {
               command,
               mode: modeExplicit ? mode : typeof raw?.mode === "string" ? raw.mode : mode,
-              isSsrBuild: false,
+              isSsrBuild: inlineSsrBuild(),
             },
             merge ?? mergeConfigLite,
           );

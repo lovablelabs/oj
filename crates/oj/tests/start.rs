@@ -135,8 +135,12 @@ fn assert_app(label: &str, server: &Server) {
         !home.contains("BUILDSTART_SKIPPED"),
         "{label}: plugin load() ran before buildStart (compiled state missing)"
     );
+    // The 30-byte png is under build.assetsInlineLimit, so a build inlines
+    // its `?url` as Vite's fileToUrl does (a data URL); dev serves the file.
     assert!(
-        attribute_values(&home, "src=\"").any(|src| src.contains("hero") && src.ends_with(".png")),
+        attribute_values(&home, "src=\"")
+            .any(|src| (src.contains("hero") && src.ends_with(".png"))
+                || src.starts_with("data:image/png;base64,")),
         "{label}: missing ?url import (hero png src)"
     );
     let head = &home[..home.find("</head>").unwrap_or(home.len())];

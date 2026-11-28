@@ -934,15 +934,22 @@ mod tests {
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(
             root.join("src/server/data.ts"),
-            "export const getA = createServerFn().handler(async () => 1);\nexport const getB = createServerFn({ method: \"POST\" }).handler(async () => 2);\n",
+            "import { createServerFn } from \"@tanstack/react-start\";\nexport const getA = createServerFn().handler(async () => 1);\nexport const getB = createServerFn({ method: \"POST\" }).handler(async () => 2);\n",
         )
         .unwrap();
         std::fs::write(root.join("src/plain.tsx"), "export const x = 1;\n").unwrap();
         // Start's compiler takes `.[cm]?[tj]sx?`: a .jsx server function has
-        // an entry; a file of another kind never does.
+        // an entry; a file of another kind never does. And only the factory
+        // imported from Start's package is one (the compiler looks it up by
+        // import source): a bare `createServerFn` is some other function.
         std::fs::write(
             root.join("src/server/legacy.jsx"),
-            "export const getC = createServerFn().handler(() => 3);\n",
+            "import { createServerFn } from \"@tanstack/react-start\";\nexport const getC = createServerFn().handler(() => 3);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/server/bare.ts"),
+            "export const getD = createServerFn().handler(() => 4);\n",
         )
         .unwrap();
         std::fs::write(

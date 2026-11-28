@@ -235,13 +235,14 @@ if (ojEngineBoot) {
 
 // Vite's ConfigEnv (config.ts): `{ mode, command, isSsrBuild, isPreview }`.
 // Vite computes it once, before any environment exists, from the inline
-// config alone (`command === "build" && !!config.build?.ssr`); oj passes no
-// inline build.ssr, and a builder (Start, every environment build) resolves
-// one config for all environments, so isSsrBuild is false in every host,
+// config alone (`command === "build" && !!config.build?.ssr`): the command
+// line's `--ssr` is the one inline build.ssr, so it is true in a build host
+// under that flag alone; a builder (Start, every environment build) resolves
+// one config for all environments, so it is false in every host otherwise,
 // the ssr one included.
 const hostEnvName = initial.environment?.name ?? "client";
 const env = { command: "serve", mode: "development", ...(initial.env ?? {}) };
-env.isSsrBuild = env.isSsrBuild ?? false;
+env.isSsrBuild = env.isSsrBuild ?? (env.command === "build" && !!initial.cliInline?.build?.ssr);
 env.isPreview = env.isPreview ?? false;
 
 // The twin NODE_ENV block below reads the command through this alias (the
@@ -1840,7 +1841,17 @@ let allPlugins = [];
 // stay visible in the resolved `config.plugins` (Vite lists every applied
 // plugin), so compat probes for vite:react-babel / vite:react-swc find them.
 let nativePlugins = [];
-const enforceRank = (p) => (p.enforce === "pre" ? -1 : p.enforce === "post" ? 1 : 0);
+// A plugin applyToEnvironment returned sits where its parent does (Vite's
+// resolveEnvironmentPlugins splices the returned plugins into the parent's
+// place and does not sort again), so for every placement its enforce is the
+// parent's, whatever its own: an enforce-less child of a "pre" parent runs
+// with the "pre" plugins, before Start's compiler and vite:oxc's slot, once.
+const placedEnforce = new WeakMap();
+const enforceOf = (p) => (placedEnforce.has(p) ? placedEnforce.get(p) : p.enforce);
+const enforceRank = (p) => {
+  const enforce = enforceOf(p);
+  return enforce === "pre" ? -1 : enforce === "post" ? 1 : 0;
+};
 // Unsupported plugins already reported: every worker bundle hosts its
 // `worker.plugins` afresh, and one line per plugin is enough.
 const unsupportedReported = new Set();
@@ -1863,7 +1874,13 @@ function hostedPlugins(list, userConfig, c = main) {
     return true;
   });
   const { plugins: _userPlugins, ...userConfigRest } = userConfig ?? {};
-  const applyConfig = { ...mergeConfigLite(userConfigRest, initial.config ?? {}), mode: env.mode };
+  // Vite hands `apply(config, env)` the user config with the command line's
+  // inline config merged over it (resolveConfig: mergeConfig(file, inline)
+  // before the plugins are filtered).
+  const applyConfig = {
+    ...mergeConfigLite(mergeConfigLite(userConfigRest, cliInlineConfig()), initial.config ?? {}),
+    mode: env.mode,
+  };
   out = out.filter((p) => {
     if (p.apply == null) return true;
     try {
@@ -1875,8 +1892,12 @@ function hostedPlugins(list, userConfig, c = main) {
     }
   });
   out.sort((a, b) => enforceRank(a) - enforceRank(b));
-  // Vite's build post plugins come after the user's own post plugins.
-  if (env.command === "build" && applyConfig.build?.minify === "esbuild") out.push(esbuildMinifyPlugin());
+  // Vite's build post plugins come after the user's own post plugins. The
+  // minifier is the resolved config's (build.ts reads config.build.minify
+  // after the config hooks ran), else the user config's with the command
+  // line's over it.
+  const minify = main.resolvedConfig?.build?.minify ?? applyConfig.build?.minify;
+  if (env.command === "build" && minify === "esbuild") out.push(esbuildMinifyPlugin());
   return out;
 }
 // Vite's vite:esbuild-transpile for `build.minify: "esbuild"`: every chunk
@@ -3002,6 +3023,7 @@ async function environmentPlugins(environment, candidates, c = main) {
       continue;
     }
     const returned = applied.filter((ap) => !ojRunsNatively(ap, c));
+    for (const ap of returned) placedEnforce.set(ap, enforceOf(p));
     if (beforeStartCompiler.has(p)) for (const ap of returned) beforeStartCompiler.add(ap);
     if (placedForStartCompiler.has(p)) for (const ap of returned) placedForStartCompiler.add(ap);
     for (const ap of returned) {
@@ -3020,7 +3042,7 @@ await resolveEnvironment(main, hostEnvName);
 logActivePlugins(main.plugins);
 function logActivePlugins(list) {
   process.stderr.write(
-    `${OJ} plugin host: ${list.length} plugin(s) active for ${env.command}: ${list.map((p) => `${p.name}[${p.enforce ?? "-"}]`).join(",")}\n`,
+    `${OJ} plugin host: ${list.length} plugin(s) active for ${env.command}: ${list.map((p) => `${p.name}[${enforceOf(p) ?? "-"}]`).join(",")}\n`,
   );
 }
 
@@ -3867,7 +3889,10 @@ async function viteEnvironmentPlugins(name, rc) {
     const applied = await applyToEnvironmentOnce(p, environment);
     if (!applied) continue;
     if (applied === true) out.push(p);
-    else out.push(...applied);
+    else {
+      for (const ap of applied) placedEnforce.set(ap, enforceOf(p));
+      out.push(...applied);
+    }
   }
   return out;
 }
@@ -6918,7 +6943,7 @@ const htmlProxy = createHtmlProxy(() => main.resolvedConfig?.root ?? initial.con
 function withHtmlProxy(entries, hook, id) {
   if (env.command === "build" || !isHtmlProxyRE.test(id)) return entries;
   let at = 0;
-  while (at < entries.length && (entries[at].rank < 0 || (entries[at].rank === 0 && entries[at].p.enforce === "pre")))
+  while (at < entries.length && (entries[at].rank < 0 || (entries[at].rank === 0 && enforceRank(entries[at].p) < 0)))
     at++;
   const entry = { p: htmlProxy.plugin, fn: htmlProxy.plugin[hook].handler, rank: 0 };
   return [...entries.slice(0, at), entry, ...entries.slice(at)];
@@ -7409,7 +7434,7 @@ async function generateBundle(c, bundleJson, isWrite) {
   c.emitAssetFileNames ??= await assetFileNamesOf(c);
   try {
     for (const { p, fn, rank } of pluginsWithHook(c, "generateBundle")) {
-      if (rank > 0 || (rank === 0 && p.enforce !== "pre")) viteAsset();
+      if (rank > 0 || (rank === 0 && enforceRank(p) >= 0)) viteAsset();
       await runHookOrThrow(c, p, fn, [outputOptions, bundle, isWrite]);
     }
     viteAsset();

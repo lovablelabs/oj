@@ -2861,20 +2861,22 @@ fn prepare_start_out_dir(
 
 pub async fn start_build(
     root: PathBuf,
-    config_file: Option<PathBuf>,
     mode: &str,
-    out: Option<PathBuf>,
-    empty_out_dir: bool,
+    cli: crate::build::CliOptions,
     rolldown: tokio::runtime::Handle,
 ) -> anyhow::Result<()> {
     let root = root
         .canonicalize()
         .map_err(|e| anyhow::anyhow!("app root not found: {}: {e}", root.display()))?;
+    let config_file = cli.config.clone();
     let cache = oj_cache::cache_root(&root).join("start");
     oj_server::prepare_cache_root(&root);
     oj_server::write_start_assets(&cache)?;
     // The build options Vite resolves for a Start app too: `--out`/`build.outDir`,
-    // `base`, `build.sourcemap`, `build.minify`.
+    // `base`, `build.sourcemap`, `build.minify`. The command line is the inline
+    // config the file's hooks see (Vite's CLI hands it to resolveConfig):
+    // Start's config hook derives the client's outDir from `build.outDir`.
+    oj_server::plugins::set_cli_inline(&root, cli.inline_config());
     let mut config = oj_config::load_with(&root, "build", mode).unwrap_or_default();
     oj_server::plugins::adopt_vite_config_values(
         &mut config,
@@ -2908,7 +2910,7 @@ pub async fn start_build(
         .await??;
     }
     let build_cfg = config.build.clone().unwrap_or_default();
-    let out_dir = prepare_start_out_dir(&root, out, &build_cfg, empty_out_dir)?;
+    let out_dir = prepare_start_out_dir(&root, cli.out.clone(), &build_cfg, cli.empty_out_dir)?;
     let output = crate::start_bundle::prod::BuildOutput {
         out_dir: out_dir.clone(),
         sourcemap: oj_config::build_sourcemap(&config),

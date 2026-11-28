@@ -792,6 +792,7 @@ pub(crate) async fn build(
         let server_emitter = if server_emits_assets {
             let e = Arc::new(
                 Emitter::for_server(&server_out_dir, &start.base, Arc::clone(&styles))
+                    .with_assets_dir(&start.assets_dir(&server_env_name))
                     .sharing_renames(&emitter),
             );
             e.set_asset_namer(super::chunks::asset_namer(
@@ -1060,6 +1061,13 @@ pub(crate) async fn build(
                     "@cloudflare/vite-plugin/server".into(),
                     start.cache.join("cf-server.mjs"),
                 ));
+                // `cloudflare:workers` on a Node server: the same shim the dev
+                // SSR resolves it to (its `env` is the wrangler vars); under
+                // the Cloudflare plugin workerd provides the module itself.
+                server_aliases.push((
+                    "cloudflare:workers".into(),
+                    start.cache.join("cf-workers.mjs"),
+                ));
                 let mut server = BundlerBuilder::default()
                     .with_plugins(server_plugins(None))
                     .with_options(BundlerOptions {
@@ -1260,6 +1268,8 @@ async fn bundle_worker(
     let name = |given: &Option<String>, default: &str| {
         given.clone().unwrap_or_else(|| default.to_string())
     };
+    let top_assets_dir = oj_config::build_assets_dir(&start.config);
+    let worker_assets = |tail: &str| oj_config::assets_dir_path(&top_assets_dir, tail);
     let format = if worker.is_module() {
         OutputFormat::Esm
     } else {
@@ -1294,25 +1304,18 @@ async fn bundle_worker(
             experimental: Some(crate::build::vite_mode_experimental()),
             sourcemap: sourcemap(options.sourcemap),
             // Vite's bundleWorkerEntry names a worker's files under the
-            // environment's `build.assetsDir` too.
+            // top-level `build.assetsDir` (worker.ts reads `config.build`,
+            // the root block, not the client environment's).
             entry_filenames: Some(
-                name(
-                    &worker.entry_file_names,
-                    &start.assets_path("client", "[name]-[hash].js"),
-                )
-                .into(),
+                name(&worker.entry_file_names, &worker_assets("[name]-[hash].js")).into(),
             ),
             chunk_filenames: Some(
-                name(
-                    &worker.chunk_file_names,
-                    &start.assets_path("client", "[name]-[hash].js"),
-                )
-                .into(),
+                name(&worker.chunk_file_names, &worker_assets("[name]-[hash].js")).into(),
             ),
             asset_filenames: Some(
                 name(
                     &worker.asset_file_names,
-                    &start.assets_path("client", "[name]-[hash][extname]"),
+                    &worker_assets("[name]-[hash][extname]"),
                 )
                 .into(),
             ),

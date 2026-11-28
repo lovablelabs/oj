@@ -1,5 +1,6 @@
 //! `@import` inlining and resolution, as Vite's postcss-import step does it.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::path::{is_external, node_modules_load_paths, read_package_json, strip_query, with_ext};
@@ -50,9 +51,11 @@ pub fn inline_imports_collecting(
         resolve,
         deps,
         inline: true,
+        imported: HashMap::new(),
+        hashed: HashMap::new(),
     };
     let (statements, after) = parse_statements(source);
-    let bundle = inliner.bundle(statements, file)?;
+    let bundle = inliner.bundle(statements, file, &[])?;
     Ok(print_bundle(bundle, &after))
 }
 
@@ -65,6 +68,15 @@ struct Inliner<'a, 'r> {
     deps: &'a mut Vec<PathBuf>,
     /// Whether imports are inlined at all (`hoist_imports` only orders).
     inline: bool,
+    /// postcss-import's `skipDuplicates` (its default): the files inlined
+    /// so far, each under the condition chains (`formatImportPrelude` of
+    /// every enclosing import, joined by `:`) it was inlined under; a
+    /// second import of the file under the same chain is skipped, under
+    /// another (a layer, a media query) inlined again.
+    imported: HashMap<PathBuf, HashSet<String>>,
+    /// The same for a file's text, for a file with no `@import` of its own:
+    /// two files of the same content are one.
+    hashed: HashMap<String, HashSet<String>>,
 }
 
 /// A top-level node of a stylesheet: the whitespace before it (postcss's
@@ -146,6 +158,10 @@ impl Stmt {
 fn parse_statements(css: &str) -> (Vec<Stmt>, String) {
     let mut statements = Vec::new();
     let mut run: Vec<Node> = Vec::new();
+    // postcss-import's `encounteredNonImportNodes`: a node that is neither
+    // a comment nor an at-rule (a rule). An empty `@layer` after one is a
+    // plain node, not a layer statement to hoist.
+    let mut saw_rule = false;
     let mut rest = css;
     loop {
         let trimmed = rest.trim_start();
@@ -163,6 +179,9 @@ fn parse_statements(css: &str) -> (Vec<Stmt>, String) {
         };
         rest = &trimmed[len..];
         let kind = blockless_at_rule(&node.text).map(str::to_string);
+        if kind.is_none() && !node.is_comment() && !node.text.starts_with('@') {
+            saw_rule = true;
+        }
         // A statement of its own, or (Err) a node of the current run.
         let statement = match kind.as_deref() {
             Some("charset") => Ok(Stmt::Charset(node)),
@@ -171,7 +190,7 @@ fn parse_statements(css: &str) -> (Vec<Stmt>, String) {
                 node,
                 first_of_child: false,
             }),
-            Some("layer") => Ok(Stmt::Layer {
+            Some("layer") if !saw_rule => Ok(Stmt::Layer {
                 node,
                 first_of_child: false,
             }),
@@ -252,7 +271,12 @@ impl Inliner<'_, '_> {
     /// keeps and the empty `@layer`s (an inlined file's included), then the
     /// rest. An `@import` after a rule is dropped with a warning, as the
     /// plugin drops the statement it warns about.
-    fn bundle(&mut self, statements: Vec<Stmt>, file: &Path) -> Result<Vec<Stmt>, String> {
+    fn bundle(
+        &mut self,
+        statements: Vec<Stmt>,
+        file: &Path,
+        conditions: &[String],
+    ) -> Result<Vec<Stmt>, String> {
         let dir = file.parent().unwrap_or(Path::new("."));
         let mut charset: Option<Stmt> = None;
         let mut before_bundle: Vec<Stmt> = Vec::new();
@@ -286,7 +310,6 @@ impl Inliner<'_, '_> {
                     let target = match &import {
                         Some(import) if self.inline && self.stack.len() <= MAX_DEPTH => {
                             resolve_css_import_with(&import.spec, dir, self.resolve)?
-                                .filter(|t| !self.stack.contains(t))
                         }
                         _ => None,
                     };
@@ -298,6 +321,27 @@ impl Inliner<'_, '_> {
                         });
                         continue;
                     };
+                    // The import's condition chain: the enclosing imports'
+                    // and its own (postcss-import's `stmt.conditions`).
+                    let mut chain: Vec<String> = conditions.to_vec();
+                    if import.has_conditions() {
+                        chain.push(import.prelude());
+                    }
+                    let key = chain.join(":");
+                    // loadImportContent: a file inlined under this chain
+                    // already is skipped (marked before the cycle check and
+                    // the read, as the plugin marks it); then a cycle; then
+                    // an empty file (warned, nothing inlined); then a file
+                    // whose text was inlined under this chain.
+                    if !self
+                        .imported
+                        .entry(target.clone())
+                        .or_default()
+                        .insert(key.clone())
+                        || self.stack.contains(&target)
+                    {
+                        continue;
+                    }
                     let child = std::fs::read_to_string(&target).map_err(|e| {
                         format!(
                             "cannot read @import {} ({}): {e}",
@@ -306,10 +350,34 @@ impl Inliner<'_, '_> {
                         )
                     })?;
                     self.deps.push(target.clone());
+                    if child.trim().is_empty() {
+                        eprintln!(
+                            "oj: css warning in {}: {} is empty",
+                            file.display(),
+                            target.display()
+                        );
+                        continue;
+                    }
+                    if self
+                        .hashed
+                        .get(&child)
+                        .is_some_and(|keys| keys.contains(&key))
+                    {
+                        continue;
+                    }
                     self.stack.push(target.clone());
                     let child_dir = target.parent().unwrap_or(Path::new("."));
                     let (child_statements, _) = parse_statements(&child);
-                    let mut children = self.bundle(child_statements, &target)?;
+                    if !child_statements
+                        .iter()
+                        .any(|s| matches!(s, Stmt::Import { .. }))
+                    {
+                        self.hashed
+                            .entry(child.clone())
+                            .or_default()
+                            .insert(key.clone());
+                    }
+                    let mut children = self.bundle(child_statements, &target, &chain)?;
                     self.stack.pop();
                     // The file's urls and kept imports, relative to this one.
                     for child in &mut children {
@@ -467,8 +535,10 @@ fn hoist_imports(css: &str) -> String {
         resolve: &CssResolve::default(),
         deps: &mut Vec::new(),
         inline: false,
+        imported: HashMap::new(),
+        hashed: HashMap::new(),
     };
-    match inliner.bundle(statements, Path::new("style.css")) {
+    match inliner.bundle(statements, Path::new("style.css"), &[]) {
         Ok(bundle) => print_bundle(bundle, &after),
         Err(_) => css.to_string(),
     }
@@ -565,12 +635,17 @@ struct PlainImport {
 }
 
 impl PlainImport {
-    /// None for external urls, which stay for the browser.
+    /// None for external urls, which stay for the browser, and for a spec
+    /// with a query (`./x.css?inline`): postcss-import's isProcessableURL
+    /// leaves a URL with a search string alone.
     fn parse(after: &str) -> Option<PlainImport> {
         let (spec, used) = import_target(after)?;
         let tail = &after[used..];
         let semi = statement_end(tail)?;
-        if spec.is_empty() || is_external(spec) {
+        if spec.is_empty()
+            || is_external(spec)
+            || spec.split_once('?').is_some_and(|(_, q)| !q.is_empty())
+        {
             return None;
         }
         let mut cond = tail[..semi].trim();
@@ -603,6 +678,26 @@ impl PlainImport {
 
     fn has_conditions(&self) -> bool {
         self.layer.is_some() || self.supports.is_some() || self.media.is_some()
+    }
+
+    /// postcss-import's formatImportPrelude: `layer` or `layer(x)`, then
+    /// `supports(...)`, then the media query, space-separated.
+    fn prelude(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(layer) = &self.layer {
+            parts.push(if layer.is_empty() {
+                "layer".to_string()
+            } else {
+                format!("layer({layer})")
+            });
+        }
+        if let Some(supports) = &self.supports {
+            parts.push(format!("supports({supports})"));
+        }
+        if let Some(media) = &self.media {
+            parts.push(media.clone());
+        }
+        parts.join(" ")
     }
 
     /// `css` inside the import's conditions: media outermost, then supports,
@@ -1011,9 +1106,11 @@ mod tests {
         std::fs::write(base.join("b.css"), "@import \"./a.css\";\n.b{}").unwrap();
         let out = inline_imports("@import \"./b.css\";\n.a{}", &base.join("a.css")).unwrap();
         assert!(out.contains(".b{}") && out.contains(".a{}"), "{out}");
+        // postcss-import: a file already on the import path (`from`) loads
+        // nothing, and the import that named it goes (its children are none).
         assert!(
-            out.contains("@import \"./a.css\";"),
-            "the cycle edge stays as written: {out}"
+            !out.contains("@import"),
+            "the cycle edge is dropped, as postcss-import drops it: {out}"
         );
         let missing = inline_imports("@import \"./nope.css\";\n.a{}", &base.join("a.css")).unwrap();
         assert!(
@@ -1189,6 +1286,53 @@ mod tests {
             "anonymous layer: {out}"
         );
         assert!(!out.contains("@import"), "{out}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// postcss-import's skipDuplicates: a file imported twice under one
+    /// condition chain (directly, or through two children) is inlined once;
+    /// under another chain (a layer) it is inlined again; two files of one
+    /// text, neither importing anything, are one.
+    #[test]
+    fn a_file_imported_twice_under_one_condition_chain_is_inlined_once() {
+        let base = scratch("skip-duplicates");
+        std::fs::write(base.join("base.css"), ".base {}\n").unwrap();
+        std::fs::write(base.join("a.css"), "@import \"./base.css\";\n.a {}\n").unwrap();
+        std::fs::write(base.join("bb.css"), "@import \"./base.css\";\n.bb {}\n").unwrap();
+        std::fs::write(base.join("same.css"), ".base {}\n").unwrap();
+        let src = "@import \"./a.css\";\n@import \"./bb.css\";\n@import \"./a.css\";\n@import \"./same.css\";\n@import \"./base.css\" layer(l);\n.x{}\n";
+        let out = inline_imports(src, &base.join("index.css")).unwrap();
+        assert_eq!(
+            out, ".base {}\n.a {}\n.bb {}\n@layer l {\n.base {}\n}\n.x{}\n",
+            "{out}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An empty `@layer` statement after a rule is a plain node (parse-statements'
+    /// encounteredNonImportNodes), left where it is; one after a blocked
+    /// at-rule is still hoisted.
+    #[test]
+    fn a_layer_statement_after_a_rule_stays_in_place() {
+        let base = scratch("layer-after-rule");
+        std::fs::write(base.join("p.css"), ".p {}\n").unwrap();
+        let src = "@import \"./p.css\";\n.x {}\n@layer b;\n.y {}\n";
+        let out = inline_imports(src, &base.join("index.css")).unwrap();
+        assert_eq!(out, ".p {}\n.x {}\n@layer b;\n.y {}\n", "{out}");
+        let hoisted = hoist_imports("@media print {}\n@layer b;\n.y {}\n");
+        assert!(hoisted.trim_start().starts_with("@layer b;"), "{hoisted}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An `@import` with a query (`?inline`) is not postcss-import's to
+    /// process (isProcessableURL: a search string): it stays as written.
+    #[test]
+    fn an_import_with_a_query_is_kept() {
+        let base = scratch("query-import");
+        std::fs::write(base.join("q.css"), ".q {}\n").unwrap();
+        let src = "@import \"./q.css?inline\";\n.x {}\n";
+        let out = inline_imports(src, &base.join("index.css")).unwrap();
+        assert_eq!(out, "@import \"./q.css?inline\";\n.x {}\n", "{out}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

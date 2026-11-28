@@ -122,6 +122,7 @@
     }
   },
   "origin": null,
+  "workerFormat": "iife",
   "oxc": {
     "jsx": {
       "runtime": "automatic"

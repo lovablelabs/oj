@@ -192,6 +192,12 @@ pub fn set_cli_inline(root: &Path, cli: serde_json::Value) {
     }
 }
 
+/// The command line's inline config an app's hosts and extraction run
+/// under, `{}` when none was set.
+pub fn cli_inline_config(root: &Path) -> serde_json::Value {
+    cli_inline(root).unwrap_or_else(|| serde_json::json!({}))
+}
+
 fn cli_inline(root: &Path) -> Option<serde_json::Value> {
     CLI_INLINE
         .lock()

@@ -69,6 +69,9 @@ pub(crate) async fn spawn(
             "mode": if start.command == Command::Build { "build" } else { "dev" },
         },
         "pluginsFormat": format,
+        // The command line's inline config (`--outDir`, `--base`, ...): the
+        // host resolves the file under it, as Vite's CLI resolves a build.
+        "cliInline": oj_server::plugins::cli_inline_config(&start.root),
         "ojStartMode": true,
         "ojBundleHost": true,
         "ojNativeImportProtection": import_protection.is_some(),
