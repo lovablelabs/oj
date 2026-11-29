@@ -1053,3 +1053,31 @@ test("an import() whose chunk refers to a module the page lacks asks for that mo
   await failing.loadLazyChunk(proxy);
   assert.equal(failingAsked, 2);
 });
+
+// A request names at most 64 of the modules the page lacks: the list is
+// part of its URL. The rest are named by the next request, and none is
+// dropped on the way.
+test("a request for the modules a page lacks names at most 64; the next names the rest", async () => {
+  const proxy = "/abs/src/note.ts?rolldown-lazy=1";
+  const runtime = lazyRuntime({ stamp: "1f-3", hotHas: () => 2 });
+  runtime.lazyTargets = new Map([[proxy, "src/note.ts"]]);
+  runtime.staticImports = new Map();
+  const many = Array.from({ length: 70 }, (_, i) => `src/m${i}.ts`);
+  const named = (url) => url.split("&lacks=")[1].split(",").map(decodeURIComponent);
+  const asked = [];
+  runtime.ojImport = async (url) => {
+    asked.push(url);
+    if (asked.length === 1) {
+      runtime.registerFactory("src/note.ts", () => {});
+      runtime.staticImports.set("src/note.ts", { edges: many });
+      return;
+    }
+    // The server sends what was named.
+    for (const id of named(url)) runtime.registerFactory(id, () => {});
+  };
+  await runtime.loadLazyChunk(proxy);
+  assert.equal(asked.length, 3, asked.join("\n"));
+  assert.deepEqual(named(asked[1]), many.slice(0, 64));
+  assert.deepEqual(named(asked[2]), many.slice(64));
+  assert.deepEqual([...runtime.ojLacking("src/note.ts")], [], "every named module came");
+});

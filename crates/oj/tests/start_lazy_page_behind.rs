@@ -662,3 +662,79 @@ fn an_import_of_a_boundary_of_no_file_in_the_app_is_not_answered() {
         assert_eq!(status, 404, "{proxy}: {body}");
     }
 }
+
+/// The shared component importing a helper of its own, which only it
+/// imports; the helper's code is marked.
+const BUTTON_WITH_LABEL: &str = r#"import { LABEL } from "./label";
+
+export function Button({ label }: { label: string }) {
+  return <button className="shared">{"button:" + label}<i>{LABEL}</i></button>;
+}
+"#;
+const LABEL: &str = "export const LABEL = \"label:\";\n";
+/// What only the helper's module holds.
+const LABEL_CODE: &str = "\"label:\"";
+
+/// A module the page named has a row in its graph only once it came, so
+/// what that module imports and the page also lacks is named in turn: the
+/// next request names it, and the answer brings it. Only the named modules
+/// leave the bundler's account of the page: the first answer brings the
+/// component and not its helper, the second the helper. What was named
+/// stays out of the account until a delivery is acked, so a request that
+/// names nothing is answered with both still (the `held` re-ask names
+/// nothing, and must not lose them).
+#[test]
+fn the_modules_a_named_module_imports_are_named_in_turn_and_sent() {
+    let Some(app) = behind_app("lacks-chained") else {
+        return;
+    };
+    let dir = app.0.clone();
+    write(&dir, "src/components/button.tsx", BUTTON_WITH_LABEL);
+    write(&dir, "src/components/label.ts", LABEL);
+    let dev = Server::oj_dev_with(&dir, GATE);
+    let tag = engine_tag(&dev);
+    let proxy = about_proxy(&dev);
+
+    write(&dir, ROOT, &root(true));
+    until(&dev, "the held edit never rebuilt the bundle", || {
+        dev.output().contains("reload held for the editor's flush")
+    });
+    until_the_newest_output_has_the_button(&dev, &proxy, &tag);
+
+    let (stamp, has) = document(&dev);
+    let current = format!("{tag}.current");
+    let without = route_code(&dev, &proxy, &current, &stamp, has);
+    assert!(
+        !without.contains(BUTTON_CODE) && !without.contains(LABEL_CODE),
+        "a current page's answer carries what it is taken to hold:\n{without}"
+    );
+    let ask = |n: u32, lacks: &str| {
+        code_at(
+            &dev,
+            &format!(
+                "/@oj-start/hmr/lazy?id={}&clientId={current}&n={n}&g={stamp}&h={has}&lacks={}",
+                encoded(&proxy),
+                encoded(lacks)
+            ),
+        )
+    };
+    let component = ask(2, "src/components/button.tsx");
+    assert!(
+        component.contains(BUTTON_CODE),
+        "the page that named the component did not get it:\n{component}"
+    );
+    assert!(
+        !component.contains(LABEL_CODE),
+        "the helper came unnamed: more than the named modules left the account:\n{component}"
+    );
+    let helper = ask(3, "src/components/label.ts");
+    assert!(
+        helper.contains(LABEL_CODE),
+        "the page that named the helper in turn did not get it:\n{helper}"
+    );
+    let unnamed = route_code(&dev, &proxy, &current, &stamp, has);
+    assert!(
+        unnamed.contains(BUTTON_CODE) && unnamed.contains(LABEL_CODE),
+        "what the page named was taken for held again before a delivery was acked:\n{unnamed}"
+    );
+}

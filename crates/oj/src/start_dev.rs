@@ -8110,6 +8110,12 @@ mod tests {
             lacked_modules(Some("src%2Fa.ts,src%2Fa.ts,src%2Fb%2Cc.ts?tsr-shared%3D1,")),
             ["src/a.ts", "src/b,c.ts?tsr-shared=1"]
         );
+        // No more than the page names in one request (`LACKS_NAMED`): the
+        // first 64, in the order said.
+        let many: Vec<String> = (0..70).map(|i| format!("m{i}")).collect();
+        let read = lacked_modules(Some(&many.join(",")));
+        assert_eq!(read.len(), 64);
+        assert_eq!(read, many[..64]);
     }
 
     #[test]
