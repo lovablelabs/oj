@@ -235,14 +235,6 @@ impl RuntimeEnv {
         self.inner.lock().unwrap().generation
     }
 
-    /// What tells one inlining of the values from another, in any server:
-    /// the generation by the name of the image that counts it. A restarted
-    /// server's generation 1 holds other values than the last one's, and a
-    /// tag of the number alone answered a browser "not modified" for them.
-    pub(crate) fn inlined_stamp(&self) -> String {
-        format!("{}-{}", self.boot, self.generation())
-    }
-
     /// The values set, by key.
     pub(crate) fn values(&self) -> BTreeMap<String, String> {
         self.inner.lock().unwrap().set_values.clone()

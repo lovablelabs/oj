@@ -701,35 +701,10 @@ async fn serve_compiled_from(
     };
 
     // A classic script cannot hold the runtime env module's static import:
-    // it gets the values inline, so its tag names them too: the generation
-    // of this server, which counts from zero again in the next one.
+    // it gets the values inline.
     let inline_env = state.runtime_env.as_ref().filter(|env| {
         crate::runtime_env::classic_script_request(headers) && env.imported_by(&module.code)
     });
-    // The validator is the transformed output's, as Vite's is (its transform
-    // result's `etag` is a hash of the code it serves), not the compile
-    // key's. The key is of the compile's inputs: the source, the url, the
-    // stamps of the imports and the settings. The output can change with
-    // none of them: an import that resolves elsewhere once a package's
-    // `exports` moved a target (a dependency of the workspace, after the
-    // restart its package.json makes), or a glob whose matches changed. A
-    // browser holding the old copy sent the key back, was answered 304, and
-    // ran code that imported a path the server no longer had.
-    let output = &blake3::hash(module.code.as_bytes()).to_hex()[..16];
-    let etag = match inline_env {
-        Some(env) => crate::etag::weak_etag(&format!("{output}-env{}", env.inlined_stamp())),
-        None => crate::etag::weak_etag(output),
-    };
-    if query.is_none() && crate::etag::not_modified(headers, &etag) {
-        return (
-            StatusCode::NOT_MODIFIED,
-            [
-                (header::ETAG, etag),
-                (header::CACHE_CONTROL, "no-cache".to_string()),
-            ],
-        )
-            .into_response();
-    }
 
     let mut body = if module.kind == "svelte" {
         format!("{}{}", svelte_hot_glue(url, &state.oj_paths), module.code)
@@ -779,6 +754,30 @@ async fn serve_compiled_from(
     };
     if let Some(prelude) = prelude {
         body.insert_str(0, &prelude);
+    }
+    // The validator is the served body's, before its map, as Vite's is: its
+    // transform result's `etag` hashes the code it serves, the import
+    // analysis's HMR glue in it, and `send` appends the map after the
+    // comparison. Not the compile key's: the key is of the compile's inputs
+    // (the source, the url, the stamps of the imports and the settings),
+    // and the output can change with none of them: an import that resolves
+    // elsewhere once a package's `exports` moved a target (a dependency of
+    // the workspace, after the restart its package.json makes), or a glob
+    // whose matches changed. A browser holding the old copy sent the key
+    // back, was answered 304, and ran code that imported a path the server
+    // no longer had. The body rather than the compiled code alone: the glue
+    // and the env values a classic script gets inline are in it, so the tag
+    // follows them with no stamp of its own.
+    let etag = crate::etag::weak_etag(&blake3::hash(body.as_bytes()).to_hex()[..16]);
+    if query.is_none() && crate::etag::not_modified(headers, &etag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "no-cache".to_string()),
+            ],
+        )
+            .into_response();
     }
     if let Some(map) = &map_json {
         // Vite builds the data URL per send (genSourceMapUrl); caches retain
