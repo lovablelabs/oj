@@ -13,6 +13,7 @@
 
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::Arc;
 
 use arcstr::ArcStr;
 use oxc_allocator::{Allocator, CloneIn as _, GetAllocator, TakeIn as _};
@@ -80,6 +81,14 @@ pub(crate) fn preload_code(base: &str, polyfill: bool, relative_base: bool) -> S
 pub(crate) struct BuildImportAnalysisPlugin {
     pub preload_code: ArcStr,
     pub is_relative_base: bool,
+    /// The build's plugin host, when it has one. A host that hosts a
+    /// renderChunk (a plugin's own, esbuild's minify) sets the modern flag
+    /// itself, where Vite's build import analysis does: after the app's
+    /// plugins' renderChunk (a plugin hashing the chunk there sees the flag
+    /// unset, as under Vite) and before esbuild's; this plugin sets it
+    /// otherwise.
+    pub host: Option<Arc<oj_server::plugins::PluginHost>>,
+    pub host_renders: tokio::sync::OnceCell<bool>,
 }
 
 impl Plugin for BuildImportAnalysisPlugin {
@@ -149,6 +158,15 @@ impl Plugin for BuildImportAnalysisPlugin {
     ) -> HookRenderChunkReturn {
         if !args.code.contains(IS_MODERN_FLAG) {
             return Ok(None);
+        }
+        if let Some(host) = &self.host {
+            let hosted = self
+                .host_renders
+                .get_or_init(|| async { host.has_render_chunk().await })
+                .await;
+            if *hosted {
+                return Ok(None);
+            }
         }
         let modern = if args.options.format.is_esm() {
             "true"

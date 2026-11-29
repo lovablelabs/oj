@@ -1,0 +1,1 @@
+@layer theme{:root{--page-max:72rem}}@layer base{html{background:var(--ui-bg);color:var(--ui-fg);font-family:system-ui,sans-serif}body{margin:0}a{color:var(--ui-accent)}h1,h2{letter-spacing:-.01em;font-weight:650}p{margin-block:0;line-height:1.5}}@layer components;@layer utilities{.visually-hidden{clip-path:inset(50%);width:1px;height:1px;position:absolute;overflow:hidden}}

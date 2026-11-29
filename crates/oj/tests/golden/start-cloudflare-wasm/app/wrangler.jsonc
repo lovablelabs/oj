@@ -1,0 +1,11 @@
+{
+  // A Worker with static assets: the app's own server entry as `main`, the
+  // assets binding, nodejs_compat. No module rules of its own: the `.wasm` a
+  // dependency imports is the plugin's to carry into the written config.
+  "name": "golden-start-cloudflare-wasm",
+  "main": "./server-entry.ts",
+  "compatibility_date": "2025-09-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": { "binding": "ASSETS" },
+  "vars": { "EDITION": "golden" }
+}

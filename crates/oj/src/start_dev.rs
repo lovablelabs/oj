@@ -2903,8 +2903,6 @@ pub async fn start_build(
         out_dir: out_dir.clone(),
         // The command line's `--emptyOutDir [false]` over the config's.
         empty_out_dir: cli.empty_out_dir.or(build_cfg.empty_out_dir),
-        sourcemap: oj_config::build_sourcemap(&config),
-        minifier: oj_config::build_minifier(&config),
         // The client environment's own `build.sourcemap` before the top
         // level's, as Vite resolves each environment's build options.
         client_sourcemap: crate::start_bundle::environment_sourcemap_setting(&config, "client")

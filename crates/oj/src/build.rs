@@ -2698,13 +2698,13 @@ impl Plugin for ViteOxcSlot {
 /// Vite's wasm helper module (`vite:wasm-helper`), which a `?init` module
 /// imports: the compile options, a fetch that streams when the server says
 /// `application/wasm`, a compile that reads a data URL, and `initWasm`.
-const WASM_HELPER_ID: &str = "\0vite/wasm-helper.js";
+pub(crate) const WASM_HELPER_ID: &str = "\0vite/wasm-helper.js";
 
 /// The helper's text, as Vite 8.4 writes it (its functions' `toString()`):
 /// a server bundle's `compileFromUrl` reads the file next to the chunk
 /// (Vite's `compileFromFile` under `consumer === 'server'`), a browser's
 /// fetches it.
-fn wasm_helper_js(server: bool) -> String {
+pub(crate) fn wasm_helper_js(server: bool) -> String {
     let compile_from = if server {
         WASM_COMPILE_FROM_FILE_JS
     } else {
@@ -6816,6 +6816,10 @@ pub(crate) struct ChunkSheets {
     /// The other files the build wrote outside its bundle (see
     /// `with_emitted_assets`).
     emitted_assets: Vec<EmittedAssetEntry>,
+    /// The original file names hooks gave an emitted asset by emitting its
+    /// bytes again (rolldown dedupes the two into one asset under every
+    /// name), by file: the manifest keeps a row under each.
+    asset_origins: std::collections::HashMap<String, Vec<String>>,
 }
 
 /// A file a Start bundle wrote outside rolldown's bundle (a `?url` import's
@@ -6850,6 +6854,7 @@ impl ChunkSheets {
             pure_sheets: Vec::new(),
             sheet_origins: Default::default(),
             emitted_assets: Vec::new(),
+            asset_origins: Default::default(),
         }
     }
 
@@ -6864,6 +6869,15 @@ impl ChunkSheets {
     /// [`ChunkSheets::with_emitted_assets`]'s files.
     pub fn emitted_asset_files(&self) -> impl Iterator<Item = &str> {
         self.emitted_assets.iter().map(|a| a.file.as_str())
+    }
+
+    /// The original file names hooks added to emitted assets (see the field).
+    pub fn with_asset_origins(
+        mut self,
+        origins: std::collections::HashMap<String, Vec<String>>,
+    ) -> Self {
+        self.asset_origins = origins;
+        self
     }
 
     /// The sheets' original file names (see the field).
@@ -7371,7 +7385,7 @@ pub(crate) fn apply_bundle_mutations_except(
     json: &str,
     synthesized: impl Fn(&str) -> bool,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
-    use rolldown_common::{Output, StrOrBytes};
+    use rolldown_common::Output;
     let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json) else {
         return None;
     };
@@ -7413,9 +7427,44 @@ pub(crate) fn apply_bundle_mutations_except(
                     continue;
                 };
                 if let Some(src) = entry.get("source").and_then(|x| x.as_str()) {
-                    if a.source.as_bytes() != src.as_bytes() {
-                        Arc::make_mut(a).source = StrOrBytes::Str(src.to_string());
+                    // A binary source comes back in the lookup's marker form.
+                    let source = asset_source_from_hooks(src);
+                    if a.source.as_bytes() != source.as_bytes() {
+                        Arc::make_mut(a).source = source;
                     }
+                }
+                // A hook that emitted the same bytes again under another
+                // name (a Worker plugin's module file, beside the `?url`
+                // import of the file): rolldown dedupes the two into one
+                // asset carrying both names, the original file names sorted.
+                let listed = |key: &str| -> Vec<String> {
+                    entry
+                        .get(key)
+                        .and_then(|v| v.as_array())
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|s| s.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let names = listed("names");
+                let originals = listed("originalFileNames");
+                if names.iter().any(|n| !a.names.contains(n))
+                    || originals.iter().any(|n| !a.original_file_names.contains(n))
+                {
+                    let asset = Arc::make_mut(a);
+                    for name in names {
+                        if !asset.names.contains(&name) {
+                            asset.names.push(name);
+                        }
+                    }
+                    for name in originals {
+                        if !asset.original_file_names.contains(&name) {
+                            asset.original_file_names.push(name);
+                        }
+                    }
+                    asset.original_file_names.sort_unstable();
                 }
                 if let Some(fname) = entry.get("fileName").and_then(|x| x.as_str()) {
                     if a.filename.as_str() != fname {
@@ -8291,10 +8340,10 @@ pub async fn build(
     }
     let out_ov = ro_output_overrides(ro_opts);
     // Vite's build import analysis (preload wrapping, polyfill) only applies to
-    // es output; umd/iife/cjs bundles cannot use `import.meta.url`. Ahead of
-    // the host's plugins, whose renderChunk (esbuild's minify under
-    // `build.minify: "esbuild"`) then sees the modern flag set, as Vite's
-    // import analysis runs before its post plugins.
+    // es output; umd/iife/cjs bundles cannot use `import.meta.url`. The host
+    // sets the modern flag at Vite's point in its renderChunk (after the
+    // app's plugins, before esbuild's minify); without a host, this plugin
+    // does.
     let es_output = out_ov.format.is_none();
     if es_output {
         let relative = is_relative_base(&base);
@@ -8306,6 +8355,8 @@ pub async fn build(
                     relative,
                 )),
                 is_relative_base: relative,
+                host: plugin_host.clone(),
+                host_renders: Default::default(),
             },
         ));
     }
@@ -8614,7 +8665,7 @@ pub async fn build(
                     if let Some(parent) = dest.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    fs::write(&dest, file.source.as_bytes())?;
+                    fs::write(&dest, &file.source)?;
                 }
             }
             Err(e) => eprintln!("oj build: plugin emitFile collection failed: {e}"),
@@ -13738,13 +13789,22 @@ fn manifest_asset_rows(
         } else {
             asset.original_file_names.clone()
         };
+        let first = keys.first().cloned();
         for key in keys {
             // A JS chunk generated from the same source keeps the key (Vite).
             if entries.iter().any(|e| e.key == key) || rows.iter().any(|r| r.key == key) {
                 continue;
             }
             // `{file, src}`: rolldown's manifest names only a CSS entry's sheet.
-            rows.push(ManifestAsset::plain(key, file.clone()));
+            let mut row = ManifestAsset::plain(key.clone(), file.clone());
+            // A deduped asset's rows, one under every original file name,
+            // all name the first of them (sorted) as their `src`.
+            if let Some(first) = &first {
+                if *first != key {
+                    row.src = Some(first.clone());
+                }
+            }
+            rows.push(row);
         }
     }
     for (file, assets) in chunk_imported_assets(bundle, file_url_assets) {
@@ -13985,18 +14045,50 @@ pub(crate) fn vite_manifest(
         // Vite's asset plugin emits a file under its root-relative name;
         // css-post emits a `?url` sheet under `cleanUrl(id)`, the absolute
         // path, and the manifest keys each by that `originalFileName`.
-        let key = if crate::start_bundle::assets::is_style_path(&source.to_string_lossy()) {
-            source.to_string_lossy().replace('\\', "/")
+        let own = if crate::start_bundle::assets::is_style_path(&source.to_string_lossy()) {
+            Some(source.to_string_lossy().replace('\\', "/"))
         } else {
-            let Some(key) = chunk_source_key(source.to_str(), root) else {
-                continue;
-            };
-            key
+            chunk_source_key(source.to_str(), root)
         };
-        if entries.iter().any(|e| e.key == key) || assets.iter().any(|a| a.key == key) {
+        // A hook that emitted the file's bytes again under another original
+        // file name (a Worker plugin's module file beside the `?url` import
+        // of it): rolldown dedupes the two into one asset under every name,
+        // sorted, each row naming the first as its `src`.
+        // A server bundle's hook emission is a bundle asset of its own (none
+        // of oj's synthesized files stands for it): its names count the same.
+        let in_bundle = bundle.iter().filter_map(|out| match out {
+            Output::Asset(asset) if asset.filename.as_str() == file.as_str() => {
+                Some(asset.original_file_names.iter().cloned())
+            }
+            _ => None,
+        });
+        let mut keys: Vec<String> = own
+            .into_iter()
+            .chain(
+                sheets
+                    .asset_origins
+                    .get(file)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            )
+            .chain(in_bundle.flatten())
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let Some(first) = keys.first().cloned() else {
             continue;
+        };
+        for key in keys {
+            if entries.iter().any(|e| e.key == key) || assets.iter().any(|a| a.key == key) {
+                continue;
+            }
+            let mut row = ManifestAsset::plain(key.clone(), file.clone());
+            if key != first {
+                row.src = Some(first.clone());
+            }
+            assets.push(row);
         }
-        assets.push(ManifestAsset::plain(key, file.clone()));
     }
     build_manifest_with_workers(&entries, &assets, &sheets.worker_rows)
 }

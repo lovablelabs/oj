@@ -1176,6 +1176,21 @@ impl Plugin for StartHostPlugin {
         // appends its rules and re-emits the sheet under a new hash): the
         // emitter's records follow the new name, which rolldown writes.
         if let Some(emitter) = &self.sheets {
+            // An emitted asset whose bytes a hook emitted again under another
+            // original file name (rolldown dedupes the two into one asset):
+            // the names reach the emitter's records, for the manifest's rows.
+            for file in emitted_files
+                .iter()
+                .filter(|file| after.contains_key(*file))
+            {
+                let names = after
+                    .get(file)
+                    .and_then(|entry| entry.get("originalFileNames"))
+                    .and_then(|names| names.as_array());
+                for name in names.into_iter().flatten().filter_map(|n| n.as_str()) {
+                    emitter.add_asset_origin(file, name);
+                }
+            }
             // A sheet a hook edited in place keeps its name and takes the
             // text, the hash marker gone as css-post's generateBundle
             // leaves it.

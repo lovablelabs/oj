@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Catalog item",
+  "type": "object",
+  "properties": {
+    "sku": { "type": "string" },
+    "price": { "type": "number" }
+  },
+  "required": ["sku", "price"]
+}

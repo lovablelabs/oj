@@ -1,0 +1,4 @@
+*.map
+.vite/
+wrangler.json
+.dev.vars

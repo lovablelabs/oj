@@ -1,0 +1,56 @@
+{
+  "_fileRoute-HASH.js": {
+    "file": "assets/fileRoute-HASH.js",
+    "name": "fileRoute",
+    "imports": [
+      "_rolldown-runtime-HASH.js"
+    ]
+  },
+  "_rolldown-runtime-HASH.js": {
+    "file": "assets/rolldown-runtime-HASH.js",
+    "name": "rolldown-runtime"
+  },
+  "src/client.tsx": {
+    "file": "assets/index-HASH.js",
+    "name": "index",
+    "src": "src/client.tsx",
+    "isEntry": true,
+    "imports": [
+      "_rolldown-runtime-HASH.js",
+      "_fileRoute-HASH.js"
+    ],
+    "dynamicImports": [
+      "src/routes/index.tsx?tsr-split=component",
+      "src/routes/catalog.lazy.tsx"
+    ],
+    "css": [
+      "assets/index-HASH.css"
+    ]
+  },
+  "src/data/catalog-large.json": {
+    "file": "assets/catalog-large-HASH.json",
+    "src": "src/data/catalog-large.json"
+  },
+  "src/routes/catalog.lazy.tsx": {
+    "file": "assets/catalog.lazy-HASH.js",
+    "name": "catalog.lazy",
+    "src": "src/routes/catalog.lazy.tsx",
+    "isDynamicEntry": true,
+    "imports": [
+      "_fileRoute-HASH.js"
+    ],
+    "assets": [
+      "assets/catalog-large-HASH.json"
+    ]
+  },
+  "src/routes/index.tsx?tsr-split=component": {
+    "file": "assets/routes-HASH.js",
+    "name": "routes",
+    "src": "src/routes/index.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_fileRoute-HASH.js",
+      "src/client.tsx"
+    ]
+  }
+}

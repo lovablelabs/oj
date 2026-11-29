@@ -62,6 +62,9 @@ pub(crate) struct Facts {
     /// The `\0vite/preload-helper.js` module as the app's Vite composes it
     /// (a patched Vite's included); `None` for oj's own copy.
     pub preload_helper: Option<String>,
+    /// `output.sourcemapDebugIds` of the environment's rolldown options:
+    /// a `//# debugId=` on each chunk and the id in its map.
+    pub sourcemap_debug_ids: Option<bool>,
     /// @stylexjs/unplugin's `cssInjectionTarget`: a function handle over a
     /// stylesheet's file name, picking the sheet the StyleX rules join.
     pub stylex_css_injection_target: Option<Value>,
@@ -119,6 +122,7 @@ impl Facts {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            sourcemap_debug_ids: v.get("sourcemapDebugIds").and_then(Value::as_bool),
             stylex_css_injection_target: v
                 .get("stylexCssInjectionTarget")
                 .filter(|e| !e.is_null())

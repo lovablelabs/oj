@@ -1,0 +1,1 @@
+{"version":3,"file":"w-HASH.js","names":[],"sources":["../../src/lib/w.ts"],"sourcesContent":["self.onmessage = (e: MessageEvent<number[]>) => {\n  self.postMessage(e.data.reduce((a, b) => a + b, 0));\n};\n"],"mappings":";;CAAA,KAAK,aAAa,MAA8B;EAC9C,KAAK,YAAY,EAAE,KAAK,QAAQ,GAAG,MAAM,IAAI,GAAG,CAAC,CAAC;CACpD"}

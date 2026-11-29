@@ -167,6 +167,13 @@ const CASES: &[&str] = &[
     "start-tailwind-deep",
     "start-chunk-closures",
     "start-plugin-state",
+    "start-escaped-routes",
+    "start-large-json",
+    "start-meta-folding",
+    "start-vite-patched",
+    "start-sentry-inject",
+    "start-stylex",
+    "start-cloudflare-wasm",
 ];
 
 /// Start cases whose build prerenders pages (`tanstackStart({ pages,
@@ -178,6 +185,7 @@ const PRERENDERED_PAGES: &[(&str, usize)] = &[
     ("start-prerender", 2),
     ("start-cloudflare-prerender", 2),
     ("start-selective-ssr", 3),
+    ("start-escaped-routes", 2),
 ];
 
 /// The prerendered pages in a client tree: Start writes each page as
@@ -211,6 +219,8 @@ const MAPS_BY_PRESENCE: &[&str] = &[
     "start-client-minify-off",
     "start-cloudflare-app",
     "start-cloudflare-prerender",
+    "start-sentry-inject",
+    "start-cloudflare-wasm",
 ];
 
 /// Files of a Cloudflare case's server (the one server a case compares, see
@@ -612,6 +622,80 @@ fn recording_modules(modules: &Path, vite_modules: &Path, into: &Path) -> PathBu
     dir
 }
 
+/// The dependency patch a case's app may carry (`vite-patch.json`, a list
+/// of `{ file, from, to }`): texts to replace in files of the vite package,
+/// as a large app patches its Vite's preload helper through its package
+/// manager.
+fn vite_patch(case: &str) -> Option<PathBuf> {
+    Some(golden_dir().join(case).join("app/vite-patch.json")).filter(|p| p.is_file())
+}
+
+/// The node_modules a case builds with, on both sides: the fixture's own;
+/// with a Vite from elsewhere (`OJ_GOLDEN_VITE`), the overlay of
+/// [`recording_modules`]; with a [`vite_patch`], an overlay whose `vite` is
+/// a copy of the fixture's with the patch applied, each text found exactly
+/// once, so the two builds read one patched Vite (oj takes the preload
+/// helper off the app's). The copy sits in the overlay, so Vite's hoisted
+/// dependencies resolve from it as the fixture's resolve from the fixture.
+fn case_modules(case: &str, modules: &Path, vite_modules: &Path, into: &Path) -> PathBuf {
+    let Some(patch) = vite_patch(case) else {
+        return if vite_modules == modules {
+            modules.to_path_buf()
+        } else {
+            recording_modules(modules, vite_modules, into)
+        };
+    };
+    assert_eq!(
+        vite_modules, modules,
+        "golden/{case} patches its Vite: it records from the fixture's, not OJ_GOLDEN_VITE"
+    );
+    patched_modules(&patch, modules, into)
+}
+
+/// [`case_modules`] for a case with the patch at `patch`.
+fn patched_modules(patch: &Path, modules: &Path, into: &Path) -> PathBuf {
+    let dir = recording_modules(modules, modules, into);
+    std::fs::remove_file(dir.join("vite")).unwrap();
+    copy_package(&modules.join("vite"), &dir.join("vite"));
+    let edits: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(patch).unwrap()).unwrap();
+    for edit in edits.as_array().expect("vite-patch.json holds a list") {
+        let text_of = |key: &str| {
+            edit[key]
+                .as_str()
+                .unwrap_or_else(|| panic!("vite-patch.json: an entry without `{key}`"))
+        };
+        let (file, from, to) = (text_of("file"), text_of("from"), text_of("to"));
+        let path = dir.join("vite").join(file);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("vite-patch.json names {}: {err}", path.display()));
+        assert_eq!(
+            text.matches(from).count(),
+            1,
+            "vite-patch.json's text for {file} must occur exactly once in it:\n{from}"
+        );
+        std::fs::write(&path, text.replacen(from, to, 1)).unwrap();
+    }
+    dir
+}
+
+/// `from` copied to `to`, but for its `node_modules`, linked: the package's
+/// own files are the copy's, its nested dependencies stay where they are.
+fn copy_package(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let path = entry.path();
+        let dest = to.join(entry.file_name());
+        if entry.file_name() == "node_modules" {
+            std::os::unix::fs::symlink(&path, &dest).unwrap();
+        } else if path.is_dir() {
+            copy_package(&path, &dest);
+        } else {
+            std::fs::copy(&path, &dest).unwrap();
+        }
+    }
+}
+
 /// Records `vite build`'s output as the case's expected tree, with the
 /// Vite `OJ_GOLDEN_VITE` names (a node_modules directory) or the fixture's.
 fn record(case: &str, modules: &Path, cloudflare: Option<&Path>) {
@@ -628,11 +712,7 @@ fn record(case: &str, modules: &Path, cloudflare: Option<&Path>) {
         vite_modules.display()
     );
     let overlay = tempfile::tempdir().unwrap();
-    let recording = if vite_modules == modules {
-        modules.to_path_buf()
-    } else {
-        recording_modules(modules, &vite_modules, overlay.path())
-    };
+    let recording = case_modules(case, modules, &vite_modules, overlay.path());
     let (_staged, root) = stage(case, &recording, cloudflare);
     let mut vite = Command::new("node");
     vite.arg(recording.join("vite/bin/vite.js"))
@@ -686,6 +766,8 @@ fn check(case: &str) {
     );
     expected.remove("VITE_VERSION");
     check_prerendered_pages(case, "the recording", &expected);
+    let overlay = tempfile::tempdir().unwrap();
+    let modules = case_modules(case, &modules, &modules, overlay.path());
     let (_staged, root) = stage(case, &modules, cloudflare.as_deref());
     let mut oj = Command::new(env!("CARGO_BIN_EXE_oj"));
     oj.args(["build", "--outDir", "dist"])
@@ -798,6 +880,13 @@ golden! {
     start_tailwind_layers_sources_custom_variants_a_ts_plugin_and_a_package_sheet_chain => "start-tailwind-deep",
     start_chunk_groups_from_a_plugins_closure_sizes_tags_and_entries_aware_names => "start-chunk-closures",
     start_plugin_state_crosses_from_the_client_build_to_the_server => "start-plugin-state",
+    start_escaped_route_segments_an_ignored_test_file_and_a_public_dir_with_dot_entries => "start-escaped-routes",
+    start_json_over_the_stringify_threshold_named_imports_attributes_and_a_package_json => "start-large-json",
+    start_folds_hmr_guards_a_dev_gated_glob_optional_env_reads_and_a_server_only_import => "start-meta-folding",
+    start_a_patched_vites_preload_helper_lands_in_the_entry_chunk => "start-vite-patched",
+    start_sentry_debug_id_in_every_chunk_hidden_maps_a_worker_and_no_release_injection => "start-sentry-inject",
+    start_stylex_as_a_library_and_an_app_two_plugin_instances_appending_layers_to_one_linked_sheet => "start-stylex",
+    a_cloudflare_start_apps_dependency_imports_wasm_under_the_workerd_condition_beside_init_and_url => "start-cloudflare-wasm",
     a_small_html_file_imported_with_url_is_emitted_and_a_public_url_keeps_its_text => "asset-html-url",
     a_vite_ignored_public_script_keeps_its_src_under_a_base => "html-vite-ignore-public",
     css_global_module_and_lazy_sheet => "css",
@@ -1026,6 +1115,51 @@ fn hashes_normalize_in_names_and_references() {
         normalize_hashes("a-short.js b-12345678x.js"),
         "a-short.js b-12345678x.js"
     );
+}
+
+#[test]
+fn a_vite_patch_builds_an_overlay_whose_vite_is_a_patched_copy() {
+    let Some(modules) = node_modules() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let patch = dir.path().join("vite-patch.json");
+    std::fs::write(
+        &patch,
+        r#"[{"file": "package.json", "from": "\"name\": \"vite\"", "to": "\"name\": \"vite-patched\""}]"#,
+    )
+    .unwrap();
+    let overlay = patched_modules(&patch, &modules, dir.path());
+    let copy = std::fs::read_to_string(overlay.join("vite/package.json")).unwrap();
+    assert!(copy.contains("\"name\": \"vite-patched\""), "{copy}");
+    let original = std::fs::read_to_string(modules.join("vite/package.json")).unwrap();
+    assert!(
+        original.contains("\"name\": \"vite\""),
+        "the fixture's Vite is untouched"
+    );
+    // The copy's files are its own; its nested dependencies and every other
+    // package are the fixture's, linked.
+    assert!(!overlay.join("vite").is_symlink() && overlay.join("vite/dist").is_dir());
+    if modules.join("vite/node_modules").is_dir() {
+        assert!(overlay.join("vite/node_modules").is_symlink());
+    }
+    assert!(overlay.join("react").is_symlink());
+}
+
+#[test]
+#[should_panic(expected = "must occur exactly once")]
+fn a_vite_patch_whose_text_is_not_found_once_fails_the_case() {
+    let Some(modules) = node_modules() else {
+        panic!("must occur exactly once (fixture not installed: the check is skipped)");
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let patch = dir.path().join("vite-patch.json");
+    std::fs::write(
+        &patch,
+        r#"[{"file": "package.json", "from": "no such text in vite's package.json", "to": ""}]"#,
+    )
+    .unwrap();
+    patched_modules(&patch, &modules, dir.path());
 }
 
 #[test]

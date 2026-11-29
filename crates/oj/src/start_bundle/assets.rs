@@ -33,7 +33,13 @@ pub(crate) enum AssetTag {
     Url,
     Inline,
     Css,
-    Worker { shared: bool, form: WorkerForm },
+    Worker {
+        shared: bool,
+        form: WorkerForm,
+    },
+    /// `.wasm?init`: Vite's wasm plugin's module, an `initWasm` over the
+    /// file's URL.
+    WasmInit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +143,11 @@ pub(crate) fn asset_tag(root: &Path, source: &str, dev: bool) -> Option<AssetTag
     }
     if has_flag(query, "raw") {
         return Some(AssetTag::Raw);
+    }
+    // Vite's wasm plugin (vite:wasm-helper) takes `.wasm?init` before the
+    // asset plugin sees the file.
+    if has_flag(query, "init") && ext_of(path).eq_ignore_ascii_case("wasm") {
+        return Some(AssetTag::WasmInit);
     }
     // Vite's shouldInline: `no-inline` wins, then `inline` (even with `url`).
     if has_no_inline(query) {
@@ -595,6 +606,10 @@ pub(crate) struct Emitter {
     /// The sheets a chunk took over from the pure CSS chunks it imported
     /// (generateBundle dropped them), by the chunk's preliminary file name.
     inherited: Mutex<HashMap<String, Vec<String>>>,
+    /// The original file names generateBundle hooks gave an emitted asset
+    /// by emitting its bytes again (rolldown dedupes the two into one asset
+    /// under every name), by file: the manifest keeps a row under each.
+    asset_origins: Mutex<HashMap<String, Vec<String>>>,
     /// The pure CSS chunks generateBundle dropped, by final file name, each
     /// with its sheets (its own and the ones it had taken over): a chunk
     /// that imported one with `import()` still names the file, and the
@@ -685,6 +700,7 @@ impl Emitter {
             module_css: Mutex::new(HashMap::new()),
             chunk_sheets: Mutex::new(Vec::new()),
             inherited: Mutex::new(HashMap::new()),
+            asset_origins: Mutex::new(HashMap::new()),
             removed_pure: Mutex::new(HashMap::new()),
             pure_unfacaded_sheets: Mutex::new(Vec::new()),
             standalone: Mutex::new(HashMap::new()),
@@ -882,6 +898,17 @@ impl Emitter {
             )
             .with_workers(self.worker_manifest_rows(), self.worker_asset_files())
             .with_pure_sheets(self.pure_unfacaded_sheets.lock().unwrap().clone())
+            .with_asset_origins(self.asset_origins.lock().unwrap().clone())
+    }
+
+    /// An original file name a hook gave the emitted asset `file` (see
+    /// `asset_origins`).
+    pub fn add_asset_origin(&self, file: &str, original: &str) {
+        let mut origins = self.asset_origins.lock().unwrap();
+        let names = origins.entry(file.to_string()).or_default();
+        if !names.iter().any(|n| n == original) {
+            names.push(original.to_string());
+        }
     }
 
     /// The manifest rows of the worker bundles, as Vite's worker cache adds
@@ -2771,6 +2798,14 @@ impl StartAssetsPlugin {
                 "export default {}",
                 json(&self.asset_url_for(path, id).await?)
             ),
+            // Vite's wasm plugin's `?init` module, text for text: `initWasm`
+            // from the helper over the file's URL (a data URL under the
+            // limit, else the emitted file's).
+            AssetTag::WasmInit => format!(
+                "\n  import {{ initWasm }} from \"{}\"\n  export default opts => initWasm({}, opts)\n  ",
+                crate::build::WASM_HELPER_ID,
+                json(&self.asset_url_for(path, id).await?)
+            ),
             AssetTag::Inline if is_style_path(&path_str) => match &self.mode {
                 AssetMode::Dev { state, .. } => {
                     state
@@ -2994,6 +3029,11 @@ impl Plugin for StartAssetsPlugin {
                 oj_compiler::glob::DYNAMIC_IMPORT_HELPER_ID,
             )));
         }
+        if args.specifier == crate::build::WASM_HELPER_ID {
+            return Ok(Some(HookResolveIdOutput::from_id(
+                crate::build::WASM_HELPER_ID,
+            )));
+        }
         Ok(self
             .public_asset_id(args.specifier)
             .map(HookResolveIdOutput::from_id))
@@ -3061,6 +3101,16 @@ impl Plugin for StartAssetsPlugin {
         if id == oj_compiler::glob::DYNAMIC_IMPORT_HELPER_ID {
             return Ok(Some(HookLoadOutput {
                 code: arcstr::ArcStr::from(oj_compiler::glob::DYNAMIC_IMPORT_HELPER_JS),
+                module_type: Some(ModuleType::Js),
+                ..Default::default()
+            }));
+        }
+        // Vite's wasm helper, as a `.wasm?init` module imports it: a server
+        // bundle's reads the file beside the chunk, a browser's fetches it.
+        if id == crate::build::WASM_HELPER_ID {
+            let server = matches!(&self.mode, AssetMode::Build { server: true, .. });
+            return Ok(Some(HookLoadOutput {
+                code: arcstr::ArcStr::from(crate::build::wasm_helper_js(server)),
                 module_type: Some(ModuleType::Js),
                 ..Default::default()
             }));

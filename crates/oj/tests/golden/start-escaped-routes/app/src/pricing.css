@@ -1,0 +1,7 @@
+.pricing {
+  padding: 16px;
+}
+
+.pricing .legacy {
+  text-decoration: line-through;
+}

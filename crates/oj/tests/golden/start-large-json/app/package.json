@@ -1,0 +1,18 @@
+{
+  "name": "golden-start-large-json",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#data": "./vendor/consumer/index.js"
+  },
+  "dependencies": {
+    "@tanstack/react-router": "*",
+    "@tanstack/react-start": "*",
+    "react": "*",
+    "react-dom": "*"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "*",
+    "vite": "*"
+  }
+}

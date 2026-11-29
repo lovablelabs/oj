@@ -1,0 +1,5 @@
+/*
+  X-Frame-Options: DENY
+  X-Content-Type-Options: nosniff
+/.well-known/*
+  Access-Control-Allow-Origin: *

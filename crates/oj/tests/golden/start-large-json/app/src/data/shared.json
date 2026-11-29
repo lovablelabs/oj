@@ -1,0 +1,4 @@
+{
+  "limits": { "perPage": 12, "maxPages": 9 },
+  "regions": ["eu-west", "us-east"]
+}

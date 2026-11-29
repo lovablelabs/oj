@@ -2212,17 +2212,64 @@ function hostedPlugins(list, userConfig, c = main) {
   // (environmentPlugins): the config hooks have not run yet here.
   return out;
 }
-// Vite decides vite:esbuild-transpile after the config hooks, from the
-// resolved `build.minify` (config.ts: resolvePlugins after runConfigHook;
-// build.ts resolveBuildPlugins: `config.build.minify === 'esbuild'`), and
-// its builder resolves each environment's plugins on that environment's
+// Vite's build post plugins (build.ts resolveBuildPlugins), after the app's
+// own, its `enforce: "post"` ones included: vite:build-import-analysis's
+// renderChunk, then vite:esbuild-transpile. Vite decides the latter after
+// the config hooks, from the resolved `build.minify` (config.ts:
+// resolvePlugins after runConfigHook; `config.build.minify === 'esbuild'`),
+// and its builder resolves each environment's plugins on that environment's
 // `build` (patchConfig), so an environment whose own `build.minify` is
-// esbuild gets the plugin too. One instance: the loaded esbuild is shared.
+// esbuild gets the plugin too. A `?worker` bundle's plugins are resolved on
+// the main config (config.ts: `workerResolved` spreads the resolved config,
+// whose `build.minify` is the top level's), so the worker takes it from
+// there, where its chunks' esbuild options then read the worker
+// environment's (the client's). One instance each: the loaded esbuild is
+// shared.
 let esbuildPlugin = null;
-function withEsbuildMinifier(environment, candidates) {
-  if (command !== "build" || environment.config?.build?.minify !== "esbuild") return candidates;
-  if (candidates.some((p) => p && p.name === "vite:esbuild-transpile")) return candidates;
-  return [...candidates, (esbuildPlugin ??= esbuildMinifyPlugin())];
+let modernFlagPlugin = null;
+function withBuildPostPlugins(environment, candidates, c = main) {
+  if (command !== "build") return candidates;
+  const out = [...candidates];
+  // The worker's is the top level's as the user's config (after the config
+  // hooks) declares it, with Vite's default: Vite's worker plugin keeps the
+  // builder's first config, whose `build` the per-environment patch never
+  // touched, while `main.resolvedConfig.build` here is the built
+  // environment's.
+  const topLevelMinify = () => {
+    const minify = (hookedUserConfig ?? userViteConfig)?.build?.minify;
+    return minify === true ? "oxc" : minify === "false" ? false : (minify ?? "oxc");
+  };
+  const minify = c.resolvedConfig?.isWorker ? topLevelMinify() : environment.config?.build?.minify;
+  const esbuild = minify === "esbuild" && !out.some((p) => p && p.name === "vite:esbuild-transpile");
+  // The modern flag's plugin joins where a renderChunk is hosted anyway (a
+  // plugin's own, esbuild's): with none, oj's bundler sets the flag itself,
+  // and no chunk crosses to the host for it.
+  const rendersChunks = (p) =>
+    p && (typeof p.renderChunk === "function" || typeof p.renderChunk?.handler === "function");
+  if ((esbuild || out.some(rendersChunks)) && !out.some((p) => p && p.name === "vite:build-import-analysis")) {
+    out.push((modernFlagPlugin ??= importAnalysisFlagPlugin()));
+  }
+  if (esbuild) out.push((esbuildPlugin ??= esbuildMinifyPlugin()));
+  return out;
+}
+// Vite's vite:build-import-analysis renderChunk (importAnalysisBuild.ts):
+// the preload helper's `__VITE_IS_MODERN__` set from the output format,
+// padded to the flag's length so the chunk's mappings hold
+// (isModernWithPadding), with `map: null`. A build post plugin, it runs
+// after the app's plugins (one hashing the chunk, as Sentry's debug ids do,
+// sees the flag unset, as under Vite) and before vite:esbuild-transpile.
+const IS_MODERN_FLAG = "__VITE_IS_MODERN__";
+function importAnalysisFlagPlugin() {
+  return {
+    name: "vite:build-import-analysis",
+    enforce: "post",
+    renderChunk(code, _chunk, opts) {
+      if (!code.includes(IS_MODERN_FLAG)) return null;
+      const isModern = String(opts.format === "es");
+      const padded = isModern + " ".repeat(IS_MODERN_FLAG.length - isModern.length);
+      return { code: code.replaceAll(IS_MODERN_FLAG, padded), map: null };
+    },
+  };
 }
 // Vite's vite:esbuild-transpile for `build.minify: "esbuild"`: every chunk
 // minified by esbuild's transform in renderChunk, after every other plugin's
@@ -2759,29 +2806,48 @@ function pluginContext(c) {
       if (file.type && file.type !== "asset") {
         throw new Error("oj: this.emitFile supports { type: 'asset' | 'chunk' }");
       }
-      const source = String(file.source ?? "");
+      // A binary source (a Uint8Array, a Buffer, an ArrayBuffer) travels
+      // base64 behind a marker, as the lookup hands one over (see
+      // installLazyOutputText); the hooks' bundle keeps the bytes. Read as
+      // text it was re-encoded, and a WebAssembly module came out doubled.
+      const raw = file.source ?? "";
+      const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : raw instanceof Uint8Array ? raw : null;
+      const source = bytes ? `\0base64:${Buffer.from(bytes).toString("base64")}` : String(raw);
       const live = c.liveBundle;
-      const fileName =
-        file.fileName ??
-        (live ? hashedAssetName(c, file.name, source) : `assets/${file.name ?? `asset-${emitCounter}`}`);
+      // rolldown names an asset emitted by `name` under `assetFileNames`
+      // with a hash of its bytes, from whichever hook emits it (a renderChunk
+      // hook's module file as much as a generateBundle hook's sheet).
+      const fileName = file.fileName ?? hashedAssetName(c, file.name, source);
       const referenceId = `oj-ref-${emitCounter++}`;
       // Emitted in generateBundle, the asset joins the bundle the hooks see,
       // as rolldown's does (the StyleX plugin re-emits the sheet it appended
       // to under a new hash and drops the old one); Rust takes it from the
       // bundle, not from the emitted files.
       if (live) {
-        live[fileName] = {
-          type: "asset",
-          fileName,
-          name: file.name ?? null,
-          names: file.name != null ? [file.name] : [],
-          originalFileName: file.originalFileName ?? null,
-          originalFileNames: file.originalFileName != null ? [file.originalFileName] : [],
-          source,
-          needsCodeReference: false,
-        };
+        const existing = live[fileName];
+        if (existing && existing.type === "asset") {
+          mergeAssetNames(existing, file.name, file.originalFileName);
+        } else {
+          live[fileName] = {
+            type: "asset",
+            fileName,
+            name: file.name ?? null,
+            names: file.name != null ? [file.name] : [],
+            originalFileName: file.originalFileName ?? null,
+            originalFileNames: file.originalFileName != null ? [file.originalFileName] : [],
+            source: bytes ?? source,
+            needsCodeReference: false,
+          };
+        }
       }
-      c.emitted.push({ referenceId, fileName, source, inBundle: !!live, name: file.name ?? null });
+      c.emitted.push({
+        referenceId,
+        fileName,
+        source,
+        inBundle: !!live,
+        name: file.name ?? null,
+        originalFileName: file.originalFileName ?? null,
+      });
       return referenceId;
     },
     getFileName(referenceId) {
@@ -3340,7 +3406,7 @@ function applyToEnvironmentOnce(p, environment) {
 async function environmentPlugins(environment, candidates, c = main) {
   const ignoredEnvironmentPluginHooks = ["config", "configEnvironment", "configureServer", "configResolved"];
   const next = [];
-  for (const p of withEsbuildMinifier(environment, candidates)) {
+  for (const p of withBuildPostPlugins(environment, candidates, c)) {
     if (typeof p.applyToEnvironment !== "function") {
       next.push(p);
       continue;
@@ -6921,6 +6987,9 @@ async function startFacts(c) {
     cloudflare: await cloudflareEnvironmentFacts(cfg, fns),
     worker: workerFacts(cfg, fns),
     preloadHelper: vitePreloadHelper(c),
+    // `output.sourcemapDebugIds` of this environment's rolldown options:
+    // rolldown stamps each chunk with `//# debugId=` and its map with the id.
+    sourcemapDebugIds: typeof output.sourcemapDebugIds === "boolean" ? output.sourcemapDebugIds : null,
     // @stylexjs/unplugin's `cssInjectionTarget`, the predicate over the
     // bundle's stylesheet names that picks the sheet its generateBundle
     // appends the rules to (the plugin keeps it as a field of its own);
@@ -7847,15 +7916,21 @@ async function generateBundle(c, bundleJson, isWrite) {
   // bundle the hooks see here, and rolldown's through the reply, which then
   // writes it (see emittedFiles).
   for (const e of c.emitted) {
-    if (e.inBundle || bundle[e.fileName]) continue;
+    if (e.inBundle) continue;
+    const existing = bundle[e.fileName];
+    if (existing) {
+      if (existing.type === "asset") mergeAssetNames(existing, e.name, e.originalFileName);
+      e.inBundle = true;
+      continue;
+    }
     bundle[e.fileName] = {
       type: "asset",
       fileName: e.fileName,
       name: e.name ?? null,
       names: e.name != null ? [e.name] : [],
-      originalFileName: null,
-      originalFileNames: [],
-      source: e.source,
+      originalFileName: e.originalFileName ?? null,
+      originalFileNames: e.originalFileName != null ? [e.originalFileName] : [],
+      source: markerBytes(e.source),
       needsCodeReference: false,
     };
     e.inBundle = true;
@@ -7913,7 +7988,39 @@ async function generateBundle(c, bundleJson, isWrite) {
     else if (state.assigned) copy[state.key] = state.value;
     changed[file] = copy;
   }
-  return JSON.stringify(changed);
+  return JSON.stringify(changed, bytesAsMarker);
+}
+
+// rolldown dedupes an asset emitted again with the same bytes under the
+// same name: one entry carrying every name, the original file names sorted
+// (a Worker plugin's module file emitted beside the `?url` import of it).
+function mergeAssetNames(asset, name, originalFileName) {
+  if (name != null && !asset.names.includes(name)) asset.names.push(name);
+  asset.name ??= name ?? null;
+  if (originalFileName != null && !asset.originalFileNames.includes(originalFileName)) {
+    asset.originalFileNames.push(originalFileName);
+    asset.originalFileNames.sort();
+    asset.originalFileName = asset.originalFileNames[0];
+  }
+}
+
+// A binary asset's text as the lookup and emitFile hand it over: base64
+// behind a marker; back to the bytes a hook reads (rolldown's `source` is a
+// Uint8Array, never null). Anything else is the text itself.
+function markerBytes(text) {
+  return typeof text === "string" && text.startsWith("\0base64:")
+    ? new Uint8Array(Buffer.from(text.slice("\0base64:".length), "base64"))
+    : text;
+}
+
+// A hook's bundle entry whose `source` is bytes goes back in the marker form
+// (JSON has no bytes; a Buffer's own toJSON is `{ type, data }`).
+function bytesAsMarker(_key, value) {
+  if (value instanceof Uint8Array) return `\0base64:${Buffer.from(value).toString("base64")}`;
+  if (value && typeof value === "object" && value.type === "Buffer" && Array.isArray(value.data)) {
+    return `\0base64:${Buffer.from(value.data).toString("base64")}`;
+  }
+  return value;
 }
 
 // The bundle a generateBundle or writeBundle hook gets names its files and
@@ -7939,10 +8046,7 @@ function installLazyOutputText(c, bundle) {
           const text = bundleRpc("bundleOutputText", [c.id, file]);
           // A binary asset travels base64-encoded: its `source` is a
           // Uint8Array, as rolldown's (never null).
-          state.value =
-            typeof text === "string" && text.startsWith("\0base64:")
-              ? new Uint8Array(Buffer.from(text.slice("\0base64:".length), "base64"))
-              : text;
+          state.value = markerBytes(text);
           state.fetched = true;
         }
         return state.value;
@@ -7999,11 +8103,14 @@ function contentHash(source) {
       if (raw != null) return JSON.parse(raw);
     } catch {}
   }
-  return createHash("sha256").update(source).digest("base64url");
+  return createHash("sha256").update(markerBytes(source)).digest("base64url");
 }
 
 async function renderChunk(c, code, chunkJson, format) {
   const chunk = JSON.parse(chunkJson || "{}");
+  // An asset a hook emits here is named under the environment's
+  // `assetFileNames`, as one emitted in generateBundle is.
+  c.emitAssetFileNames ??= await assetFileNamesOf(c);
   // Rollup passes NormalizedOutputOptions as the 3rd arg; renderChunk hooks such
   // as UnoCSS's read `options.dir` (the resolved output dir) to key their
   // vite:css-post lookup, and vite:esbuild-transpile reads `options.format`

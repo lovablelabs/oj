@@ -85,7 +85,8 @@ impl ServeInfo {
 #[derive(Debug)]
 pub struct EmittedFile {
     pub file_name: String,
-    pub source: String,
+    /// The file's bytes (a text's UTF-8, a binary's as emitted).
+    pub source: Vec<u8>,
 }
 
 /// A plugin resolveId result as Rollup keeps it: the id, whether it is

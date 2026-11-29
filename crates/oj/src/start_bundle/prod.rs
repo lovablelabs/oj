@@ -39,15 +39,12 @@ pub(crate) struct BuildOutput {
     /// `--emptyOutDir` / `build.emptyOutDir`, when either says (Vite's
     /// prepareOutDir rule applies otherwise).
     pub empty_out_dir: Option<bool>,
-    /// The top-level `build.sourcemap` and `build.minify`'s minifier: what
-    /// a `?worker` bundle takes (Vite's worker plugin reads the main
-    /// config's build options). The client and server bundles resolve
-    /// their environment's own (see `client_sourcemap`,
-    /// `environment_minify`).
-    pub sourcemap: oj_config::Sourcemap,
-    pub minifier: oj_config::Minifier,
     /// The client environment's `build.sourcemap`: its own
-    /// (`environments.client.build.sourcemap`), else the top level's.
+    /// (`environments.client.build.sourcemap`), else the top level's. The
+    /// client and server bundles resolve their environment's own (see
+    /// `environment_minify` for the minifier), and a `?worker` bundle takes
+    /// the client's, as Vite's worker plugin reads the worker environment's
+    /// config, which is the client's.
     pub client_sourcemap: oj_config::Sourcemap,
     /// `build.prerender` routes.
     pub prerender: Vec<String>,
@@ -299,8 +296,9 @@ fn client_plugins(
     if matches!(target, CodeTarget::Client) {
         // Vite's build import analysis (vite:build-import-analysis): every
         // `import()` wrapped in `__vitePreload` for its preload list, the
-        // helper module imported where one is. Ahead of the host's plugins,
-        // whose renderChunk (esbuild's minify) then sees the modern flag set.
+        // helper module imported where one is. The host sets the modern flag
+        // at Vite's point in its renderChunk (after the app's plugins, before
+        // esbuild's minify); without a host, this plugin does.
         let relative = crate::build::is_relative_base(&start.base);
         // The helper module as the app's own Vite composes it (a patched
         // Vite's included), where the host read it; oj's copy otherwise.
@@ -317,6 +315,8 @@ fn client_plugins(
             crate::build::vite_preload::BuildImportAnalysisPlugin {
                 preload_code: arcstr::ArcStr::from(preload_code),
                 is_relative_base: relative,
+                host: host.map(|h| Arc::clone(&h.host)),
+                host_renders: Default::default(),
             },
         ));
     }
@@ -447,7 +447,7 @@ async fn write_emitted(host: &oj_server::plugins::PluginHost, dir: &Path) -> any
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&dest, file.source.as_bytes())?;
+        std::fs::write(&dest, &file.source)?;
     }
     Ok(())
 }
@@ -551,7 +551,14 @@ pub(crate) async fn build(
     // `out_dir` (the client's; a server environment that emits its assets
     // bundles its `?worker` imports beside its own output, as Vite's worker
     // plugin does there).
-    let minifier = out.minifier;
+    // Vite's bundleWorkerEntry reads the worker environment's resolved
+    // `build.minify` and `build.sourcemap`, which are the client
+    // environment's own (the worker config is the client's under
+    // `isWorker`), not the top level's: rolldown's full minify under oxc,
+    // dead code elimination alone under esbuild and off (its default), and
+    // the client's maps.
+    let worker_minifier = super::environment_minify_setting(&start.config, "client")
+        .map_or(oj_config::Minifier::Oxc, |(_, minifier)| minifier);
     let worker_bundler_for = |for_emitter: &Arc<Emitter>, out_dir: PathBuf| -> WorkerBundler {
         let start = Arc::clone(&start);
         let styles = Arc::clone(&styles);
@@ -564,7 +571,7 @@ pub(crate) async fn build(
         // worker plugin's `self.location.href` (MetaUrlTarget::SelfWorker).
         let defines = client_defines.clone();
         let resolve = resolve_client.clone();
-        let sourcemap_kind = out.sourcemap;
+        let sourcemap_kind = out.client_sourcemap;
         let worker = worker_options.clone();
         Arc::new(move |file: PathBuf, chain: Vec<PathBuf>| {
             let start = Arc::clone(&start);
@@ -600,7 +607,7 @@ pub(crate) async fn build(
                         // esbuild's chunk again, lines and all) under
                         // esbuild, and rolldown's default comments. The page
                         // bundles' settings are not the worker's.
-                        minify: crate::build::worker_minify(minifier),
+                        minify: crate::build::worker_minify(worker_minifier),
                         comments: rolldown_common::CommentsOptions::default(),
                         sourcemap: sourcemap_kind,
                     },
@@ -676,6 +683,7 @@ pub(crate) async fn build(
                 // Vite declares every top-level binding with `var` (topLevelVar).
                 top_level_var: Some(true),
                 sourcemap: sourcemap(out.client_sourcemap),
+                sourcemap_debug_ids: client_facts.sourcemap_debug_ids,
                 // Vite's defaults go under the environment's `build.assetsDir`
                 // (`path.posix.join(assetsDir, "[name]-[hash].js")`); the host
                 // reports the resolved patterns when it ran, these stand in
