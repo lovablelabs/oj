@@ -58,7 +58,7 @@
     ]
   },
   "src/content/post.mdx": {
-    "file": "assets/post-HASH2.js",
+    "file": "assets/post-HASH1.js",
     "name": "post",
     "src": "src/content/post.mdx",
     "isDynamicEntry": true,
@@ -67,7 +67,7 @@
     ]
   },
   "src/content/post.mdx?raw": {
-    "file": "assets/post-HASH1.js",
+    "file": "assets/post-HASH2.js",
     "name": "post",
     "src": "src/content/post.mdx?raw",
     "isDynamicEntry": true,

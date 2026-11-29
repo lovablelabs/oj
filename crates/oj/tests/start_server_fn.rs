@@ -160,11 +160,15 @@ async fn renders_and_calls(label: &str, server: &Server) {
             server.output()
         );
     }
-    let (status, _) = server.call("constructor");
+    // An `Object.prototype` name as the id reaches the prototype's member
+    // through Start's plain manifest object, whose `.importer` is not a
+    // function: the lookup throws before anything runs, as under Vite's
+    // server (the resolver is Start's statement for statement).
+    let (status, body) = server.call("constructor");
     assert_eq!(status, 500, "{label}: /_serverFn/constructor");
     assert!(
-        server.logs("Server function info not found for constructor"),
-        "{label}: /_serverFn/constructor did not fail as an unknown id\n{}",
+        !body.contains("-POST") && server.logs("serverFnInfo.importer"),
+        "{label}: /_serverFn/constructor did not fail in the lookup: {body:?}\n{}",
         server.output()
     );
     assert!(

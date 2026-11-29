@@ -395,23 +395,45 @@ fn tree(dir: &Path, root: &Path) -> BTreeMap<String, Vec<u8>> {
             files.push((rel, std::fs::read(&path).unwrap()));
         }
     }
+    // Each text file levelled of what differs between the two sides (the
+    // staged root, the module paths), its hashes still raw: renumbered below.
+    let leveled: Vec<(String, Result<String, Vec<u8>>)> = files
+        .into_iter()
+        .map(|(rel, bytes)| {
+            let content = match String::from_utf8(bytes) {
+                Ok(text) => Ok(normalize_module_paths(&normalize_root_climbs(
+                    &text
+                        .replace(&root_text, "/ROOT")
+                        .replace(&root_hex, &hex("/ROOT")),
+                ))),
+                Err(err) => Err(err.into_bytes()),
+            };
+            (rel, content)
+        })
+        .collect();
     // Two files of one name apart from the hash (a route's component chunk
     // and its pending component's, both `reports-<hash>.js`) would fold into
     // one `reports-HASH.js`, the survivor depending on the directory's
-    // order. Such files take numbered hashes instead, in the order of their
-    // hashes, in their names and wherever the text names them: the same
-    // bytes give the same hashes on both sides, so the numbering agrees.
-    let mut by_name: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    for (rel, _) in &files {
+    // order. Such files take numbered hashes instead, in their names and
+    // wherever the text names them, in the order of their levelled contents
+    // with every hash levelled too: the same text on both sides and on every
+    // machine, where the hashes are not (rolldown's hash covers the module
+    // paths in a chunk's comments, which climb to the machine's checkout).
+    let mut by_name: BTreeMap<String, Vec<(&str, Vec<u8>)>> = BTreeMap::new();
+    for (rel, content) in &leveled {
+        let key = match content {
+            Ok(text) => normalize_hashes(text).into_bytes(),
+            Err(bytes) => bytes.clone(),
+        };
         by_name
             .entry(normalize_hashes(rel))
             .or_default()
-            .push(rel.as_str());
+            .push((rel.as_str(), key));
     }
     let mut numbered: Vec<(String, String)> = Vec::new();
     for rels in by_name.values_mut().filter(|rels| rels.len() > 1) {
-        rels.sort();
-        for (i, rel) in rels.iter().enumerate() {
+        rels.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+        for (i, (rel, _)) in rels.iter().enumerate() {
             if let Some(hash) = hash_in(rel) {
                 numbered.push((format!("-{hash}."), format!("-HASH{}.", i + 1)));
             }
@@ -425,22 +447,17 @@ fn tree(dir: &Path, root: &Path) -> BTreeMap<String, Vec<u8>> {
         text
     };
     let mut out = BTreeMap::new();
-    for (rel, bytes) in files {
-        let bytes = match std::str::from_utf8(&bytes) {
+    for (rel, content) in leveled {
+        let bytes = match content {
             Ok(text) => {
-                let text =
-                    normalize_hashes(&renumber(&normalize_module_paths(&normalize_root_climbs(
-                        &text
-                            .replace(&root_text, "/ROOT")
-                            .replace(&root_hex, &hex("/ROOT")),
-                    ))));
+                let text = normalize_hashes(&renumber(&text));
                 if rel.ends_with(".html") || rel.ends_with("pages.json") {
                     normalize_build_times(&text).into_bytes()
                 } else {
                     text.into_bytes()
                 }
             }
-            Err(_) => bytes,
+            Err(bytes) => bytes,
         };
         out.insert(normalize_hashes(&renumber(&rel)), bytes);
     }
@@ -1008,5 +1025,50 @@ fn hashes_normalize_in_names_and_references() {
     assert_eq!(
         normalize_hashes("a-short.js b-12345678x.js"),
         "a-short.js b-12345678x.js"
+    );
+}
+
+#[test]
+fn files_of_one_name_are_numbered_by_their_content_not_their_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let assets = dir.path().join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    // By hash the "zeta" file comes first; by content the "alpha" file does,
+    // on every machine, whatever the hashes came out as.
+    std::fs::write(
+        assets.join("routes-11111111.js"),
+        "export const z = \"zeta\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        assets.join("routes-22222222.js"),
+        "export const a = \"alpha\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("index.js"),
+        "import(\"./assets/routes-11111111.js\");\nimport(\"./assets/routes-22222222.js\");\n",
+    )
+    .unwrap();
+    let tree = tree(dir.path(), dir.path());
+    assert_eq!(
+        tree.keys().collect::<Vec<_>>(),
+        [
+            "assets/routes-HASH1.js",
+            "assets/routes-HASH2.js",
+            "index.js"
+        ]
+    );
+    assert_eq!(
+        tree["assets/routes-HASH1.js"],
+        b"export const a = \"alpha\";\n"
+    );
+    assert_eq!(
+        tree["assets/routes-HASH2.js"],
+        b"export const z = \"zeta\";\n"
+    );
+    assert_eq!(
+        tree["index.js"],
+        b"import(\"./assets/routes-HASH2.js\");\nimport(\"./assets/routes-HASH1.js\");\n"
     );
 }

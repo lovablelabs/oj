@@ -5,12 +5,12 @@
     "imports": [
       "_rolldown-runtime-HASH.js",
       "_vendor-HASH.js",
-      "_ui-HASH3.js",
+      "_ui-HASH2.js",
       "_vendor-parsing-HASH.js",
       "_lazy-HASH.js",
       "_editor-plugins-HASH.js",
       "_lib-HASH.js",
-      "_ui-HASH2.js"
+      "_ui-HASH1.js"
     ],
     "dynamicImports": [
       "src/editor/preview.tsx"
@@ -61,23 +61,23 @@
     "file": "assets/rolldown-runtime-HASH.js",
     "name": "rolldown-runtime"
   },
-  "_ui-HASH1.js": {
-    "file": "assets/ui-HASH1.js",
+  "_ui-HASH3.js": {
+    "file": "assets/ui-HASH3.js",
     "name": "ui~settings",
     "imports": [
       "_vendor-HASH.js"
     ]
   },
-  "_ui-HASH2.js": {
-    "file": "assets/ui-HASH2.js",
+  "_ui-HASH1.js": {
+    "file": "assets/ui-HASH1.js",
     "name": "ui~index~settings~docs",
     "imports": [
-      "_ui-HASH3.js",
+      "_ui-HASH2.js",
       "_vendor-HASH.js"
     ]
   },
-  "_ui-HASH3.js": {
-    "file": "assets/ui-HASH3.js",
+  "_ui-HASH2.js": {
+    "file": "assets/ui-HASH2.js",
     "name": "ui~index",
     "imports": [
       "_vendor-HASH.js"
@@ -117,7 +117,7 @@
       "_rolldown-runtime-HASH.js",
       "_framework-HASH.js",
       "_vendor-HASH.js",
-      "_ui-HASH3.js",
+      "_ui-HASH2.js",
       "_editor-core-HASH.js"
     ],
     "dynamicImports": [
@@ -160,7 +160,7 @@
     "imports": [
       "_rolldown-runtime-HASH.js",
       "_vendor-HASH.js",
-      "_ui-HASH2.js",
+      "_ui-HASH1.js",
       "_ui-HASH4.js",
       "_lib-HASH.js",
       "_editor-core-HASH.js"
@@ -176,7 +176,7 @@
     "isDynamicEntry": true,
     "imports": [
       "_framework-HASH.js",
-      "_ui-HASH2.js",
+      "_ui-HASH1.js",
       "_ui-HASH4.js",
       "_lib-HASH.js",
       "_vendor-HASH.js"
@@ -201,8 +201,8 @@
     "imports": [
       "_rolldown-runtime-HASH.js",
       "_vendor-HASH.js",
-      "_ui-HASH2.js",
       "_ui-HASH1.js",
+      "_ui-HASH3.js",
       "_lib-HASH.js",
       "_lazy-HASH.js"
     ]

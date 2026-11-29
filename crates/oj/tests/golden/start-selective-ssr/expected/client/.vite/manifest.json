@@ -37,7 +37,7 @@
     ]
   },
   "src/routes/data.tsx?tsr-split=component": {
-    "file": "assets/data-HASH2.js",
+    "file": "assets/data-HASH1.js",
     "name": "data",
     "src": "src/routes/data.tsx?tsr-split=component",
     "isDynamicEntry": true,
@@ -47,7 +47,7 @@
     ]
   },
   "src/routes/data.tsx?tsr-split=notFoundComponent": {
-    "file": "assets/data-HASH1.js",
+    "file": "assets/data-HASH2.js",
     "name": "data",
     "src": "src/routes/data.tsx?tsr-split=notFoundComponent",
     "isDynamicEntry": true,
