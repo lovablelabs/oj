@@ -1,0 +1,1 @@
+import{n as e,r as t,t as n}from"./index-HASH.js";var r=t(),i=`/ROOT/src/routes/index.tsx?tsr-split=component`;function a(){let t=n.useLoaderData();return e(()=>import(`./pricing-HASH.js`).then(e=>console.log(e.price())),[]),(0,r.jsxDEV)(`pre`,{children:JSON.stringify(t)},void 0,!1,{fileName:i,lineNumber:14,columnNumber:10},this)}export{a as component};

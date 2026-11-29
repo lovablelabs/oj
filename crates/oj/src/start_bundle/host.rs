@@ -1111,10 +1111,13 @@ impl Plugin for StartHostPlugin {
         if !self.host.has_generate_bundle().await {
             return Ok(());
         }
-        // The client's sheets ride along as the assets Vite's css-post
-        // emitted (oj wrote the files itself, so rolldown's bundle has none).
+        // The client's sheets and the other files oj wrote ride along as the
+        // assets Vite's css-post and asset plugins emitted (oj wrote the
+        // files itself, so rolldown's bundle has none).
         let sheets = self.chunk_sheets().map(|sheets| match &self.sheets {
-            Some(emitter) => sheets.with_sheet_assets(emitter.sheet_assets()),
+            Some(emitter) => sheets
+                .with_sheet_assets(emitter.sheet_assets())
+                .with_emitted_assets(emitter.emitted_assets()),
             None => sheets,
         });
         let graph = self.graph.lock().unwrap().clone();
@@ -1145,7 +1148,16 @@ impl Plugin for StartHostPlugin {
         };
         let synthesized: HashSet<String> = sheets
             .as_ref()
-            .map(|s| s.sheet_asset_files().map(str::to_string).collect())
+            .map(|s| {
+                s.sheet_asset_files()
+                    .chain(s.emitted_asset_files())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let emitted_files: HashSet<String> = sheets
+            .as_ref()
+            .map(|s| s.emitted_asset_files().map(str::to_string).collect())
             .unwrap_or_default();
         let before: HashSet<String> = args
             .bundle
@@ -1196,6 +1208,28 @@ impl Plugin for StartHostPlugin {
                     // server bundle's `?url` import writes carries none either.
                     let source = crate::build::strip_vite_hash_marker(new, source);
                     emitter.rename_sheet(old, new, &source);
+                }
+            }
+            // A file a hook deleted from the bundle: gone, with its records
+            // (a post plugin moving an image under another directory deletes
+            // it and emits the bytes again under the new name, which rolldown
+            // writes from the bundle; the chunks' metadata the hook edited
+            // reach the manifest through the emitter's records).
+            for old in emitted_files
+                .iter()
+                .filter(|file| !after.contains_key(*file))
+            {
+                let replacement = after.iter().find(|(file, entry)| {
+                    !before.contains(*file)
+                        && entry.get("type").and_then(|t| t.as_str()) == Some("asset")
+                        && entry
+                            .get("source")
+                            .and_then(|s| s.as_str())
+                            .is_some_and(|source| emitter.asset_has_source(old, source))
+                });
+                match replacement {
+                    Some((new, _)) => emitter.rename_asset(old, new),
+                    None => emitter.remove_asset(old),
                 }
             }
         }

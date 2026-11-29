@@ -1,0 +1,1 @@
+import{n as e}from"./ui-HASH3.js";import{r as t}from"./vendor-HASH.js";var n=t();function r({label:t,onClick:r}){return(0,n.jsxs)(`button`,{type:`button`,className:`button`,onClick:r,children:[(0,n.jsx)(e,{name:`dot`}),t]})}export{r as t};

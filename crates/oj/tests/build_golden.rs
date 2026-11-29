@@ -158,6 +158,15 @@ const CASES: &[&str] = &[
     "css-modules-globals",
     "start-prerender",
     "start-cloudflare-prerender",
+    "start-nested-builds",
+    "deps-conditions",
+    "start-dev-mode-build",
+    "start-cloudflare-app",
+    "start-selective-ssr",
+    "start-assets-deep",
+    "start-tailwind-deep",
+    "start-chunk-closures",
+    "start-plugin-state",
 ];
 
 /// Start cases whose build prerenders pages (`tanstackStart({ pages,
@@ -165,8 +174,11 @@ const CASES: &[&str] = &[
 /// writes under the client, checked on the recording and on oj's build
 /// alike, so a build that prerendered nothing cannot pass by matching a
 /// recording that prerendered nothing.
-const PRERENDERED_PAGES: &[(&str, usize)] =
-    &[("start-prerender", 2), ("start-cloudflare-prerender", 2)];
+const PRERENDERED_PAGES: &[(&str, usize)] = &[
+    ("start-prerender", 2),
+    ("start-cloudflare-prerender", 2),
+    ("start-selective-ssr", 3),
+];
 
 /// The prerendered pages in a client tree: Start writes each page as
 /// `<path>/index.html` (`index.html` for the root).
@@ -191,8 +203,40 @@ fn check_prerendered_pages(case: &str, side: &str, tree: &BTreeMap<String, Vec<u
 /// what they pin is that each environment writes the maps its own
 /// `build.sourcemap` says, while the segments carry the known gaps of
 /// `tanstack_start_client` and `start_client_sourcemaps_name_assets_but_no_raw_file_or_sheet`
-/// (a define's replaced expression, a JSX attribute's value a column apart).
-const MAPS_BY_PRESENCE: &[&str] = &["start-env-sourcemap", "start-client-minify-off"];
+/// (a define's replaced expression, a JSX attribute's value a column apart;
+/// a Worker's maps also lack Vite's `ignoreList` of its node_modules
+/// sources and the `names` of its server-function chunks).
+const MAPS_BY_PRESENCE: &[&str] = &[
+    "start-env-sourcemap",
+    "start-client-minify-off",
+    "start-cloudflare-app",
+    "start-cloudflare-prerender",
+];
+
+/// Files of a Cloudflare case's server (the one server a case compares, see
+/// [`compared_scope`]) whose difference from Vite's is a known one of oj's
+/// Start server, each with the reason: compared by presence alone, as the
+/// maps above.
+const SERVER_KNOWN_GAPS: &[(&str, &str)] = &[(
+    "server/assets/_tanstack-start-manifest_v-HASH.js",
+    "oj's Start manifest module wraps Start's in a module of its own that lists the client's \
+     sheets on the root route (StartManifestSheets), so the chunk holds a second module and \
+     rolldown suffixes the inner binding ($1)",
+)];
+
+/// `tree` with each [`SERVER_KNOWN_GAPS`] file's content replaced by a
+/// marker naming the gap, so the file's presence is what the case pins.
+fn server_known_gaps(case: &str, mut tree: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    if !is_cloudflare_case(case) {
+        return tree;
+    }
+    for (file, reason) in SERVER_KNOWN_GAPS {
+        if let Some(bytes) = tree.get_mut(*file) {
+            *bytes = format!("<known gap, compared by presence: {reason}>").into_bytes();
+        }
+    }
+    tree
+}
 
 /// `tree` with every source map's content replaced by a marker, for the
 /// [`MAPS_BY_PRESENCE`] cases.
@@ -212,7 +256,24 @@ fn maps_by_presence(case: &str, mut tree: BTreeMap<String, Vec<u8>>) -> BTreeMap
 /// own (`server.mjs`, `worker.mjs` and their chunks), where `vite build`
 /// writes Start's `server/server.js`, so a Start case compares the client.
 fn compared_scope(case: &str) -> Option<&'static str> {
-    case.starts_with("start-").then_some("client/")
+    (case.starts_with("start-") && !is_cloudflare_case(case)).then_some("client/")
+}
+
+/// A case built under @cloudflare/vite-plugin: its app carries a
+/// `wrangler.jsonc`. Its server output is the Worker Vite writes too
+/// (`server/index.js`, `wrangler.json`, the Worker's manifest and assets),
+/// so the whole dist is compared.
+fn is_cloudflare_case(case: &str) -> bool {
+    golden_dir().join(case).join("app/wrangler.jsonc").is_file()
+}
+
+/// Cases built with a `--mode` other than Vite's default for a build
+/// (`production`): the mode the e2e-style development bundle of a large app
+/// uses, which picks `.env.development` and the development condition.
+const BUILD_MODE: &[(&str, &str)] = &[("start-dev-mode-build", "development")];
+
+fn build_mode(case: &str) -> Option<&'static str> {
+    BUILD_MODE.iter().find(|(c, _)| *c == case).map(|(_, m)| *m)
 }
 
 /// `tree` cut to the case's [`compared_scope`].
@@ -257,7 +318,7 @@ fn run(cmd: &mut Command) {
 /// e2e/fixtures/cloudflare-deps holds the plugin, resolved from a directory
 /// above the app, as the Start tests set a Cloudflare app up.
 fn cloudflare_modules(case: &str) -> Option<Option<PathBuf>> {
-    if !golden_dir().join(case).join("app/wrangler.jsonc").is_file() {
+    if !is_cloudflare_case(case) {
         return Some(None);
     }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -313,6 +374,10 @@ fn copy_tree(from: &Path, to: &Path) {
 /// `/ROOT`.
 fn tree(dir: &Path, root: &Path) -> BTreeMap<String, Vec<u8>> {
     let root_text = root.to_string_lossy().into_owned();
+    // Vite's css plugin names a `?url` sheet's module `__VITE_CSS_URL__<hex of
+    // its id>__` until the asset's name is known; a source map's
+    // sourcesContent keeps that text, with the staged root hex-encoded in it.
+    let root_hex = hex(&root_text);
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -363,9 +428,12 @@ fn tree(dir: &Path, root: &Path) -> BTreeMap<String, Vec<u8>> {
     for (rel, bytes) in files {
         let bytes = match std::str::from_utf8(&bytes) {
             Ok(text) => {
-                let text = normalize_hashes(&renumber(&normalize_module_paths(
-                    &normalize_root_climbs(&text.replace(&root_text, "/ROOT")),
-                )));
+                let text =
+                    normalize_hashes(&renumber(&normalize_module_paths(&normalize_root_climbs(
+                        &text
+                            .replace(&root_text, "/ROOT")
+                            .replace(&root_hex, &hex("/ROOT")),
+                    ))));
                 if rel.ends_with(".html") || rel.ends_with("pages.json") {
                     normalize_build_times(&text).into_bytes()
                 } else {
@@ -391,6 +459,11 @@ fn normalize_build_times(text: &str) -> String {
     built
         .replace_all(&text, r#""lastBuilt": "2026-01-01T00:00:00.000Z""#)
         .into_owned()
+}
+
+/// Lowercase hex of `text`'s bytes, as `Buffer.from(text).toString("hex")`.
+fn hex(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The eight-character hash before a file name's extension, if any.
@@ -432,14 +505,26 @@ fn normalize_root_climbs(text: &str) -> String {
     out
 }
 
-/// A path into the fixture's install, however it was reached (an absolute
-/// path, or `../../..` from the output directory to the install's real
-/// location), from `/node_modules/` on.
+/// A path into a fixture's install (`e2e/fixtures/<name>/node_modules/`:
+/// the Start app's, the Cloudflare plugin's), however it was reached (an
+/// absolute path, or `../../..` from the output directory to the install's
+/// real location), from `/node_modules/` on: a recording carries no path of
+/// the machine that made it.
 fn normalize_module_paths(text: &str) -> String {
-    const MARKER: &str = "e2e/fixtures/start-app/node_modules/";
+    const FIXTURES: &str = "e2e/fixtures/";
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find(MARKER) {
+    while let Some(at) = rest.find(FIXTURES) {
+        let after = &rest[at + FIXTURES.len()..];
+        // `<name>/node_modules/` must follow; any other fixture path stays.
+        let Some(install) = after
+            .find('/')
+            .filter(|slash| after[*slash..].starts_with("/node_modules/"))
+        else {
+            out.push_str(&rest[..at + FIXTURES.len()]);
+            rest = after;
+            continue;
+        };
         let head = &rest[..at];
         // The path's start: back over the characters a path is made of.
         let cut = head
@@ -450,7 +535,7 @@ fn normalize_module_paths(text: &str) -> String {
             .map_or(head.len(), |(i, _)| i);
         out.push_str(&head[..cut]);
         out.push_str("/node_modules/");
-        rest = &rest[at + MARKER.len()..];
+        rest = &after[install + "/node_modules/".len()..];
     }
     out.push_str(rest);
     out
@@ -532,10 +617,14 @@ fn record(case: &str, modules: &Path, cloudflare: Option<&Path>) {
         recording_modules(modules, &vite_modules, overlay.path())
     };
     let (_staged, root) = stage(case, &recording, cloudflare);
-    run(Command::new("node")
-        .arg(recording.join("vite/bin/vite.js"))
+    let mut vite = Command::new("node");
+    vite.arg(recording.join("vite/bin/vite.js"))
         .args(["build", "--outDir", "dist"])
-        .current_dir(&root));
+        .current_dir(&root);
+    if let Some(mode) = build_mode(case) {
+        vite.args(["--mode", mode]);
+    }
+    run(&mut vite);
     let expected = golden_dir().join(case).join("expected");
     let _ = std::fs::remove_dir_all(&expected);
     let recorded = scoped(case, tree(&root.join("dist"), &root));
@@ -568,21 +657,31 @@ fn check(case: &str) {
         expected_dir.is_dir(),
         "no recorded output for `{case}`: OJ_UPDATE_GOLDEN=1 cargo test --test build_golden"
     );
-    let mut expected = maps_by_presence(
+    let mut expected = server_known_gaps(
         case,
-        scoped(
+        maps_by_presence(
             case,
-            tree(&expected_dir, Path::new("/nonexistent-golden-root")),
+            scoped(
+                case,
+                tree(&expected_dir, Path::new("/nonexistent-golden-root")),
+            ),
         ),
     );
     expected.remove("VITE_VERSION");
     check_prerendered_pages(case, "the recording", &expected);
     let (_staged, root) = stage(case, &modules, cloudflare.as_deref());
-    run(Command::new(env!("CARGO_BIN_EXE_oj"))
-        .args(["build", "--outDir", "dist"])
+    let mut oj = Command::new(env!("CARGO_BIN_EXE_oj"));
+    oj.args(["build", "--outDir", "dist"])
         .arg(&root)
-        .current_dir(&root));
-    let actual = maps_by_presence(case, scoped(case, tree(&root.join("dist"), &root)));
+        .current_dir(&root);
+    if let Some(mode) = build_mode(case) {
+        oj.args(["--mode", mode]);
+    }
+    run(&mut oj);
+    let actual = server_known_gaps(
+        case,
+        maps_by_presence(case, scoped(case, tree(&root.join("dist"), &root))),
+    );
     check_prerendered_pages(case, "oj's build", &actual);
 
     let mut report = String::new();
@@ -673,6 +772,15 @@ golden! {
     basic_entry_with_a_lazy_import => "basic",
     start_prerenders_the_pages_its_config_names_and_finds_by_crawling => "start-prerender",
     a_cloudflare_start_app_prerenders_its_pages_under_workerd_and_writes_the_sitemap => "start-cloudflare-prerender",
+    start_plugins_running_the_apps_own_vite_inside_the_build => "start-nested-builds",
+    dependencies_resolved_by_condition_browser_field_and_nested_node_modules => "deps-conditions",
+    start_a_development_mode_build_loads_env_development_over_env_local => "start-dev-mode-build",
+    a_cloudflare_start_app_with_its_own_worker_entry_output_guards_and_renamed_chunks => "start-cloudflare-app",
+    start_opts_out_of_ssr_by_default_and_back_in_per_route_prerendering_each_mode => "start-selective-ssr",
+    start_package_sheet_raw_json_mdx_globs_a_worklet_url_and_flag_gated_imports => "start-assets-deep",
+    start_tailwind_layers_sources_custom_variants_a_ts_plugin_and_a_package_sheet_chain => "start-tailwind-deep",
+    start_chunk_groups_from_a_plugins_closure_sizes_tags_and_entries_aware_names => "start-chunk-closures",
+    start_plugin_state_crosses_from_the_client_build_to_the_server => "start-plugin-state",
     a_small_html_file_imported_with_url_is_emitted_and_a_public_url_keeps_its_text => "asset-html-url",
     a_vite_ignored_public_script_keeps_its_src_under_a_base => "html-vite-ignore-public",
     css_global_module_and_lazy_sheet => "css",

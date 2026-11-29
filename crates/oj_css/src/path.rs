@@ -15,9 +15,13 @@ pub(crate) fn strip_query(url: &str) -> &str {
     split_query(url).0
 }
 
-/// `url` split into its path and its `?query` / `#hash` suffix.
+/// `url` split into its path and its `?query` / `#hash` suffix. A
+/// leading `#` is no hash: it opens a package's subpath import (Node's
+/// `imports` field, `#ui/style.css`), which Vite's resolver maps whole.
 pub(crate) fn split_query(url: &str) -> (&str, &str) {
-    url.split_at(url.find(['?', '#']).unwrap_or(url.len()))
+    let from = usize::from(url.starts_with('#'));
+    let at = url[from..].find(['?', '#']).map_or(url.len(), |i| i + from);
+    url.split_at(at)
 }
 
 /// Lexical normalization: `.` dropped, `..` pops. No filesystem access.

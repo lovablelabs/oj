@@ -1,0 +1,8 @@
+{
+  "name": "golden-deps-conditions",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#vendor/*": "./vendor/*"
+  }
+}

@@ -1,0 +1,1 @@
+(function(){self.onmessage=e=>{let t=0;for(let n of e.data)t=t*31+n.charCodeAt(0)>>>0;self.postMessage(t.toString(16))}})();

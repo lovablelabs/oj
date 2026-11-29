@@ -1,0 +1,146 @@
+{
+  "/ROOT/vendor/ui/node_modules/ui-kit/style.css": {
+    "file": "assets/style-HASH.css",
+    "src": "/ROOT/vendor/ui/node_modules/ui-kit/style.css"
+  },
+  "src/client.tsx": {
+    "file": "assets/index-HASH.js",
+    "name": "index",
+    "src": "src/client.tsx",
+    "isEntry": true,
+    "dynamicImports": [
+      "src/routes/index.tsx?tsr-split=component",
+      "src/routes/content.tsx?tsr-split=component",
+      "src/routes/media.tsx?tsr-split=component"
+    ],
+    "css": [
+      "assets/index-HASH.css"
+    ],
+    "assets": [
+      "assets/a-HASH.woff2",
+      "assets/style-HASH.css"
+    ]
+  },
+  "src/content/guide/draft-notes.mdx": {
+    "file": "assets/draft-notes-HASH.js",
+    "name": "draft-notes",
+    "src": "src/content/guide/draft-notes.mdx",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/routes/content.tsx?tsr-split=component"
+    ]
+  },
+  "src/content/guide/setup.mdx": {
+    "file": "assets/setup-HASH.js",
+    "name": "setup",
+    "src": "src/content/guide/setup.mdx",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/routes/content.tsx?tsr-split=component"
+    ]
+  },
+  "src/content/intro.md": {
+    "file": "assets/intro-HASH1.js",
+    "name": "intro",
+    "src": "src/content/intro.md",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/client.tsx"
+    ]
+  },
+  "src/content/intro.md?raw": {
+    "file": "assets/intro-HASH2.js",
+    "name": "intro",
+    "src": "src/content/intro.md?raw",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/client.tsx"
+    ]
+  },
+  "src/content/post.mdx": {
+    "file": "assets/post-HASH2.js",
+    "name": "post",
+    "src": "src/content/post.mdx",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/routes/content.tsx?tsr-split=component"
+    ]
+  },
+  "src/content/post.mdx?raw": {
+    "file": "assets/post-HASH1.js",
+    "name": "post",
+    "src": "src/content/post.mdx?raw",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/client.tsx"
+    ]
+  },
+  "src/lib/widget.ts": {
+    "file": "assets/widget-HASH.js",
+    "name": "widget",
+    "src": "src/lib/widget.ts",
+    "isDynamicEntry": true
+  },
+  "src/routes/content.tsx?tsr-split=component": {
+    "file": "assets/content-HASH.js",
+    "name": "content",
+    "src": "src/routes/content.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/client.tsx"
+    ],
+    "dynamicImports": [
+      "src/content/guide/setup.mdx",
+      "src/content/intro.md",
+      "src/content/post.mdx",
+      "src/content/intro.md?raw",
+      "src/content/post.mdx?raw",
+      "src/content/guide/draft-notes.mdx"
+    ]
+  },
+  "src/routes/index.tsx?tsr-split=component": {
+    "file": "assets/routes-HASH.js",
+    "name": "routes",
+    "src": "src/routes/index.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/client.tsx"
+    ]
+  },
+  "src/routes/media.tsx?tsr-split=component": {
+    "file": "assets/media-HASH.js",
+    "name": "media",
+    "src": "src/routes/media.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/client.tsx"
+    ],
+    "dynamicImports": [
+      "src/lib/widget.ts"
+    ],
+    "assets": [
+      "assets/audio-processor-HASH.js",
+      "assets/decoder-HASH.js"
+    ]
+  },
+  "vendor/ui/node_modules/ui-kit/fonts/a.woff2": {
+    "file": "assets/a-HASH.woff2",
+    "src": "vendor/ui/node_modules/ui-kit/fonts/a.woff2"
+  },
+  "_worker_assets/decoder-HASH.js": {
+    "src": "src/workers/decoder.ts",
+    "file": "assets/decoder-HASH.js",
+    "isWorkerEntry": true,
+    "name": "decoder",
+    "isDynamicEntry": false,
+    "isWorker": true
+  },
+  "_worker_assets/audio-processor-HASH.js": {
+    "src": "src/workers/audio-processor.ts",
+    "file": "assets/audio-processor-HASH.js",
+    "isWorkerEntry": true,
+    "name": "audio-processor",
+    "isDynamicEntry": false,
+    "isWorker": true
+  }
+}

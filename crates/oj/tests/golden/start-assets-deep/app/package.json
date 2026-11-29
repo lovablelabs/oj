@@ -1,0 +1,19 @@
+{
+  "name": "golden-start-assets-deep",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#ui": "./vendor/ui/index.ts"
+  },
+  "dependencies": {
+    "@tanstack/react-router": "*",
+    "@tanstack/react-start": "*",
+    "react": "*",
+    "react-dom": "*"
+  },
+  "devDependencies": {
+    "@mdx-js/rollup": "*",
+    "@vitejs/plugin-react": "*",
+    "vite": "*"
+  }
+}

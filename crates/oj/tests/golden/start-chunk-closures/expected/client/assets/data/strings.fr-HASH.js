@@ -1,0 +1,1 @@
+var e={group:`strings`,locale:`fr`,entries:{hello:`Bonjour`,bye:`Au revoir`}};export{e as default};

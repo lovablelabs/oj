@@ -1,0 +1,1 @@
+import{n as e}from"./index-HASH.js";var t=e(),n=()=>(0,t.jsxs)(`section`,{className:`ui-surface grid gap-3 p-4 supports-[text-wrap:balance]:text-balance motion-reduce:animate-none`,children:[(0,t.jsx)(`h1`,{className:`font-display text-2xl tab-4`,children:`about`}),(0,t.jsx)(`pre`,{className:`tab-4 whitespace-pre-wrap`,children:`	indented by a tab`})]});export{n as component};

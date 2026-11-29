@@ -1,0 +1,105 @@
+/* The global sheet of a large app on Tailwind v4: the cascade layers
+   declared ahead of the import, source control, theme tokens, a custom
+   utility, custom variants, a plugin from a TypeScript file, a package
+   sheet chain (its parts carry no relative url(): a sheet imported here
+   is re-sourced to this one by the Tailwind plugin, see vendor.css), and
+   the CSS features a hand-written sheet beside the utilities uses. */
+@layer theme, base, components, utilities;
+
+@import "tailwindcss";
+@import "#ui/style.css";
+
+@source not "../ignored/**";
+@source inline("underline");
+
+@plugin "./plugins/typography.ts";
+
+@theme {
+  --color-brand: #123;
+  --color-accent: oklch(70% 0.15 60);
+  --font-display: "Deep Display", system-ui, sans-serif;
+  --animate-rise: rise 300ms ease-out both;
+
+  @keyframes rise {
+    from {
+      opacity: 0;
+      translate: 0 8px;
+    }
+    to {
+      opacity: 1;
+      translate: 0 0;
+    }
+  }
+}
+
+@utility tab-4 {
+  tab-size: 4;
+}
+
+@custom-variant hocus (&:hover, &:focus);
+
+@custom-variant theme-dark {
+  &:where([data-theme="dark"], [data-theme="dark"] *) {
+    @slot;
+  }
+}
+
+@property --x {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@font-face {
+  font-family: "Deep Display";
+  src: url(./fonts/display.woff2) format("woff2");
+  font-display: swap;
+}
+
+@layer components {
+  .panel {
+    container-type: inline-size;
+    container-name: panel;
+    background: white;
+    color: var(--color-brand);
+    translate: var(--x) 0;
+
+    & > .panel-title {
+      font-family: var(--font-display);
+      font-weight: 600;
+
+      &:is(:hover, :focus-visible) {
+        text-decoration: underline;
+      }
+    }
+
+    @variant dark {
+      background: black;
+      color: white;
+    }
+
+    @container panel (min-width: 400px) {
+      & > .panel-title {
+        font-size: 1.5rem;
+      }
+    }
+
+    @supports (text-wrap: balance) {
+      & > .panel-title {
+        text-wrap: balance;
+      }
+    }
+  }
+
+  .checked-icon {
+    width: 1rem;
+    height: 1rem;
+    background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23123' stroke-width='2' d='M3 8l3 3 7-7'/%3E%3C/svg%3E") center / contain no-repeat;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .panel {
+    translate: none;
+  }
+}

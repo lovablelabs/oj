@@ -737,6 +737,28 @@ struct WorkerBuilt {
     entry_file: String,
     entry_code: String,
     files: Vec<(String, rolldown_common::StrOrBytes)>,
+    /// Every chunk of the bundle as Vite's worker cache records it (its
+    /// `chunkManifests`), the entry first: the manifest's `_worker_` rows.
+    chunks: Vec<WorkerChunkRow>,
+}
+
+/// One chunk of a worker's bundle for the manifest (Vite's
+/// `getChunkManifest`): keyed `_worker_<file>`, with the chunk's original
+/// file name as `src` (its facade module, root-relative; a chunk without
+/// one has no `src`), its imports within the bundle and the assets its
+/// modules emitted. The sheets a worker's modules import are not tracked
+/// here: the nested bundle writes them as rolldown assets, with no record of
+/// the chunk they belong to, so a row carries no `css`.
+#[derive(Debug, Clone)]
+struct WorkerChunkRow {
+    file: String,
+    name: String,
+    src: Option<String>,
+    is_entry: bool,
+    is_dynamic_entry: bool,
+    imports: Vec<String>,
+    dynamic_imports: Vec<String>,
+    assets: Vec<String>,
 }
 
 /// A `?worker` import's bundle as the importing bundle holds it: the output,
@@ -761,6 +783,10 @@ type WorkerKey = (String, Arc<Vec<String>>);
 struct WorkerSlot {
     bundle: Arc<tokio::sync::OnceCell<Arc<WorkerOutcome>>>,
     referencing: Vec<String>,
+    /// The slot's place among the build's worker bundles, by first import:
+    /// the order the manifest lists their rows in (Vite's cache keeps its
+    /// bundles in insertion order).
+    order: usize,
 }
 
 /// A worker bundle's container over `worker.plugins`, closed once the bundle
@@ -1319,6 +1345,19 @@ fn is_build_asset(root: &Path, id: &str) -> bool {
 
 fn asset_mime(ext: &str) -> &'static str {
     oj_compiler::assets::asset_mime(ext)
+}
+
+/// [`b64`] undone; None for text that is not base64.
+fn b64_decode(text: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .ok()
+        .or_else(|| {
+            base64::engine::general_purpose::STANDARD_NO_PAD
+                .decode(text)
+                .ok()
+        })
 }
 
 fn b64(bytes: &[u8]) -> String {
@@ -3383,6 +3422,9 @@ async fn bundle_worker_with(
             sourcemap: o.sourcemap.is_some(),
         }));
     }
+    // The worker's own `?url` imports (vite:asset's importedAssetsFromFileUrl
+    // of its chunks): the manifest row of each chunk lists them.
+    let worker_file_urls = Arc::clone(&nested.file_url_assets);
     plugins.push(Pluginable::new_shared(nested));
     plugins.extend(opts.and_then(|o| tsconfig_paths_plugin(root, &o.config, "client", true)));
     plugins.extend(opts.and_then(|o| dedupe_plugin(root, oj_config::resolve_dedupe(&o.config))));
@@ -3420,6 +3462,34 @@ async fn bundle_worker_with(
     let closed = bundler.close().await;
     let out = out.map_err(rolldown_failure!("worker build failed for {file}"))?;
     closed.map_err(rolldown_failure!("worker close failed for {file}"))?;
+    let imported_assets = {
+        let file_urls = worker_file_urls.lock().unwrap().clone();
+        chunk_imported_assets(&out.assets, &file_urls)
+    };
+    let chunks: Vec<WorkerChunkRow> = out
+        .assets
+        .iter()
+        .filter_map(|asset| match asset {
+            rolldown_common::Output::Chunk(chunk) => Some(WorkerChunkRow {
+                file: chunk.filename.to_string(),
+                name: chunk.name.to_string(),
+                src: chunk_source_key(chunk.facade_module_id.as_ref().map(|f| f.as_ref()), root),
+                is_entry: chunk.is_entry,
+                is_dynamic_entry: chunk.is_dynamic_entry,
+                imports: chunk.imports.iter().map(|i| i.to_string()).collect(),
+                dynamic_imports: chunk
+                    .dynamic_imports
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect(),
+                assets: imported_assets
+                    .get(chunk.filename.as_str())
+                    .cloned()
+                    .unwrap_or_default(),
+            }),
+            rolldown_common::Output::Asset(_) => None,
+        })
+        .collect();
     let mut entry = None;
     let mut files = Vec::new();
     for asset in out.assets {
@@ -3444,7 +3514,74 @@ async fn bundle_worker_with(
         entry_file,
         entry_code,
         files,
+        chunks,
     })
+}
+
+/// The manifest's `_worker_<file>` rows, as Vite's worker cache adds them
+/// after the sorted rows (`getChunkManifest`): for each `?worker` bundle
+/// whose entry the output holds (a dead one's left with its importer), in
+/// the order the bundles were first imported, a row per chunk of the bundle
+/// that is in the output, its imports named by their `_worker_` keys.
+fn worker_manifest_rows(
+    bundles: &WorkerBundles,
+    written: &std::collections::HashSet<&str>,
+    emitted_names: impl Fn(&str) -> bool,
+) -> Vec<(String, serde_json::Value)> {
+    let bundles = bundles.lock().unwrap();
+    let mut slots: Vec<&WorkerSlot> = bundles.values().collect();
+    slots.sort_by_key(|slot| slot.order);
+    let mut rows = Vec::new();
+    for slot in slots {
+        let Some(outcome) = slot.bundle.get() else {
+            continue;
+        };
+        let built = &outcome.built;
+        if outcome.reference.is_none() || !emitted_names(&built.entry_file) {
+            continue;
+        }
+        let keys: std::collections::HashMap<&str, String> = built
+            .chunks
+            .iter()
+            .map(|c| (c.file.as_str(), format!("_worker_{}", c.file)))
+            .collect();
+        let remap = |files: &[String]| -> Vec<serde_json::Value> {
+            files
+                .iter()
+                .filter_map(|f| keys.get(f.as_str()).map(|k| k.as_str().into()))
+                .collect()
+        };
+        for chunk in &built.chunks {
+            if !written.contains(chunk.file.as_str()) {
+                continue;
+            }
+            let mut row = serde_json::Map::new();
+            if let Some(src) = &chunk.src {
+                row.insert("src".into(), src.clone().into());
+            }
+            row.insert("file".into(), chunk.file.clone().into());
+            if !chunk.assets.is_empty() {
+                row.insert("assets".into(), chunk.assets.clone().into());
+            }
+            row.insert("isWorkerEntry".into(), chunk.is_entry.into());
+            row.insert("name".into(), chunk.name.clone().into());
+            row.insert("isDynamicEntry".into(), chunk.is_dynamic_entry.into());
+            row.insert("isWorker".into(), true.into());
+            let imports = remap(&chunk.imports);
+            if !imports.is_empty() {
+                row.insert("imports".into(), imports.into());
+            }
+            let dynamic = remap(&chunk.dynamic_imports);
+            if !dynamic.is_empty() {
+                row.insert("dynamicImports".into(), dynamic.into());
+            }
+            rows.push((
+                keys[chunk.file.as_str()].clone(),
+                serde_json::Value::Object(row),
+            ));
+        }
+    }
+    rows
 }
 
 /// The `import.meta.glob` / variable dynamic import expansions oj applies
@@ -3639,7 +3776,11 @@ impl OjCssPlugin {
         module: &str,
     ) -> Arc<tokio::sync::OnceCell<Arc<WorkerOutcome>>> {
         let mut bundles = self.worker_bundles.lock().unwrap();
-        let slot = bundles.entry(key).or_default();
+        let order = bundles.len();
+        let slot = bundles.entry(key).or_insert_with(|| WorkerSlot {
+            order,
+            ..Default::default()
+        });
         if !slot.referencing.iter().any(|m| m == module) {
             slot.referencing.push(module.to_string());
         }
@@ -6588,6 +6729,11 @@ pub(crate) fn serialize_bundle_for_hooks(
                 .entry(file.clone())
                 .or_insert_with(|| OutputText::Text(sheet_text_for_hooks(source)));
         }
+        for asset in &sheets.emitted_assets {
+            texts
+                .entry(asset.file.clone())
+                .or_insert_with(|| OutputText::Text(asset_text_for_hooks(&asset.source)));
+        }
     }
     if let Some(manifest) = manifest {
         texts.insert(
@@ -6606,6 +6752,28 @@ pub(crate) fn serialize_bundle_for_hooks(
         OutputText::Text(text) => Some(text.clone()),
     });
     (json, lookup)
+}
+
+/// An emitted file's bytes as the hooks' text lookup hands them over: the
+/// text itself, or base64 behind the marker the host turns back into a
+/// Uint8Array (see [`serialize_bundle_for_hooks`]).
+fn asset_text_for_hooks(source: &[u8]) -> String {
+    match std::str::from_utf8(source) {
+        Ok(text) => text.to_string(),
+        Err(_) => format!("\0base64:{}", b64(source)),
+    }
+}
+
+/// The bytes a hook handed back as an asset's `source`: the marker form of
+/// [`asset_text_for_hooks`] decoded, any other text as it is.
+fn asset_source_from_hooks(source: &str) -> rolldown_common::StrOrBytes {
+    match source.strip_prefix("\0base64:") {
+        Some(encoded) => match b64_decode(encoded) {
+            Some(bytes) => rolldown_common::StrOrBytes::Bytes(bytes),
+            None => rolldown_common::StrOrBytes::Str(source.to_string()),
+        },
+        None => rolldown_common::StrOrBytes::Str(source.to_string()),
+    }
 }
 
 /// A sheet oj wrote as the hooks see it: with the hash marker, unless it is
@@ -6645,6 +6813,26 @@ pub(crate) struct ChunkSheets {
     /// sheet under the chunk's original file name), by sheet file; a sheet
     /// listed here with none has an empty list, as a pure chunk's does.
     sheet_origins: std::collections::HashMap<String, Vec<String>>,
+    /// The other files the build wrote outside its bundle (see
+    /// `with_emitted_assets`).
+    emitted_assets: Vec<EmittedAssetEntry>,
+}
+
+/// A file a Start bundle wrote outside rolldown's bundle (a `?url` import's
+/// file, a sheet's `url()` file, a `?worker` entry), as the bundle hooks
+/// see it: Vite's asset plugin emits each through rolldown, so a hook finds
+/// it in the bundle, named after its source and carrying its bytes, and may
+/// delete it or emit it again under another name.
+#[derive(Debug, Clone)]
+pub(crate) struct EmittedAssetEntry {
+    /// The file under the output directory.
+    pub file: String,
+    /// Rollup's `names`: the source file's base name; none for a file
+    /// emitted under a file name alone (a worker entry, a hook's re-emit).
+    pub names: Vec<String>,
+    /// Rollup's `originalFileNames`: the source, root-relative.
+    pub original_file_names: Vec<String>,
+    pub source: Vec<u8>,
 }
 
 impl ChunkSheets {
@@ -6661,7 +6849,21 @@ impl ChunkSheets {
             worker_assets: Default::default(),
             pure_sheets: Vec::new(),
             sheet_origins: Default::default(),
+            emitted_assets: Vec::new(),
         }
+    }
+
+    /// The files the build wrote outside its bundle, for the bundle the
+    /// generateBundle hooks see (see [`EmittedAssetEntry`]); the sheets go
+    /// through `with_sheet_assets`.
+    pub fn with_emitted_assets(mut self, assets: Vec<EmittedAssetEntry>) -> Self {
+        self.emitted_assets = assets;
+        self
+    }
+
+    /// [`ChunkSheets::with_emitted_assets`]'s files.
+    pub fn emitted_asset_files(&self) -> impl Iterator<Item = &str> {
+        self.emitted_assets.iter().map(|a| a.file.as_str())
     }
 
     /// The sheets' original file names (see the field).
@@ -6853,6 +7055,8 @@ enum BundleEntry<'a> {
         file: &'a str,
         source: String,
     },
+    /// A file the build wrote outside the bundle (see [`EmittedAssetEntry`]).
+    Emitted(&'a EmittedAssetEntry),
     Manifest(&'a str),
 }
 
@@ -6885,6 +7089,12 @@ impl serde::Serialize for BundleJson<'_> {
                         },
                     );
                     order.push(file);
+                }
+            }
+            for asset in &sheets.emitted_assets {
+                if !entries.contains_key(asset.file.as_str()) {
+                    entries.insert(&asset.file, BundleEntry::Emitted(asset));
+                    order.push(&asset.file);
                 }
             }
         }
@@ -6942,6 +7152,22 @@ impl serde::Serialize for BundleJson<'_> {
                             names: vec![&name],
                             original_file_names: origins,
                             source: texts.then_some(Some(source)),
+                        },
+                    )?;
+                }
+                BundleEntry::Emitted(asset) => {
+                    // A binary file's source is read through the lookup
+                    // (see [`serialize_bundle_for_hooks`]), as a bundle
+                    // asset's is.
+                    let source = std::str::from_utf8(&asset.source).ok();
+                    map.serialize_entry(
+                        key,
+                        &AssetJson {
+                            file_name: &asset.file,
+                            name: asset.names.first().map(String::as_str),
+                            names: asset.names.iter().map(String::as_str).collect(),
+                            original_file_names: &asset.original_file_names,
+                            source: texts.then_some(source),
                         },
                     )?;
                 }
@@ -7119,11 +7345,17 @@ fn added_bundle_assets(
         })
         .filter_map(|(key, entry)| {
             let source = entry.get("source")?.as_str()?;
+            // A binary source comes back in the lookup's marker form (a
+            // hook re-emitting an image under another name).
+            let source = match asset_source_from_hooks(source) {
+                StrOrBytes::Str(text) => StrOrBytes::Str(strip_vite_hash_marker(key, &text)),
+                bytes => bytes,
+            };
             Some(Output::Asset(Arc::new(OutputAsset {
                 names: strings(entry.get("names")),
                 original_file_names: strings(entry.get("originalFileNames")),
                 filename: key.as_str().into(),
-                source: StrOrBytes::Str(strip_vite_hash_marker(key, source)),
+                source,
             })))
         })
         .collect()
@@ -8048,6 +8280,7 @@ pub async fn build(
     let sheets_record: SheetRecord = Arc::new(Mutex::new(Vec::new()));
     let sheet_registry: SharedSheetRegistry = Arc::default();
     let file_url_assets: FileUrlAssets = Arc::default();
+    let worker_bundles: WorkerBundles = Arc::default();
     let plugin_defines = plugin_config_defines(&plugin_host).await;
     let emit = Arc::new(EmitState::new(root.to_path_buf()));
     let mut oj_plugins: Vec<SharedPluginable> = resolve_plugins(&root, &config);
@@ -8140,9 +8373,7 @@ pub async fn build(
     // dependency with a throwing module; rolldown alone reports both
     // unresolved. The Start build carries the same two plugins.
     oj_plugins.push(Pluginable::new_shared(
-        crate::start_bundle::shims::NodeBuiltinShims {
-            production: is_production,
-        },
+        crate::start_bundle::shims::NodeBuiltinShims::new(is_production),
     ));
     oj_plugins.push(Pluginable::new_shared(
         crate::start_bundle::side_effects::ViteSideEffects {
@@ -8189,7 +8420,7 @@ pub async fn build(
             host: plugin_host.clone(),
             oxc_filters: host_facts.as_ref().and_then(|f| f.oxc_filters.clone()),
         })),
-        worker_bundles: Default::default(),
+        worker_bundles: Arc::clone(&worker_bundles),
         worker_chain: Default::default(),
         pages: Arc::new(pages),
         chunk_css_hashing: css_split.then(|| (out_dir.clone(), asset_names_pattern.clone())),
@@ -9027,13 +9258,22 @@ pub async fn build(
                 }
             }
         }
+        // The worker bundles' rows follow, as Vite's worker cache appends them.
+        let written: std::collections::HashSet<&str> =
+            emitted.iter().map(|(file, _)| file.as_str()).collect();
+        let worker_rows =
+            worker_manifest_rows(&worker_bundles, &written, |file| written.contains(file));
         let dest = out_dir.join(&name);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::write(
             &dest,
-            serde_json::to_string_pretty(&build_manifest(&manifest_entries, &manifest_assets))?,
+            serde_json::to_string_pretty(&build_manifest_with_workers(
+                &manifest_entries,
+                &manifest_assets,
+                &worker_rows,
+            ))?,
         )?;
     }
 
@@ -13413,25 +13653,17 @@ fn chunk_imported_assets(
     file_url_assets: &[(String, String)],
 ) -> std::collections::HashMap<String, Vec<String>> {
     use rolldown_common::Output;
-    let named: std::collections::HashSet<&str> = bundle
-        .iter()
-        .filter_map(|out| match out {
-            Output::Asset(asset) if !asset.names.is_empty() => Some(asset.filename.as_str()),
-            _ => None,
-        })
-        .collect();
     let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     if !file_url_assets.is_empty() {
         for out in bundle {
             let Output::Chunk(chunk) = out else { continue };
             let mut assets: Vec<String> = Vec::new();
+            // Every file a chunk's `import.meta.ROLLUP_FILE_URL_` named, a
+            // `?worker` entry's (emitted under its file name, no `name`)
+            // included: vite:asset's resolveFileUrl records them all as the
+            // chunk's imported assets.
             for (chunk_id, file) in file_url_assets {
-                // A worker's chunk (emitted under a file name, no `name`) is
-                // the worker plugin's, not an imported asset.
-                if *chunk_id == chunk.preliminary_filename
-                    && named.contains(file.as_str())
-                    && !assets.contains(file)
-                {
+                if *chunk_id == chunk.preliminary_filename && !assets.contains(file) {
                     assets.push(file.clone());
                 }
             }

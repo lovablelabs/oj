@@ -1,0 +1,29 @@
+{
+  "source": "catalog.server.ts",
+  "count": 3,
+  "items": [
+    {
+      "slug": "alpha",
+      "title": "Alpha card",
+      "heading": "ALPHA CARD!",
+      "tags": [
+        "first",
+        "live"
+      ]
+    },
+    {
+      "slug": "beta",
+      "title": "Beta & co",
+      "heading": "BETA & CO!",
+      "tags": []
+    },
+    {
+      "slug": "gamma",
+      "title": "Gamma",
+      "heading": "GAMMA!",
+      "tags": [
+        "last"
+      ]
+    }
+  ]
+}

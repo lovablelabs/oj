@@ -1,0 +1,2 @@
+function e(e){return`${e.toUpperCase()}!`}function t(e,t){return e.length>t?`${e.slice(0,t-1)}…`:e}function n(e){return e.split(/\n{2,}/).map(e=>{let t=/^(#{1,3})\s+(.*)$/.exec(e);return t?`<h${t[1].length}>${t[2]}</h${t[1].length}>`:`<p>${e.replace(/\*(.+?)\*/g,`<em>$1</em>`)}</p>`}).join(`
+`)}export{e as n,t as r,n as t};

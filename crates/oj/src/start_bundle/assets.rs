@@ -1031,6 +1031,122 @@ impl Emitter {
             .collect()
     }
 
+    /// Every other file written so far (a `?url` import's, a sheet's
+    /// `url()`'s, a worker entry), each once, sorted by file, with its bytes:
+    /// the assets the generateBundle hooks' bundle carries for them, named
+    /// after their sources as Vite's asset plugin emits them (a file written
+    /// under a name alone, a worker entry or a hook's own re-emit, has no
+    /// name). The sheets are [`Emitter::sheet_assets`]'s.
+    pub fn emitted_assets(&self) -> Vec<crate::build::EmittedAssetEntry> {
+        let out_dir = self.out_dir.as_path();
+        let root = self.styles.root();
+        let sheets: std::collections::HashSet<String> = self.css_file_names().into_iter().collect();
+        let mut entries: std::collections::BTreeMap<String, crate::build::EmittedAssetEntry> =
+            Default::default();
+        let mut record = |file: &str, source: Option<&Path>| {
+            if sheets.contains(file) || entries.contains_key(file) {
+                return;
+            }
+            let Ok(bytes) = std::fs::read(out_dir.join(file)) else {
+                return;
+            };
+            // A re-emitted sheet's row source is `_<file>`, no file of the
+            // app's (see `write_as`): no name.
+            let named = source.filter(|s| !s.to_string_lossy().starts_with('_'));
+            entries.insert(
+                file.to_string(),
+                crate::build::EmittedAssetEntry {
+                    file: file.to_string(),
+                    names: named
+                        .and_then(|s| s.file_name())
+                        .map(|n| vec![n.to_string_lossy().into_owned()])
+                        .unwrap_or_default(),
+                    original_file_names: named
+                        .map(|s| {
+                            vec![s
+                                .strip_prefix(root)
+                                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                                .unwrap_or_else(|_| s.to_string_lossy().into_owned())]
+                        })
+                        .unwrap_or_default(),
+                    source: bytes,
+                },
+            );
+        };
+        for (source, file) in self.asset_rows.lock().unwrap().iter() {
+            record(file, Some(source));
+        }
+        let mut workers: Vec<String> = self.worker_files.lock().unwrap().iter().cloned().collect();
+        workers.sort();
+        for file in &workers {
+            record(file, None);
+        }
+        entries.into_values().collect()
+    }
+
+    /// Whether `source`, an asset's source as a hook handed it back, is the
+    /// bytes of the file `old` this emitter wrote (the text itself, or the
+    /// lookup's base64 marker form for a binary file).
+    pub fn asset_has_source(&self, old: &str, source: &str) -> bool {
+        let Ok(bytes) = std::fs::read(self.out_dir.join(old)) else {
+            return false;
+        };
+        match source.strip_prefix("\0base64:") {
+            Some(encoded) => {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .is_ok_and(|decoded| decoded == bytes)
+            }
+            None => source.as_bytes() == bytes,
+        }
+    }
+
+    /// A written asset a generateBundle hook deleted from the bundle and
+    /// emitted again under `new` (rolldown writes it from the bundle): the
+    /// modules' asset records name `new`, as the hook's edits to the
+    /// chunks' `importedAssets` would under Vite, the file's own manifest
+    /// row goes (the hook's emit has no original file name, as Vite's
+    /// manifest then has no row for it), and the old file goes.
+    pub fn rename_asset(&self, old: &str, new: &str) {
+        for files in self.module_assets.lock().unwrap().values_mut() {
+            for file in files.iter_mut() {
+                if file == old {
+                    *file = new.to_string();
+                }
+            }
+        }
+        self.asset_rows
+            .lock()
+            .unwrap()
+            .retain(|(_, file)| file != old);
+        for file in self.by_source.lock().unwrap().values_mut() {
+            if file == old {
+                *file = new.to_string();
+            }
+        }
+        let mut written = self.written.lock().unwrap();
+        written.remove(old);
+        written.insert(new.to_string());
+        drop(written);
+        let _ = std::fs::remove_file(self.out_dir.join(old));
+    }
+
+    /// A written asset a generateBundle hook deleted from the bundle: the
+    /// file and every record of it go.
+    pub fn remove_asset(&self, old: &str) {
+        for files in self.module_assets.lock().unwrap().values_mut() {
+            files.retain(|file| file != old);
+        }
+        self.asset_rows
+            .lock()
+            .unwrap()
+            .retain(|(_, file)| file != old);
+        self.by_source.lock().unwrap().retain(|_, file| file != old);
+        self.written.lock().unwrap().remove(old);
+        let _ = std::fs::remove_file(self.out_dir.join(old));
+    }
+
     /// A written stylesheet a generateBundle hook replaced with an emit of
     /// its own (@stylexjs/unplugin re-emits the sheet it appended to under a
     /// new hash and drops the old one): every record of `old` names `new`,
@@ -2464,6 +2580,8 @@ pub(crate) struct StartAssetsPlugin {
     /// stylesheet runs through as it compiles ("post" ones run on the module
     /// this loads, as rolldown transforms it).
     plugins: Option<Arc<oj_server::plugins::PluginHost>>,
+    /// The client's `build.manifest` file (see [`Self::emitting_manifest`]).
+    manifest: Option<String>,
 }
 
 impl std::fmt::Debug for StartAssetsPlugin {
@@ -2480,7 +2598,20 @@ impl StartAssetsPlugin {
             mode,
             public_dir: None,
             plugins: None,
+            manifest: None,
         }
+    }
+
+    /// The bundle writes its `build.manifest` file (`.vite/manifest.json`)
+    /// as Vite's vite:manifest plugin emits it: an asset added to the bundle
+    /// in generateBundle, after the app's hooks (a post plugin renaming an
+    /// asset is in it) and after the pure CSS chunks went (their sheets are
+    /// its asset rows, as css-post leaves them), so rolldown writes it with
+    /// the bundle and a writeBundle hook listing the output directory finds
+    /// it there.
+    pub fn emitting_manifest(mut self, name: Option<String>) -> Self {
+        self.manifest = name;
+        self
     }
 
     pub fn with_plugins(mut self, host: Option<Arc<oj_server::plugins::PluginHost>>) -> Self {
@@ -2906,6 +3037,21 @@ impl Plugin for StartAssetsPlugin {
     ) -> rolldown_plugin::HookNoopReturn {
         if let Some(emitter) = self.client_emitter() {
             emitter.drop_pure_chunks(args.bundle);
+            if let Some(name) = &self.manifest {
+                let manifest =
+                    crate::build::vite_manifest(args.bundle, &self.root, &emitter.chunk_sheets());
+                let source = serde_json::to_string_pretty(&manifest)
+                    .map_err(|e| anyhow::anyhow!("the manifest: {e}"))?;
+                args.bundle.retain(|out| out.filename() != name.as_str());
+                args.bundle.push(rolldown_common::Output::Asset(Arc::new(
+                    rolldown_common::OutputAsset {
+                        names: vec![],
+                        original_file_names: vec![],
+                        filename: name.as_str().into(),
+                        source: rolldown_common::StrOrBytes::Str(source),
+                    },
+                )));
+            }
         }
         Ok(())
     }

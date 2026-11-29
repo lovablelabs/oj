@@ -1,0 +1,18 @@
+{
+  "name": "golden-start-nested-builds",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#vendor/*": "./vendor/*"
+  },
+  "dependencies": {
+    "@tanstack/react-router": "*",
+    "@tanstack/react-start": "*",
+    "react": "*",
+    "react-dom": "*"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "*",
+    "vite": "*"
+  }
+}

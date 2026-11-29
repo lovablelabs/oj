@@ -1,0 +1,4 @@
+{
+  "subject": "Welcome",
+  "body": "Hello {{name}}"
+}

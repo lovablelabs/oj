@@ -1,0 +1,21 @@
+{
+  "name": "golden-start-tailwind-deep",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#ui/*": "./ui/*"
+  },
+  "dependencies": {
+    "@tanstack/react-router": "*",
+    "@tanstack/react-start": "*",
+    "react": "*",
+    "react-dom": "*"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "*",
+    "@vitejs/plugin-react": "*",
+    "postcss": "*",
+    "tailwindcss": "*",
+    "vite": "*"
+  }
+}

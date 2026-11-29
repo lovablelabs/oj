@@ -97,9 +97,10 @@ The files in this directory:
   one-shot `oj start-script` child per regeneration.
 - `prerender.mjs` renders the `build.prerender` routes against the built
   server bundle.
-- `cf-server.mjs` is the dev/prod shim for `@cloudflare/vite-plugin/server`,
-  `cf-workers.mjs` the dev stub for `cloudflare:workers`, and
-  `cf-server-worker.mjs` the Worker bundle's `getCloudflareContext()`.
+- `cf-server.mjs` is the dev and Node-server shim for
+  `@cloudflare/vite-plugin/server`, `cf-workers.mjs` the dev stub for
+  `cloudflare:workers`. A Cloudflare Worker bundle gets neither: it is Start's
+  as Vite builds it, and an app reads its bindings from `cloudflare:workers`.
 - `hmr-runtime.js` is the dev client's hot-update runtime; `live-reload.js` is
   the dev client that snapshots and restores form state across a warm reload.
   It is served with `crates/oj_server/src/assets/socket-watchdog.js` ahead of

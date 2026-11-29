@@ -1,0 +1,1 @@
+import{a as e,t}from"./index-HASH.js";function n(e){return`${e.toUpperCase()}!`}var r=e();function i(){return(0,r.jsxs)(`section`,{className:`about`,children:[(0,r.jsx)(`h1`,{children:n(`about`)}),(0,r.jsxs)(`p`,{children:[t.routes,` routes on `,t.runtime]})]})}export{i as component};

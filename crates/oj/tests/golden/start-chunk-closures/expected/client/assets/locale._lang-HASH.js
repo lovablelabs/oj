@@ -1,0 +1,1 @@
+import{n as e,r as t}from"./index-HASH.js";import{t as n}from"./ui-HASH4.js";import{r}from"./vendor-HASH.js";var i=r();function a(){let{greeting:r,short:a}=e.useLoaderData();return(0,i.jsxs)(n,{title:r,children:[(0,i.jsx)(`time`,{children:a}),(0,i.jsx)(`small`,{children:t.join(` / `)})]})}export{a as component};

@@ -1,0 +1,1 @@
+import{i as e}from"./index-HASH.js";var t=e();function n(e){let n={p:`p`,...e.components};return(0,t.jsx)(n.p,{children:`export default "# Intro\\n\\nA markdown page, compiled by the MDX plugin in its markdown mode.\\n"`})}function r(e={}){let{wrapper:r}=e.components||{};return r?(0,t.jsx)(r,{...e,children:(0,t.jsx)(n,{...e})}):n(e)}export{r as default};

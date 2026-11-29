@@ -1,0 +1,1 @@
+var e={group:`dates`,locale:`fr`,entries:{short:`DD/MM/YYYY`}};export{e as default};

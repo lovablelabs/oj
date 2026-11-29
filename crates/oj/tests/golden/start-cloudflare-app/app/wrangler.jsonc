@@ -1,0 +1,11 @@
+{
+  // A Worker with static assets, as a large Start app deploys: the app's own
+  // server entry as `main`, the assets binding the entry can reach, a var the
+  // build must carry into the written wrangler.json.
+  "name": "golden-start-cloudflare-app",
+  "main": "./server-entry.ts",
+  "compatibility_date": "2025-09-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": { "binding": "ASSETS" },
+  "vars": { "EDITION": "golden" }
+}

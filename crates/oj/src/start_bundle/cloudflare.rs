@@ -38,18 +38,9 @@ fn is_node_polyfill(id: &str) -> bool {
     id.starts_with("unenv/") || id.starts_with("@cloudflare/unenv-preset/")
 }
 
-/// TanStack Start's default Worker entry (`main:
-/// "@tanstack/react-start/server-entry"`), which oj replaces with its own
-/// server entry as it does for the Node build.
-fn is_start_default_entry(id: &str) -> bool {
-    let id = id.replace('\\', "/");
-    id.contains("/@tanstack/react-start/dist/default-entry/")
-}
-
 pub(crate) struct CloudflareWorkerPlugin {
     host: Arc<PluginHost>,
     env: CloudflareEnv,
-    server_entry: PathBuf,
 }
 
 impl std::fmt::Debug for CloudflareWorkerPlugin {
@@ -59,12 +50,8 @@ impl std::fmt::Debug for CloudflareWorkerPlugin {
 }
 
 impl CloudflareWorkerPlugin {
-    pub fn new(host: Arc<PluginHost>, env: CloudflareEnv, server_entry: PathBuf) -> Self {
-        Self {
-            host,
-            env,
-            server_entry,
-        }
+    pub fn new(host: Arc<PluginHost>, env: CloudflareEnv) -> Self {
+        Self { host, env }
     }
 }
 
@@ -85,8 +72,9 @@ impl Plugin for CloudflareWorkerPlugin {
         let source = args.specifier;
         let importer = args.importer.unwrap_or("");
         if source == USER_ENTRY {
-            // The plugin resolves the wrangler `main`; Start's default entry
-            // becomes oj's.
+            // The plugin resolves the wrangler `main` (Start's own default
+            // entry, `@tanstack/react-start/server-entry`, when the app
+            // names none): the Worker is Start's as Vite builds it.
             let main = self
                 .host
                 .resolve_id_phase(source, importer, "all", false)
@@ -97,12 +85,7 @@ impl Plugin for CloudflareWorkerPlugin {
                         "could not resolve the Worker's main entry (wrangler config `main`)"
                     )
                 })?;
-            let id = if is_start_default_entry(&main.id) {
-                self.server_entry.to_string_lossy().into_owned()
-            } else {
-                main.id
-            };
-            return Ok(Some(HookResolveIdOutput::from_id(id)));
+            return Ok(Some(HookResolveIdOutput::from_id(main.id)));
         }
         if source.starts_with("cloudflare:") {
             return Ok(Some(external(source)));
@@ -126,9 +109,16 @@ impl Plugin for CloudflareWorkerPlugin {
     }
 }
 
+/// A runtime module (`cloudflare:workers`, a Node builtin the Worker's
+/// compat provides) left to the runtime, with no side effects of its own,
+/// as Vite's resolver marks a builtin: a module importing one for a binding
+/// the bundle never uses leaves no `import "cloudflare:workers"` behind
+/// (the plugin's export-types module, used by the dev-only HMR branch of its
+/// worker entry).
 fn external(id: &str) -> HookResolveIdOutput {
     HookResolveIdOutput {
         external: Some(ResolvedExternal::Bool(true)),
+        side_effects: Some(rolldown_common::side_effects::HookSideEffects::False),
         ..HookResolveIdOutput::from_id(id)
     }
 }
@@ -248,8 +238,5 @@ mod tests {
         assert!(!is_node_builtin("react"));
         assert!(is_node_polyfill("unenv/runtime/node/fs"));
         assert!(is_node_polyfill("@cloudflare/unenv-preset/node/process"));
-        assert!(is_start_default_entry(
-            "/app/node_modules/@tanstack/react-start/dist/default-entry/server.js"
-        ));
     }
 }

@@ -1,0 +1,446 @@
+{
+  "title": "Catalog",
+  "currency": "EUR",
+  "items": [
+    {
+      "id": 1,
+      "sku": "SKU-0001",
+      "name": "Item 1",
+      "price": 2.49,
+      "tags": [
+        "a",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 2,
+      "sku": "SKU-0002",
+      "name": "Item 2",
+      "price": 3.99,
+      "tags": [
+        "b",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 3,
+      "sku": "SKU-0003",
+      "name": "Item 3",
+      "price": 5.49,
+      "tags": [
+        "a",
+        "sale"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 4,
+      "sku": "SKU-0004",
+      "name": "Item 4",
+      "price": 6.99,
+      "tags": [
+        "b",
+        "stock"
+      ],
+      "inStock": false
+    },
+    {
+      "id": 5,
+      "sku": "SKU-0005",
+      "name": "Item 5",
+      "price": 8.49,
+      "tags": [
+        "a",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 6,
+      "sku": "SKU-0006",
+      "name": "Item 6",
+      "price": 9.99,
+      "tags": [
+        "b",
+        "sale"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 7,
+      "sku": "SKU-0007",
+      "name": "Item 7",
+      "price": 11.49,
+      "tags": [
+        "a",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 8,
+      "sku": "SKU-0008",
+      "name": "Item 8",
+      "price": 12.99,
+      "tags": [
+        "b",
+        "stock"
+      ],
+      "inStock": false
+    },
+    {
+      "id": 9,
+      "sku": "SKU-0009",
+      "name": "Item 9",
+      "price": 14.49,
+      "tags": [
+        "a",
+        "sale"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 10,
+      "sku": "SKU-0010",
+      "name": "Item 10",
+      "price": 15.99,
+      "tags": [
+        "b",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 11,
+      "sku": "SKU-0011",
+      "name": "Item 11",
+      "price": 17.49,
+      "tags": [
+        "a",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 12,
+      "sku": "SKU-0012",
+      "name": "Item 12",
+      "price": 18.99,
+      "tags": [
+        "b",
+        "sale"
+      ],
+      "inStock": false
+    },
+    {
+      "id": 13,
+      "sku": "SKU-0013",
+      "name": "Item 13",
+      "price": 20.49,
+      "tags": [
+        "a",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 14,
+      "sku": "SKU-0014",
+      "name": "Item 14",
+      "price": 21.99,
+      "tags": [
+        "b",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 15,
+      "sku": "SKU-0015",
+      "name": "Item 15",
+      "price": 23.49,
+      "tags": [
+        "a",
+        "sale"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 16,
+      "sku": "SKU-0016",
+      "name": "Item 16",
+      "price": 24.99,
+      "tags": [
+        "b",
+        "stock"
+      ],
+      "inStock": false
+    },
+    {
+      "id": 17,
+      "sku": "SKU-0017",
+      "name": "Item 17",
+      "price": 26.49,
+      "tags": [
+        "a",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 18,
+      "sku": "SKU-0018",
+      "name": "Item 18",
+      "price": 27.99,
+      "tags": [
+        "b",
+        "sale"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 19,
+      "sku": "SKU-0019",
+      "name": "Item 19",
+      "price": 29.49,
+      "tags": [
+        "a",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 20,
+      "sku": "SKU-0020",
+      "name": "Item 20",
+      "price": 30.99,
+      "tags": [
+        "b",
+        "stock"
+      ],
+      "inStock": false
+    },
+    {
+      "id": 21,
+      "sku": "SKU-0021",
+      "name": "Item 21",
+      "price": 32.49,
+      "tags": [
+        "a",
+        "sale"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 22,
+      "sku": "SKU-0022",
+      "name": "Item 22",
+      "price": 33.99,
+      "tags": [
+        "b",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 23,
+      "sku": "SKU-0023",
+      "name": "Item 23",
+      "price": 35.49,
+      "tags": [
+        "a",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 24,
+      "sku": "SKU-0024",
+      "name": "Item 24",
+      "price": 36.99,
+      "tags": [
+        "b",
+        "sale"
+      ],
+      "inStock": false
+    },
+    {
+      "id": 25,
+      "sku": "SKU-0025",
+      "name": "Item 25",
+      "price": 38.49,
+      "tags": [
+        "a",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 26,
+      "sku": "SKU-0026",
+      "name": "Item 26",
+      "price": 39.99,
+      "tags": [
+        "b",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 27,
+      "sku": "SKU-0027",
+      "name": "Item 27",
+      "price": 41.49,
+      "tags": [
+        "a",
+        "sale"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 28,
+      "sku": "SKU-0028",
+      "name": "Item 28",
+      "price": 42.99,
+      "tags": [
+        "b",
+        "stock"
+      ],
+      "inStock": false
+    },
+    {
+      "id": 29,
+      "sku": "SKU-0029",
+      "name": "Item 29",
+      "price": 44.49,
+      "tags": [
+        "a",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 30,
+      "sku": "SKU-0030",
+      "name": "Item 30",
+      "price": 45.99,
+      "tags": [
+        "b",
+        "sale"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 31,
+      "sku": "SKU-0031",
+      "name": "Item 31",
+      "price": 47.49,
+      "tags": [
+        "a",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 32,
+      "sku": "SKU-0032",
+      "name": "Item 32",
+      "price": 48.99,
+      "tags": [
+        "b",
+        "stock"
+      ],
+      "inStock": false
+    },
+    {
+      "id": 33,
+      "sku": "SKU-0033",
+      "name": "Item 33",
+      "price": 50.49,
+      "tags": [
+        "a",
+        "sale"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 34,
+      "sku": "SKU-0034",
+      "name": "Item 34",
+      "price": 51.99,
+      "tags": [
+        "b",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 35,
+      "sku": "SKU-0035",
+      "name": "Item 35",
+      "price": 53.49,
+      "tags": [
+        "a",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 36,
+      "sku": "SKU-0036",
+      "name": "Item 36",
+      "price": 54.99,
+      "tags": [
+        "b",
+        "sale"
+      ],
+      "inStock": false
+    },
+    {
+      "id": 37,
+      "sku": "SKU-0037",
+      "name": "Item 37",
+      "price": 56.49,
+      "tags": [
+        "a",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 38,
+      "sku": "SKU-0038",
+      "name": "Item 38",
+      "price": 57.99,
+      "tags": [
+        "b",
+        "stock"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 39,
+      "sku": "SKU-0039",
+      "name": "Item 39",
+      "price": 59.49,
+      "tags": [
+        "a",
+        "sale"
+      ],
+      "inStock": true
+    },
+    {
+      "id": 40,
+      "sku": "SKU-0040",
+      "name": "Item 40",
+      "price": 60.99,
+      "tags": [
+        "b",
+        "stock"
+      ],
+      "inStock": false
+    }
+  ]
+}

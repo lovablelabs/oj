@@ -266,6 +266,12 @@ fn client_plugins(
     emit: &Arc<EmitState>,
 ) -> Vec<SharedPluginable> {
     let mut plugins: Vec<SharedPluginable> = Vec::new();
+    // The client's `build.manifest`, emitted with the bundle as Vite's is
+    // (a worker's bundle has none; the server's rows need the client's
+    // worker records, and are written once its bundle is done).
+    let manifest = (worker_chain.is_empty() && matches!(target, CodeTarget::Client))
+        .then(|| host.and_then(|h| h.facts.manifest.clone()))
+        .flatten();
     // First, ahead of every hook that reads the bundle's assets: the `?url`
     // sheets no chunk of the bundle uses go (see `UrlSheetPruner`). A worker
     // bundle shares the client's emitter and finishes inside the client's
@@ -391,11 +397,10 @@ fn client_plugins(
             },
         )
         .with_public_dir(oj_config::public_dir(&start.config, &start.root))
-        .with_plugins(host.map(|h| Arc::clone(&h.host))),
+        .with_plugins(host.map(|h| Arc::clone(&h.host)))
+        .emitting_manifest(manifest),
     ));
-    plugins.push(Pluginable::new_shared(NodeBuiltinShims {
-        production: true,
-    }));
+    plugins.push(Pluginable::new_shared(NodeBuiltinShims::new(true)));
     // Last: Vite's side-effects verdict on what rolldown's resolver answers.
     plugins.push(Pluginable::new_shared(
         super::side_effects::ViteSideEffects {
@@ -823,10 +828,11 @@ pub(crate) async fn build(
         }
         // Vite's `build.manifest` for the client environment: its chunks and
         // stylesheets by source, for what reads a route's chunk closure off
-        // `.vite/manifest.json`.
-        // The plugin host has the resolved value; with no host the config's own.
+        // `.vite/manifest.json`. With a plugin host the bundle emitted it
+        // (StartHostPlugin::emitting_manifest); with none the config's own
+        // is written here.
         let manifest_name = match &client_host {
-            Some(h) => h.facts.manifest.clone(),
+            Some(_) => None,
             None => oj_config::environment_manifest_name(&start.config, "client"),
         };
         if let Some(name) = manifest_name {
@@ -1024,16 +1030,18 @@ pub(crate) async fn build(
         let worker_dir = match &cf_env {
             Some(env) => {
                 let dir = server_out_dir.clone();
-                server_aliases.push((
-                    "@cloudflare/vite-plugin/server".into(),
-                    start.cache.join("cf-server-worker.mjs"),
-                ));
+                // The Worker is Start's as Vite builds it: the package's own
+                // `@tanstack/react-start/server-entry` (oj's Node entry, which
+                // stashes the bindings for its `getCloudflareContext()` shim,
+                // serves the Node server alone), and no module the plugin
+                // does not have (`@cloudflare/vite-plugin/server`: on workerd
+                // an app reads its bindings from `cloudflare:workers`).
+                server_aliases.retain(|(spec, _)| spec != "@tanstack/react-start/server-entry");
                 let mut plugins: Vec<SharedPluginable> = Vec::new();
                 if let Some(h) = &server_host {
                     plugins.push(Pluginable::new_shared(CloudflareWorkerPlugin::new(
                         Arc::clone(&h.host),
                         env.clone(),
-                        server_entry.clone(),
                     )));
                 }
                 let mut conditions = env.conditions.clone();
@@ -1084,14 +1092,36 @@ pub(crate) async fn build(
                         top_level_var: Some(true),
                         experimental: Some(crate::build::vite_mode_experimental()),
                         sourcemap: server_sourcemap(&start, &env.name, true),
-                        entry_filenames: Some("[name].js".to_string().into()),
-                        chunk_filenames: Some(
-                            start.assets_path(&env.name, "[name]-[hash].js").into(),
-                        ),
+                        // The Worker's names as the plugin's outputOptions
+                        // leave them (`[name].js` for the entry, the
+                        // environment's assetsDir for the rest), through
+                        // the app's own outputOptions hooks: a function
+                        // pattern is called per chunk, as the client's is.
+                        entry_filenames: Some(super::chunks::file_names(
+                            "entryFileNames",
+                            server_host
+                                .as_ref()
+                                .and_then(|h| h.facts.entry_file_names.as_ref()),
+                            server_host.as_ref().map(|h| &h.host),
+                            "[name].js",
+                        )),
+                        chunk_filenames: Some(super::chunks::file_names(
+                            "chunkFileNames",
+                            server_host
+                                .as_ref()
+                                .and_then(|h| h.facts.chunk_file_names.as_ref()),
+                            server_host.as_ref().map(|h| &h.host),
+                            &start.assets_path(&env.name, "[name]-[hash].js"),
+                        )),
                         asset_filenames: Some(
-                            start
-                                .assets_path(&env.name, "[name]-[hash][extname]")
-                                .into(),
+                            match server_host
+                                .as_ref()
+                                .and_then(|h| h.facts.asset_file_names.as_ref())
+                            {
+                                Some(serde_json::Value::String(pattern)) => pattern.clone(),
+                                _ => start.assets_path(&env.name, "[name]-[hash][extname]"),
+                            }
+                            .into(),
                         ),
                         // The plugin declares `preserveEntrySignatures: "strict"`. The
                         // rolldown oj bundles with (1.3, Vite 8.4's) enforces it with a

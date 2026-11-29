@@ -1,0 +1,26 @@
+{
+  "environment": "client",
+  "dir": "dist/client",
+  "ssrOutDir": "dist/server",
+  "resolvedInBuildStart": {
+    "client": {
+      "react": "react/index.js",
+      "marks": "src/lib/marks.ts"
+    }
+  },
+  "renamedAsset": {
+    "from": "assets/logo-HASH.svg",
+    "to": "assets/img/logo-HASH.svg"
+  },
+  "renderError": null,
+  "files": [
+    ".vite/manifest.json",
+    "assets/about-HASH.js",
+    "assets/format-HASH.js",
+    "assets/img/logo-HASH.svg",
+    "assets/index-HASH.css",
+    "assets/index-HASH.js",
+    "assets/routes-HASH.js",
+    "plugin-state.json"
+  ]
+}

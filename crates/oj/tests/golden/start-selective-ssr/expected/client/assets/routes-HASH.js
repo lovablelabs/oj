@@ -1,0 +1,1 @@
+import{r as e}from"./index-HASH.js";import{t}from"./jsx-runtime-HASH.js";var n=t();function r(){let{text:t,stamp:r}=e.useLoaderData(),{section:i}=e.useMatch().staticData;return(0,n.jsxs)(`main`,{"data-section":i,children:[(0,n.jsx)(`h1`,{children:t}),(0,n.jsx)(`p`,{children:r})]})}export{r as component};

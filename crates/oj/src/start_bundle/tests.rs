@@ -573,9 +573,7 @@ console.log(typeof createHmac, new AsyncLocalStorage(), EventEmitter);
     let code = bundle(
         &app,
         "src/entry.js",
-        vec![Pluginable::new_shared(NodeBuiltinShims {
-            production: false,
-        })],
+        vec![Pluginable::new_shared(NodeBuiltinShims::new(false))],
     )
     .await
     .unwrap();

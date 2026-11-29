@@ -1,0 +1,242 @@
+{
+  "_editor-core-HASH.js": {
+    "file": "assets/editor-core-HASH.js",
+    "name": "editor-core",
+    "imports": [
+      "_rolldown-runtime-HASH.js",
+      "_vendor-HASH.js",
+      "_ui-HASH3.js",
+      "_vendor-parsing-HASH.js",
+      "_lazy-HASH.js",
+      "_editor-plugins-HASH.js",
+      "_lib-HASH.js",
+      "_ui-HASH2.js"
+    ],
+    "dynamicImports": [
+      "src/editor/preview.tsx"
+    ],
+    "css": [
+      "assets/editor-core-HASH.css"
+    ]
+  },
+  "_editor-core-HASH.css": {
+    "file": "assets/editor-core-HASH.css",
+    "src": "_editor-core-HASH.css"
+  },
+  "_editor-plugins-HASH.js": {
+    "file": "assets/editor-plugins-HASH.js",
+    "name": "editor-plugins",
+    "imports": [
+      "_lib-HASH.js"
+    ]
+  },
+  "_framework-HASH.js": {
+    "file": "assets/framework-HASH.js",
+    "name": "framework",
+    "imports": [
+      "_rolldown-runtime-HASH.js",
+      "_vendor-HASH.js",
+      "src/client.tsx"
+    ]
+  },
+  "_lazy-HASH.js": {
+    "file": "assets/lazy-HASH.js",
+    "name": "lazy~editor",
+    "assets": [
+      "assets/hash-HASH.js"
+    ]
+  },
+  "_lib-HASH.css": {
+    "file": "assets/lib-HASH.css",
+    "src": "_lib-HASH.css"
+  },
+  "_lib-HASH.js": {
+    "file": "assets/lib-HASH.js",
+    "name": "lib~text",
+    "css": [
+      "assets/lib-HASH.css"
+    ]
+  },
+  "_rolldown-runtime-HASH.js": {
+    "file": "assets/rolldown-runtime-HASH.js",
+    "name": "rolldown-runtime"
+  },
+  "_ui-HASH1.js": {
+    "file": "assets/ui-HASH1.js",
+    "name": "ui~settings",
+    "imports": [
+      "_vendor-HASH.js"
+    ]
+  },
+  "_ui-HASH2.js": {
+    "file": "assets/ui-HASH2.js",
+    "name": "ui~index~settings~docs",
+    "imports": [
+      "_ui-HASH3.js",
+      "_vendor-HASH.js"
+    ]
+  },
+  "_ui-HASH3.js": {
+    "file": "assets/ui-HASH3.js",
+    "name": "ui~index",
+    "imports": [
+      "_vendor-HASH.js"
+    ]
+  },
+  "_ui-HASH.css": {
+    "file": "assets/ui-HASH.css",
+    "src": "_ui-HASH.css"
+  },
+  "_ui-HASH4.js": {
+    "file": "assets/ui-HASH4.js",
+    "name": "ui~index~locale._lang~docs",
+    "imports": [
+      "_vendor-HASH.js"
+    ],
+    "css": [
+      "assets/ui-HASH.css"
+    ]
+  },
+  "_vendor-HASH.js": {
+    "file": "assets/vendor-HASH.js",
+    "name": "vendor",
+    "imports": [
+      "_rolldown-runtime-HASH.js"
+    ]
+  },
+  "_vendor-parsing-HASH.js": {
+    "file": "assets/vendor-parsing-HASH.js",
+    "name": "vendor-parsing"
+  },
+  "src/client.tsx": {
+    "file": "assets/index-HASH.js",
+    "name": "index",
+    "src": "src/client.tsx",
+    "isEntry": true,
+    "imports": [
+      "_rolldown-runtime-HASH.js",
+      "_framework-HASH.js",
+      "_vendor-HASH.js",
+      "_ui-HASH3.js",
+      "_editor-core-HASH.js"
+    ],
+    "dynamicImports": [
+      "src/routes/index.tsx?tsr-split=component",
+      "src/routes/docs.tsx?tsr-split=component",
+      "src/routes/settings.tsx?tsr-split=component",
+      "src/routes/locale.$lang.tsx?tsr-split=component",
+      "virtual:data/strings/fr",
+      "virtual:data/dates/fr",
+      "virtual:data/strings/en",
+      "virtual:data/dates/en"
+    ],
+    "css": [
+      "assets/index-HASH.css"
+    ]
+  },
+  "src/editor/body.tsx": {
+    "file": "assets/body-HASH.js",
+    "name": "body",
+    "src": "src/editor/body.tsx",
+    "isDynamicEntry": true,
+    "imports": [
+      "_editor-core-HASH.js"
+    ]
+  },
+  "src/editor/preview.tsx": {
+    "file": "assets/preview-HASH.js",
+    "name": "preview",
+    "src": "src/editor/preview.tsx",
+    "isDynamicEntry": true,
+    "imports": [
+      "_editor-core-HASH.js"
+    ]
+  },
+  "src/routes/docs.tsx?tsr-split=component": {
+    "file": "assets/docs-HASH.js",
+    "name": "docs",
+    "src": "src/routes/docs.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_rolldown-runtime-HASH.js",
+      "_vendor-HASH.js",
+      "_ui-HASH2.js",
+      "_ui-HASH4.js",
+      "_lib-HASH.js",
+      "_editor-core-HASH.js"
+    ],
+    "dynamicImports": [
+      "src/editor/body.tsx"
+    ]
+  },
+  "src/routes/index.tsx?tsr-split=component": {
+    "file": "assets/routes-HASH.js",
+    "name": "routes",
+    "src": "src/routes/index.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_framework-HASH.js",
+      "_ui-HASH2.js",
+      "_ui-HASH4.js",
+      "_lib-HASH.js",
+      "_vendor-HASH.js"
+    ]
+  },
+  "src/routes/locale.$lang.tsx?tsr-split=component": {
+    "file": "assets/locale._lang-HASH.js",
+    "name": "locale._lang",
+    "src": "src/routes/locale.$lang.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/client.tsx",
+      "_ui-HASH4.js",
+      "_vendor-HASH.js"
+    ]
+  },
+  "src/routes/settings.tsx?tsr-split=component": {
+    "file": "assets/settings-HASH.js",
+    "name": "settings",
+    "src": "src/routes/settings.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_rolldown-runtime-HASH.js",
+      "_vendor-HASH.js",
+      "_ui-HASH2.js",
+      "_ui-HASH1.js",
+      "_lib-HASH.js",
+      "_lazy-HASH.js"
+    ]
+  },
+  "virtual:data/dates/en": {
+    "file": "assets/data/dates.en-HASH.js",
+    "name": "en",
+    "src": "virtual:data/dates/en",
+    "isDynamicEntry": true
+  },
+  "virtual:data/dates/fr": {
+    "file": "assets/data/dates.fr-HASH.js",
+    "name": "fr",
+    "src": "virtual:data/dates/fr",
+    "isDynamicEntry": true
+  },
+  "virtual:data/strings/en": {
+    "file": "assets/data/strings.en-HASH.js",
+    "name": "en",
+    "src": "virtual:data/strings/en",
+    "isDynamicEntry": true
+  },
+  "virtual:data/strings/fr": {
+    "file": "assets/data/strings.fr-HASH.js",
+    "name": "fr",
+    "src": "virtual:data/strings/fr",
+    "isDynamicEntry": true
+  },
+  "_worker_assets/hash-HASH.js": {
+    "src": "src/workers/hash.ts",
+    "file": "assets/hash-HASH.js",
+    "isWorkerEntry": true,
+    "name": "hash",
+    "isDynamicEntry": false,
+    "isWorker": true
+  }
+}

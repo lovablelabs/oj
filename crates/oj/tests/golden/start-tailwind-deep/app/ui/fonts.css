@@ -1,0 +1,7 @@
+/* The package's font sheet, with a url() relative to it: imported through
+   a plain sheet, where the url is rebased to the emitted font. */
+@font-face {
+  font-family: "Kit Mono";
+  src: url(./fonts/mono.woff2) format("woff2");
+  font-display: swap;
+}

@@ -1333,6 +1333,14 @@ pub fn resolve_css_import_with(
     if spec.is_empty() {
         return Ok(None);
     }
+    // A package's own subpath import (`#ui/style.css`, Node's `imports`
+    // field): Vite's resolver maps it through the nearest package.json, so
+    // a sheet reaches a workspace package's sheet by the same name its
+    // scripts use. The resolver applies the field from the importer's
+    // directory up, with the CSS conditions.
+    if spec.starts_with('#') {
+        return exports_css_entry(spec, dir, resolve.production);
+    }
     if let Some(local) = first_css_file(&dir.join(spec)) {
         return Ok(Some(local));
     }
@@ -2221,6 +2229,51 @@ mod tests {
             r("ui-kit/wrong.css", &dev),
             None,
             "exports encapsulate the package"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A package's own subpath import (Node's `imports` field, `#ui/*`):
+    /// Vite's CSS resolver maps it through the nearest package.json above
+    /// the importing sheet, so a sheet two directories down reaches the
+    /// workspace sheet its scripts import by the same name; a name the
+    /// field does not map is an error, as under Vite.
+    #[test]
+    fn a_subpath_import_resolves_through_the_importers_package_json() {
+        let base = scratch("subpath-imports");
+        std::fs::create_dir_all(base.join("src/styles")).unwrap();
+        std::fs::create_dir_all(base.join("ui/fonts")).unwrap();
+        std::fs::write(
+            base.join("package.json"),
+            r##"{"name":"app","private":true,"imports":{"#ui/*":"./ui/*"}}"##,
+        )
+        .unwrap();
+        std::fs::write(base.join("ui/fonts.css"), "@font-face {}\n").unwrap();
+        std::fs::write(base.join("ui/style.css"), ".kit {}\n").unwrap();
+        let r = |spec: &str| {
+            resolve_css_import_with(spec, &base.join("src/styles"), &CssResolve::default())
+                .unwrap()
+                .map(|p| p.canonicalize().unwrap())
+        };
+        let ui = base.join("ui").canonicalize().unwrap();
+        assert_eq!(r("#ui/fonts.css"), Some(ui.join("fonts.css")));
+        assert_eq!(r("#ui/style.css"), Some(ui.join("style.css")));
+        // A name the field does not map is the package's error, as Vite
+        // fails the build on it (postcss-import's unresolved import).
+        let err = resolve_css_import_with(
+            "#nope/x.css",
+            &base.join("src/styles"),
+            &CssResolve::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("#nope/x.css") && err.contains("not defined"),
+            "{err}"
+        );
+        assert_eq!(
+            r("#ui/fonts.css?inline"),
+            Some(ui.join("fonts.css")),
+            "a query after the subpath is stripped, the leading # kept"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
