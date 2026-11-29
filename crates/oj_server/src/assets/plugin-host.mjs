@@ -28,6 +28,7 @@ import {
   isReimplemented,
   isRouteSplitting,
   isStartManifest,
+  isStartPostBuild,
 } from "./native-plugins.mjs";
 import { idFilterGlob, idFilterRegExp, loadViteGlobs, viteGlobs } from "./start/vite-globs.mjs";
 import {
@@ -416,9 +417,10 @@ if (ojStartMode && command === "build") installStylexHost();
 // opened for either on the dev server's host (openEnvironmentContainer).
 const startLeavesOutReimplemented = ojStartMode && (hostEnvName === "ssr" || ojBundleHost);
 // The framework plugins a Start host leaves out. A build keeps Start's
-// manifest plugins in (see isStartManifest).
+// manifest plugins and its post-build plugin in (see isStartManifest,
+// isStartPostBuild).
 function startLeavesOut(name) {
-  if (command === "build" && isStartManifest(name)) return false;
+  if (command === "build" && (isStartManifest(name) || isStartPostBuild(name))) return false;
   return isReimplemented(name);
 }
 
@@ -6480,8 +6482,16 @@ async function buildApp(builtJson) {
     (buildingAll ??= asyncRpc("buildEnvironments", []).then(() => {
       for (const name of Object.keys(built)) if (environments[name]) environments[name].isBuilt = true;
     }));
+  // Vite's builder.config: the resolved config, with each built environment's
+  // `build.outDir` the directory oj writes it to (Start's post-build reads
+  // the client's from here for its prerender and sitemap).
+  const builderConfig = { ...main.resolvedConfig, environments: { ...main.resolvedConfig?.environments } };
+  for (const [name, ojBuild] of Object.entries(built)) {
+    const own = builderConfig.environments[name] ?? {};
+    builderConfig.environments[name] = { ...own, build: { ...own.build, outDir: ojBuild.outDir } };
+  }
   const builder = {
-    config: main.resolvedConfig,
+    config: builderConfig,
     environments,
     async build(environment) {
       const name = typeof environment === "string" ? environment : environment?.name;

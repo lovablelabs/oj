@@ -77,6 +77,16 @@ export function isStartManifest(name) {
   return typeof name === "string" && name.startsWith("tanstack-start:start-manifest");
 }
 
+// Start's post-build plugin: its `buildApp` hook (order post) prerenders the
+// pages `tanstackStart({ pages, prerender })` names over the written bundles,
+// through the app's own `vite preview` (workerd under @cloudflare/vite-plugin,
+// Start's preview middleware over the server bundle otherwise), and writes
+// the sitemap `sitemap` asks for. A build runs it as Start ships it, so the
+// pages, the crawl and the files are Start's own; dev has nothing to prerender.
+export function isStartPostBuild(name) {
+  return name === "tanstack-start-core:post-build";
+}
+
 // Vite's asyncFlatten over arraify, falsy entries dropped: plugin options may
 // nest arrays and promises, and a promise may resolve to an array of plugins
 // (`Promise.resolve([tanstackStart()])`), so each round awaits what the last

@@ -2860,3 +2860,65 @@ fn the_server_bundle_is_minified_only_when_the_config_says_so() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `tanstackStart({ pages, prerender })` on a Cloudflare Worker: Start's
+/// post-build plugin runs in oj's build, as it does under `vite build`, and
+/// fetches each page from the app's `vite preview`, which the Cloudflare
+/// plugin serves from the written Worker under workerd; the pages land as
+/// `<path>/index.html` under the client, rendered by the Worker. The sitemap
+/// it writes lists the same pages.
+#[test]
+fn a_cloudflare_worker_prerenders_the_pages_starts_config_names() {
+    let Some((parent, root)) = cloudflare_app("prerender") else {
+        return;
+    };
+    let config = std::fs::read_to_string(root.join("vite.config.ts")).unwrap();
+    let config = config.replacen(
+        "tanstackStart({ server: { entry: \"ssr-entry\" } })",
+        "tanstackStart({ server: { entry: \"ssr-entry\" }, pages: [{ path: \"/\" }, { path: \"/about\", sitemap: { lastmod: \"2026-01-03\" } }], prerender: { enabled: true, crawlLinks: false, autoStaticPathsDiscovery: false }, sitemap: { enabled: true, host: \"https://example.com\" } })",
+        1,
+    );
+    assert!(
+        config.contains("pages: [{ path: \"/\" }"),
+        "the fixture's vite.config.ts changed shape; update this test"
+    );
+    std::fs::write(root.join("vite.config.ts"), config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_oj"))
+        .arg("build")
+        .arg(&root)
+        .output()
+        .unwrap();
+    let log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "oj build failed:\n{log}");
+    assert!(
+        log.contains("Prerendered 2 pages"),
+        "Start's prerender reports its pages:\n{log}"
+    );
+    let index = std::fs::read_to_string(root.join("dist/client/index.html"))
+        .expect("dist/client/index.html is the prerendered root page");
+    assert!(
+        index.contains("<!DOCTYPE html>") || index.contains("<!doctype html>"),
+        "the root page is a document:\n{}",
+        &index[..index.len().min(300)]
+    );
+    assert!(
+        index.contains(">HOME!</h1>"),
+        "the root page was rendered by the Worker, not an empty shell:\n{}",
+        &index[..index.len().min(600)]
+    );
+    assert!(
+        root.join("dist/client/about/index.html").is_file(),
+        "dist/client/about/index.html is the prerendered about page"
+    );
+    let sitemap = std::fs::read_to_string(root.join("dist/client/sitemap.xml"))
+        .expect("dist/client/sitemap.xml is written from the pages");
+    assert!(
+        sitemap.contains("<loc>https://example.com/about</loc>") && sitemap.contains("2026-01-03"),
+        "the sitemap lists the about page with its lastmod:\n{sitemap}"
+    );
+    let _ = std::fs::remove_dir_all(&parent);
+}

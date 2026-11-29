@@ -156,7 +156,35 @@ const CASES: &[&str] = &[
     "css-modules-unminified",
     "css-import-preprocessor",
     "css-modules-globals",
+    "start-prerender",
+    "start-cloudflare-prerender",
 ];
+
+/// Start cases whose build prerenders pages (`tanstackStart({ pages,
+/// prerender })`): the number of `index.html` files Start's post-build
+/// writes under the client, checked on the recording and on oj's build
+/// alike, so a build that prerendered nothing cannot pass by matching a
+/// recording that prerendered nothing.
+const PRERENDERED_PAGES: &[(&str, usize)] =
+    &[("start-prerender", 2), ("start-cloudflare-prerender", 2)];
+
+/// The prerendered pages in a client tree: Start writes each page as
+/// `<path>/index.html` (`index.html` for the root).
+fn prerendered_pages(tree: &BTreeMap<String, Vec<u8>>) -> usize {
+    tree.keys()
+        .filter(|path| path.starts_with("client/") && path.ends_with("index.html"))
+        .count()
+}
+
+fn check_prerendered_pages(case: &str, side: &str, tree: &BTreeMap<String, Vec<u8>>) {
+    if let Some((_, want)) = PRERENDERED_PAGES.iter().find(|(c, _)| *c == case) {
+        let got = prerendered_pages(tree);
+        assert_eq!(
+            got, *want,
+            "{side} of golden/{case} prerendered {got} page(s), {want} expected"
+        );
+    }
+}
 
 /// Start cases whose source maps are compared by presence alone (their
 /// `.map` files must exist on both sides, with their contents not read):
@@ -225,14 +253,46 @@ fn run(cmd: &mut Command) {
     );
 }
 
+/// A case with a `wrangler.jsonc` builds under @cloudflare/vite-plugin:
+/// e2e/fixtures/cloudflare-deps holds the plugin, resolved from a directory
+/// above the app, as the Start tests set a Cloudflare app up.
+fn cloudflare_modules(case: &str) -> Option<Option<PathBuf>> {
+    if !golden_dir().join(case).join("app/wrangler.jsonc").is_file() {
+        return Some(None);
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../e2e/fixtures/cloudflare-deps/node_modules")
+        .canonicalize()
+        .ok()
+        .filter(|d| d.join("@cloudflare/vite-plugin/package.json").is_file());
+    if dir.is_none() {
+        assert!(
+            std::env::var_os("OJ_REQUIRE_FIXTURES").is_none(),
+            "OJ_REQUIRE_FIXTURES is set but the cloudflare-deps fixture is not installed"
+        );
+        eprintln!("skipping: npm ci --prefix e2e/fixtures/cloudflare-deps");
+        return None;
+    }
+    dir.map(Some)
+}
+
 /// The case's app copied into a fresh root (dotfiles included: `.env`),
-/// with the fixture's node_modules beside it.
-fn stage(case: &str, modules: &Path) -> tempfile::TempDir {
+/// with the fixture's node_modules beside it; a Cloudflare case's app under
+/// a directory whose node_modules holds the plugin. Returns the temporary
+/// directory and the app's root.
+fn stage(case: &str, modules: &Path, cloudflare: Option<&Path>) -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = match cloudflare {
+        Some(deps) => {
+            std::os::unix::fs::symlink(deps, base.join("node_modules")).unwrap();
+            base.join("app")
+        }
+        None => base,
+    };
     copy_tree(&golden_dir().join(case).join("app"), &root);
     std::os::unix::fs::symlink(modules, root.join("node_modules")).unwrap();
-    tmp
+    (tmp, root)
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -302,15 +362,35 @@ fn tree(dir: &Path, root: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
     for (rel, bytes) in files {
         let bytes = match std::str::from_utf8(&bytes) {
-            Ok(text) => normalize_hashes(&renumber(&normalize_module_paths(
-                &normalize_root_climbs(&text.replace(&root_text, "/ROOT")),
-            )))
-            .into_bytes(),
+            Ok(text) => {
+                let text = normalize_hashes(&renumber(&normalize_module_paths(
+                    &normalize_root_climbs(&text.replace(&root_text, "/ROOT")),
+                )));
+                if rel.ends_with(".html") || rel.ends_with("pages.json") {
+                    normalize_build_times(&text).into_bytes()
+                } else {
+                    text.into_bytes()
+                }
+            }
             Err(_) => bytes,
         };
         out.insert(normalize_hashes(&renumber(&rel)), bytes);
     }
     out
+}
+
+/// What Start's post-build stamps with the build's clock, which no two
+/// builds share: a prerendered page's dehydrated router state dates each
+/// match (`u:1795958001657`, Date.now() in the server render), and the
+/// `pages.json` beside the sitemap carries `lastBuilt`. Levelled to `u:0`
+/// and a fixed instant.
+fn normalize_build_times(text: &str) -> String {
+    let matches = regex::Regex::new(r"\bu:\d{13}\b").unwrap();
+    let built = regex::Regex::new(r#""lastBuilt": "[^"]*""#).unwrap();
+    let text = matches.replace_all(text, "u:0");
+    built
+        .replace_all(&text, r#""lastBuilt": "2026-01-01T00:00:00.000Z""#)
+        .into_owned()
 }
 
 /// The eight-character hash before a file name's extension, if any.
@@ -432,7 +512,7 @@ fn recording_modules(modules: &Path, vite_modules: &Path, into: &Path) -> PathBu
 
 /// Records `vite build`'s output as the case's expected tree, with the
 /// Vite `OJ_GOLDEN_VITE` names (a node_modules directory) or the fixture's.
-fn record(case: &str, modules: &Path) {
+fn record(case: &str, modules: &Path, cloudflare: Option<&Path>) {
     let vite_modules = std::env::var_os("OJ_GOLDEN_VITE")
         .map(|dir| {
             PathBuf::from(dir)
@@ -451,15 +531,16 @@ fn record(case: &str, modules: &Path) {
     } else {
         recording_modules(modules, &vite_modules, overlay.path())
     };
-    let staged = stage(case, &recording);
-    let root = staged.path().canonicalize().unwrap();
+    let (_staged, root) = stage(case, &recording, cloudflare);
     run(Command::new("node")
         .arg(recording.join("vite/bin/vite.js"))
         .args(["build", "--outDir", "dist"])
         .current_dir(&root));
     let expected = golden_dir().join(case).join("expected");
     let _ = std::fs::remove_dir_all(&expected);
-    for (rel, bytes) in scoped(case, tree(&root.join("dist"), &root)) {
+    let recorded = scoped(case, tree(&root.join("dist"), &root));
+    check_prerendered_pages(case, "the recording", &recorded);
+    for (rel, bytes) in recorded {
         let dest = expected.join(&rel);
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         std::fs::write(dest, bytes).unwrap();
@@ -475,8 +556,11 @@ fn check(case: &str) {
     let Some(modules) = node_modules() else {
         return;
     };
+    let Some(cloudflare) = cloudflare_modules(case) else {
+        return;
+    };
     if std::env::var_os("OJ_UPDATE_GOLDEN").is_some() {
-        record(case, &modules);
+        record(case, &modules, cloudflare.as_deref());
         return;
     }
     let expected_dir = golden_dir().join(case).join("expected");
@@ -492,13 +576,14 @@ fn check(case: &str) {
         ),
     );
     expected.remove("VITE_VERSION");
-    let staged = stage(case, &modules);
-    let root = staged.path().canonicalize().unwrap();
+    check_prerendered_pages(case, "the recording", &expected);
+    let (_staged, root) = stage(case, &modules, cloudflare.as_deref());
     run(Command::new(env!("CARGO_BIN_EXE_oj"))
         .args(["build", "--outDir", "dist"])
         .arg(&root)
         .current_dir(&root));
     let actual = maps_by_presence(case, scoped(case, tree(&root.join("dist"), &root)));
+    check_prerendered_pages(case, "oj's build", &actual);
 
     let mut report = String::new();
     for name in expected.keys().filter(|k| !actual.contains_key(*k)) {
@@ -586,6 +671,8 @@ macro_rules! golden {
 
 golden! {
     basic_entry_with_a_lazy_import => "basic",
+    start_prerenders_the_pages_its_config_names_and_finds_by_crawling => "start-prerender",
+    a_cloudflare_start_app_prerenders_its_pages_under_workerd_and_writes_the_sitemap => "start-cloudflare-prerender",
     a_small_html_file_imported_with_url_is_emitted_and_a_public_url_keeps_its_text => "asset-html-url",
     a_vite_ignored_public_script_keeps_its_src_under_a_base => "html-vite-ignore-public",
     css_global_module_and_lazy_sheet => "css",

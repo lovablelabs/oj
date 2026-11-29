@@ -1233,6 +1233,16 @@ pub(crate) async fn build(
                     dist.join("cf-server.mjs"),
                 )?;
                 std::fs::write(dist.join("cf-loader.mjs"), CF_LOADER_MJS)?;
+                // Start's `vite preview` (its post-build prerender fetches
+                // the pages through it) imports the handler as Vite's layout
+                // names it, `<server outDir>/server.js`: a re-export of the
+                // bundle under the directory Start's config declares.
+                let preview_dir = dist.join("server");
+                std::fs::create_dir_all(&preview_dir)?;
+                std::fs::write(
+                    preview_dir.join("server.js"),
+                    "export { default } from \"../server-bundle.mjs\";\n",
+                )?;
                 None
             }
         };

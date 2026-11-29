@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `oj build` of a TanStack Start app prerenders the pages `tanstackStart({ pages, prerender })` names, as `vite build` does. Start's post-build plugin (`tanstack-start-core:post-build`, whose `buildApp` hook runs Start's crawler and its sitemap over the written bundles) was left out of the build host with the framework plugins oj reimplements, so a build with `prerender.enabled` wrote no `<path>/index.html` and no `sitemap.xml` and said nothing; a large app's production build lost every prerendered page. The plugin now runs in a build as Start ships it: it fetches each page from the app's own `vite preview` (under @cloudflare/vite-plugin that serves the written Worker in workerd, the runtime the deploy runs), crawls links and discovers static paths as the options say, and writes the pages under the client and the sitemap from the pages. On oj's Node server layout the preview's entry, `<server outDir>/server.js`, is written as a re-export of the server bundle. Two goldens record it against Vite (`start-prerender`: a page named, one found by crawling; `start-cloudflare-prerender`: a Worker with the pages named outright, no crawl, a sitemap), and the harness checks the number of prerendered pages on the recording and on oj's build alike.
+
 ## [0.5.0] - 2026-11-28
 
 ### Added
