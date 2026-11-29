@@ -98,3 +98,115 @@ async fn a_module_whose_import_resolves_elsewhere_gets_a_new_etag_with_its_file_
     let same = server.request(with_etag("/src/main.js", &moved_etag)).await;
     assert_eq!(same.status, 304, "{}", same.body);
 }
+
+fn etag_of(res: &crate::Response) -> String {
+    res.headers["etag"].to_str().unwrap().to_string()
+}
+
+/// Polls `/src/main.js` with `etag` until the watcher's work shows: a 304
+/// is the old output still standing, a 200 the new one.
+async fn served_anew(server: &crate::Server, etag: &str) -> crate::Response {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let res = server.request(with_etag("/src/main.js", etag)).await;
+        if res.status == 200 {
+            return res;
+        }
+        assert_eq!(res.status, 304, "{}", res.body);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the old output was taken for current for 20s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Vite's importMetaGlob plugin invalidates a glob's importer when a file
+/// joins or leaves its pattern (`hotUpdate`), and the importer's next
+/// transform carries a new `etag`. oj re-expands the importer the same way;
+/// its source is unchanged, so only a tag of the output moves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_glob_whose_matches_changed_gets_a_new_etag_with_its_file_unchanged() {
+    let app = App::new(&[
+        ("package.json", r#"{"name":"etag-glob","version":"1.0.0"}"#),
+        ("src/pages/a.js", "export default \"a\";\n"),
+        (
+            "src/main.js",
+            "export const pages = import.meta.glob(\"./pages/*.js\");\n",
+        ),
+        ("index.html", INDEX_HTML),
+    ]);
+    let server = app.serve().await;
+    let first = server.get("/src/main.js").await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert!(first.body.contains("/src/pages/a.js"), "{}", first.body);
+    assert!(!first.body.contains("/src/pages/b.js"), "{}", first.body);
+    let etag = etag_of(&first);
+    // Weak, as Vite's `getEtag(code, { weak: true })`: the plain and gzip
+    // bodies of one representation share it.
+    assert!(
+        etag.starts_with("W/\"") && etag.ends_with('"'),
+        "a weak validator: {etag}"
+    );
+    let again = server.request(with_etag("/src/main.js", &etag)).await;
+    assert_eq!(again.status, 304, "{}", again.body);
+    assert_eq!(again.body, "", "a 304 carries no body");
+    assert_eq!(etag_of(&again), etag, "the 304 names the tag it confirms");
+    assert_eq!(again.headers["cache-control"], "no-cache");
+
+    // A page joins the glob. The importer's file is as it was.
+    app.write(&[("src/pages/b.js", "export default \"b\";\n")]);
+    let joined = served_anew(&server, &etag).await;
+    assert!(
+        joined.body.contains("/src/pages/a.js") && joined.body.contains("/src/pages/b.js"),
+        "the importer does not list the new page:\n{}",
+        joined.body
+    );
+    let joined_etag = etag_of(&joined);
+    assert_ne!(joined_etag, etag, "the ETag follows the output");
+    let current = server
+        .request(with_etag("/src/main.js", &joined_etag))
+        .await;
+    assert_eq!(current.status, 304, "{}", current.body);
+
+    // A page leaves it: the output is the first one again, and so is its
+    // tag (Vite's is of the code alone, so a browser holding the first
+    // copy has the current one).
+    std::fs::remove_file(app.root.join("src/pages/b.js")).unwrap();
+    let left = served_anew(&server, &joined_etag).await;
+    assert_eq!(left.body, first.body);
+    assert_eq!(etag_of(&left), etag);
+}
+
+/// An edit to the file itself: the tag of the output moves with the output,
+/// as the compile key's did with the source.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_within_one_server_gets_a_new_etag() {
+    let app = App::new(&[
+        ("package.json", r#"{"name":"etag-edit","version":"1.0.0"}"#),
+        ("src/main.js", "export const n = 1;\n"),
+        ("index.html", INDEX_HTML),
+    ]);
+    let server = app.serve().await;
+    let first = server.get("/src/main.js").await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let etag = etag_of(&first);
+    let again = server.request(with_etag("/src/main.js", &etag)).await;
+    assert_eq!(again.status, 304, "{}", again.body);
+
+    app.write(&[("src/main.js", "export const n = 1234;\n")]);
+    let edited = served_anew(&server, &etag).await;
+    assert!(edited.body.contains("1234"), "{}", edited.body);
+    let edited_etag = etag_of(&edited);
+    assert_ne!(edited_etag, etag);
+    let current = server
+        .request(with_etag("/src/main.js", &edited_etag))
+        .await;
+    assert_eq!(current.status, 304, "{}", current.body);
+
+    // Back to the first source: the first output, and the first tag.
+    app.write(&[("src/main.js", "export const n = 1;\n")]);
+    let back = served_anew(&server, &edited_etag).await;
+    assert_eq!(back.body, first.body);
+    assert_eq!(etag_of(&back), etag);
+}
