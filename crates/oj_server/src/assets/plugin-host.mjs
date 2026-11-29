@@ -6549,12 +6549,15 @@ async function startFacts(c) {
     // build options, so for `ssr` the override reads the environment's own
     // declared value: `ssrEmitAssets || what the plugins' config hooks or
     // the config declared` (a Worker environment's hook declares true).
-    // (config.ts: an explicit `build.ssrEmitAssets` overrides the ssr
-    // environment's own value; without one the environment's own setting,
-    // else the top-level `build` every environment inherits, else off.)
+    // (config.ts: a `build.ssrEmitAssets` the config or a config hook
+    // wrote overrides the ssr environment's own value, `false` included;
+    // the resolved default is no override. Without one the environment's
+    // own setting, else the top-level `build` every environment inherits,
+    // else off.)
     emitAssets:
       c.environment.name === "ssr"
-        ? (cfg.build?.ssrEmitAssets ??
+        ? (pluginConfigDelta?.build?.ssrEmitAssets ??
+          userViteConfig?.build?.ssrEmitAssets ??
           pluginConfigDelta?.environments?.ssr?.build?.emitAssets ??
           userViteConfig?.environments?.ssr?.build?.emitAssets ??
           pluginConfigDelta?.build?.emitAssets ??

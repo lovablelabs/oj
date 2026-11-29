@@ -435,10 +435,18 @@ console.log(a, b);
         .filter(|s| s.starts_with("/assets/"))
         .collect();
     assert_eq!(urls.len(), 2, "{code}");
-    assert_ne!(urls[0], urls[1], "names differ, the hash agrees");
+    // rolldown keeps one asset for identical sources and names it by the
+    // shortest name (`copy` before `logo`). oj writes a URL into a module as
+    // it emits, so the order the two modules load in decides: `copy` first
+    // gives both imports its file; `logo` first keeps its URL and `copy`,
+    // the shorter name, gets a file of its own (see `Emitter::by_source`).
+    // Either way the `?url` import is the `copy` file and the hashes agree.
+    let (logo, copy) = (urls[0], urls[1]);
+    assert!(copy.starts_with("/assets/copy-"), "{code}");
+    assert!(logo == copy || logo.starts_with("/assets/logo-"), "{code}");
     assert_eq!(
-        &urls[0][urls[0].len() - 12..],
-        &urls[1][urls[1].len() - 12..],
+        &logo[logo.len() - 12..],
+        &copy[copy.len() - 12..],
         "same bytes, same hash"
     );
     let css = emitter.sheet_files();
