@@ -1,0 +1,1 @@
+{"version":3,"file":"worker-HASH.js","names":["big"],"sources":["../../src/big.png","../../src/worker.js"],"sourcesContent":["export default import.meta.ROLLDOWN_FILE_URL_9pcE7KaEzuevwZiWwNNQfg","import big from \"./big.png\";\n\nself.onmessage = () => self.postMessage(big);\n"],"mappings":"C,WCEA,KAAK,cAAkB,KAAK,YAAYA,0BAAG,C"}

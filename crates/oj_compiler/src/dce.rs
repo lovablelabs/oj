@@ -8,7 +8,9 @@
 //!
 //! - candidates: the declared names (import specifiers, declarators,
 //!   destructured names, function declarations, at every scope) that were
-//!   read before the edit, minus the module bindings already removable then;
+//!   read before the edit (an exported declaration counts: Babel's scope
+//!   references it from its export), minus the module bindings already
+//!   removable then;
 //! - `findRemovableBindings`, over the module's bindings only: a reference
 //!   inside another binding's node is an edge from it, one anywhere else (an
 //!   export included) keeps it, as do a reassignment or a loop iterator; what
@@ -23,8 +25,11 @@
 //!   declarations; any pattern left empty in a declarator goes, as Babel's
 //!   pattern visitors remove it; classes stay; repeated until nothing goes.
 //!
-//! Edits only delete (a removed statement that is not in a statement list
-//! becomes `;`) and keep the module's line count. A nested binding is known
+//! Edits only delete and keep the module's line count. A removed statement
+//! leaves nothing where the statements around it stay apart without it, and
+//! `;` where an expression would continue into the next (`foo()` and
+//! `[1].forEach()` must not meet); Babel's printer writes the semicolons
+//! itself, oj splices the text as written. A nested binding is known
 //! by its offset, carried through each pass's edits; a module one by name,
 //! as Babel's program scope holds one binding per name.
 
@@ -161,7 +166,7 @@ struct Analysis<'s, 'a> {
     written: HashSet<SymbolId>,
     removable: HashSet<SymbolId>,
     by_at: HashMap<u32, usize>,
-    typeof_refs: HashSet<oxc_syntax::reference::ReferenceId>,
+    type_refs: HashSet<oxc_syntax::reference::ReferenceId>,
     program: &'s Program<'a>,
 }
 
@@ -181,7 +186,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
     fn new(code: &'s str, program: &'s Program<'a>, semantic: &'s Semantic<'a>) -> Self {
         let scoping = semantic.scoping();
         let root = scoping.root_scope_id();
-        let (spans, typeof_refs) = reference_spans(program);
+        let (spans, type_refs) = reference_spans(program);
         let mut collect = Collect {
             scoping,
             root,
@@ -208,9 +213,12 @@ impl<'s, 'a> Analysis<'s, 'a> {
                 if reference.is_write() {
                     written.insert(d.symbol);
                 }
-                // Babel's scope counts value references (a `typeof x` in a
-                // type among them), not a type annotation's.
-                if reference.is_read() || typeof_refs.contains(&rid) {
+                // Babel's scope counts value references, and a type
+                // reference outside a type annotation (see
+                // `reference_spans`), not a type annotation's. A plain
+                // write (`cached = 1`) is a constant violation, no
+                // reference.
+                if reference.is_read() || (type_refs.contains(&rid) && !reference.is_write()) {
                     // An export specifier's local has no identifier node: it
                     // sits outside every binding and keeps it.
                     let span = spans
@@ -226,7 +234,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
             code,
             scoping,
             by_at,
-            typeof_refs,
+            type_refs,
             decls,
             reads,
             written,
@@ -247,7 +255,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
                 .iter()
                 .any(|&rid| {
                     let r = self.scoping.get_reference(rid);
-                    r.is_read() || self.typeof_refs.contains(&rid)
+                    r.is_read() || (self.type_refs.contains(&rid) && !r.is_write())
                 }),
         }
     }
@@ -369,7 +377,11 @@ impl<'s, 'a> Analysis<'s, 'a> {
         let mut module = HashSet::new();
         let mut nested = Vec::new();
         for d in &self.decls {
-            if !self.read(d.symbol) || self.removable.contains(&d.symbol) {
+            // Babel's scope references an exported declaration from its
+            // export (its collector's `ExportDeclaration`), so one is a
+            // candidate: made local by the edit, as Start's provider compile
+            // makes a module's exports, it goes when nothing reads it.
+            if !(self.read(d.symbol) || d.exported) || self.removable.contains(&d.symbol) {
                 continue;
             }
             if d.module {
@@ -572,9 +584,17 @@ impl<'a> Visit<'a> for Collect<'_> {
     }
 }
 
-/// Every identifier reference's span, by reference id, and the ones inside
-/// a `typeof` type query (a value read in a type, which Babel's scope counts
-/// as a reference; oxc resolves it to a plain type reference).
+/// Every identifier reference's span, by reference id, and the ones in a
+/// type position that Babel's scope counts as a reference (oxc resolves
+/// them as type references, not reads): a type reference (`type R = Role`,
+/// `z.infer<..>`'s `z`, `1 as Cls`, `implements A`, `interface I extends
+/// B`, `<T extends C>`) or a `typeof` query in a type alias, a type
+/// argument, an `as` / `satisfies` / `<T>` type, a type parameter's
+/// constraint, an `extends` clause. Babel's scope collector records every
+/// identifier but a qualified name's right side, and skips every
+/// `TSTypeAnnotation` (`: T` of a parameter, variable, return, property or
+/// method signature, a function type's parameter or return), so a type
+/// under an annotation reads nothing.
 fn reference_spans(
     program: &Program,
 ) -> (
@@ -585,27 +605,27 @@ fn reference_spans(
     #[derive(Default)]
     struct Spans {
         spans: HashMap<oxc_syntax::reference::ReferenceId, Span>,
-        typeof_refs: HashSet<oxc_syntax::reference::ReferenceId>,
-        in_query: usize,
+        type_refs: HashSet<oxc_syntax::reference::ReferenceId>,
+        in_annotation: usize,
     }
     impl<'a> Visit<'a> for Spans {
         fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
             if let Some(id) = it.reference_id.get() {
                 self.spans.insert(id, it.span);
-                if self.in_query > 0 {
-                    self.typeof_refs.insert(id);
+                if self.in_annotation == 0 {
+                    self.type_refs.insert(id);
                 }
             }
         }
-        fn visit_ts_type_query(&mut self, it: &oxc_ast::ast::TSTypeQuery<'a>) {
-            self.in_query += 1;
-            walk::walk_ts_type_query(self, it);
-            self.in_query -= 1;
+        fn visit_ts_type_annotation(&mut self, it: &oxc_ast::ast::TSTypeAnnotation<'a>) {
+            self.in_annotation += 1;
+            walk::walk_ts_type_annotation(self, it);
+            self.in_annotation -= 1;
         }
     }
     let mut s = Spans::default();
     s.visit_program(program);
-    (s.spans, s.typeof_refs)
+    (s.spans, s.type_refs)
 }
 
 /// The names a binding pattern declares (Babel's `findVariables`).
@@ -759,34 +779,44 @@ fn strip_type_exports(code: &str, path: &str) -> Option<(String, Vec<Applied>)> 
         return None;
     }
     let mut edits: Vec<Edit> = Vec::new();
-    let whole = |span: Span| Edit {
-        start: span.start as usize,
-        end: span.end as usize,
-        with: ";",
-    };
-    let specifier_list =
-        |specifiers: &[oxc_ast::ast::ExportSpecifier], span: Span, edits: &mut Vec<Edit>| {
-            let removed: Vec<bool> = specifiers.iter().map(|s| s.export_kind.is_type()).collect();
-            if !removed.iter().any(|r| *r) {
-                return;
-            }
-            if removed.iter().all(|r| *r) {
-                return edits.push(whole(span));
-            }
-            let spans: Vec<Span> = specifiers.iter().map(|s| s.span).collect();
-            for (start, end) in list_deletions(&spans, &removed) {
-                edits.push(Edit {
-                    start,
-                    end,
-                    with: "",
-                });
-            }
-        };
+    // A whole statement removed: what it leaves is decided once every
+    // removal is known (see `removed_statement_text`), `;` for now.
+    let mut whole_statements: Vec<(usize, u32)> = Vec::new();
+    fn whole(edits: &mut Vec<Edit>, whole_statements: &mut Vec<(usize, u32)>, span: Span) {
+        whole_statements.push((edits.len(), span.start));
+        edits.push(Edit {
+            start: span.start as usize,
+            end: span.end as usize,
+            with: ";",
+        });
+    }
+    fn specifier_list(
+        specifiers: &[oxc_ast::ast::ExportSpecifier],
+        span: Span,
+        edits: &mut Vec<Edit>,
+        whole_statements: &mut Vec<(usize, u32)>,
+    ) {
+        let removed: Vec<bool> = specifiers.iter().map(|s| s.export_kind.is_type()).collect();
+        if !removed.iter().any(|r| *r) {
+            return;
+        }
+        if removed.iter().all(|r| *r) {
+            return whole(edits, whole_statements, span);
+        }
+        let spans: Vec<Span> = specifiers.iter().map(|s| s.span).collect();
+        for (start, end) in list_deletions(&spans, &removed) {
+            edits.push(Edit {
+                start,
+                end,
+                with: "",
+            });
+        }
+    }
     for statement in &parsed.program.body {
         match statement {
             Statement::ImportDeclaration(i) => {
                 if i.import_kind.is_type() {
-                    edits.push(whole(i.span));
+                    whole(&mut edits, &mut whole_statements, i.span);
                     continue;
                 }
                 let Some(specifiers) = &i.specifiers else {
@@ -800,7 +830,7 @@ fn strip_type_exports(code: &str, path: &str) -> Option<(String, Vec<Applied>)> 
                     continue;
                 }
                 if removed.iter().all(|r| *r) {
-                    edits.push(whole(i.span));
+                    whole(&mut edits, &mut whole_statements, i.span);
                     continue;
                 }
                 for (start, end) in import_deletions(code, i, &removed) {
@@ -813,28 +843,31 @@ fn strip_type_exports(code: &str, path: &str) -> Option<(String, Vec<Applied>)> 
             }
             Statement::ExportNamedDeclaration(e) => {
                 if e.export_kind.is_type() {
-                    edits.push(whole(e.span));
+                    whole(&mut edits, &mut whole_statements, e.span);
                 } else {
-                    specifier_list(&e.specifiers, e.span, &mut edits);
+                    specifier_list(&e.specifiers, e.span, &mut edits, &mut whole_statements);
                 }
             }
             Statement::ExportFromDeclaration(e) => {
                 if e.export_kind.is_type() {
-                    edits.push(whole(e.span));
+                    whole(&mut edits, &mut whole_statements, e.span);
                 } else {
-                    specifier_list(&e.specifiers, e.span, &mut edits);
+                    specifier_list(&e.specifiers, e.span, &mut edits, &mut whole_statements);
                 }
             }
             Statement::ExportAllDeclaration(e) if e.export_kind.is_type() => {
-                edits.push(whole(e.span));
+                whole(&mut edits, &mut whole_statements, e.span);
             }
+            // `export declare const|function|class|enum|namespace …` is
+            // type-only too: Babel's parser gives an `export declare` the
+            // export kind `type`.
             Statement::ExportDeclaration(e)
                 if matches!(
                     e.declaration,
                     Declaration::TSTypeAliasDeclaration(_) | Declaration::TSInterfaceDeclaration(_)
-                ) =>
+                ) || e.declaration.declare() =>
             {
-                edits.push(whole(e.span));
+                whole(&mut edits, &mut whole_statements, e.span);
             }
             _ => {}
         }
@@ -842,7 +875,132 @@ fn strip_type_exports(code: &str, path: &str) -> Option<(String, Vec<Applied>)> 
     if edits.is_empty() {
         return None;
     }
+    let edges = stmt_edges(code, &parsed.program.body);
+    let leading = directives_end_safe(code, &parsed.program.directives);
+    let removed: HashSet<u32> = whole_statements.iter().map(|(_, start)| *start).collect();
+    for (edit, start) in whole_statements {
+        if let Some(at) = edges.iter().position(|e| e.start == start) {
+            edits[edit].with = removed_statement_text(&edges, at, &removed, leading);
+        }
+    }
     Some(apply_edits(code, edits))
+}
+
+/// How a statement of a list meets its neighbours, for
+/// [`removed_statement_text`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StmtEdge {
+    pub(crate) start: u32,
+    /// The statement ends in `;`, or in a `}` that ends it: a declaration's
+    /// or a block's (`const f = function () {}` and `export default {}` end
+    /// in an expression `(g)()` would continue).
+    ends_safe: bool,
+    /// An import or export, which no expression continues into, so ASI ends
+    /// the statement before.
+    starts_safe: bool,
+}
+
+/// What a removed statement, the `at`th of a list, leaves: nothing when the
+/// statements around it stay apart without it (none before it and the list
+/// `leading_safe`, or one before that ends safe, or one after it that starts
+/// safe), else `;` (`foo()` and `[1].forEach()` must not meet). The
+/// statements in `removed` go with it, so a run of them is looked past as
+/// one. Babel's printer writes the semicolons itself; oj splices the text as
+/// written.
+pub(crate) fn removed_statement_text(
+    edges: &[StmtEdge],
+    at: usize,
+    removed: &HashSet<u32>,
+    leading_safe: bool,
+) -> &'static str {
+    let next_safe = edges[at + 1..]
+        .iter()
+        .find(|e| !removed.contains(&e.start))
+        .is_none_or(|e| e.starts_safe);
+    let prev_safe = edges[..at]
+        .iter()
+        .rev()
+        .find(|e| !removed.contains(&e.start))
+        .map_or(leading_safe, |e| e.ends_safe);
+    if next_safe || prev_safe {
+        ""
+    } else {
+        ";"
+    }
+}
+
+/// Whether a list's directive prologue (which oxc keeps apart from its
+/// statements) lets its first statement go without a `;`: no directive, or
+/// the last one ends in `;` (`"use client"` then `[a].forEach()` after a
+/// removed import would read as a call on the string).
+pub(crate) fn directives_end_safe(code: &str, directives: &[oxc_ast::ast::Directive<'_>]) -> bool {
+    directives
+        .last()
+        .is_none_or(|d| code[..d.span.end as usize].trim_end().ends_with(';'))
+}
+
+/// The edges of a statement list's statements, in order.
+pub(crate) fn stmt_edges(code: &str, body: &[oxc_ast::ast::Statement<'_>]) -> Vec<StmtEdge> {
+    use oxc_ast::ast::{Declaration, ExportDefaultDeclarationKind, Statement};
+    let block_declaration = |d: &Declaration<'_>| {
+        matches!(
+            d,
+            Declaration::FunctionDeclaration(_)
+                | Declaration::ClassDeclaration(_)
+                | Declaration::TSInterfaceDeclaration(_)
+                | Declaration::TSEnumDeclaration(_)
+                | Declaration::TSNamespaceDeclaration(_)
+                | Declaration::TSGlobalDeclaration(_)
+                | Declaration::TSExternalModuleDeclaration(_)
+        )
+    };
+    body.iter()
+        .map(|stmt| {
+            let starts_safe = matches!(
+                stmt,
+                Statement::ImportDeclaration(_)
+                    | Statement::ExportAllDeclaration(_)
+                    | Statement::ExportDefaultDeclaration(_)
+                    | Statement::ExportDeclaration(_)
+                    | Statement::ExportNamedDeclaration(_)
+                    | Statement::ExportFromDeclaration(_)
+            );
+            let text = code[..stmt.span().end as usize].trim_end();
+            let ends_safe = text.ends_with(';')
+                || (text.ends_with('}')
+                    && match stmt {
+                        Statement::FunctionDeclaration(_)
+                        | Statement::ClassDeclaration(_)
+                        | Statement::BlockStatement(_)
+                        | Statement::IfStatement(_)
+                        | Statement::ForStatement(_)
+                        | Statement::ForInStatement(_)
+                        | Statement::ForOfStatement(_)
+                        | Statement::WhileStatement(_)
+                        | Statement::TryStatement(_)
+                        | Statement::SwitchStatement(_)
+                        | Statement::ExportNamedDeclaration(_)
+                        | Statement::TSEnumDeclaration(_)
+                        | Statement::TSInterfaceDeclaration(_)
+                        | Statement::TSNamespaceDeclaration(_)
+                        | Statement::TSGlobalDeclaration(_)
+                        | Statement::TSExternalModuleDeclaration(_) => true,
+                        Statement::ExportDeclaration(d) => block_declaration(&d.declaration),
+                        Statement::ExportDefaultDeclaration(d) => matches!(
+                            d.declaration,
+                            ExportDefaultDeclarationKind::FunctionDeclaration(_)
+                                | ExportDefaultDeclarationKind::ClassDeclaration(_)
+                                | ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+                        ),
+                        _ => false,
+                    });
+            StmtEdge {
+                start: stmt.span().start,
+                ends_safe,
+                starts_safe,
+            }
+        })
+        .collect()
 }
 
 /// `code` with `edits` applied (an edit inside an earlier one is skipped),
@@ -920,10 +1078,13 @@ fn drop_pass(
             labels: HashMap::new(),
             block_slots: HashSet::new(),
             heads: HashSet::new(),
+            lists: Vec::new(),
+            list_of: HashMap::new(),
+            whole_statements: Vec::new(),
             edits: Vec::new(),
         };
         walk.visit_program(a.program);
-        walk.edits
+        walk.settle_whole_statements()
     })?;
     if edits.is_empty() {
         return None;
@@ -945,10 +1106,35 @@ struct Removals<'r, 's, 'a> {
     block_slots: HashSet<u32>,
     /// `for…of` / `for…in` heads, by start.
     heads: HashSet<u32>,
+    /// The statement lists walked (the module's body, a block's, a
+    /// function's, a case's), each as its statements' edges.
+    lists: Vec<Vec<StmtEdge>>,
+    /// Each statement's list and index in it, by start.
+    list_of: HashMap<u32, (usize, usize)>,
+    /// The edits removing a whole statement, with the statement's start:
+    /// what each leaves is settled once every removal of the pass is known.
+    whole_statements: Vec<(usize, u32)>,
     edits: Vec<Edit>,
 }
 
 impl Removals<'_, '_, '_> {
+    /// The pass's edits, each whole-statement removal leaving what
+    /// [`removed_statement_text`] says, the removals of the pass looked past
+    /// as one; `;` for a statement in no list (an `else` branch).
+    fn settle_whole_statements(mut self) -> Vec<Edit> {
+        let removed: HashSet<u32> = self.whole_statements.iter().map(|(_, s)| *s).collect();
+        for &(edit, start) in &self.whole_statements {
+            if let Some(&(list, at)) = self.list_of.get(&start) {
+                // A nested list's directive prologue (a function body's
+                // `"use strict"`) is taken as ending safe: a removed first
+                // statement before one led by `[` or `(` there is not met.
+                self.edits[edit].with =
+                    removed_statement_text(&self.lists[list], at, &removed, true);
+            }
+        }
+        self.edits
+    }
+
     /// Babel's `shouldBeRemoved`.
     fn dead(
         &self,
@@ -1057,8 +1243,14 @@ impl Removals<'_, '_, '_> {
 
     /// Babel's `path.remove()` with its removal hooks: a labeled statement
     /// goes with its body; an `if` consequent or a loop body becomes `{}`; a
-    /// `for` head's declaration leaves nothing; anything else leaves `;`, so
-    /// the statements around it stay apart (`foo()` and `;[1].forEach()`).
+    /// `for` head's declaration leaves nothing; anything else leaves what
+    /// keeps the statements around it apart (see [`removed_statement_text`]):
+    /// nothing where they are apart already, else `;` (`foo()` and
+    /// `;[1].forEach()`). An import among the leading run leaves nothing in
+    /// particular: oxc's transformer adds the imports it needs (the JSX
+    /// runtime's) after the last import of that run, so a `;` among them
+    /// would put the new import before the rest, and the chunk's modules in
+    /// another order than under Vite.
     fn remove_statement(&mut self, span: Span) {
         let mut span = span;
         while let Some(&label) = self.labels.get(&span.start) {
@@ -1069,6 +1261,7 @@ impl Removals<'_, '_, '_> {
         } else if self.block_slots.contains(&span.start) {
             "{}"
         } else {
+            self.whole_statements.push((self.edits.len(), span.start));
             ";"
         };
         self.edits.push(Edit {
@@ -1080,6 +1273,16 @@ impl Removals<'_, '_, '_> {
 }
 
 impl<'a> Visit<'a> for Removals<'_, '_, 'a> {
+    fn visit_statements(&mut self, stmts: &oxc_allocator::Vec<'a, oxc_ast::ast::Statement<'a>>) {
+        let edges = stmt_edges(self.a.code, stmts);
+        let list = self.lists.len();
+        for (at, edge) in edges.iter().enumerate() {
+            self.list_of.insert(edge.start, (list, at));
+        }
+        self.lists.push(edges);
+        walk::walk_statements(self, stmts);
+    }
+
     fn visit_import_declaration(&mut self, import: &oxc_ast::ast::ImportDeclaration<'a>) {
         if import.import_kind.is_type() {
             return;
@@ -1221,6 +1424,67 @@ mod tests {
         out
     }
 
+    // Babel's printer writes no empty statement for a removed one; oj splices
+    // the text as written, so a removed statement leaves nothing where the
+    // statements around it stay apart without it, and a run of removed
+    // statements is looked past as one. Start's output for the first module
+    // (a probe run through its compiler) is
+    //   import { createServerFn } from '@tanstack/react-start';
+    //   import './polyfill';
+    //   import { other } from './lib';
+    //   export const fn = createServerFn().handler(createClientRpc("…"));
+    //   console.log(other);
+    // with no `;` line, where oj wrote three. The second keeps the
+    // statements apart: `foo()` and `(0, g)()` must not meet.
+    #[test]
+    fn a_removed_statement_leaves_no_stray_semicolon() {
+        let before = "import { createServerFn } from '@tanstack/react-start'\nimport './polyfill'\nimport def, { named, other } from './lib'\nimport * as ns from './ns'\nconst a = () => b()\nconst b = () => a()\nfunction helper() { return ns.thing(named) }\nexport const fn = createServerFn().handler(() => helper() + a() + def)\nconsole.log(other)\n";
+        let out = dce(before, "() => helper() + a() + def");
+        assert!(!out.lines().any(|l| l.trim() == ";"), "{out}");
+        assert!(out.contains("import { other } from './lib'\n"), "{out}");
+        assert!(!out.contains("helper") && !out.contains("* as ns"), "{out}");
+        let before = "export const s = keep(() => helper)\nfoo()\nfunction helper() { return 1 }\n(0, g)()\n";
+        let out = dce(before, "() => helper");
+        assert!(out.contains("foo()\n;\n(0, g)()"), "{out}");
+        // Nested statements too, and the type exports the pass strips.
+        let before = "export function make() {\n  const h = () => 1\n  foo()\n  return keep(() => h)\n}\nexport type T = string\nexport interface I {}\n";
+        let out = dce(before, "() => h");
+        assert!(!out.lines().any(|l| l.trim() == ";"), "{out}");
+        assert!(!out.contains("const h") && !out.contains("type T"), "{out}");
+    }
+
+    // router-utils' `stripTypeExports` drops every `ExportNamedDeclaration`
+    // whose `exportKind` is `type`, which Babel's parser gives an `export
+    // declare …` of any kind; a plain `export const` stays. An import only
+    // a declaration's type annotation named stays as Babel's scope leaves
+    // it (a type annotation's reference is no reference to it, so the
+    // import was never a candidate), while one a type alias read goes.
+    #[test]
+    fn an_export_declare_is_a_type_export() {
+        let before = "import type { T } from './t'\nimport { U } from './u'\nimport { V } from './v'\nimport { W } from './w'\nexport declare const x: U\nexport declare function f(v: V): void\nexport declare class C {}\nexport declare enum E { A }\nexport declare namespace N { const n: number }\nexport declare type A = W\nexport const keep = keep1(() => 1)\nexport const s = keep(() => helper)\nfunction helper() { return 1 }\n";
+        let out = dce(before, "() => helper");
+        for gone in [
+            "export declare",
+            "declare const x",
+            "declare function f",
+            "declare class C",
+            "declare enum E",
+            "declare namespace N",
+            "type A",
+            "import type { T }",
+            "import { W }",
+            "helper",
+        ] {
+            assert!(!out.contains(gone), "{gone} left in:\n{out}");
+        }
+        assert!(
+            out.contains("import { U } from './u'\nimport { V } from './v'\n"),
+            "{out}"
+        );
+        assert!(out.contains("export const keep = keep1(() => 1)"), "{out}");
+        assert_eq!(out.split('\n').count(), before.split('\n').count(), "{out}");
+    }
+
     // The reviewer's cases, each with what babel-dead-code-elimination
     // makes of it after the same edit (Babel ran on each one).
 
@@ -1343,12 +1607,82 @@ mod tests {
         assert!(out.contains("export const x = 1;"), "{out}");
     }
 
-    // A type reference reads the binding.
+    // A `typeof` type query in a type alias reads the binding.
     #[test]
     fn babel_a_type_reference_keeps_its_binding() {
         let before = "export function make() {\n  const schema = mk();\n  type T = typeof schema;\n  let v: T | undefined;\n  return [v, keep(() => schema)];\n}\n";
         let out = dce(before, "() => schema");
         assert!(out.contains("const schema = mk();"), "{out}");
+    }
+
+    // Babel's scope collector skips every `TSTypeAnnotation`, so a `typeof
+    // x` in a parameter's, variable's, return's, property's or method
+    // signature's annotation, or a function type's, reads nothing, while one
+    // in a type alias's body, an `as` type, a type argument, a type
+    // parameter's constraint or an `extends` clause does. Babel's output for
+    // the first module starts `import { y, z } from "./m";`; the second
+    // keeps `import { x, y, z } from "./m";`.
+    #[test]
+    fn babel_a_typeof_under_a_type_annotation_does_not_keep_its_binding() {
+        let before = "import { x, y, z } from \"./m\";\nexport const s = keep(() => [x, y, z]);\nexport function f(a: typeof x): typeof x { return null as any; }\nlet v: typeof x;\ninterface I { a: typeof x; m(): typeof x }\ntype T = { a: typeof x; b: (p: typeof x) => typeof x };\ntype U = typeof y;\nexport const w = 1 as typeof z;\n";
+        let out = dce(before, "() => [x, y, z]");
+        assert!(out.starts_with("import { y, z } from \"./m\";\n"), "{out}");
+        let before = "import { x, y, z } from \"./m\";\nexport const s = keep(() => [x, y, z]);\nf<typeof x>();\ninterface I extends Array<typeof y> {}\nexport function g<T extends typeof z>() {}\n";
+        let out = dce(before, "() => [x, y, z]");
+        assert!(
+            out.starts_with("import { x, y, z } from \"./m\";\n"),
+            "{out}"
+        );
+    }
+
+    // Babel's scope records every identifier but a `TSQualifiedName`'s right
+    // side, so a type reference outside a type annotation (`type R = Role`,
+    // `z.infer<string>`'s `z`, `1 as Cls`, `implements A`, `interface I
+    // extends B`, `<T extends C>`) keeps its import as a `typeof` query
+    // does; one under an annotation (`let v: Role`) does not. Babel's output
+    // for both modules keeps the whole import (an earlier oj counted only
+    // value reads and `typeof` queries, and dropped the three).
+    #[test]
+    fn babel_a_type_reference_outside_an_annotation_keeps_its_import() {
+        let before = "import { Role, z, Cls } from \"./m\";\nexport const s = keep(() => [Role, z, Cls]);\ntype R = Role;\ntype V = z.infer<string>;\nexport const w = 1 as Cls;\n";
+        let out = dce(before, "() => [Role, z, Cls]");
+        assert!(
+            out.starts_with("import { Role, z, Cls } from \"./m\";\n"),
+            "{out}"
+        );
+        let before = "import { A, B, C } from \"./m\";\nexport const s = keep(() => [A, B, C]);\nclass K implements A {}\ninterface I extends B {}\nfunction g<T extends C>() {}\nexport { K, g };\n";
+        let out = dce(before, "() => [A, B, C]");
+        assert!(
+            out.starts_with("import { A, B, C } from \"./m\";\n"),
+            "{out}"
+        );
+        // Under an annotation alone: gone, as before.
+        let before = "import { Role } from \"./m\";\nexport const s = keep(() => [Role]);\nlet v: Role;\nexport function f(a: Role): Role { return a; }\n";
+        let out = dce(before, "() => [Role]");
+        assert!(!out.contains("import { Role }"), "{out}");
+    }
+
+    // Start's provider compile makes the module's exports local
+    // (`safeRemoveExports`) and runs the pass with the candidates found
+    // before: an exported declaration is one (Babel's scope references it
+    // from its export), so `export const Route`, made local and read by
+    // nothing, goes with its component and import; `const unused =
+    // sideEffect();` was never read and `selfRec` was removable already, so
+    // neither is a candidate and both stay. Babel's output:
+    // `const unused = sideEffect();\nfunction selfRec() {\n  return selfRec();\n}`.
+    #[test]
+    fn babel_an_export_made_local_goes_while_non_candidates_stay() {
+        let before = "import { createFileRoute } from \"@tanstack/react-router\";\nconst unused = sideEffect();\nfunction selfRec() { return selfRec(); }\nfunction Comp() { return 1 }\nexport const Route = createFileRoute(\"/\")({ component: Comp });\n";
+        let out = dce(before, "export ");
+        for gone in ["createFileRoute", "Comp", "Route"] {
+            assert!(!out.contains(gone), "{gone}:\n{out}");
+        }
+        assert!(
+            out.contains(
+                "const unused = sideEffect();\nfunction selfRec() { return selfRec(); }\n"
+            ),
+            "{out}"
+        );
     }
 
     // A `for` head's declarator goes like any other; a loop iterator stays.

@@ -1,0 +1,1 @@
+(function(){var e=new URL(`big-HASH.png`,self.location.href).href;self.onmessage=()=>{self.postMessage([e,new URL(new URL(`big-HASH.png`,self.location.href).href,``+self.location.href).href])}})();

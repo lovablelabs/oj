@@ -1,0 +1,6 @@
+@import "./part.scss";
+@import "./sub/deep.scss" screen;
+
+.own {
+  color: blue;
+}

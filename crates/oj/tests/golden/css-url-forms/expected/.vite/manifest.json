@@ -1,0 +1,28 @@
+{
+  "big.png": {
+    "file": "assets/big-HASH.png",
+    "src": "big.png"
+  },
+  "frag.svg": {
+    "file": "assets/frag-HASH.svg",
+    "src": "frag.svg"
+  },
+  "index.html": {
+    "file": "assets/index-HASH.js",
+    "name": "index",
+    "src": "index.html",
+    "isEntry": true,
+    "css": [
+      "assets/index-HASH.css"
+    ],
+    "assets": [
+      "assets/small-HASH.png",
+      "assets/big-HASH.png",
+      "assets/frag-HASH.svg"
+    ]
+  },
+  "small.png": {
+    "file": "assets/small-HASH.png",
+    "src": "small.png"
+  }
+}

@@ -83,11 +83,12 @@ try {
   assert.match(await (await fetch(`http://localhost:${PORT}/src/b.postcss?direct`)).text(), /\.po\s*\{/);
   assert.match(
     await (await fetch(`http://localhost:${PORT}/src/c.module.pcss`)).text(),
-    /"card":"_card_[a-z0-9]{5}_1"/,
+    /export const card = "_card_[a-z0-9]{5}_1"/,
     "[dev] a .module.pcss is a CSS module",
   );
   const dev = await (await fetch(`http://localhost:${PORT}/src/d.module.sss`)).text();
-  const devNames = [...dev.matchAll(/"(tile|label)":"([^"]+)"/g)].map((m) => m[2]);
+  // Vite's dev shape: a const per class (dataToEsm with named exports).
+  const devNames = [...dev.matchAll(/^export const (tile|label) = "([^"]+)"/gm)].map((m) => m[2]);
   assert.equal(devNames.length, 2, `[dev] a .module.sss is a CSS module:\n${dev}`);
   console.log("[dev] .sss, .pcss and .postcss served as stylesheets");
   srv.kill("SIGKILL");

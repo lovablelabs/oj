@@ -1,0 +1,20 @@
+{
+  "index.html": {
+    "file": "assets/index-HASH.js",
+    "name": "index",
+    "src": "index.html",
+    "isEntry": true,
+    "assets": [
+      "assets/big-HASH.png",
+      "assets/bg-HASH.png"
+    ]
+  },
+  "src/bg.png": {
+    "file": "assets/bg-HASH.png",
+    "src": "src/bg.png"
+  },
+  "src/big.png": {
+    "file": "assets/big-HASH.png",
+    "src": "src/big.png"
+  }
+}

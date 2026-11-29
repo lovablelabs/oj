@@ -1,0 +1,31 @@
+.card-title {
+  composes: base from "./base.module.css";
+  composes: accent from "./accent.module.css";
+  font-weight: 700;
+  color: blue;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spinner {
+  animation: spin 1s linear infinite;
+}
+
+.plain-box {
+  margin: 0;
+  .inner { color: blue; }
+  &:hover { color: green }
+}
+
+@media (min-width: 1px) {
+  .card-title { color: blue; }
+}
+
+.wrap :global .lib-class { padding: 0 }
+:global .g .h { color: blue }
+.only { composes: plain-box }
+.\31 0 { color: red; }

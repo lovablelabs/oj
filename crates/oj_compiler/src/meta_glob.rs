@@ -36,14 +36,38 @@ impl std::error::Error for GlobError {}
 /// Expands every `import.meta.glob(...)` call of the module at `file` into
 /// the object Vite writes for it. `root` is the project root (`/` patterns
 /// and `/`-led keys), `alias` the app's `resolve.alias`. Each call's resolved patterns are pushed to `scopes`,
-/// what a dev rebundle gate matches created files against. Calls whose
-/// arguments are not static values are left as written.
+/// what a dev rebundle gate matches created files against. Arguments that
+/// are not literals count for nothing, as in rolldown's native import-glob
+/// plugin (a variable pattern is an empty object); a pattern the alias
+/// cannot make absolute leaves its call as written.
 pub fn transform_glob(
     code: &str,
     file: &Path,
     root: &Path,
     alias: GlobAlias,
     scopes: &mut Vec<GlobCall>,
+) -> Result<String, GlobError> {
+    transform_glob_as(code, file, root, alias, scopes, GlobPlugin::Native)
+}
+
+/// Which of Vite's two import-glob plugins the expansion mirrors: a bundled
+/// environment (a build) runs rolldown's native plugin, an unbundled one
+/// (the dev server) Vite's JS plugin, which still reads the deprecated `as`
+/// option (parseGlobOptions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobPlugin {
+    Native,
+    Dev,
+}
+
+/// [`transform_glob`] for the plugin `plugin` names.
+pub fn transform_glob_as(
+    code: &str,
+    file: &Path,
+    root: &Path,
+    alias: GlobAlias,
+    scopes: &mut Vec<GlobCall>,
+    plugin: GlobPlugin,
 ) -> Result<String, GlobError> {
     const HEAD: &str = "import.meta.glob";
     if !code.contains(HEAD) {
@@ -52,7 +76,22 @@ pub fn transform_glob(
     // Call sites are found on the literal-stripped code, so a call spelled
     // inside a string or a comment is none (Vite finds them in the AST).
     let clean = strip_literals(code);
-    let file_dir = file.parent().unwrap_or(file);
+    // A virtual module's patterns resolve from the root, and its entries
+    // import root-relative paths (the native plugin's `is_virtual_module`).
+    let virtual_module = crate::glob::is_virtual_id(&file.to_string_lossy());
+    let file_dir = if virtual_module {
+        root
+    } else {
+        file.parent().unwrap_or(file)
+    };
+    // The arguments parse as the file does (`import.meta.glob('./x' as
+    // const)` in a TypeScript module); a module of no known language, a
+    // virtual one, as TypeScript, which reads every JavaScript argument.
+    let source_type = SourceType::from_path(file).unwrap_or_else(|_| SourceType::ts());
+    // A pattern that is no `/`, `./`, `../` or `**` goes through the app's
+    // alias, else a `#`-led one through the nearest package.json `imports`.
+    let resolve = |p: &str| alias(p).or_else(|| crate::glob::subpath_imports_glob(file_dir, p));
+    let alias: GlobAlias = &resolve;
     let mut prelude: Vec<String> = Vec::new();
     let mut out = String::with_capacity(code.len());
     let mut last = 0;
@@ -79,33 +118,68 @@ pub fn transform_glob(
         let Some(args_end) = matching_paren(code, args_start) else {
             continue;
         };
-        let Some(args) = static_args(&code[args_start..args_end]) else {
+        let Some(args) = glob_args(&code[args_start..args_end], source_type) else {
             continue;
         };
         from = args_end + 1;
         let call_end = args_end + 1;
+        // `import.meta.glob()` with no argument is left as written and is
+        // no call of the plugin's (it returns before collecting one), so
+        // the calls after it are numbered as if it were not there.
+        let Some((patterns, opts)) = args else {
+            continue;
+        };
+        // The plugin numbers every call it collected, a call it then leaves
+        // as written included.
+        let call_index = calls;
+        calls += 1;
+        // The plugin's `Object.keys(import.meta.glob(…))` /
+        // `Object.values(…)` forms, read off the code around the call: the
+        // keys alone (`"k": 0`, nothing imported), or the values in an
+        // array. The glob call must be the method's one argument (the
+        // plugin matches `[arg]`); with another argument after it, it is
+        // an ordinary call.
+        let before = clean[..head].trim_end();
+        let ends_with_call = |callee: &str| {
+            before.strip_suffix(callee).is_some_and(|rest| {
+                !rest
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        };
+        let only_argument = clean[call_end..].trim_start().starts_with(')');
+        let only_keys = only_argument && ends_with_call("Object.keys(");
+        let only_values = only_argument && !only_keys && ends_with_call("Object.values(");
 
-        let patterns: Vec<String> = match args.first() {
-            Some(Value::Array(items)) => items
-                .iter()
-                .filter_map(|v| match v {
-                    Value::Str(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect(),
-            Some(Value::Str(s)) => vec![s.clone()],
-            _ => Vec::new(),
-        };
-        let opts = match args.get(1) {
-            Some(Value::Object(o)) => o.clone(),
-            _ => Vec::new(),
-        };
-        let opts = GlobOpts::normalize(&opts)
+        let opts = GlobOpts::normalize(&opts, plugin)
             .map_err(|e| GlobError(format!("{e} (import.meta.glob in {})", file.display())))?;
 
-        let is_relative = patterns
+        // The native plugin's `to_absolute_glob`: a pattern that is not
+        // `/`, `**`, `./` or `../`-led goes through the resolver, and one it
+        // cannot make absolute warns and leaves the whole call as written.
+        if patterns.iter().any(|p| {
+            let p = p.strip_prefix('!').unwrap_or(p);
+            crate::glob::glob_needs_resolve(p) && crate::glob::aliased_glob(p, alias).is_none()
+        }) {
+            continue;
+        }
+
+        // Every affirmed pattern is `.`-led (vacuously, with none).
+        let all_relative = patterns
             .iter()
             .all(|p| p.starts_with('.') || p.starts_with('!'));
+        // The plugin's `In virtual modules, all globs must start with '/'`:
+        // a virtual module has no directory for a relative pattern to
+        // resolve from, unless `base` gives it one. A call with no pattern
+        // at all is an empty object before the check.
+        if virtual_module && all_relative && opts.base.is_none() && !patterns.is_empty() {
+            return Err(GlobError(format!(
+                "In virtual modules, all globs must start with '/' (import.meta.glob in {})",
+                file.display()
+            )));
+        }
+        let is_relative = !virtual_module && all_relative;
         let resolved: Vec<String> = patterns
             .iter()
             .map(|p| to_absolute_glob(p, file_dir, root, opts.base.as_deref(), alias))
@@ -115,14 +189,34 @@ pub fn transform_glob(
             exhaustive: opts.exhaustive,
             case_sensitive: opts.case_sensitive,
         };
-        let files: Vec<PathBuf> = call.files().into_iter().filter(|f| f != file).collect();
+        let files: Vec<PathBuf> = call
+            .files_in(root)
+            .into_iter()
+            .filter(|f| f != file)
+            .collect();
         scopes.push(call);
 
+        // The replacement is the native import-glob plugin's, text for text
+        // (rolldown sizes a module by this text when it splits chunks):
+        // `/* #__PURE__ */ Object.assign({"k": () => import("s"),…})`, a
+        // named import through `.then((m) => m["name"])`, an eager entry a
+        // `__import_glob__<call>_<file>_` binding its static import
+        // declares (`import { "foo-bar" as __import_glob__0_0_ }` for a
+        // name that is no identifier, the plugin's
+        // `to_module_import_export_name_with_ascii`).
         let import_name = opts.import.as_deref().filter(|i| *i != "*");
-        let want_default = import_name == Some("default");
         let mut entries: Vec<String> = Vec::with_capacity(files.len());
         for (idx, f) in files.iter().enumerate() {
-            let spec = format!("{}{}", relative_import(file_dir, f), opts.query);
+            let import_path = if virtual_module {
+                let rel = relative_import(root, f);
+                match rel.strip_prefix("./") {
+                    Some(inside) => format!("/{inside}"),
+                    None => format!("/{rel}"),
+                }
+            } else {
+                relative_import(file_dir, f)
+            };
+            let spec = format!("{import_path}{}", opts.query);
             let key = json(&key_of(
                 f,
                 file_dir,
@@ -130,48 +224,70 @@ pub fn transform_glob(
                 opts.base.as_deref(),
                 is_relative,
             ));
-            let spec_json = json(&spec);
-            if opts.eager {
-                let id = format!("__oj_glob{calls}_{idx}");
-                prelude.push(match import_name {
-                    _ if want_default => format!("import {id} from {spec_json};"),
-                    Some(name) => format!("import {{ {name} as {id} }} from {spec_json};"),
-                    None => format!("import * as {id} from {spec_json};"),
-                });
-                entries.push(format!("{key}: {id}"));
-            } else {
-                entries.push(match import_name {
-                    _ if want_default => {
-                        format!("{key}: () => import({spec_json}).then((m) => m.default)")
-                    }
-                    Some(name) => format!(
-                        "{key}: () => import({spec_json}).then((m) => m[{}])",
-                        json(name)
-                    ),
-                    None => format!("{key}: () => import({spec_json})"),
-                });
+            if only_keys {
+                entries.push(format!("{key}: 0"));
+                continue;
             }
+            let spec_json = json(&spec);
+            let value = if opts.eager {
+                let id = format!("__import_glob__{call_index}_{idx}_");
+                prelude.push(match import_name {
+                    Some(name) => format!(
+                        "import {{ {} as {id} }} from {spec_json}",
+                        module_export_name(name)
+                    ),
+                    None => format!("import * as {id} from {spec_json}"),
+                });
+                id
+            } else {
+                match import_name {
+                    Some(name) => {
+                        format!("() => import({spec_json}).then((m) => m[{}])", json(name))
+                    }
+                    None => format!("() => import({spec_json})"),
+                }
+            };
+            entries.push(if only_values {
+                value
+            } else {
+                format!("{key}: {value}")
+            });
         }
         let spanned = code[head..call_end].matches('\n').count();
         out.push_str(&code[last..head]);
-        out.push('{');
-        out.push_str(&entries.join(", "));
+        let (open, close) = if only_keys {
+            ("{", "}")
+        } else if only_values {
+            ("[", "]")
+        } else {
+            ("/* #__PURE__ */ Object.assign({", "})")
+        };
+        out.push_str(open);
+        out.push_str(&entries.join(","));
         out.push_str(&"\n".repeat(spanned));
-        out.push('}');
+        out.push_str(close);
         last = call_end;
-        calls += 1;
     }
     out.push_str(&code[last..]);
     Ok(if prelude.is_empty() {
         out
     } else {
-        format!("{} {out}", prelude.join(" "))
+        format!("{};{out}", prelude.join(";"))
     })
 }
 
-/// A call's options after Vite's normalization: the deprecated `as` is
-/// `query` under another name, and `as: 'raw' | 'url'` forces the default
-/// import.
+/// The literal `(key, value)` properties of a call's options object.
+type GlobOptionPairs = Vec<(String, Value)>;
+
+/// A call's options as rolldown's native import-glob plugin reads them
+/// (`update_options`: `base`, `import`, `eager`, `exhaustive`,
+/// `caseSensitive`, `query`).
+///
+/// The deprecated `as` was Vite's JS plugin's (`query` under another name,
+/// `as: 'raw' | 'url'` forcing the default import): the native plugin,
+/// which Vite 8 runs, has no `as` arm, so `{ as: 'raw' }` is dropped there
+/// without a word and the entries import the modules themselves. oj
+/// follows the plugin a build runs.
 #[derive(Default)]
 struct GlobOpts {
     eager: bool,
@@ -184,59 +300,94 @@ struct GlobOpts {
 }
 
 impl GlobOpts {
-    fn normalize(opts: &[(String, Value)]) -> Result<GlobOpts, String> {
-        let get = |k: &str| opts.iter().find(|(key, _)| key == k).map(|(_, v)| v);
-        let mut import = match get("import") {
-            Some(Value::Str(s)) => Some(s.clone()),
-            _ => None,
+    /// The native plugin's `update_options`: the properties are read in
+    /// order and the last of the right type wins (`{ eager: false, eager:
+    /// true }` is eager); one of another type is skipped (a template literal
+    /// `query`, a template literal in a query object, a number `eager`). A
+    /// `base` may be a string or a template literal, and any non-empty text
+    /// (`"content"` joins the importer's directory as `./content` would);
+    /// Vite's JS plugin, which required a `/`, `./` or `../` start, is not
+    /// what a build runs.
+    fn normalize(opts: &[(String, Value)], plugin: GlobPlugin) -> Result<GlobOpts, String> {
+        let mut out = GlobOpts {
+            case_sensitive: true,
+            ..GlobOpts::default()
         };
-        let mut query = match get("query") {
-            Some(Value::Str(s)) => s.clone(),
-            Some(Value::Object(pairs)) => {
-                let mut ser = url::form_urlencoded::Serializer::new(String::new());
-                for (k, v) in pairs {
-                    ser.append_pair(k, &v.as_query_value());
+        // Vite's JS plugin alone (parseGlobOptions): `as` is the query,
+        // refused beside `query`; `as: "raw"` / `as: "url"` take the
+        // default export unless `import` is `"default"` or `"*"`.
+        let mut as_ = None;
+        for (key, value) in opts {
+            match (key.as_str(), value) {
+                ("as", Value::Str(s)) if plugin == GlobPlugin::Dev => as_ = Some(s.clone()),
+                ("base", Value::Str(b) | Value::Template(b)) if !b.is_empty() => {
+                    out.base = Some(b.clone());
                 }
-                format!("?{}", ser.finish())
+                ("import", Value::Str(s)) => out.import = Some(s.clone()),
+                ("eager", Value::Bool(b)) => out.eager = *b,
+                ("exhaustive", Value::Bool(b)) => out.exhaustive = *b,
+                ("caseSensitive", Value::Bool(b)) => out.case_sensitive = *b,
+                ("query", Value::Str(s)) => out.query = s.clone(),
+                // The native plugin's query object: `key=value` pairs joined
+                // by `&`, written raw (no URL encoding), a string, boolean,
+                // number or `null` value as its text and any other value
+                // skipped; no query at all when nothing is left.
+                ("query", Value::Object(pairs)) => {
+                    let mut query = String::from("?");
+                    for (k, v) in pairs {
+                        let Some(v) = v.as_native_query_value() else {
+                            continue;
+                        };
+                        if query.len() != 1 {
+                            query.push('&');
+                        }
+                        query.push_str(k);
+                        query.push('=');
+                        query.push_str(&v);
+                    }
+                    if query.len() != 1 {
+                        out.query = query;
+                    }
+                }
+                _ => {}
             }
-            _ => String::new(),
-        };
-        if let Some(Value::Str(as_)) = get("as") {
-            if matches!(get("query"), Some(Value::Str(_)) | Some(Value::Object(_))) {
+        }
+        if let Some(as_) = as_ {
+            if !out.query.is_empty() {
                 return Err("Options \"as\" and \"query\" cannot be used together".into());
             }
-            if as_ == "raw" || as_ == "url" {
-                if let Some(i) = import.as_deref().filter(|i| *i != "default" && *i != "*") {
-                    return Err(format!(
-                        "Option \"import\" can only be \"default\" or \"*\" when \"as\" is \"{as_}\", but got \"{i}\""
-                    ));
+            if matches!(as_.as_str(), "raw" | "url") {
+                match out.import.as_deref() {
+                    None => out.import = Some("default".to_string()),
+                    Some("default" | "*") => {}
+                    Some(i) => {
+                        return Err(format!(
+                            "Option \"import\" can only be \"default\" or \"*\" when \"as\" is \"{as_}\", but got \"{i}\""
+                        ));
+                    }
                 }
-                import.get_or_insert_with(|| "default".into());
             }
-            query = as_.clone();
+            out.query = as_;
         }
-        if !query.is_empty() && !query.starts_with('?') {
-            query.insert(0, '?');
+        if !out.query.is_empty() && !out.query.starts_with('?') {
+            out.query.insert(0, '?');
         }
-        let base = match get("base") {
-            Some(Value::Str(b)) => {
-                if !(b.starts_with('/') || b.starts_with("./") || b.starts_with("../")) {
-                    return Err(format!(
-                        "Option \"base\" must start with '/', './' or '../', but got \"{b}\""
-                    ));
-                }
-                Some(b.clone())
-            }
-            _ => None,
-        };
-        Ok(GlobOpts {
-            eager: matches!(get("eager"), Some(Value::Bool(true))),
-            import,
-            query,
-            exhaustive: matches!(get("exhaustive"), Some(Value::Bool(true))),
-            case_sensitive: !matches!(get("caseSensitive"), Some(Value::Bool(false))),
-            base,
-        })
+        Ok(out)
+    }
+}
+
+/// An import's name as a module specifier spells it: as written when it is
+/// an identifier name, else as a string literal (`import { "foo-bar" as x }`).
+fn module_export_name(name: &str) -> String {
+    let mut chars = name.chars();
+    let identifier = chars
+        .next()
+        .is_some_and(oxc_syntax::identifier::is_identifier_start)
+        && chars.all(oxc_syntax::identifier::is_identifier_part);
+    if identifier {
+        name.to_string()
+    } else {
+        json(name)
     }
 }
 
@@ -342,7 +493,11 @@ fn matching_paren(code: &str, from: usize) -> Option<usize> {
 /// evaluates to for the static forms Vite accepts.
 #[derive(Debug, Clone, PartialEq)]
 enum Value {
+    /// A string literal.
     Str(String),
+    /// A template literal without substitutions: a pattern or a `base`
+    /// (the plugin's `glob_values`, `update_options`), nothing else.
+    Template(String),
     Num(f64),
     Bool(bool),
     Null,
@@ -351,41 +506,87 @@ enum Value {
 }
 
 impl Value {
-    /// The value as URLSearchParams stringifies it.
-    fn as_query_value(&self) -> String {
+    /// The value as the native plugin's query object writes it: a string
+    /// literal as is, a boolean as `true`/`false`, a number as Rust prints
+    /// the f64, `null`; a template, an array or an object is skipped
+    /// (`None`, the plugin's `_ => continue`).
+    fn as_native_query_value(&self) -> Option<String> {
         match self {
-            Value::Str(s) => s.clone(),
-            Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e21 => format!("{}", *n as i64),
-            Value::Num(n) => n.to_string(),
-            Value::Bool(b) => b.to_string(),
-            Value::Null => "null".into(),
-            Value::Array(items) => items
-                .iter()
-                .map(Value::as_query_value)
-                .collect::<Vec<_>>()
-                .join(","),
-            Value::Object(_) => "[object Object]".into(),
+            Value::Str(s) => Some(s.clone()),
+            Value::Num(n) => Some(n.to_string()),
+            Value::Bool(b) => Some(b.to_string()),
+            Value::Null => Some("null".into()),
+            Value::Template(_) | Value::Array(_) | Value::Object(_) => None,
         }
     }
 }
 
-/// The call's arguments as static values; `None` when any argument is not one
-/// (a variable, a call), which Vite rejects and oj leaves untouched.
-fn static_args(src: &str) -> Option<Vec<Value>> {
+/// The call's arguments as the native plugin reads them (`glob_values`,
+/// `update_options`): the patterns are the first argument's string literals
+/// and substitution-free templates, alone or as an array's elements, and
+/// the options the second argument's literal properties; anything else (a
+/// variable, a call, a spread) counts for nothing, so `import.meta.glob(p)`
+/// is an empty object. `Some(None)` for no argument at all (the plugin
+/// leaves the call as written), `None` only when the arguments do not
+/// parse as the file's language (`source_type`).
+#[allow(clippy::type_complexity)]
+fn glob_args(src: &str, source_type: SourceType) -> Option<Option<(Vec<String>, GlobOptionPairs)>> {
     let wrapped = format!("[{src}]");
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse_expression();
-    let expr = parsed.ok()?;
-    match static_value(&expr)? {
-        Value::Array(items) => Some(items),
-        _ => None,
+    let parsed = Parser::new(&allocator, &wrapped, source_type).parse_expression();
+    let Expression::ArrayExpression(args) = parsed.ok()? else {
+        return None;
+    };
+    if args.elements.is_empty() {
+        return Some(None);
     }
+    let string_of = |expr: &Expression| match static_value(expr) {
+        Some(Value::Str(s) | Value::Template(s)) => Some(s),
+        _ => None,
+    };
+    // TypeScript's `as const` and its kin around an argument are looked
+    // through: the plugin runs after the TypeScript transform stripped
+    // them.
+    let argument = |at: usize| {
+        args.elements
+            .get(at)
+            .and_then(|el| el.as_expression())
+            .map(Expression::get_inner_expression)
+    };
+    let patterns = match argument(0) {
+        Some(Expression::ArrayExpression(items)) => items
+            .elements
+            .iter()
+            .filter_map(|el| el.as_expression().and_then(string_of))
+            .collect(),
+        Some(expr) => string_of(expr).into_iter().collect(),
+        None => Vec::new(),
+    };
+    let opts = match argument(1) {
+        Some(Expression::ObjectExpression(obj)) => obj
+            .properties
+            .iter()
+            .filter_map(|prop| {
+                let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                    return None;
+                };
+                let key = match &p.key {
+                    PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                    PropertyKey::StringLiteral(s) => crate::lit_str(s.value).to_string(),
+                    _ => return None,
+                };
+                Some((key, static_value(&p.value)?))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    Some(Some((patterns, opts)))
 }
 
 fn static_value(expr: &Expression) -> Option<Value> {
     Some(match expr {
         Expression::StringLiteral(s) => Value::Str(crate::lit_str(s.value).to_string()),
-        Expression::TemplateLiteral(t) if t.expressions.is_empty() => Value::Str(
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() => Value::Template(
             t.quasis
                 .iter()
                 .map(|q| q.value.cooked.map_or(q.value.raw.as_str(), crate::lit_str))
@@ -827,8 +1028,18 @@ pub fn has_scheme(file: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetaUrlTarget {
     File(PathBuf),
+    /// The file's built URL, known already (a build that bundled the worker
+    /// or wrote the asset as it resolved the site): the literal Vite's
+    /// plugins leave once renderChunk fills their placeholder in, written
+    /// as it is, so it carries the site's `#hash` when the URL keeps one.
+    Literal(String),
     /// A worker starting its own entry: `self.location.href`.
     SelfWorker,
+    /// The built URL as a JavaScript expression the bundler fills in when
+    /// the chunk renders (a file URL reference, a data URL string), spliced
+    /// as it is: Vite's `__VITE_ASSET__` placeholder in a string, which its
+    /// asset plugin's renderChunk replaces.
+    Expr(String),
     Unresolved,
 }
 
@@ -900,6 +1111,35 @@ pub fn apply_import_meta_urls(code: &str, sites: &[MetaUrl], targets: &[MetaUrlT
                     format!("new URL({href}, '' + import.meta.url)"),
                 ));
             }
+            // The built URL as Vite's plugins leave it (the worker plugin's
+            // `/* @vite-ignore */`, the asset plugin's not): a string in the
+            // call, nothing hoisted.
+            (MetaUrlKind::Worker { .. }, MetaUrlTarget::Expr(expr)) => edits.push((
+                site.start,
+                site.end,
+                format!("new URL(/* @vite-ignore */ {expr}, '' + import.meta.url)"),
+            )),
+            (MetaUrlKind::Asset { .. }, MetaUrlTarget::Expr(expr)) => edits.push((
+                site.start,
+                site.end,
+                format!("new URL({expr}, '' + import.meta.url)"),
+            )),
+            (MetaUrlKind::Worker { .. }, MetaUrlTarget::Literal(url)) => edits.push((
+                site.start,
+                site.end,
+                format!(
+                    "new URL(/* @vite-ignore */ {}, '' + import.meta.url)",
+                    json(url)
+                ),
+            )),
+            // The literal is the final URL, the caller's to write with or
+            // without the site's postfix (Vite keeps a `#hash` on a file's
+            // URL and none on a data URL).
+            (MetaUrlKind::Asset { .. }, MetaUrlTarget::Literal(url)) => edits.push((
+                site.start,
+                site.end,
+                format!("new URL({}, '' + import.meta.url)", json(url)),
+            )),
             (MetaUrlKind::Asset { .. }, MetaUrlTarget::SelfWorker) => {}
         }
     }
@@ -986,3 +1226,147 @@ fn template_glob(raw: &str) -> String {
 #[cfg(test)]
 #[path = "meta_glob_tests.rs"]
 mod tests;
+
+/// Vite's worker-post plugin for a classic (`iife`) worker bundle, which a
+/// build runs natively (rolldown's `builtin:vite-web-worker-post`, a "post"
+/// transformAst over every module, its `visit_expression`): an
+/// `import.meta.url` read as a member expression is `self.location.href`;
+/// `import.meta`'s other members (`import.meta.env.MODE`,
+/// `import.meta.ROLLUP_FILE_URL_<ref>`, which the bundler fills in later)
+/// are left as written, the member expression not walked into; a bare
+/// `import.meta` anywhere else (`import.meta[k]`, `import.meta?.url`, the
+/// object of an assignment target, as the mozjpeg codec's `import.meta.url
+/// = "https://localhost"` has it, a value) is `_vite_importMeta`, a `var
+/// _vite_importMeta = { url: self.location.href }` the plugin puts first
+/// in the module. `None` when the module has no `import.meta`.
+pub fn rewrite_classic_worker_import_meta(code: &str) -> Option<String> {
+    if !code.contains("import.meta") {
+        return None;
+    }
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
+    if parsed.fatal_error {
+        return None;
+    }
+    struct Finder {
+        edits: Vec<(usize, usize, &'static str)>,
+        inject: bool,
+    }
+    impl<'a> oxc_ast_visit::Visit<'a> for Finder {
+        fn visit_expression(&mut self, it: &Expression<'a>) {
+            match it {
+                Expression::StaticMemberExpression(m)
+                    if matches!(m.object, Expression::ImportMeta(_)) =>
+                {
+                    if m.property.name == "url" {
+                        self.edits.push((
+                            m.span.start as usize,
+                            m.span.end as usize,
+                            "self.location.href",
+                        ));
+                    }
+                }
+                Expression::ImportMeta(meta) => {
+                    self.inject = true;
+                    self.edits.push((
+                        meta.span.start as usize,
+                        meta.span.end as usize,
+                        "_vite_importMeta",
+                    ));
+                }
+                _ => oxc_ast_visit::walk::walk_expression(self, it),
+            }
+        }
+    }
+    let mut finder = Finder {
+        edits: Vec::new(),
+        inject: false,
+    };
+    oxc_ast_visit::Visit::visit_program(&mut finder, &parsed.program);
+    if finder.edits.is_empty() {
+        return None;
+    }
+    finder.edits.sort_by_key(|e| e.0);
+    let mut out = String::with_capacity(code.len() + 64);
+    if finder.inject {
+        out.push_str("var _vite_importMeta = { url: self.location.href };\n");
+    }
+    let mut last = 0;
+    for (start, end, text) in finder.edits {
+        out.push_str(&code[last..start]);
+        out.push_str(text);
+        last = end;
+    }
+    out.push_str(&code[last..]);
+    Some(out)
+}
+
+#[cfg(test)]
+mod classic_worker_tests {
+    use super::rewrite_classic_worker_import_meta;
+
+    #[test]
+    fn import_meta_in_a_classic_worker_is_vites() {
+        let code = "const u = import.meta.url;\nif (import.meta.url === undefined) import.meta.url = \"https://localhost\";\nconst m = import.meta;\nconsole.log(\"import.meta.url stays in a string\");\n";
+        let out = rewrite_classic_worker_import_meta(code).unwrap();
+        assert!(out.starts_with("var _vite_importMeta = { url: self.location.href };\nconst u = self.location.href;\n"), "{out}");
+        // An assignment to `import.meta.url` goes through the object, as
+        // Vite's build leaves it.
+        assert!(
+            out.contains(
+                "self.location.href === undefined) _vite_importMeta.url = \"https://localhost\""
+            ),
+            "{out}"
+        );
+        assert!(out.contains("const m = _vite_importMeta;"), "{out}");
+        assert!(
+            out.contains("\"import.meta.url stays in a string\""),
+            "{out}"
+        );
+        assert_eq!(out.matches('\n').count(), code.matches('\n').count() + 1);
+        let compound = rewrite_classic_worker_import_meta("import.meta.url += \"a\";\nimport.meta.url ??= \"z\";\nconst eq = import.meta.url == \"b\";\n").unwrap();
+        assert!(
+            compound.contains("_vite_importMeta.url += \"a\";\n_vite_importMeta.url ??= \"z\";\nconst eq = self.location.href == \"b\";"),
+            "{compound}"
+        );
+        assert!(rewrite_classic_worker_import_meta("const x = 1;\n").is_none());
+        let reads =
+            rewrite_classic_worker_import_meta("new URL(\"/a.wasm\", '' + import.meta.url)\n")
+                .unwrap();
+        assert_eq!(reads, "new URL(\"/a.wasm\", '' + self.location.href)\n");
+    }
+
+    // rolldown's visitor leaves a member expression on `import.meta` that
+    // is not `.url` alone, so the bundler's own `import.meta.env` and
+    // `import.meta.ROLLUP_FILE_URL_<ref>` placeholders survive the worker
+    // bundle (a text rewrite of every `import.meta` left them `undefined`
+    // at runtime). A bare `import.meta` in any other position is the
+    // object, which the module then declares.
+    #[test]
+    fn only_import_meta_url_and_a_bare_import_meta_are_rewritten() {
+        let code = "const mode = import.meta.env.MODE;\nconst asset = import.meta.ROLLUP_FILE_URL_abc;\nconst dev = import.meta.env?.DEV;\n";
+        assert_eq!(rewrite_classic_worker_import_meta(code), None);
+        assert_eq!(
+            rewrite_classic_worker_import_meta("const u = import.meta.url;\n").unwrap(),
+            "const u = self.location.href;\n"
+        );
+        let bare = rewrite_classic_worker_import_meta(
+            "const m = import.meta;\nconst k = import.meta[\"url\"];\nconst o = import.meta?.url;\nimport.meta.url = \"x\";\nconst e = import.meta.env.MODE;\n",
+        )
+        .unwrap();
+        assert_eq!(
+            bare,
+            "var _vite_importMeta = { url: self.location.href };\nconst m = _vite_importMeta;\nconst k = _vite_importMeta[\"url\"];\nconst o = _vite_importMeta?.url;\n_vite_importMeta.url = \"x\";\nconst e = import.meta.env.MODE;\n"
+        );
+        // Inside functions, calls and templates alike, and nothing in a
+        // string.
+        let nested = rewrite_classic_worker_import_meta(
+            "function f() { return `${import.meta.url}?x` + \"import.meta.url\"; }\nself.onmessage = () => fetch(new URL(\"./a.bin\", import.meta.url));\n",
+        )
+        .unwrap();
+        assert_eq!(
+            nested,
+            "function f() { return `${self.location.href}?x` + \"import.meta.url\"; }\nself.onmessage = () => fetch(new URL(\"./a.bin\", self.location.href));\n"
+        );
+    }
+}

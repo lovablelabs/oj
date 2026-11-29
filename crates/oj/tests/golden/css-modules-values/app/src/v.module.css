@@ -1,0 +1,17 @@
+@value primary: tomato;
+@value gap: 4px;
+@value dark: color-mix(in srgb, primary, black);
+.a {
+  color: primary;
+  margin: gap;
+  gap: gap;
+  border: 1px solid dark;
+}
+@media (min-width: gap) {
+  .b {
+    color: primary;
+  }
+}
+.primary {
+  color: red;
+}

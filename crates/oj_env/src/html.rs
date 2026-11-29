@@ -3,16 +3,16 @@
 use std::collections::BTreeMap;
 
 /// The `%KEY%` substitution map for index.html, derived from the import.meta.env
-/// defines (Vite's htmlEnvHook: env = loadEnv + import.meta.env.* defines, with
-/// string values unwrapped from their JSON literal).
+/// defines (Vite's htmlEnvHook: env = loadEnv + import.meta.env.* defines, a
+/// define that parses to a string unwrapped from its JSON literal, any other
+/// the define's text as written: `{ "foo": "bar" }` keeps its spacing).
 pub fn html_env_map(defines: &[(String, String)]) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for (k, v) in defines {
         if let Some(name) = k.strip_prefix("import.meta.env.") {
             let raw = match serde_json::from_str::<serde_json::Value>(v) {
                 Ok(serde_json::Value::String(s)) => s,
-                Ok(other) => other.to_string(),
-                Err(_) => v.clone(),
+                Ok(_) | Err(_) => v.clone(),
             };
             env.insert(name.to_string(), raw);
         }

@@ -1,0 +1,15 @@
+@import url(https://x/y.css);
+@layer a, b;
+
+/* c */
+.b {
+}
+
+.b2 {
+}
+
+.x {
+}
+
+.y {
+}

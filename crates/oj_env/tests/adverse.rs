@@ -31,44 +31,56 @@ export =
 KEEP=kept
 ";
     let out = parse(src, &base());
+    // node's parseEnv reads the bare `export =` line as the key `export`
+    // (the prefix is dropped only when a key follows it); nothing else loads.
     assert_eq!(
         out,
-        vec![("KEEP".to_string(), "kept".to_string())],
-        "only the one well-formed line survives: {out:?}"
+        vec![
+            ("KEEP".to_string(), "kept".to_string()),
+            ("export".to_string(), String::new())
+        ],
+        "only the two lines node loads survive: {out:?}"
     );
 }
 
 #[test]
 fn any_nonempty_key_loads_like_node_parse_env() {
     // Vite 8 reads .env through node:util's parseEnv, which accepts `*`,
-    // spaces and non-ASCII in keys (verified against vite 8.2.1's loadEnv);
-    // the dotenv package's `[\w.-]+` charset was the Vite 7 era.
+    // spaces and non-ASCII in keys (verified against vite 8.4's loadEnv);
+    // the dotenv package's `[\w.-]+` charset was the Vite 7 era. node
+    // answers them sorted by key (its store is a std::map).
     let out = parse("*=c\nK Y=v\nclé=v\n%X%=v\nA-b.9_=ok\n", &base());
     let keys: Vec<&str> = out.iter().map(|(k, _)| k.as_str()).collect();
-    assert_eq!(keys, vec!["*", "K Y", "clé", "%X%", "A-b.9_"]);
+    assert_eq!(keys, vec!["%X%", "*", "A-b.9_", "K Y", "clé"]);
 }
 
 #[test]
 fn self_and_mutual_references_terminate_and_do_not_recurse() {
-    // Expansion only sees variables defined *before* the current line, so a
-    // self-reference resolves to empty rather than looping.
+    // dotenv-expand's self-reference check: a value the expansion already
+    // produced is not inserted again, so a self-reference is empty. A mutual
+    // pair: C takes D's value as written (`$C`) and stops there, since the
+    // result equals D's entry; D then sees C's `$C`, its own, and is empty.
+    // (Vite 8.4's loadEnv answers exactly this.)
     let m = map("A=$A\nB=${B}\nC=$D\nD=$C\n");
     assert_eq!(m["A"], "");
     assert_eq!(m["B"], "");
-    assert_eq!(m["C"], "");
-    assert_eq!(m["D"], "", "D sees C's (empty) value, not its own");
+    assert_eq!(m["C"], "$C");
+    assert_eq!(
+        m["D"], "",
+        "D sees its own value through C and takes the default"
+    );
 }
 
 #[test]
-fn expansion_is_one_pass_not_recursive() {
-    // A value that itself looks like a reference is not expanded again.
+fn expansion_recurses_as_dotenv_expand_does() {
+    // dotenv-expand searches the result again after every replacement, and
+    // node's parseEnv hands it values without their quotes: a single-quoted
+    // `'$INNER'` expands too, and a value that is itself a reference
+    // resolves through (Vite 8.4's loadEnv: every one of these is "payload").
     let m = map("INNER=payload\nMID=$INNER\nOUTER=$MID\nLITERAL='$INNER'\nVIA=$LITERAL\n");
     assert_eq!(m["OUTER"], "payload");
-    assert_eq!(m["LITERAL"], "$INNER");
-    assert_eq!(
-        m["VIA"], "$INNER",
-        "a stored `$INNER` must not be re-expanded on use"
-    );
+    assert_eq!(m["LITERAL"], "payload");
+    assert_eq!(m["VIA"], "payload");
 }
 
 #[test]
@@ -93,8 +105,9 @@ fn a_doubling_expansion_chain_is_capped_not_fatal() {
 #[test]
 fn unterminated_quotes_and_braces_do_not_panic() {
     let m = map("A=\"unterminated\nB='also unterminated\nC=${UNCLOSED\nD=$\nE=${}\nF=ok\n");
-    assert_eq!(m["A"], "unterminated");
-    assert_eq!(m["B"], "also unterminated");
+    // node keeps a quote that never closes as part of the value.
+    assert_eq!(m["A"], "\"unterminated");
+    assert_eq!(m["B"], "'also unterminated");
     assert_eq!(m["C"], "${UNCLOSED");
     assert_eq!(m["D"], "$");
     assert_eq!(m["E"], "${}", "an empty brace name is left literal");
@@ -123,13 +136,15 @@ fn non_ascii_values_survive_byte_for_byte() {
 
 #[test]
 fn non_ascii_keys_and_multibyte_boundaries_are_intact() {
-    // Node's parseEnv loads `TÍTULO`, so Vite 8 does too. Known gap: oj's `$`
-    // name scan is ASCII-only, so `${TÍTULO}` is not a reference here, where
-    // Vite 8's dotenv-expand resolves it ("holay"); whatever it does, it must
-    // not split a UTF-8 character.
-    let m = map("TÍTULO=hola\nX=${TÍTULO}y\n");
+    // Node's parseEnv loads `TÍTULO`, so Vite 8 does too, and a braced
+    // reference takes any name but braces, so dotenv-expand resolves
+    // `${TÍTULO}` ("holay"); a bare `$TÍTULO` is the ASCII name `$T`
+    // followed by `ÍTULO` (Vite 8.4's loadEnv: "tÍTULO" with T=t), and
+    // no UTF-8 character is split either way.
+    let m = map("TÍTULO=hola\nX=${TÍTULO}y\nT=t\nY=$TÍTULO\n");
     assert_eq!(m["TÍTULO"], "hola");
-    assert!(m["X"].is_char_boundary(m["X"].len()));
+    assert_eq!(m["X"], "holay");
+    assert_eq!(m["Y"], "tÍTULO");
 }
 
 #[test]
@@ -141,10 +156,12 @@ fn control_bytes_and_crlf_are_handled() {
 }
 
 #[test]
-fn duplicate_keys_take_the_last_value_and_see_the_previous_one() {
+fn duplicate_keys_take_the_last_value_as_a_self_reference() {
+    // node's parseEnv keeps one entry per key, the last value: the earlier
+    // assignment is gone before expansion, so `$A` refers to the entry
+    // itself and takes the default (Vite 8.4's loadEnv: "-second").
     let out = parse("A=first\nA=$A-second\n", &base());
-    assert_eq!(out.len(), 2, "both assignments are reported in order");
-    assert_eq!(out[1], ("A".to_string(), "first-second".to_string()));
+    assert_eq!(out, vec![("A".to_string(), "-second".to_string())]);
 }
 
 #[test]

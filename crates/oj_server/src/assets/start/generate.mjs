@@ -85,41 +85,37 @@ async function main() {
   // router entry and, when there is one, the start entry (start-plugin-core's
   // route-tree-footer); the app's Register interface, and so every typed route, is
   // keyed off it. Without the same block the tree written here is a different
-  // file from the one the framework's tooling produces.
-  function routerEntry() {
+  // file from the one the framework's tooling produces. oj resolves both
+  // entries as Start did (its `srcDirectory`, `router.entry` and
+  // `start.entry`, read off the extracted aliases) and passes them in
+  // (OJ_ROUTER_ENTRY; OJ_START_ENTRY, empty for the framework's default);
+  // the `src/`-rooted probes below serve a bare `node generate.mjs` only.
+  // Start's extension ladder (resolve-entries.ts): `.ts` before `.tsx`.
+  const START_ENTRY_EXTS = [".ts", ".js", ".mts", ".mjs", ".tsx", ".jsx"];
+  function probeEntry(importName, baseName) {
     try {
-      const declared = JSON.parse(readFileSync(pathJoin(root, "package.json"), "utf8")).imports?.[
-        "#tanstack-router-entry"
-      ];
+      const declared = JSON.parse(readFileSync(pathJoin(root, "package.json"), "utf8")).imports?.[importName];
       if (typeof declared === "string") {
         const p = pathResolve(root, declared);
         if (existsSync(p)) return p;
       }
     } catch {}
-    for (const ext of [".tsx", ".ts", ".jsx", ".js"]) {
-      const p = pathResolve(root, "src/router" + ext);
-      if (existsSync(p)) return p;
-    }
-    return pathResolve(root, "src/router.tsx");
-  }
-
-  // start-plugin-core's resolveStartEntryPlan (the same ladder as oj's
-  // `#tanstack-start-entry` alias): null = the framework's default entry.
-  function startEntry() {
-    try {
-      const declared = JSON.parse(readFileSync(pathJoin(root, "package.json"), "utf8")).imports?.[
-        "#tanstack-start-entry"
-      ];
-      if (typeof declared === "string") {
-        const p = pathResolve(root, declared);
-        if (existsSync(p)) return p;
-      }
-    } catch {}
-    for (const ext of [".ts", ".js", ".mts", ".mjs", ".tsx", ".jsx"]) {
-      const p = pathResolve(root, "src/start" + ext);
+    for (const ext of START_ENTRY_EXTS) {
+      const p = pathResolve(root, "src/" + baseName + ext);
       if (existsSync(p)) return p;
     }
     return null;
+  }
+  function routerEntry() {
+    if (process.env.OJ_ROUTER_ENTRY) return pathResolve(root, process.env.OJ_ROUTER_ENTRY);
+    return probeEntry("#tanstack-router-entry", "router") ?? pathResolve(root, "src/router.tsx");
+  }
+  // null = the framework's default entry.
+  function startEntry() {
+    if (process.env.OJ_START_ENTRY !== undefined) {
+      return process.env.OJ_START_ENTRY ? pathResolve(root, process.env.OJ_START_ENTRY) : null;
+    }
+    return probeEntry("#tanstack-start-entry", "start");
   }
 
   function importPath(abs) {

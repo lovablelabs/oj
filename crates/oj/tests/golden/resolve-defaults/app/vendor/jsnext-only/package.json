@@ -1,0 +1,6 @@
+{
+  "name": "jsnext-only",
+  "version": "1.0.0",
+  "main": "index.cjs.js",
+  "jsnext:main": "index.esm.js"
+}

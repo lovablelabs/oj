@@ -52,17 +52,20 @@ pub(crate) fn is_config_dependency(path: &Path) -> bool {
 
 /// The config and env files oj reads once at startup, so a change to one
 /// restarts the server: the mode's env files in `env_dir` (Vite's
-/// getEnvFilesForMode), every config flavor at the root, and `--config`.
+/// getEnvFilesForMode; none under `envDir: false`), every config flavor at
+/// the root, and `--config`.
 /// Only these paths: the same names elsewhere (a sibling package's `.env`, a
 /// nested `postcss.config.js`) are files like any other, as in Vite, whose
 /// restart check is `file === configFile` or one of the mode's env files.
 pub(crate) fn restart_files(
     root: &Path,
-    env_dir: &Path,
+    env_dir: Option<&Path>,
     mode: &str,
     config_file: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = oj_env::env_files(env_dir, mode).into();
+    let mut files: Vec<PathBuf> = env_dir
+        .map(|dir| oj_env::env_files(dir, mode).into())
+        .unwrap_or_default();
     for base in [
         "vite.config",
         "oj.config",

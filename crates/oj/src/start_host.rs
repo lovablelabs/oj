@@ -481,25 +481,11 @@ fn worker_type_of(spec: &str) -> &'static str {
 /// resolved targets under the app or the start cache dir. start-server-core
 /// imports these by bare specifier and expects the bundler to answer; one the
 /// host does not map fails every document request.
-/// The `#tanstack-start-entry` target: the app's `src/start.*` when one
-/// exists, else the bundled stub. Upstream resolves this entry the same way
-/// (`startFilePath ?? defaultEntryPaths.start` in start-plugin-core's
-/// planning.ts), and its default entry is exactly the stub's content
-/// (`export const startInstance = undefined`). Resolving to the stub while a
-/// real `src/start.ts` exists silently drops the app's `createStart` options:
-/// request middleware server-side and function middleware on every server-fn
-/// call. The app's package.json `imports` still wins over both in
-/// `resolve_inner`.
-fn start_entry_target(root: &Path, cache: &Path) -> PathBuf {
-    start_file(root).unwrap_or_else(|| cache.join("start-entry.ts"))
-}
-
-/// Upstream's `src/start` lookup (start-plugin-core's resolveStartEntryPlan):
-/// exsolve with these extensions in this order, no directory index.
-const START_ENTRY_EXTS: [&str; 6] = [".ts", ".js", ".mts", ".mjs", ".tsx", ".jsx"];
-
+/// Upstream's `src/start` lookup with no extracted alias (start-plugin-core's
+/// resolveStartEntryPlan under the default `srcDirectory`): exsolve with
+/// Start's extensions in its order, no directory index.
 fn start_file(root: &Path) -> Option<PathBuf> {
-    START_ENTRY_EXTS
+    crate::start_bundle::START_ENTRY_EXTS
         .iter()
         .map(|ext| root.join(format!("src/start{ext}")))
         .find(|p| p.is_file())
@@ -530,16 +516,32 @@ pub(crate) fn app_start_entry(root: &Path) -> Option<PathBuf> {
     start_file(root)
 }
 
-fn framework_aliases(root: &Path, cache: &Path) -> Vec<(String, PathBuf)> {
+/// `entries`: the router and start entries as Start resolved them
+/// ([`crate::start_bundle::StartEntries`]). The `#tanstack-start-entry`
+/// target is the app's file when it has one, else the bundled stub: upstream
+/// resolves this entry the same way (`startFilePath ?? defaultEntryPaths.start`
+/// in start-plugin-core's planning.ts), and its default entry is exactly the
+/// stub's content (`export const startInstance = undefined`). Resolving to
+/// the stub while a real start entry exists silently drops the app's
+/// `createStart` options: request middleware server-side and function
+/// middleware on every server-fn call. The app's package.json `imports`
+/// still wins over both in `resolve_inner`.
+fn framework_aliases(
+    cache: &Path,
+    entries: &crate::start_bundle::StartEntries,
+) -> Vec<(String, PathBuf)> {
     vec![
-        ("#tanstack-router-entry".into(), root.join("src/router")),
+        ("#tanstack-router-entry".into(), entries.router.clone()),
         (
             "#tanstack-start-entry".into(),
-            start_entry_target(root, cache),
+            entries
+                .start
+                .clone()
+                .unwrap_or_else(|| cache.join("start-entry.ts")),
         ),
         (
             "#tanstack-start-plugin-adapters".into(),
-            cache.join("plugin-adapters.ts"),
+            cache.join("empty-plugin-adapters.ts"),
         ),
         (
             "#tanstack-start-server-fn-resolver".into(),
@@ -614,8 +616,9 @@ impl StartHost {
         no_external: oj_config::SsrExternals,
         public_dir: Option<PathBuf>,
         inline_limit: u64,
+        entries: &crate::start_bundle::StartEntries,
     ) -> Arc<StartHost> {
-        let aliases = framework_aliases(&root, cache);
+        let aliases = framework_aliases(cache, entries);
         Arc::new(StartHost {
             bridge,
             root,
@@ -1586,6 +1589,7 @@ impl StartEngine {
         public_dir: Option<PathBuf>,
         inline_limit: u64,
         init_env: Vec<(String, String)>,
+        entries: &crate::start_bundle::StartEntries,
     ) -> anyhow::Result<StartEngine> {
         let bootstrap = cache.join("start-bootstrap.mjs");
         std::fs::write(&bootstrap, START_BOOTSTRAP_JS)?;
@@ -1596,6 +1600,7 @@ impl StartEngine {
             no_external,
             public_dir,
             inline_limit,
+            entries,
         );
         let engine = spawn_engine(&root, &host)?;
         Ok(StartEngine {
@@ -2240,7 +2245,11 @@ mod tests {
     fn the_start_host_maps_every_framework_virtual_module() {
         let root = Path::new("/app");
         let cache = Path::new("/app/.oj-cache/v1/start");
-        let aliases = framework_aliases(root, cache);
+        let entries = crate::start_bundle::StartEntries {
+            router: root.join("src/router.tsx"),
+            start: None,
+        };
+        let aliases = framework_aliases(cache, &entries);
         for spec in [
             "tanstack-start-manifest:v",
             "tanstack-start-injected-head-scripts:v",
@@ -2265,19 +2274,39 @@ mod tests {
     // Falling to the stub while a real src/start.ts exists silently drops the
     // app's createStart middleware: request middleware server-side, and
     // function middleware on every server-fn call (an app attaching auth
-    // there gets Unauthorized from every authed server fn).
+    // there gets Unauthorized from every authed server fn). The router entry
+    // is the file Start resolved (its `srcDirectory` and `router.entry`),
+    // not a fixed `src/router`.
     #[test]
     fn the_start_entry_alias_prefers_the_apps_src_start() {
         let root = std::env::temp_dir().join(format!("oj-startentry-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("app")).unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("app/router.tsx"), "").unwrap();
         let cache = root.join(".oj-cache/v1/start");
+        let config: oj_config::OjConfig = serde_json::from_value(serde_json::json!({
+            "resolve": { "alias": { "#tanstack-router-entry": root.join("app/router.tsx").to_string_lossy() } }
+        }))
+        .unwrap();
+        let target = |find: &str| -> PathBuf {
+            let entries = crate::start_bundle::StartEntries::resolve(&config, &root);
+            framework_aliases(&cache, &entries)
+                .into_iter()
+                .find(|(f, _)| f == find)
+                .map(|(_, p)| p)
+                .unwrap()
+        };
 
-        let stub = start_entry_target(&root, &cache);
         assert_eq!(
-            stub,
+            target("#tanstack-start-entry"),
             cache.join("start-entry.ts"),
             "no src/start.* means the framework-default stub"
+        );
+        assert_eq!(
+            target("#tanstack-router-entry"),
+            root.join("app/router.tsx"),
+            "the router entry Start aliased, under its srcDirectory"
         );
 
         std::fs::write(
@@ -2286,10 +2315,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            start_entry_target(&root, &cache),
+            target("#tanstack-start-entry"),
             root.join("src/start.ts"),
             "an existing src/start.* wins"
         );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // Upstream's ladder, not probe(): .js outranks .tsx, and a src/start/

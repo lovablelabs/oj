@@ -170,8 +170,13 @@ try {
   if (!assets.some((f) => /^vendor-react-.*\.js$/.test(f))) {
     throw new Error("prod client build has no vendor-react chunk (codeSplitting not honored)");
   }
-  if (!assets.some((f) => /^vendor-tanstack-.*\.js$/.test(f))) {
-    throw new Error("prod client build has no vendor-tanstack chunk (function-named group lost)");
+  // The function-named group (no `test`) makes no chunk of its own in a build
+  // on Vite 8.4's rolldown (1.3.2): `vite build` of this very app and groups
+  // writes index, rolldown-runtime, vendor-react and vendor-scheduler alone,
+  // and oj's client build is held to that. The function still runs (the
+  // walk group's log below proves the pass calls into the host).
+  if (assets.some((f) => /^vendor-tanstack-.*\.js$/.test(f))) {
+    throw new Error("prod client build has a vendor-tanstack chunk, which vite build does not write");
   }
   if (!buildLog.includes("chunk-policy-walk:")) {
     throw new Error(`the getModuleInfo walk group never ran in the prod build:\n${buildLog.slice(-800)}`);

@@ -576,6 +576,7 @@ pub async fn start_dev(
             public_dir.clone(),
             crate::start_bundle::assets::client_inline_limit(&config),
             init_env,
+            &crate::start_bundle::StartEntries::resolve(&config, &root),
         )?);
         (engine, public_dir, oj_config::html_csp_nonce(&config))
     };
@@ -1122,6 +1123,9 @@ struct RoutePaths {
     options: Option<String>,
     /// Start's generator ran with a `virtualRouteConfig`.
     virtual_config: bool,
+    /// The router and start entries the tree's footer imports its types
+    /// from (start-plugin-core's route-tree-footer), as Start resolved them.
+    entries: crate::start_bundle::StartEntries,
 }
 
 impl RoutePaths {
@@ -1132,6 +1136,7 @@ impl RoutePaths {
             tree: oj_config::start_route_tree(config, root),
             options: options.map(|o| serde_json::Value::Object(o.clone()).to_string()),
             virtual_config: options.is_some_and(|o| o.contains_key("virtualRouteConfig")),
+            entries: crate::start_bundle::StartEntries::resolve(config, root),
         }
     }
 
@@ -2748,15 +2753,11 @@ fn script_inputs(
         .map_err(|e| anyhow::anyhow!(e))?;
     // `.env` files come from `envDir` and only `envPrefix` variables are exposed
     // (Vite's loadEnv), not the root and `VITE_` unconditionally.
-    let env_dir = match config.env_dir.as_deref() {
-        Some(d) => root.join(d),
-        None => root.to_path_buf(),
-    };
-    let app_env = oj_env::AppEnv::resolve(
+    let app_env = oj_env::AppEnv::resolve_in(
         env,
-        &env_dir,
+        oj_config::env_dir(&config, root).as_deref(),
         mode,
-        oj_config::env_prefixes(&config),
+        oj_config::resolve_env_prefix(&config).map_err(|e| anyhow::anyhow!(e))?,
         "development",
     );
     Ok(ScriptInputs { config, app_env })
@@ -2793,7 +2794,28 @@ pub(crate) fn configured_start_server_entry(
         .into_iter()
         .find(|(find, _)| find == "virtual:tanstack-start-server-entry")
         .map(|(_, replacement)| replacement)?;
-    let path = PathBuf::from(target.split('?').next().unwrap_or(&target));
+    app_entry_file(root, &target)
+}
+
+/// The app's own Start client entry (`tanstackStart({ client: { entry } })`, or
+/// its `src/client.tsx` by convention), as Start's config hook aliases
+/// `virtual:tanstack-start-client-entry` to it: an app file, never the
+/// framework's default entry under node_modules (oj's stub stands in for that).
+pub(crate) fn configured_start_client_entry(
+    config: &oj_config::OjConfig,
+    root: &Path,
+) -> Option<PathBuf> {
+    let target = oj_config::resolve_alias(config, "client")
+        .into_iter()
+        .find(|(find, _)| find == "virtual:tanstack-start-client-entry")
+        .map(|(_, replacement)| replacement)?;
+    app_entry_file(root, &target)
+}
+
+/// `target`, an alias replacement, as an app file: absolute or root-relative,
+/// under the root, outside node_modules, and a file.
+fn app_entry_file(root: &Path, target: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(target.split('?').next().unwrap_or(target));
     let path = if path.is_absolute() {
         path
     } else {
@@ -2810,49 +2832,39 @@ pub(crate) fn configured_start_server_entry(
     Some(real)
 }
 
-/// The Start build's outDir (`--out`, else `build.outDir`, else `dist`),
-/// emptied by Vite's emptyOutDir rule as in `oj build`: one outside the root
-/// is left alone unless `--emptyOutDir`/`build.emptyOutDir` says otherwise,
-/// and the root itself is never emptied.
-fn prepare_start_out_dir(
-    root: &Path,
-    out: Option<PathBuf>,
-    build_cfg: &oj_config::BuildConfig,
-    empty_out_dir: bool,
-) -> anyhow::Result<PathBuf> {
+/// The Start build's outDir (`--out`, else `build.outDir`, else `dist`).
+/// The build empties it (or, under @cloudflare/vite-plugin, each
+/// environment's directory under it) by Vite's emptyOutDir rule once it
+/// knows the layout (see `start_bundle::prod::build`).
+fn start_out_dir(root: &Path, out: Option<PathBuf>, build_cfg: &oj_config::BuildConfig) -> PathBuf {
     let out = out
         .or_else(|| build_cfg.out_dir.as_ref().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("dist"));
-    let out_dir = if out.is_absolute() {
+    if out.is_absolute() {
         out
     } else {
         root.join(out)
-    };
-    let empty = if empty_out_dir {
-        Some(true)
-    } else {
-        build_cfg.empty_out_dir
-    };
-    crate::build::prepare_out_dir(root, &out_dir, empty)?;
-    Ok(out_dir)
+    }
 }
 
 pub async fn start_build(
     root: PathBuf,
-    config_file: Option<PathBuf>,
     mode: &str,
-    out: Option<PathBuf>,
-    empty_out_dir: bool,
+    cli: crate::build::CliOptions,
     rolldown: tokio::runtime::Handle,
 ) -> anyhow::Result<()> {
     let root = root
         .canonicalize()
         .map_err(|e| anyhow::anyhow!("app root not found: {}: {e}", root.display()))?;
+    let config_file = cli.config.clone();
     let cache = oj_cache::cache_root(&root).join("start");
     oj_server::prepare_cache_root(&root);
     oj_server::write_start_assets(&cache)?;
     // The build options Vite resolves for a Start app too: `--out`/`build.outDir`,
-    // `base`, `build.sourcemap`, `build.minify`.
+    // `base`, `build.sourcemap`, `build.minify`. The command line is the inline
+    // config the file's hooks see (Vite's CLI hands it to resolveConfig):
+    // Start's config hook derives the client's outDir from `build.outDir`.
+    oj_server::plugins::set_cli_inline(&root, cli.inline_config());
     let mut config = oj_config::load_with(&root, "build", mode).unwrap_or_default();
     oj_server::plugins::adopt_vite_config_values(
         &mut config,
@@ -2866,15 +2878,11 @@ pub async fn start_build(
     // NODE_ENV=development makes a development build, else production. The
     // shell's NODE_ENV comes from the startup snapshot, so nothing an engine
     // writes process-wide can change the build's env rule.
-    let env_dir = match config.env_dir.as_deref() {
-        Some(d) => root.join(d),
-        None => root.to_path_buf(),
-    };
-    let app_env = oj_env::AppEnv::resolve(
+    let app_env = oj_env::AppEnv::resolve_in(
         oj_env::get(),
-        &env_dir,
+        oj_config::env_dir(&config, &root).as_deref(),
         mode,
-        oj_config::env_prefixes(&config),
+        oj_config::resolve_env_prefix(&config).map_err(|e| anyhow::anyhow!(e))?,
         "production",
     );
     // The route tree is generated under the build's own config and env, as
@@ -2890,11 +2898,17 @@ pub async fn start_build(
         .await??;
     }
     let build_cfg = config.build.clone().unwrap_or_default();
-    let out_dir = prepare_start_out_dir(&root, out, &build_cfg, empty_out_dir)?;
+    let out_dir = start_out_dir(&root, cli.out.clone(), &build_cfg);
     let output = crate::start_bundle::prod::BuildOutput {
         out_dir: out_dir.clone(),
+        // The command line's `--emptyOutDir [false]` over the config's.
+        empty_out_dir: cli.empty_out_dir.or(build_cfg.empty_out_dir),
         sourcemap: oj_config::build_sourcemap(&config),
-        minify: oj_config::build_minify(&config),
+        minifier: oj_config::build_minifier(&config),
+        // The client environment's own `build.sourcemap` before the top
+        // level's, as Vite resolves each environment's build options.
+        client_sourcemap: crate::start_bundle::environment_sourcemap_setting(&config, "client")
+            .unwrap_or(oj_config::Sourcemap::Off),
         prerender: build_cfg.prerender.clone().unwrap_or_default(),
     };
     let start = crate::start_bundle::StartConfig {
@@ -2926,6 +2940,9 @@ pub async fn start_build(
 /// generate.mjs); a generator built into oj is keyed by oj's version alone.
 /// `env`: what the codegen script's `process.env` holds; the route tree's
 /// generator runs app code (virtual route configs) that can read it.
+/// What the server-fn resolver oj writes looks like; bumped with it.
+const SERVER_FN_RESOLVER_SHAPE: &str = "providers:tss-serverfn-split;ids:sha256(file--name)";
+
 fn codegen_store(
     root: &Path,
     cache: &Path,
@@ -2965,6 +2982,13 @@ fn codegen_store(
     .to_vec();
     // The server-fn finder resolves an import through the tsconfig `paths`.
     if kind.starts_with("server-fn") {
+        // The resolver's shape is oj's own: a change to what it writes (the
+        // provider ids it imports, the function ids it keys) must miss a
+        // cache a build of the same oj version left, or the bundle's callers
+        // and resolver disagree (a stale resolver imported the modules whole,
+        // and the split callers had no handler to reach).
+        extra.extend_from_slice(SERVER_FN_RESOLVER_SHAPE.as_bytes());
+        extra.push(0);
         names.extend(
             resolution_configs(root)
                 .iter()
@@ -3140,9 +3164,22 @@ fn generate_route_tree(
     for (name, path) in [
         ("OJ_ROUTES_DIRECTORY", &routes.dir),
         ("OJ_GENERATED_ROUTE_TREE", &routes.tree),
+        ("OJ_ROUTER_ENTRY", &routes.entries.router),
     ] {
         script_env.push((name.to_string(), path.to_string_lossy().into_owned()));
     }
+    // The start entry the footer names, empty for the framework's default:
+    // the variable is always set, so generate.mjs never falls back to its
+    // own `src/start.*` probe under oj.
+    script_env.push((
+        "OJ_START_ENTRY".to_string(),
+        routes
+            .entries
+            .start
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    ));
     script_env.extend(
         routes
             .options
@@ -6132,22 +6169,34 @@ mod tests {
             std::fs::write(dir.join("keep.txt"), "x").unwrap();
         }
         let cfg = oj_config::BuildConfig::default();
+        // The outDir as `start_build` resolves it, emptied as the build
+        // empties a Node server layout's (the command line's `--emptyOutDir`
+        // over the config's).
+        let prepare_start_out_dir = |root: &Path,
+                                     out: Option<PathBuf>,
+                                     cfg: &oj_config::BuildConfig,
+                                     empty: Option<bool>|
+         -> anyhow::Result<PathBuf> {
+            let dir = start_out_dir(root, out, cfg);
+            crate::build::prepare_out_dir(root, &dir, empty.or(cfg.empty_out_dir))?;
+            Ok(dir)
+        };
 
         // Inside the root: emptied, `.git` kept.
-        let dist = prepare_start_out_dir(&root, None, &cfg, false).unwrap();
+        let dist = prepare_start_out_dir(&root, None, &cfg, None).unwrap();
         assert_eq!(dist, root.join("dist"));
         assert!(!dist.join("keep.txt").exists());
         assert!(dist.join(".git").is_dir());
 
         // Outside the root: left alone.
-        prepare_start_out_dir(&root, Some(outside.clone()), &cfg, false).unwrap();
+        prepare_start_out_dir(&root, Some(outside.clone()), &cfg, None).unwrap();
         assert!(
             outside.join("keep.txt").exists(),
             "an outside outDir was emptied"
         );
 
         // `--emptyOutDir` and `build.emptyOutDir: true` opt in.
-        prepare_start_out_dir(&root, Some(outside.clone()), &cfg, true).unwrap();
+        prepare_start_out_dir(&root, Some(outside.clone()), &cfg, Some(true)).unwrap();
         assert!(!outside.join("keep.txt").exists());
         std::fs::write(outside.join("keep.txt"), "x").unwrap();
         let opted = oj_config::BuildConfig {
@@ -6155,7 +6204,7 @@ mod tests {
             out_dir: Some(outside.display().to_string()),
             ..Default::default()
         };
-        prepare_start_out_dir(&root, None, &opted, false).unwrap();
+        prepare_start_out_dir(&root, None, &opted, None).unwrap();
         assert!(!outside.join("keep.txt").exists());
 
         // `build.emptyOutDir: false` keeps an inside outDir.
@@ -6164,12 +6213,12 @@ mod tests {
             empty_out_dir: Some(false),
             ..Default::default()
         };
-        prepare_start_out_dir(&root, None, &kept, false).unwrap();
+        prepare_start_out_dir(&root, None, &kept, None).unwrap();
         assert!(root.join("dist/keep.txt").exists());
 
         // The root itself is refused even when asked.
         std::fs::write(root.join("src.ts"), "x").unwrap();
-        assert!(prepare_start_out_dir(&root, Some(root.clone()), &cfg, true).is_err());
+        assert!(prepare_start_out_dir(&root, Some(root.clone()), &cfg, Some(true)).is_err());
         assert!(root.join("src.ts").exists());
     }
 

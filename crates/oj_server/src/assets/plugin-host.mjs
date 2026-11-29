@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { createHash } from "node:crypto";
 import { readFile, stat as fsStat } from "node:fs/promises";
-import { createRequire, isBuiltin } from "node:module";
+import { builtinModules, createRequire, isBuiltin } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, isAbsolute, join, posix, relative, resolve as pathResolve } from "node:path";
 import { foldIncludeSnapshot } from "./discovered-deps.mjs";
@@ -110,8 +110,37 @@ function mergeConfigLite(defaults, overrides, rootPath = "") {
   return merged;
 }
 
+// Vite's mergeWithDefaults: a default is replaced by the user's value, never
+// joined with it (mergeConfigLite joins arrays, as Vite's mergeConfig does
+// for two user configs: a string default and the user's `build.target` list
+// made `["modules", ...]`). Only `undefined` leaves the default standing: a
+// `null` is the user's value (utils.ts: "let null to set the value (e.g.
+// `server.watch: null`)").
+function mergeWithDefaults(defaults, value) {
+  const out = { ...defaults };
+  for (const key of Object.keys(value ?? {})) {
+    const v = value[key];
+    if (v === undefined) continue;
+    const d = out[key];
+    out[key] = isPlainObject(d) && isPlainObject(v) ? mergeWithDefaults(d, v) : v;
+  }
+  return out;
+}
+
 const pluginsPath = ojEngineBoot ? ojEngineBoot.pluginsPath : process.argv[2];
 const initial = JSON.parse((ojEngineBoot ? ojEngineBoot.initialJson : process.argv[3]) ?? "{}");
+// A `null` in oj's own config values is an option oj did not set (an unset
+// Rust Option serializes as null), never a user's `null`: Vite's inline
+// config carries no nulls, and mergeWithDefaults takes a null as a value (as
+// Vite's does, for `server.watch: null`). Dropped here, once.
+function withoutNulls(v) {
+  if (Array.isArray(v)) return v.map(withoutNulls);
+  if (!v || typeof v !== "object") return v;
+  const out = {};
+  for (const [k, x] of Object.entries(v)) if (x !== null) out[k] = withoutNulls(x);
+  return out;
+}
+if (initial.config && typeof initial.config === "object") initial.config = withoutNulls(initial.config);
 
 // PROCESS ISOLATION for the in-process host, before any plugin or config code
 // (and before the NODE_ENV pre-set below) can observe it. The node child kept
@@ -218,16 +247,16 @@ if (ojEngineBoot) {
   } catch {}
 }
 
-process.env.VITE_CONFIG_NATIVE_IGNORE_WARNING ??= "true";
 // Vite's ConfigEnv (config.ts): `{ mode, command, isSsrBuild, isPreview }`.
 // Vite computes it once, before any environment exists, from the inline
-// config alone (`command === "build" && !!config.build?.ssr`); oj passes no
-// inline build.ssr, and a builder (Start, every environment build) resolves
-// one config for all environments, so isSsrBuild is false in every host,
+// config alone (`command === "build" && !!config.build?.ssr`): the command
+// line's `--ssr` is the one inline build.ssr, so it is true in a build host
+// under that flag alone; a builder (Start, every environment build) resolves
+// one config for all environments, so it is false in every host otherwise,
 // the ssr one included.
 const hostEnvName = initial.environment?.name ?? "client";
 const env = { command: "serve", mode: "development", ...(initial.env ?? {}) };
-env.isSsrBuild = env.isSsrBuild ?? false;
+env.isSsrBuild = env.isSsrBuild ?? (env.command === "build" && !!initial.cliInline?.build?.ssr);
 env.isPreview = env.isPreview ?? false;
 
 // The twin NODE_ENV block below reads the command through this alias (the
@@ -261,6 +290,84 @@ const ssrEnvBase = globalThis.__ojConfigRun?.envBefore
   ? { ...globalThis.__ojConfigRun.envBefore, NODE_ENV: globalThis.__ojConfigRun.envBefore.NODE_ENV ?? defaultNodeEnv }
   : { ...process.env };
 
+// Vite's NODE_ENV from the mode's `.env` files (config.ts 1855-1872):
+// loadEnv reads them under `envDir` and sets VITE_USER_NODE_ENV from their
+// NODE_ENV when the shell left it undefined; `development` there makes
+// process.env.NODE_ENV "development" unless the shell set NODE_ENV, any other
+// value is ignored (Rust prints Vite's warning). A single resolve runs its
+// config hooks before that step, but Vite's builder (every build here)
+// resolves the config again per environment with process.env.NODE_ENV
+// already set, so the plugins' config hooks see the resolved value (Start's
+// createViteDefineConfig defines `process.env.NODE_ENV` from it). Set before
+// the hooks run; the value Rust resolved (`initial.env.nodeEnv`), when it
+// sends one, stands in for reading the files here. The config-hook env delta
+// starts from the value set here, not the pre-set.
+function applyUserNodeEnv(userConfig) {
+  if (nodeEnvWasSet) return;
+  const fromRust = initial.env?.nodeEnv;
+  let nodeEnv = typeof fromRust === "string" && fromRust ? fromRust : null;
+  if (!nodeEnv) {
+    let userNodeEnv = process.env.VITE_USER_NODE_ENV;
+    if (userNodeEnv === undefined) {
+      userNodeEnv = dotenvNodeEnv(userConfig);
+      if (userNodeEnv) {
+        process.env.VITE_USER_NODE_ENV = userNodeEnv;
+        ssrEnvBase.VITE_USER_NODE_ENV = userNodeEnv;
+      }
+    }
+    nodeEnv = userNodeEnv === "development" ? "development" : defaultNodeEnv;
+  }
+  process.env.NODE_ENV = nodeEnv;
+  ssrEnvBase.NODE_ENV = nodeEnv;
+}
+// The NODE_ENV the mode's `.env` files assign, as Vite's loadEnv reads it
+// (env.ts getEnvFilesForMode: `.env`, `.env.local`, `.env.<mode>`,
+// `.env.<mode>.local` under `envDir`, a later file's value over an earlier
+// one's, read before any expansion; `envDir: false`, or the deprecated
+// `envFile: false`, reads none). An empty value is unset, as `parsed.NODE_ENV
+// &&` leaves it.
+function dotenvNodeEnv(userConfig) {
+  const root = initial.config?.root ?? process.cwd();
+  const configured = userConfig?.envDir ?? initial.config?.envDir;
+  if (userConfig?.envFile === false || configured === false) return undefined;
+  const envDir = typeof configured === "string" ? pathResolve(root, configured) : root;
+  let value;
+  for (const file of [".env", ".env.local", `.env.${env.mode}`, `.env.${env.mode}.local`]) {
+    const path = join(envDir, file);
+    let text;
+    try {
+      const st = statSync(path);
+      if (!st.isFile() && !st.isFIFO()) continue;
+      text = readFileSync(path, "utf8");
+    } catch {
+      continue;
+    }
+    const parsed = parseDotenv(text);
+    if (Object.hasOwn(parsed, "NODE_ENV")) value = parsed.NODE_ENV;
+  }
+  return value || undefined;
+}
+// dotenv's parse (what node's util.parseEnv and Vite's loadEnv follow):
+// `KEY=value` lines, an optional `export`, single, double or backtick quotes
+// (a double-quoted value expands `\n`), `#` comments; a key assigned twice
+// in one file takes the later value.
+function parseDotenv(text) {
+  const out = {};
+  const LINE =
+    /(?:^|^)\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)/gm;
+  const lines = text.replace(/\r\n?/gm, "\n");
+  let match;
+  while ((match = LINE.exec(lines)) != null) {
+    const key = match[1];
+    let value = (match[2] || "").trim();
+    const quote = value[0];
+    value = value.replace(/^(['"`])([\s\S]*)\1$/gm, "$2");
+    if (quote === '"') value = value.replace(/\\n/g, "\n").replace(/\\r/g, "\r");
+    out[key] = value;
+  }
+  return out;
+}
+
 // resolve.alias from the app's own vite config (loaded below for its plugins).
 // oj applies aliases in its Rust resolver and does not forward them in the
 // config it hands the host, so createResolver — which plugins like wyw-in-js use
@@ -293,6 +400,14 @@ const ojStartMode = initial.ojStartMode === true;
 // `this.resolve` that no plugin answers ends in that bundler's resolution
 // (the `bundlerResolve` reverse RPC), as it ends in Rollup's under Vite.
 const ojBundleHost = initial.ojBundleHost === true;
+// @stylexjs/unplugin in a Start build: the package's stand-in (oj_js
+// stand_ins) composes the package's real plugin, its hooks over the shared
+// rule store, with oj's compiler as the `transform`, through this host. An
+// app driving the plugin's hooks itself (two instances splitting one sheet
+// by file) then runs as under Vite; an instance a config lists as it is
+// goes back to oj's native path (nativeStylexStandIn).
+const stylexStandIns = new WeakSet();
+if (ojStartMode && command === "build") installStylexHost();
 // In start mode framework plugins oj reimplements natively (vite:*,
 // tanstack's compiler plugins) must not transform SSR modules or a native
 // Start bundle's — the Start pipeline does their work (server-fn rewrite,
@@ -629,7 +744,7 @@ function lightningcssTargets(esbuildTarget) {
 
 function withResolvedDefaults(config) {
   const c = config ?? {};
-  const merged = mergeConfigLite(
+  const merged = mergeWithDefaults(
     {
       command: env.command,
       mode: env.mode,
@@ -640,18 +755,19 @@ function withResolvedDefaults(config) {
       // custom `--mode staging` build is still a production build.
       isProduction: process.env.NODE_ENV === "production",
       experimental: {},
-      // Vite's resolved `build` carries defaults plugins read in configResolved
+      // Vite 8's resolved `build` defaults, which plugins read in configResolved
       // (e.g. UnoCSS resolves `config.build.outDir` and reads
-      // `config.build.rollupOptions.output`). User config overrides these.
+      // `config.build.rollupOptions.output`) and oj's own build reads back (the
+      // minifier, the target esbuild gets). User config overrides these.
       build: {
-        target: "modules",
+        target: BASELINE_WIDELY_AVAILABLE_TARGET,
         outDir: "dist",
         assetsDir: "assets",
         assetsInlineLimit: 4096,
         cssCodeSplit: true,
         sourcemap: false,
         rollupOptions: {},
-        minify: "esbuild",
+        minify: "oxc",
         reportCompressedSize: true,
         chunkSizeWarningLimit: 500,
       },
@@ -669,10 +785,12 @@ function withResolvedDefaults(config) {
       // `config.environments.client`). Absent, those hooks throw and get
       // skipped though they only meant to inspect the shape.
       plugins: [],
-      environments: { client: {}, ssr: {} },
+      environments: defaultEnvironments(c),
     },
     c,
   );
+  // resolveBuildEnvironmentOptions: the named baseline is its browser list.
+  if (merged.build?.target === "baseline-widely-available") merged.build.target = [...BASELINE_WIDELY_AVAILABLE_TARGET];
   // resolveCSSOptions: the lightningcss transformer gets Vite's baseline
   // browser targets unless the user set their own.
   if (merged.css?.transformer === "lightningcss") {
@@ -771,6 +889,227 @@ function withResolvedDefaults(config) {
     };
   }
   return merged;
+}
+// Vite's resolveConfig ensures the `client` environment always, and `ssr`
+// on a dev server always but on a build only when the config asks for it
+// (`ssr`, `build.ssr`, or an `environments.ssr` of its own) — config.ts
+// 1591-1603. A config Vite already resolved (its client entry carries the
+// `consumer` Vite's resolveEnvironmentOptions stamps) lists exactly the
+// environments it resolved, so nothing is added to it.
+function defaultEnvironments(c) {
+  if (c.environments?.client?.consumer) return {};
+  const ssr = env.command !== "build" || !!c.ssr || !!c.build?.ssr || hostEnvName === "ssr";
+  return ssr ? { client: {}, ssr: {} } : { client: {} };
+}
+
+// Vite's per-environment resolution (config.ts resolveEnvironmentOptions,
+// build.ts resolveBuildEnvironmentOptions), for a config Vite did not
+// resolve itself (no Vite in the app, or an oj plugins file): each
+// environment's options are the user's top-level ones (every environment
+// inherits `define`, `build`, `dev`, and `resolve` less `mainFields` and
+// `conditions`; the client also `input`, `optimizeDeps` and the whole
+// `resolve`) under its own `environments.<name>` block, defaulted by the
+// environment's consumer.
+const DEFAULT_CLIENT_CONDITIONS = ["module", "browser", "development|production"];
+const DEFAULT_SERVER_CONDITIONS = ["module", "node", "development|production"];
+const DEFAULT_CLIENT_MAIN_FIELDS = ["browser", "module", "jsnext:main", "jsnext"];
+const DEFAULT_SERVER_MAIN_FIELDS = ["module", "jsnext:main", "jsnext"];
+const DEFAULT_EXTENSIONS = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"];
+const DEFAULT_EXTERNAL_CONDITIONS = ["node", "module-sync"];
+// build.ts resolveBuildEnvironmentOptions over `raw`, the environment's
+// build options with the top level's under them: consumer-aware defaults
+// (`minify` off and `ssr` on for a server, `emitAssets` for the client, the
+// rolldown `platform`), the baseline target's browser list, `minify: true`
+// as oxc, cssTarget/cssMinify/modulePreload resolved to their final shapes.
+function resolveEnvironmentBuild(raw, consumer, { webworker = false, input } = {}) {
+  raw = raw && typeof raw === "object" ? { ...raw } : {};
+  if (raw.polyfillModulePreload === false && raw.modulePreload === undefined) raw.modulePreload = { polyfill: false };
+  delete raw.polyfillModulePreload;
+  const merged = mergeWithDefaults(
+    {
+      target: "baseline-widely-available",
+      modulePreload: true,
+      outDir: "dist",
+      assetsDir: "assets",
+      assetsInlineLimit: 4096,
+      sourcemap: false,
+      terserOptions: {},
+      chunkImportMap: false,
+      rolldownOptions: {},
+      commonjsOptions: { include: [/node_modules/], extensions: [".js", ".cjs"] },
+      dynamicImportVarsOptions: { exclude: [/node_modules/] },
+      write: true,
+      emptyOutDir: null,
+      copyPublicDir: true,
+      license: false,
+      manifest: false,
+      lib: false,
+      ssrManifest: false,
+      ssrEmitAssets: false,
+      reportCompressedSize: true,
+      chunkSizeWarningLimit: 500,
+      watch: null,
+      cssCodeSplit: !raw.lib,
+      minify: consumer === "server" ? false : "oxc",
+      rollupOptions: {},
+      ssr: consumer === "server",
+      emitAssets: consumer === "client",
+    },
+    raw,
+  );
+  // utils.ts setupRollupOptionCompat: `rolldownOptions` is the one read,
+  // `rollupOptions` its older name (both present, rolldownOptions wins).
+  const rolldown = Object.keys(merged.rolldownOptions ?? {}).length ? merged.rolldownOptions : merged.rollupOptions;
+  merged.rolldownOptions = { platform: consumer === "client" || webworker ? "browser" : "node", ...(rolldown ?? {}) };
+  merged.rollupOptions = merged.rolldownOptions;
+  if (merged.lib && merged.lib.entry == null && input != null) merged.lib = { ...merged.lib, entry: input };
+  if (merged.target === "baseline-widely-available") merged.target = [...BASELINE_WIDELY_AVAILABLE_TARGET];
+  if (Array.isArray(merged.target)) merged.target = [...new Set(merged.target)];
+  if (merged.minify === "false") merged.minify = false;
+  else if (merged.minify === true) merged.minify = "oxc";
+  return {
+    ...merged,
+    cssTarget: merged.cssTarget ?? merged.target,
+    cssMinify: merged.cssMinify ?? (consumer === "server" ? "lightningcss" : !!merged.minify),
+    modulePreload:
+      merged.modulePreload === false
+        ? false
+        : merged.modulePreload === true
+          ? { polyfill: true }
+          : { polyfill: true, ...merged.modulePreload },
+  };
+}
+// config.ts resolveEnvironmentResolveOptions over the environment's resolve
+// (the top level's under it, less mainFields and conditions for a non-client
+// environment): the consumer's default conditions and main fields (a server
+// never gets `browser`), Vite's extensions, and the Node-like builtins for a
+// server. `alias` and `preserveSymlinks` are the top level's.
+function resolveEnvironmentResolve(top, own, consumer, webworker) {
+  const inherited = { ...(top ?? {}) };
+  // `consumer` undefined resolves the top level itself, which keeps its own.
+  if (consumer !== undefined && consumer !== "client") {
+    delete inherited.mainFields;
+    delete inherited.conditions;
+  }
+  const raw = mergeConfigLite(inherited, own ?? {}, "resolve");
+  const clientLike = consumer === undefined || consumer === "client" || webworker;
+  return mergeWithDefaults(
+    {
+      mainFields: clientLike ? [...DEFAULT_CLIENT_MAIN_FIELDS] : [...DEFAULT_SERVER_MAIN_FIELDS],
+      conditions: clientLike ? [...DEFAULT_CLIENT_CONDITIONS] : [...DEFAULT_SERVER_CONDITIONS],
+      externalConditions: [...DEFAULT_EXTERNAL_CONDITIONS],
+      extensions: [...DEFAULT_EXTENSIONS],
+      dedupe: [],
+      noExternal: [],
+      external: [],
+      preserveSymlinks: false,
+      tsconfigPaths: false,
+      builtins:
+        raw.builtins ??
+        (consumer === "server"
+          ? webworker && raw.noExternal === true
+            ? []
+            : [...builtinModules, /^node:/, /^bun:/]
+          : []),
+    },
+    raw,
+  );
+}
+// One environment's resolved options over `config` (the user config after
+// the config hooks, Vite's `config` at this point of resolveConfig).
+function resolveEnvironmentOptions(name, config, own) {
+  own = own && typeof own === "object" ? own : {};
+  const consumer = own.consumer ?? (name === "client" ? "client" : "server");
+  const webworker = name === "ssr" && config.ssr?.target === "webworker";
+  const client = name === "client";
+  let ownBuild = own.build ?? {};
+  let ownResolve = own.resolve ?? {};
+  let input = own.input;
+  if (name === "ssr") {
+    // config.ts 1690-1716: the deprecated `ssr.*` options are the ssr
+    // environment's, under its own block; `build.ssrEmitAssets` is its
+    // `build.emitAssets`; `build.ssr: true` takes the top-level input.
+    const ssr = config.ssr ?? {};
+    ownResolve = mergeConfigLite(
+      {
+        ...(ssr.resolve ?? {}),
+        ...(ssr.external !== undefined ? { external: ssr.external } : {}),
+        ...(ssr.noExternal !== undefined ? { noExternal: ssr.noExternal } : {}),
+      },
+      ownResolve,
+      "resolve",
+    );
+    if (config.build?.ssrEmitAssets !== undefined) ownBuild = { ...ownBuild, emitAssets: config.build.ssrEmitAssets };
+    if (env.command === "build" && config.build?.ssr === true) input ??= config.input;
+  }
+  if (client) input ??= config.input;
+  const topBuild = { ...(config.build ?? {}) };
+  delete topBuild.ssrEmitAssets;
+  return {
+    input,
+    define: own.define ?? config.define,
+    resolve: resolveEnvironmentResolve(config.resolve, ownResolve, consumer, webworker),
+    keepProcessEnv: own.keepProcessEnv ?? (webworker ? false : consumer === "server"),
+    consumer,
+    optimizeDeps: client
+      ? mergeConfigLite(config.optimizeDeps ?? {}, own.optimizeDeps ?? {})
+      : (own.optimizeDeps ?? {}),
+    dev: mergeConfigLite(config.dev ?? {}, own.dev ?? {}),
+    build: resolveEnvironmentBuild(mergeConfigLite(topBuild, ownBuild, "build"), consumer, { webworker, input }),
+    isBundled: own.isBundled ?? env.command === "build",
+    plugins: own.plugins,
+  };
+}
+// The resolved environments of `resolved`, Vite's own where it resolved the
+// config (`viteResolved`: every entry carries its `consumer`), each other one
+// resolved here over `config`. Then Vite's builder's patchConfig (build.ts
+// 1861-1872, 1959-1967): the resolved `build` every plugin reads as
+// `config.build` is the built environment's own, and so is `keepProcessEnv`.
+// The raw `environments.<name>` blocks stay readable (rawEnvironmentOptions)
+// for what Rust is told of an environment's own `resolve`.
+const rawEnvironmentOptions = new WeakMap();
+function resolveEnvironments(resolved, config, viteResolved) {
+  const raw = {};
+  const out = {};
+  for (const [name, own] of Object.entries(resolved.environments ?? {})) {
+    raw[name] = own ?? {};
+    out[name] = viteResolved && own?.consumer ? own : resolveEnvironmentOptions(name, config, own);
+  }
+  resolved.environments = out;
+  rawEnvironmentOptions.set(resolved, raw);
+  // config.ts resolveResolveOptions: the top-level `resolve` is resolved as
+  // a client's (its conditions, main fields and extensions filled), with no
+  // consumer; the user's `alias` stays as written (Vite normalizes it into
+  // entries; the host's alias readers take either shape).
+  if (!viteResolved) resolved.resolve = resolveEnvironmentResolve(config.resolve, undefined, undefined, false);
+  const built = out[hostEnvName] ? hostEnvName : resolved.build?.ssr ? "ssr" : "client";
+  if (out[built]?.build) resolved.build = { ...out[built].build };
+  if (out[built]) resolved.keepProcessEnv = out[built].keepProcessEnv;
+  return resolved;
+}
+// The resolved options of environment `name` under `resolvedConfig`: its
+// entry, else (an environment Vite's resolve did not list: an `ssr`
+// container of a plain build) one resolved now over the hooked user config.
+function environmentOptionsOf(resolvedConfig, name, hooked = hookedUserConfig) {
+  const own = resolvedConfig?.environments?.[name];
+  // Every resolved entry carries its consumer (Vite's and resolveEnvironments').
+  if (own?.consumer) return own;
+  return resolveEnvironmentOptions(name, hooked ?? {}, own);
+}
+// Vite's environment.config (baseEnvironment.ts 47-60): a Proxy whose keys
+// present in the environment's resolved options REPLACE the top-level
+// config's — no merge, so a list is never doubled and a server environment
+// never inherits the client's `browser` condition — plus the environment's
+// consumer. The host's own environment on a config patched for it is that
+// config itself.
+function environmentConfigOf(resolvedConfig, name, hooked) {
+  const own = environmentOptionsOf(resolvedConfig, name, hooked);
+  const config =
+    name === hostEnvName && resolvedConfig?.environments?.[name] === own
+      ? resolvedConfig
+      : { ...resolvedConfig, ...own };
+  config.consumer = own.consumer ?? (name === "client" ? "client" : "server");
+  return config;
 }
 
 // The environment the host's hooks run in. A Start build's host serves every
@@ -927,6 +1266,24 @@ async function appViteForResolve() {
     return null;
   }
 }
+// Whether this host runs without Start's `tanstack-start-core:config` plugin.
+const leavesOutStartConfig = () =>
+  startLeavesOutReimplemented && allPlugins.some((p) => p?.name === "tanstack-start-core:config");
+// Where Start's config hook puts an environment's build (its
+// getOutputDirectory): the directory the config declares for it, else
+// `client` or `server` under the top-level `build.outDir`.
+function startOutDir(config, name) {
+  const directory = name === "client" ? "client" : name === "ssr" ? "server" : null;
+  if (!directory) return null;
+  const declared = config?.environments?.[name]?.build?.outDir;
+  if (typeof declared === "string") return declared;
+  const rootOutDir = config?.build?.outDir;
+  return join(typeof rootOutDir === "string" ? rootOutDir : "dist", directory);
+}
+const startOutDirEnvironments = (config) => ({
+  client: { build: { outDir: startOutDir(config, "client") } },
+  ssr: { build: { outDir: startOutDir(config, "ssr") } },
+});
 // The recording resolve: the config hooks run once, on the host's own
 // instances, under Vite, each recorded for the host to replay.
 async function loadUserResolvedViteConfig() {
@@ -980,6 +1337,18 @@ async function loadUserResolvedViteConfig() {
     };
     own.add(fileBuildSsr);
     plugins.unshift(fileBuildSsr);
+  }
+  // Start's config plugin is one of those left out, and its config hook is
+  // where the environments' output directories come from: a plugin after it
+  // (@cloudflare/vite-plugin) keeps the directory it finds declared.
+  if (leavesOutStartConfig()) {
+    const startOutDirs = {
+      name: "oj:start-out-dirs",
+      enforce: "pre",
+      config: { order: "pre", handler: (config) => ({ environments: startOutDirEnvironments(config) }) },
+    };
+    own.add(startOutDirs);
+    plugins.unshift(startOutDirs);
   }
   const hooksDone = {
     name: "oj:config-hooks-done",
@@ -1725,6 +2094,8 @@ async function loadViteConfig(configPath) {
         { mode: env.mode, command: env.command, isSsrBuild: env.isSsrBuild, isPreview: env.isPreview },
         configPath,
         appRoot,
+        undefined,
+        quietNativeLoaderLogger(vite),
       ),
     );
     if (loaded && loaded.config) {
@@ -1761,12 +2132,39 @@ async function loadViteConfig(configPath) {
   return typeof mod.default === "function" ? await mod.default(env) : mod.default;
 }
 
+// Vite's config loader warns, per incompatibility, that the config would not
+// load under `configLoader: "native"`: advice for a Vite the app is not
+// running (oj is the native-loader world), so it is dropped here, at the
+// logger. Not through VITE_CONFIG_NATIVE_IGNORE_WARNING in process.env: the
+// config reads that environment too (`loadEnv(mode, root, "")` gathers it
+// whole), and a Cloudflare Worker's wrangler.json carried the variable.
+function quietNativeLoaderLogger(vite) {
+  if (typeof vite.createLogger !== "function") return undefined;
+  const logger = vite.createLogger();
+  const warn = logger.warn.bind(logger);
+  logger.warn = (msg, options) => {
+    if (typeof msg === "string" && msg.includes("configLoader: 'native'")) return;
+    warn(msg, options);
+  };
+  return logger;
+}
+
 let allPlugins = [];
 // The React-family plugins oj reimplements natively. They run no hooks here but
 // stay visible in the resolved `config.plugins` (Vite lists every applied
 // plugin), so compat probes for vite:react-babel / vite:react-swc find them.
 let nativePlugins = [];
-const enforceRank = (p) => (p.enforce === "pre" ? -1 : p.enforce === "post" ? 1 : 0);
+// A plugin applyToEnvironment returned sits where its parent does (Vite's
+// resolveEnvironmentPlugins splices the returned plugins into the parent's
+// place and does not sort again), so for every placement its enforce is the
+// parent's, whatever its own: an enforce-less child of a "pre" parent runs
+// with the "pre" plugins, before Start's compiler and vite:oxc's slot, once.
+const placedEnforce = new WeakMap();
+const enforceOf = (p) => (placedEnforce.has(p) ? placedEnforce.get(p) : p.enforce);
+const enforceRank = (p) => {
+  const enforce = enforceOf(p);
+  return enforce === "pre" ? -1 : enforce === "post" ? 1 : 0;
+};
 // Unsupported plugins already reported: every worker bundle hosts its
 // `worker.plugins` afresh, and one line per plugin is enough.
 const unsupportedReported = new Set();
@@ -1789,7 +2187,13 @@ function hostedPlugins(list, userConfig, c = main) {
     return true;
   });
   const { plugins: _userPlugins, ...userConfigRest } = userConfig ?? {};
-  const applyConfig = { ...mergeConfigLite(userConfigRest, initial.config ?? {}), mode: env.mode };
+  // Vite hands `apply(config, env)` the user config with the command line's
+  // inline config merged over it (resolveConfig: mergeConfig(file, inline)
+  // before the plugins are filtered).
+  const applyConfig = {
+    ...mergeConfigLite(mergeConfigLite(userConfigRest, cliInlineConfig()), initial.config ?? {}),
+    mode: env.mode,
+  };
   out = out.filter((p) => {
     if (p.apply == null) return true;
     try {
@@ -1800,7 +2204,107 @@ function hostedPlugins(list, userConfig, c = main) {
       throw e;
     }
   });
-  return out.sort((a, b) => enforceRank(a) - enforceRank(b));
+  out.sort((a, b) => enforceRank(a) - enforceRank(b));
+  // Vite's build post plugins (vite:esbuild-transpile among them) join per
+  // environment, from that environment's resolved `build.minify`
+  // (environmentPlugins): the config hooks have not run yet here.
+  return out;
+}
+// Vite decides vite:esbuild-transpile after the config hooks, from the
+// resolved `build.minify` (config.ts: resolvePlugins after runConfigHook;
+// build.ts resolveBuildPlugins: `config.build.minify === 'esbuild'`), and
+// its builder resolves each environment's plugins on that environment's
+// `build` (patchConfig), so an environment whose own `build.minify` is
+// esbuild gets the plugin too. One instance: the loaded esbuild is shared.
+let esbuildPlugin = null;
+function withEsbuildMinifier(environment, candidates) {
+  if (command !== "build" || environment.config?.build?.minify !== "esbuild") return candidates;
+  if (candidates.some((p) => p && p.name === "vite:esbuild-transpile")) return candidates;
+  return [...candidates, (esbuildPlugin ??= esbuildMinifyPlugin())];
+}
+// Vite's vite:esbuild-transpile for `build.minify: "esbuild"`: every chunk
+// minified by esbuild's transform in renderChunk, after every other plugin's
+// (a worker bundle's too: Vite resolves its plugins the same way), with the
+// options resolveEsbuildTranspileOptions and transformWithEsbuild hand it: the
+// environment's `build.target`, the resolved `esbuild` options (utf8, no
+// legal comments), dynamic-import and import-meta supported, loader js, the
+// file name as sourcefile, `useDefineForClassFields: false`. rolldown's own
+// minifier stays off for such a build (the Rust side passes `minify: false`).
+function esbuildMinifyPlugin() {
+  let esbuild = null;
+  const load = async () => {
+    if (esbuild) return esbuild;
+    const root = initial.config?.root ?? process.cwd();
+    const req = createRequire(root + "/package.json");
+    let path;
+    try {
+      path = req.resolve("esbuild");
+    } catch {
+      // Vite 8 no longer depends on esbuild; an app that minifies with it has it.
+      path = req.resolve("esbuild", { paths: [dirname(req.resolve("vite/package.json"))] });
+    }
+    return (esbuild = await import(pathToFileURL(path).href));
+  };
+  return {
+    name: "vite:esbuild-transpile",
+    enforce: "post",
+    applyToEnvironment(environment) {
+      return environment.config?.esbuild !== false;
+    },
+    async renderChunk(code, chunk, opts) {
+      const config = this.environment?.config ?? {};
+      const rc = main.resolvedConfig ?? {};
+      if ((config.build?.minify ?? rc.build?.minify) !== "esbuild") return null;
+      const own = config.esbuild ?? rc.esbuild;
+      if (own === false) return null;
+      // Vite's resolved `esbuild` options (config.ts) under the user's.
+      const esbuildOptions = { charset: "utf8", legalComments: "none", ...own };
+      let target = config.build?.target ?? rc.build?.target;
+      if (target === "baseline-widely-available") target = [...BASELINE_WIDELY_AVAILABLE_TARGET];
+      const { include: _i, exclude: _e, jsxInject: _j, ...options } = esbuildOptions;
+      const raw = typeof options.tsconfigRaw === "object" && options.tsconfigRaw ? options.tsconfigRaw : {};
+      // Vite's resolveEsbuildTranspileOptions: `minify: false` with the three
+      // flags whenever one is set (esbuild ORs `minify` into each), and an ES
+      // library keeps its whitespace.
+      const format = opts?.format ?? "es";
+      const isEsLib = !!(config.build?.lib ?? rc.build?.lib) && format === "es";
+      const explicit =
+        options.minifyIdentifiers != null || options.minifySyntax != null || options.minifyWhitespace != null;
+      const minifyOptions =
+        explicit || isEsLib
+          ? {
+              minify: false,
+              minifyIdentifiers: options.minifyIdentifiers ?? true,
+              minifySyntax: options.minifySyntax ?? true,
+              minifyWhitespace: isEsLib ? false : (options.minifyWhitespace ?? true),
+              treeShaking: true,
+            }
+          : { minify: true, treeShaking: true };
+      // Vite defaults `useDefineForClassFields` to false only when the
+      // compiler options name neither it nor a target.
+      const compilerOptions = { ...raw.compilerOptions };
+      if (compilerOptions.useDefineForClassFields === undefined && compilerOptions.target === undefined) {
+        compilerOptions.useDefineForClassFields = false;
+      }
+      const { transform } = await load();
+      // Vite reads the map only when its sourcemap option (the user's
+      // `esbuild.sourcemap` over `true`) is on and not inline (esbuild.ts
+      // transformWithEsbuild): esbuild writes none otherwise.
+      const sourcemapOn = (options.sourcemap ?? true) && options.sourcemap !== "inline";
+      const result = await transform(code, {
+        sourcemap: true,
+        sourcefile: chunk.fileName,
+        ...options,
+        loader: "js",
+        target: target || undefined,
+        format: { es: "esm", cjs: "cjs" }[format],
+        supported: { "dynamic-import": true, "import-meta": true, ...esbuildOptions.supported },
+        ...minifyOptions,
+        tsconfigRaw: { ...raw, compilerOptions },
+      });
+      return { code: result.code, map: sourcemapOn && result.map ? JSON.parse(result.map) : { mappings: "" } };
+    },
+  };
 }
 // Whether oj does `p`'s work itself, so this host leaves it out: the
 // top-level list and what applyToEnvironment returns alike.
@@ -1843,7 +2347,10 @@ try {
     const mod = await import(pathToFileURL(pluginsPath).href);
     list = mod.default ?? mod.plugins;
   }
-  allPlugins = await flattenPlugins(list);
+  // The config file evaluated under the command's default NODE_ENV, as Vite
+  // loads it; the hooks below run under the resolved one.
+  applyUserNodeEnv(userConfig);
+  allPlugins = (await flattenPlugins(list)).map(nativeStylexStandIn);
   nativePlugins = allPlugins.filter((p) => OJ_NATIVE_PLUGIN_NAMES.has(p && p.name));
   main.rawPlugins = allPlugins;
   noteStartCompilerPosition(allPlugins);
@@ -2187,8 +2694,8 @@ function pluginContext(c) {
           const r = await asyncRpc("bundlerResolve", [source, importer ?? "", !!(options && options.isEntry)], c.id);
           // Outside a running bundle (no bundler to ask) oj's resolver answers.
           if (!r || !r.fallback) return r ?? null;
-          const id = await ctxRpc("resolve", [source, importer ?? "", envName, consumer]);
-          return id == null ? null : { id };
+          const own = await ctxRpc("resolve", [source, importer ?? "", envName, consumer]);
+          return coreResolved(own);
         })();
         if (core != null) return core;
         return chain("post");
@@ -2222,7 +2729,7 @@ function pluginContext(c) {
         id = await ctxRpc("resolve", args);
         if (id && id.scanPending) id = await ctxRpc("resolve", args.slice(0, 4));
       }
-      if (id != null) return { id };
+      if (id != null) return coreResolved(id);
       return chain("post");
     },
     emitFile(file) {
@@ -2239,6 +2746,9 @@ function pluginContext(c) {
           id: file.id,
           name: file.name ?? null,
           fileName: file.fileName ?? null,
+          // Rollup's per-chunk `preserveSignature` (`strict`, `allow-extension`,
+          // `exports-only`, false); the build's `preserveEntrySignatures` otherwise.
+          preserveSignature: file.preserveSignature ?? null,
         };
         const bucket = transformEmitStore.getStore();
         if (bucket) bucket.push(rec);
@@ -2247,9 +2757,29 @@ function pluginContext(c) {
       if (file.type && file.type !== "asset") {
         throw new Error("oj: this.emitFile supports { type: 'asset' | 'chunk' }");
       }
-      const fileName = file.fileName ?? `assets/${file.name ?? `asset-${emitCounter}`}`;
+      const source = String(file.source ?? "");
+      const live = c.liveBundle;
+      const fileName =
+        file.fileName ??
+        (live ? hashedAssetName(c, file.name, source) : `assets/${file.name ?? `asset-${emitCounter}`}`);
       const referenceId = `oj-ref-${emitCounter++}`;
-      c.emitted.push({ referenceId, fileName, source: String(file.source ?? "") });
+      // Emitted in generateBundle, the asset joins the bundle the hooks see,
+      // as rolldown's does (the StyleX plugin re-emits the sheet it appended
+      // to under a new hash and drops the old one); Rust takes it from the
+      // bundle, not from the emitted files.
+      if (live) {
+        live[fileName] = {
+          type: "asset",
+          fileName,
+          name: file.name ?? null,
+          names: file.name != null ? [file.name] : [],
+          originalFileName: file.originalFileName ?? null,
+          originalFileNames: file.originalFileName != null ? [file.originalFileName] : [],
+          source,
+          needsCodeReference: false,
+        };
+      }
+      c.emitted.push({ referenceId, fileName, source, inBundle: !!live, name: file.name ?? null });
       return referenceId;
     },
     getFileName(referenceId) {
@@ -2670,6 +3200,9 @@ async function hostConfig(rc, list, { replay = false, container = main } = {}) {
   coerceBundledDevOff(config);
   const resolved = withResolvedDefaults(config);
   resolved.plugins = configPlugins;
+  // Each environment's resolved options, and the builder's patchConfig
+  // (`resolved.build` is the built environment's build).
+  resolveEnvironments(resolved, config, !!rc);
   return { config, resolved, delta };
 }
 async function runConfigHooks() {
@@ -2684,7 +3217,12 @@ async function runConfigHooks() {
   configResolvedRefs = { define: resolved.define, optimizeDeps: resolved.optimizeDeps, env: resolved.env };
   await runConfigResolved(main.plugins, main.resolvedConfig);
   configResolvedEdits = editsOf(before, main.resolvedConfig);
+  const ssrEmitAssets = main.resolvedConfig.build?.ssrEmitAssets;
+  if (ssrEmitAssets !== before.build?.ssrEmitAssets) configResolvedSsrEmitAssets = ssrEmitAssets;
 }
+// What a configResolved hook wrote to `build.ssrEmitAssets` (vike's way,
+// which config.ts 2269 names): it overrides the ssr environment's emitAssets.
+let configResolvedSsrEmitAssets;
 // What the configResolved hooks changed on the resolved config: Vite builds
 // the environments after them, off the object they changed.
 let configResolvedEdits = [];
@@ -2718,17 +3256,31 @@ initStage("config-hooks-done");
 // The plugins every environment resolves its own set from (the top-level
 // resolved plugins, before applyToEnvironment).
 main.topLevelPlugins = main.plugins;
+// A Start build writes a stylesheet per source and links them from the root
+// route itself, whatever `build.cssCodeSplit` says, so the option reads as
+// the build behaves. Start's manifest plugin, hosted in a build, takes
+// `false` to mean Vite wrote one `style.css` for it to link and fails the
+// build when the bundle has none.
+function splitsStartCss(config) {
+  if (!ojStartMode || command !== "build" || !config || config.build?.cssCodeSplit !== false) return;
+  config.build = { ...config.build, cssCodeSplit: true };
+}
 async function resolveEnvironment(c, name) {
   const { environment, resolvedConfig } = c;
   environment.name = name;
-  const own = (resolvedConfig.environments ?? {})[name] ?? {};
-  environment.config = name === "client" ? resolvedConfig : withResolvedDefaults(mergeConfigLite(resolvedConfig, own));
-  // The environment's own consumer: the client's config is the resolved
-  // config itself, whose consumer every other environment would inherit.
-  environment.config.consumer = own.consumer ?? (name === "client" ? "client" : "server");
+  // Vite's environment.config: the environment's resolved options over the
+  // top-level config, key by key (environmentConfigOf).
+  environment.config = environmentConfigOf(resolvedConfig, name, c.hookedConfig ?? hookedUserConfig);
+  splitsStartCss(environment.config);
   environment.logger = resolvedConfig.logger;
   environment.getTopLevelConfig = () => resolvedConfig;
-  if (name !== "client") await reportEnvironmentResolve(name, own.resolve, environment.config.consumer);
+  if (name !== "client") {
+    // What the config itself (or Vite's resolve of it) says of the
+    // environment's resolve, not the defaults filled above: oj's own
+    // defaults stand where the config says nothing.
+    const raw = rawEnvironmentOptions.get(resolvedConfig)?.[name] ?? resolvedConfig.environments?.[name] ?? {};
+    await reportEnvironmentResolve(name, raw.resolve, environment.config.consumer);
+  }
   c.plugins = await environmentPlugins(environment, c.topLevelPlugins, c);
   environment.plugins = c.plugins;
 }
@@ -2775,7 +3327,9 @@ function applyToEnvironmentOnce(p, environment) {
       (async () => {
         // A rejection nested in what it returned counts as its own throw.
         const applied = await p.applyToEnvironment(environment);
-        return applied && applied !== true ? flattenPlugins(applied) : applied;
+        return applied && applied !== true
+          ? flattenPlugins(applied).then((list) => list.map(nativeStylexStandIn))
+          : applied;
       })(),
     );
   }
@@ -2784,7 +3338,7 @@ function applyToEnvironmentOnce(p, environment) {
 async function environmentPlugins(environment, candidates, c = main) {
   const ignoredEnvironmentPluginHooks = ["config", "configEnvironment", "configureServer", "configResolved"];
   const next = [];
-  for (const p of candidates) {
+  for (const p of withEsbuildMinifier(environment, candidates)) {
     if (typeof p.applyToEnvironment !== "function") {
       next.push(p);
       continue;
@@ -2810,6 +3364,7 @@ async function environmentPlugins(environment, candidates, c = main) {
       continue;
     }
     const returned = applied.filter((ap) => !ojRunsNatively(ap, c));
+    for (const ap of returned) placedEnforce.set(ap, enforceOf(p));
     if (beforeStartCompiler.has(p)) for (const ap of returned) beforeStartCompiler.add(ap);
     if (placedForStartCompiler.has(p)) for (const ap of returned) placedForStartCompiler.add(ap);
     for (const ap of returned) {
@@ -2828,7 +3383,7 @@ await resolveEnvironment(main, hostEnvName);
 logActivePlugins(main.plugins);
 function logActivePlugins(list) {
   process.stderr.write(
-    `${OJ} plugin host: ${list.length} plugin(s) active for ${env.command}: ${list.map((p) => `${p.name}[${p.enforce ?? "-"}]`).join(",")}\n`,
+    `${OJ} plugin host: ${list.length} plugin(s) active for ${env.command}: ${list.map((p) => `${p.name}[${enforceOf(p) ?? "-"}]`).join(",")}\n`,
   );
 }
 
@@ -3570,6 +4125,66 @@ function runnerStylex(p) {
     },
   };
 }
+// What the StyleX stand-in composes over the package's real plugin in a
+// Start build (see `stylexStandIns`): oj's compiler as the plugin's
+// `transform`, its rules written into the plugin's shared store as the real
+// transform writes them, so the plugin's own generateBundle (or an app's
+// over the store) assembles the sheet.
+function installStylexHost() {
+  const JS_LIKE_RE = /\.[cm]?[jt]sx?(\?|$)/;
+  const SVELTE_LIKE_RE = /\.svelte(\?|$)/;
+  const escapeReg = (src) => src.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // The plugin's containsStylexImport.
+  const importsStylex = (code, source) => {
+    const s = escapeReg(typeof source === "string" ? source : (source?.from ?? ""));
+    if (!s) return false;
+    const re = new RegExp(
+      `(?:from\\s*['"]${s}['"]|import\\s*\\(\\s*['"]${s}['"]\\s*\\)|require\\s*\\(\\s*['"]${s}['"]\\s*\\)|^\\s*import\\s*['"]${s}['"])`,
+      "m",
+    );
+    return re.test(code);
+  };
+  let failed = false;
+  globalThis.__ojStylexHost = {
+    created(plugin) {
+      stylexStandIns.add(plugin);
+    },
+    failed(e) {
+      if (failed) return;
+      failed = true;
+      process.stderr.write(
+        `${OJ} @stylexjs/unplugin could not be loaded from node_modules, so oj compiles StyleX natively: ${(e && e.stack) || e}\n`,
+      );
+    },
+    async transform(real, options, code, id) {
+      if (!JS_LIKE_RE.test(id) && !SVELTE_LIKE_RE.test(id)) return null;
+      const sources = options.importSources ?? ["stylex", "@stylexjs/stylex"];
+      if (!code || !sources.some((s) => importsStylex(code, s))) return null;
+      const out = await ctxRpc("stylexTransform", [id, code, options]);
+      if (!options.runtimeInjection) {
+        const shared = real.__stylexGetSharedStore?.();
+        if (shared) {
+          const rules = out?.rules ?? [];
+          if (rules.length > 0) {
+            shared.rulesById.set(id, rules);
+            shared.version++;
+          } else if (shared.rulesById.delete(id)) {
+            shared.version++;
+          }
+        }
+      }
+      return out ? { code: out.code, map: out.map ?? null } : null;
+    },
+  };
+}
+// A StyleX stand-in the config lists as the stand-in made it, back to the
+// hookless plugin oj's native path reads the options from; a plugin an app
+// made of one (spreading its hooks under a name of its own) keeps them, and
+// the environment's StyleX runs through this host (`stylexHostDriven`).
+function nativeStylexStandIn(p) {
+  if (!p || !stylexStandIns.has(p)) return p;
+  return { name: p.name, enforce: p.enforce, __ojStylexOptions: p.__ojStylexOptions };
+}
 // The app's Vite resolving the host's own plugins (an oj plugins file has no
 // vite.config to resolve), each hook answering what it returned in the host.
 async function replayedViteConfig() {
@@ -3615,7 +4230,10 @@ async function viteEnvironmentPlugins(name, rc) {
     const applied = await applyToEnvironmentOnce(p, environment);
     if (!applied) continue;
     if (applied === true) out.push(p);
-    else out.push(...applied);
+    else {
+      for (const ap of applied) placedEnforce.set(ap, enforceOf(p));
+      out.push(...applied);
+    }
   }
   return out;
 }
@@ -4232,11 +4850,9 @@ function containerEnvironment(name, server) {
 function stubEnvironment(name, server) {
   const isClient = name === "client";
   const base = main.resolvedConfig ?? {};
-  const config = isClient ? base : withResolvedDefaults(mergeConfigLite(base, (base.environments ?? {})[name] ?? {}));
-  // Vite tags each environment's config with its consumer; the merge above
-  // inherits the host environment's tag, so set it per environment.
-  if (isClient) config.consumer = config.consumer ?? "client";
-  else config.consumer = (base.environments ?? {})[name]?.consumer ?? "server";
+  // Vite's environment.config: the environment's resolved options over the
+  // top-level config, tagged with its consumer.
+  const config = environmentConfigOf(base, name);
   const mg = isClient ? moduleGraph : createModuleGraph({ seenIds: main.seenIds, environment: { name } });
   return {
     __ojStub: true,
@@ -4868,8 +5484,8 @@ async function ssrFetchModule(vite, root, url, importer) {
     const viaPlugins = await resolveIdFull(c, url, importerFile, {});
     let resolved = viaPlugins?.id ?? null;
     if (resolved == null) {
-      const own = await ctxRpc("resolve", [url, importerFile ?? "", "ssr", "server"]);
-      if (typeof own === "string") resolved = own;
+      const own = coreResolved(await ctxRpc("resolve", [url, importerFile ?? "", "ssr", "server"]));
+      if (own) resolved = own.id;
     }
     if (resolved == null) {
       const err = new Error(`Cannot find module '${url}'${importer ? ` imported from '${importer}'` : ""}`);
@@ -5557,6 +6173,12 @@ function compilePhaseOf(p, rank) {
 }
 function inTransformPhase(p, rank, phase) {
   if (phase === "before-compile" || phase === "after-compile") return compilePhaseOf(p, rank) === phase;
+  // A Start build's chain splits around vite:oxc's slot, which oj runs
+  // natively: the "pre" hooks after Start's compiler first, then the normal
+  // and post ones over the lowered module (their filters read it so).
+  if (phase === "after-compile-pre")
+    return compilePhaseOf(p, rank) === "after-compile" && cssPhaseOf(p, rank) === "pre";
+  if (phase === "normal-post") return cssPhaseOf(p, rank) !== "pre";
   return cssPhaseOf(p, rank) === phase;
 }
 
@@ -5601,8 +6223,15 @@ async function transform(c, code, id, resolvedJson, phase, priorJson) {
     // Rollup's missing map: a plugin that returns code without `map` breaks
     // the chain (`map: null` does not). Only a bundle reads it.
     let mapBroken = null;
+    // Whether the vite:oxc strip lowered the module here: vite:oxc returns
+    // its output as `moduleType: "js"`, so rolldown's own TypeScript
+    // transform leaves the lowered code alone (run again on the `.tsx` id,
+    // it would drop an import the JSX no longer refers to, `React`'s).
+    let lowered = false;
     const transformOptions = { ssr: c.environment.name === "ssr" };
-    let stripped = !viteTransformWithOxc || !id || id.startsWith("\0") || !oxcStripMatches(c, id);
+    // "normal-post" follows oj's own vite:oxc slot: the module is lowered.
+    let stripped =
+      phase === "normal-post" || !viteTransformWithOxc || !id || id.startsWith("\0") || !oxcStripMatches(c, id);
     // Vite sorts a hook's plugins by the hook's own `order` (pre, normal, post)
     // on top of the plugin's enforce; getSortedPluginsByHook applies to transform
     // like to every other hook.
@@ -5625,6 +6254,7 @@ async function transform(c, code, id, resolvedJson, phase, priorJson) {
             throw decoratePluginError(e, { name: "vite:oxc" }, id);
           }
           current = r.code;
+          lowered = true;
           if (r.map != null) {
             maps.push(typeof r.map === "string" ? r.map : JSON.stringify(r.map));
             mapPlugins.push("vite:oxc");
@@ -5670,9 +6300,10 @@ async function transform(c, code, id, resolvedJson, phase, priorJson) {
         maps,
         mapPlugins,
         mapBroken,
+        moduleType: lowered ? "js" : null,
         emittedChunks: chunkBucket,
       });
-    if (phase && phase !== "post" && phase !== "after-compile") return result();
+    if (phase && phase !== "post" && phase !== "after-compile" && phase !== "normal-post") return result();
     const prior = c.moduleInfoCache.get(id);
     const info = makeModuleInfo(
       id,
@@ -5746,6 +6377,7 @@ async function switchEnvironment(c, name) {
   c.emitted.length = 0;
   c.moduleInfoCache.clear();
   c.seenIds.clear();
+  c.normalizedOutput = null;
   return null;
 }
 
@@ -5757,6 +6389,7 @@ function nextBuild(c) {
   c.emitted.length = 0;
   c.moduleInfoCache.clear();
   c.seenIds.clear();
+  c.normalizedOutput = null;
   return null;
 }
 
@@ -5783,7 +6416,7 @@ async function openWorkerContainer(parent, bundleChain) {
       );
     }
   }
-  const raw = await flattenPlugins(typeof create === "function" ? create() : []);
+  const raw = (await flattenPlugins(typeof create === "function" ? create() : [])).map(nativeStylexStandIn);
   const workerPlugins = hostedPlugins(raw, userViteConfig, parent);
   const c = createContainer(nextContainerId++, { name: "client", mode: environment.mode }, null);
   c.leaveOut = parent.leaveOut;
@@ -5828,8 +6461,9 @@ async function buildApp(builtJson) {
   const names = new Set(["client", "ssr", ...Object.keys(main.resolvedConfig?.environments ?? {})]);
   const environments = {};
   for (const name of names) {
-    const own = main.resolvedConfig?.environments?.[name] ?? {};
-    const config = withResolvedDefaults(mergeConfigLite(main.resolvedConfig ?? {}, own));
+    // Vite's environment.config: the environment's resolved options over
+    // the top-level config (a copy: the build below is this environment's).
+    const config = { ...environmentConfigOf(main.resolvedConfig ?? {}, name) };
     const ojBuild = built[name];
     if (ojBuild) {
       config.build = {
@@ -5889,12 +6523,35 @@ async function buildApp(builtJson) {
 // Vite's resolved `build.emitAssets`: `build.ssrEmitAssets` for ssr, then the
 // environment's own setting, then the top-level `build` every environment
 // inherits, else true on the client only.
+// `build.emitAssets` of the container's environment: Vite's default is on
+// for the client and off for a server. The environment named `ssr` is
+// special: resolveConfig overrides its value with `build.ssrEmitAssets ||
+// the top level's`, but Vite's builder (no `sharedConfigBuild`, Start's way)
+// resolves each environment's config again on that environment's own build
+// options, so for `ssr` the override reads the environment's own declared
+// value: `ssrEmitAssets || what the plugins' config hooks or the config
+// declared` (a Worker environment's hook declares true). (config.ts: a
+// `build.ssrEmitAssets` the config or a config hook wrote overrides the ssr
+// environment's own value, `false` included; the resolved default is no
+// override. Without one the environment's own setting, else the top-level
+// `build` every environment inherits, else off.)
 function environmentEmitAssets(c) {
-  const cfg = c.resolvedConfig ?? {};
   const name = c.environment.name;
-  if (name === "ssr" && cfg.build?.ssrEmitAssets !== undefined) return !!cfg.build.ssrEmitAssets;
-  const own = cfg.environments?.[name]?.build?.emitAssets ?? cfg.build?.emitAssets;
-  return own === undefined ? c.environment.config.consumer === "client" : !!own;
+  if (name === "ssr") {
+    return (
+      configResolvedSsrEmitAssets ??
+      pluginConfigDelta?.build?.ssrEmitAssets ??
+      userViteConfig?.build?.ssrEmitAssets ??
+      pluginConfigDelta?.environments?.ssr?.build?.emitAssets ??
+      userViteConfig?.environments?.ssr?.build?.emitAssets ??
+      pluginConfigDelta?.build?.emitAssets ??
+      userViteConfig?.build?.emitAssets ??
+      false
+    );
+  }
+  const cfg = c.ojConfig ?? c.resolvedConfig ?? {};
+  const own = cfg.environments?.[name]?.build?.emitAssets ?? c.environment.config?.build?.emitAssets;
+  return own === undefined ? c.environment.config?.consumer === "client" : !!own;
 }
 // What vite:asset keeps of an environment's assets without emitAssets.
 const keptWithoutEmitAssets = (fileName) => /ssr-manifest\.json$/.test(fileName) || /\.[cm]?js\.map$/.test(fileName);
@@ -6074,6 +6731,20 @@ function hookTransformMatches(hook, id, code, idOnly = false) {
 // each handed `{ attributes, custom, isEntry, ssr, scan }`, the first non-null
 // result winning with its object kept whole (id plus external / meta /
 // moduleSideEffects / syntheticNamedExports, as Vite's partial does).
+// oj's own resolver's answer as a resolved object: the id (a string, or an
+// object naming it with the module's `packageJsonPath`, which rolldown reads
+// the module's format off, as its own resolver's answers carry it).
+function coreResolved(answer) {
+  if (answer == null) return null;
+  if (typeof answer === "string") return { id: answer };
+  if (typeof answer === "object" && typeof answer.id === "string") {
+    const out = { id: answer.id };
+    if (typeof answer.packageJsonPath === "string") out.packageJsonPath = answer.packageJsonPath;
+    if (typeof answer.moduleSideEffects === "boolean") out.moduleSideEffects = answer.moduleSideEffects;
+    return out;
+  }
+  return null;
+}
 // `opts.skipCalls`: the chain's cumulative skip list (see ctx.resolve);
 // `opts.skip`: a single plugin to skip outright (legacy single-caller form,
 // kept for external callers of environment.resolveId).
@@ -6110,7 +6781,14 @@ async function resolveIdFull(c, source, importer, opts) {
     if (typeof r === "string") return { id: r };
     if (typeof r !== "object" || r.id == null) continue;
     const out = { id: r.id };
-    for (const k of ["external", "meta", "moduleSideEffects", "syntheticNamedExports", "attributes"]) {
+    for (const k of [
+      "external",
+      "meta",
+      "moduleSideEffects",
+      "syntheticNamedExports",
+      "attributes",
+      "packageJsonPath",
+    ]) {
       if (r[k] !== undefined) out[k] = r[k];
     }
     noteModuleOption(c, String(out.id), out);
@@ -6164,6 +6842,9 @@ async function resolveIdPhase(c, source, importer, phase, isEntry) {
   const out = { id: String(r.id) };
   if (r.external !== undefined && r.external !== false) out.external = r.external;
   if (typeof r.moduleSideEffects === "boolean") out.moduleSideEffects = r.moduleSideEffects;
+  // The module's package.json, where the chain knows it (a `this.resolve`
+  // answer passed on): rolldown reads the module's format off it.
+  if (typeof r.packageJsonPath === "string") out.packageJsonPath = r.packageJsonPath;
   return JSON.stringify(out);
 }
 
@@ -6192,20 +6873,33 @@ function factValue(v, fns, seen = new Set()) {
 // registry as it was or as it will be, never one half filled.
 async function startFacts(c) {
   const fns = [];
-  const cfg = c.ojConfig ?? c.resolvedConfig ?? {};
-  const envOf = (name) => cfg.environments?.[name] ?? {};
-  const self = envOf(c.environment.name);
-  const top = cfg.build?.rolldownOptions ?? cfg.build?.rollupOptions ?? {};
-  const own = self.build?.rolldownOptions ?? {};
-  // An `output` array is one bundle per element under `vite build`; the
-  // client bundle here is one, the first, as Vite's bundled dev takes it.
-  const firstOutput = (o) => (Array.isArray(o) ? o[0] : o) ?? {};
-  const output = { ...firstOutput(top.output), ...firstOutput(own.output) };
+  const { cfg, self, top, own, output } = environmentOutput(c);
   const codeSplitting = chunkPolicy(output, command === "build");
   const chunkOptimization = { ...(top.experimental ?? {}), ...(own.experimental ?? {}) }.chunkOptimization;
   const external = own.external ?? cfg.build?.rolldownOptions?.external ?? cfg.build?.rollupOptions?.external;
   const names = c.rawPlugins.map((p) => p && p.name);
+  const fileNames = await outputFileNames(c, cfg, output);
   const facts = JSON.stringify({
+    entryFileNames: fileNames.entry === undefined ? null : factValue(fileNames.entry, fns),
+    chunkFileNames: fileNames.chunk === undefined ? null : factValue(fileNames.chunk, fns),
+    assetFileNames: fileNames.asset === undefined ? null : factValue(fileNames.asset, fns),
+    // `build.manifest` of this environment (its own before the top level's):
+    // true, a file name, or off.
+    manifest: self.build?.manifest ?? cfg.build?.manifest ?? null,
+    // `build.emitAssets` of this environment: Vite's default is on for the
+    // client and off for a server. The environment named `ssr` is special:
+    // resolveConfig overrides its value with `build.ssrEmitAssets || the
+    // top level's`, but Vite's builder (no `sharedConfigBuild`, Start's way)
+    // resolves each environment's config again on that environment's own
+    // build options, so for `ssr` the override reads the environment's own
+    // declared value: `ssrEmitAssets || what the plugins' config hooks or
+    // the config declared` (a Worker environment's hook declares true).
+    // (config.ts: a `build.ssrEmitAssets` the config or a config hook
+    // wrote overrides the ssr environment's own value, `false` included;
+    // the resolved default is no override. Without one the environment's
+    // own setting, else the top-level `build` every environment inherits,
+    // else off.)
+    emitAssets: environmentEmitAssets(c),
     alias: factValue(cfg.resolve?.alias ?? userResolveAlias ?? null, fns),
     external: external === undefined ? null : factValue(external, fns),
     codeSplitting: codeSplitting === undefined ? null : factValue(codeSplitting, fns),
@@ -6216,6 +6910,45 @@ async function startFacts(c) {
     reactRefresh: names.includes("vite:react-refresh"),
     cloudflare: await cloudflareEnvironmentFacts(cfg, fns),
     worker: workerFacts(cfg, fns),
+    preloadHelper: vitePreloadHelper(c),
+    // @stylexjs/unplugin's `cssInjectionTarget`, the predicate over the
+    // bundle's stylesheet names that picks the sheet its generateBundle
+    // appends the rules to (the plugin keeps it as a field of its own);
+    // oj, compiling StyleX natively, asks it the same question.
+    // The plugin here is oj's stand-in for the package (oj_js stand_ins),
+    // which records the options it was given; the real plugin keeps the
+    // target as a field. An app wrapping the plugin under a name of its own
+    // spreads either along, so the fields are the mark, not the name.
+    stylexCssInjectionTarget: factValue(
+      c.rawPlugins
+        .map((p) => p && (p.__ojStylexOptions?.cssInjectionTarget ?? p.__stylexCssInjectionTarget))
+        .find((t) => t != null) ?? null,
+      fns,
+    ),
+    // Whether the environment's StyleX runs through this host: a plugin the
+    // app made of the stand-in, hooks and all (see nativeStylexStandIn), so
+    // oj's native StyleX stands down for the bundle.
+    stylexHostDriven: c.rawPlugins.some((p) => p && p.__ojStylexOptions && typeof p.transform === "function"),
+    // vite:oxc's filters as the environment's `oxc` resolved them: the
+    // app's `include`/`exclude`, and the Fast Refresh include/exclude a
+    // plugin's config hook adds (plugin-react names every `.[tj]sx?`
+    // module), which a build's native transform takes a module by as well.
+    oxc: (() => {
+      const oxc = self.oxc ?? cfg.oxc;
+      if (oxc === false) return false;
+      const o = oxc && typeof oxc === "object" ? oxc : {};
+      return factValue(
+        {
+          include: o.include ?? null,
+          exclude: o.exclude ?? null,
+          jsxRefreshInclude: o.jsxRefreshInclude ?? null,
+          jsxRefreshExclude: o.jsxRefreshExclude ?? null,
+          // The text vite:oxc prepends to every module it lowers.
+          jsxInject: typeof o.jsxInject === "string" ? o.jsxInject : null,
+        },
+        fns,
+      );
+    })(),
     // How many resolveId hooks run on each side of the core resolver.
     resolveIdPhases: pluginsWithHook(c, "resolveId").reduce(
       (n, { p, rank }) => {
@@ -6227,6 +6960,28 @@ async function startFacts(c) {
   });
   c.startFns = fns;
   return facts;
+}
+// The `\0vite/preload-helper.js` module of this environment as the app's own
+// Vite composes it (getPreloadCode: `detectScriptRel`, `preload` and their
+// helpers stringified from Vite's dist, so a patched Vite's helper is the
+// patched one), read off the vite:build-import-analysis plugin Vite's
+// resolveConfig listed: a per-environment plugin whose instance is rolldown's
+// builtin, holding the code among its options. `null` where Vite's resolved
+// config is not at hand or the plugin changed shape; oj then writes its own
+// copy of the helper.
+function vitePreloadHelper(c) {
+  const rc = userResolvedViteConfig;
+  const plugin = rc?.plugins?.find?.((p) => p && p.name === "native:import-analysis-build");
+  if (!plugin || typeof plugin.applyToEnvironment !== "function") return null;
+  const name = c.environment.name;
+  const envConfig = { ...rc, ...(rc.environments?.[name] ?? rc.environments?.client ?? {}) };
+  try {
+    const instance = plugin.applyToEnvironment({ name, config: envConfig });
+    const code = instance?._options?.preloadCode;
+    return typeof code === "string" && code.length > 0 ? code : null;
+  } catch {
+    return null;
+  }
 }
 // The chunk policy of an `output`, as rolldown's bindingifyCodeSplitting
 // settles it from `codeSplitting`, the older `advancedChunks` and
@@ -6276,6 +7031,81 @@ function chunkPolicy(output, build) {
   }
   if (manualChunks != null) refuse(new TypeError("manualChunks is not a function"));
   return codeSplitting;
+}
+// A build's `output.entryFileNames`, `output.chunkFileNames` and
+// `output.assetFileNames` as rolldown gets them under Vite: the
+// environment's own (a string or a function of the chunk) over Vite's
+// `<assetsDir>/[name]-[hash].js`, then every plugin's `outputOptions` hook
+// in turn, each taking the options the last one returned (a plugin wrapping
+// `chunkFileNames` to place some chunks in a directory of their own). Always
+// the resolved patterns under a build: with nothing custom they are Vite's
+// defaults under the environment's `build.assetsDir`, which the bundle's own
+// fixed `assets/` pattern would not follow.
+// Vite's output extension for a server environment (build.ts
+// resolveOutputJsExtension, by the output's format and the nearest
+// package.json's type above the root): under `"type": "module"` a `cjs` or
+// `umd` output is `.cjs` and any other `.js`; under commonjs an `es` output
+// is `.mjs` and any other `.js`. A webworker target's and a client's are
+// always `js`.
+function outputJsExtension(c, format = "es") {
+  if (c.environment?.config?.consumer !== "server") return "js";
+  if (c.environment?.config?.ssr?.target === "webworker") return "js";
+  let type = "commonjs";
+  let dir = c.resolvedConfig?.root ?? initial.config?.root ?? process.cwd();
+  for (;;) {
+    try {
+      const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+      type = pkg.type ?? "commonjs";
+      break;
+    } catch {}
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  if (type === "module") return format === "cjs" || format === "umd" ? "cjs" : "js";
+  return format === "es" ? "mjs" : "js";
+}
+// Vite's default output file names (build.ts buildOutputOptions): a server
+// environment's entry is `[name].<ext>` at the outDir root, its chunks and
+// every client file under `assetsDir`, joined as `path.posix.join` joins
+// (`static/js/` or `./static` give `static/js/[name]-[hash].js`, an empty
+// assetsDir the bare pattern).
+function defaultOutputFileNames(c, assetsDir, format = "es") {
+  const ext = outputJsExtension(c, format);
+  const server = c.environment?.config?.consumer === "server";
+  const under = (tail) => posix.join(assetsDir ?? "assets", tail);
+  return {
+    entryFileNames: server ? `[name].${ext}` : under(`[name]-[hash].${ext}`),
+    chunkFileNames: under(`[name]-[hash].${ext}`),
+    assetFileNames: under("[name]-[hash].[ext]"),
+  };
+}
+// The environment's `build` output a container's bundle takes: the
+// environment's own `rolldownOptions.output` (`rollupOptions` its older name)
+// over the top level's; an `output` array is one bundle per element under
+// `vite build`, and the client bundle here is the first.
+function environmentOutput(c) {
+  const cfg = c.ojConfig ?? c.resolvedConfig ?? {};
+  const self = cfg.environments?.[c.environment.name] ?? {};
+  const top = cfg.build?.rolldownOptions ?? cfg.build?.rollupOptions ?? {};
+  const own = self.build?.rolldownOptions ?? self.build?.rollupOptions ?? {};
+  const firstOutput = (o) => (Array.isArray(o) ? o[0] : o) ?? {};
+  return { cfg, self, top, own, output: { ...firstOutput(top.output), ...firstOutput(own.output) } };
+}
+async function outputFileNames(c, cfg, output) {
+  if (command !== "build") return {};
+  const hooks = pluginsWithHook(c, "outputOptions");
+  const assetsDir = cfg.environments?.[c.environment.name]?.build?.assetsDir ?? cfg.build?.assetsDir ?? "assets";
+  const defaults = defaultOutputFileNames(c, assetsDir, output.format || "es");
+  let options = { ...output };
+  options.entryFileNames ??= defaults.entryFileNames;
+  options.chunkFileNames ??= defaults.chunkFileNames;
+  options.assetFileNames ??= defaults.assetFileNames;
+  for (const { p, fn } of hooks) {
+    const next = await fn.call(ctxFor(c, p), options);
+    if (next != null) options = next;
+  }
+  return { entry: options.entryFileNames, chunk: options.chunkFileNames, asset: options.assetFileNames };
 }
 const stringOr = (v) => (typeof v === "string" ? v : null);
 // Vite's resolved worker options: `format` (iife by default) and
@@ -6333,7 +7163,12 @@ async function cloudflareEnvironmentFacts(c, fns) {
     // the user's own config (`environments.<name>.build.outDir`, else
     // `<build.outDir>/<name>`), which a resolved base here already fills with
     // Vite's defaults; read the user's config as the plugin would.
-    outDir: stringOr(userViteConfig?.environments?.[name]?.build?.outDir),
+    // Start's config hook runs before the plugin's and declares its server
+    // environment's directory (`<build.outDir>/server`), which the plugin
+    // then keeps.
+    outDir:
+      stringOr(userViteConfig?.environments?.[name]?.build?.outDir) ??
+      (leavesOutStartConfig() ? startOutDir(userViteConfig, name) : null),
     rootOutDir: stringOr(userViteConfig?.build?.outDir),
   };
 }
@@ -6515,7 +7350,7 @@ const htmlProxy = createHtmlProxy(() => main.resolvedConfig?.root ?? initial.con
 function withHtmlProxy(entries, hook, id) {
   if (env.command === "build" || !isHtmlProxyRE.test(id)) return entries;
   let at = 0;
-  while (at < entries.length && (entries[at].rank < 0 || (entries[at].rank === 0 && entries[at].p.enforce === "pre")))
+  while (at < entries.length && (entries[at].rank < 0 || (entries[at].rank === 0 && enforceRank(entries[at].p) < 0)))
     at++;
   const entry = { p: htmlProxy.plugin, fn: htmlProxy.plugin[hook].handler, rank: 0 };
   return [...entries.slice(0, at), entry, ...entries.slice(at)];
@@ -6922,9 +7757,100 @@ async function gateOnBuildStart(c) {
   }
 }
 
+// A chunk's `viteMetadata` as Vite's css plugin sets it: `importedCss` and
+// `importedAssets` are Sets (they cross from the bundle as arrays).
+function reviveViteMetadata(bundle) {
+  for (const output of Object.values(bundle)) {
+    const metadata = output && output.viteMetadata;
+    if (!metadata) {
+      if (output && output.viteMetadata === null) delete output.viteMetadata;
+      continue;
+    }
+    metadata.importedCss = new Set(metadata.importedCss ?? []);
+    metadata.importedAssets = new Set(metadata.importedAssets ?? []);
+  }
+  return bundle;
+}
+
+// The output options a renderChunk, generateBundle or writeBundle hook gets:
+// rolldown's normalized output options as Vite's build makes them (build.ts
+// buildOutputOptions): the bundle's directory (`build.outDir` resolved
+// against the root, or the config's own `output.dir` as written, which is
+// what Vite's `...output` leaves there; a plugin writing beside the bundle
+// joins `options.dir`), the format, `exports:
+// "auto"`, `topLevelVar: true`, the environment's source map setting, the
+// file name patterns as startFacts hands them to the bundle (the config's
+// over Vite's defaults under `build.assetsDir`, then every `outputOptions`
+// hook; a function pattern stays a function), and `minify`/`comments` as
+// Vite derives them from `build.minify` (oxc minifies; `false` keeps the
+// dead-code pass and every comment). Resolved once per container and
+// environment (switchEnvironment and nextBuild start over).
+async function normalizedOutputOptions(c) {
+  return (c.normalizedOutput ??= (async () => {
+    const { cfg, self, output } = environmentOutput(c);
+    const build = c.environment?.config?.build ?? self.build ?? cfg.build ?? {};
+    const root = cfg.root ?? c.resolvedConfig?.root ?? initial.config?.root ?? process.cwd();
+    const format = output.format || "es";
+    const defaults = defaultOutputFileNames(c, build.assetsDir ?? "assets", format);
+    const names = await outputFileNames(c, cfg, output);
+    const lib = build.lib && typeof build.lib === "object" ? build.lib : null;
+    const esLib = !!lib && (format === "es" || format === "esm");
+    const minify = build.minify;
+    const resolvedMinify =
+      minify === "oxc"
+        ? esLib
+          ? { compress: true, mangle: true, codegen: false }
+          : true
+        : minify === false
+          ? "dce-only"
+          : false;
+    return {
+      dir: typeof output.dir === "string" && output.dir ? output.dir : pathResolve(root, build.outDir ?? "dist"),
+      format,
+      exports: "auto",
+      sourcemap: build.sourcemap ?? false,
+      name: lib ? lib.name : undefined,
+      generatedCode: { preset: "es2015" },
+      topLevelVar: true,
+      ...output,
+      entryFileNames: names.entry ?? defaults.entryFileNames,
+      chunkFileNames: names.chunk ?? defaults.chunkFileNames,
+      assetFileNames: names.asset ?? defaults.assetFileNames,
+      minify:
+        output.minify === undefined
+          ? resolvedMinify
+          : typeof output.minify === "object" && typeof resolvedMinify === "object"
+            ? { ...resolvedMinify, ...output.minify }
+            : output.minify,
+      comments:
+        typeof output.comments === "boolean"
+          ? output.comments
+          : { annotation: !minify || esLib, jsdoc: !minify, legal: !minify, ...output.comments },
+    };
+  })());
+}
+
 async function generateBundle(c, bundleJson, isWrite) {
-  const bundle = JSON.parse(bundleJson || "{}");
-  const outputOptions = c.environment.config?.build ?? {};
+  const bundle = reviveViteMetadata(JSON.parse(bundleJson || "{}"));
+  // An asset a hook emitted before this one (in buildStart, a transform) is
+  // in rolldown's bundle under Vite; oj wrote it itself, so it joins the
+  // bundle the hooks see here, and rolldown's through the reply, which then
+  // writes it (see emittedFiles).
+  for (const e of c.emitted) {
+    if (e.inBundle || bundle[e.fileName]) continue;
+    bundle[e.fileName] = {
+      type: "asset",
+      fileName: e.fileName,
+      name: e.name ?? null,
+      names: e.name != null ? [e.name] : [],
+      originalFileName: null,
+      originalFileNames: [],
+      source: e.source,
+      needsCodeReference: false,
+    };
+    e.inBundle = true;
+  }
+  const outputOptions = await normalizedOutputOptions(c);
   // Without `build.emitAssets` (the default off the client) vite:asset's
   // generateBundle deletes the bundle's assets, an ssr-manifest.json and JS
   // source maps aside. A core plugin with an unordered hook, it runs after
@@ -6942,22 +7868,138 @@ async function generateBundle(c, bundleJson, isWrite) {
     c.emitted.length = 0;
     c.emitted.push(...kept);
   };
-  for (const { p, fn, rank } of pluginsWithHook(c, "generateBundle")) {
-    if (rank > 0 || (rank === 0 && p.enforce !== "pre")) viteAsset();
-    await runHookOrThrow(c, p, fn, [outputOptions, bundle, isWrite]);
+  const lazy = installLazyOutputText(c, bundle);
+  // An asset a hook emits by name joins this bundle under rolldown's name
+  // for it (see emitFile).
+  c.liveBundle = bundle;
+  c.emitAssetFileNames ??= await assetFileNamesOf(c);
+  try {
+    for (const { p, fn, rank } of pluginsWithHook(c, "generateBundle")) {
+      if (rank > 0 || (rank === 0 && enforceRank(p) >= 0)) viteAsset();
+      await runHookOrThrow(c, p, fn, [outputOptions, bundle, isWrite]);
+    }
+    viteAsset();
+  } finally {
+    c.liveBundle = null;
   }
-  viteAsset();
-  return JSON.stringify(bundle);
+  // What goes back is the bundle as the hooks left it, with an entry's text
+  // only where a hook assigned one: oj reads a missing `code` or `source` as
+  // unchanged. An entry a hook added, or replaced, goes back whole.
+  const changed = {};
+  for (const [file, out] of Object.entries(bundle)) {
+    const state = lazy.get(file);
+    if (!out || typeof out !== "object" || !state || state.obj !== out) {
+      changed[file] = out;
+      continue;
+    }
+    const copy = {};
+    for (const key of Object.keys(out)) {
+      if (key !== state.key) copy[key] = out[key];
+    }
+    // A hook that assigned through the accessor, or that replaced it with a
+    // plain value (`delete chunk.code; chunk.code = x`, defineProperty).
+    const text = Object.getOwnPropertyDescriptor(out, state.key);
+    if (text && "value" in text) copy[state.key] = text.value;
+    else if (state.assigned) copy[state.key] = state.value;
+    changed[file] = copy;
+  }
+  return JSON.stringify(changed);
 }
 
-async function renderChunk(c, code, chunkJson) {
+// The bundle a generateBundle or writeBundle hook gets names its files and
+// carries their metadata; a chunk's `code` and an asset's `source` stay in oj
+// (the whole bundle's text is hundreds of MB on a large app, and a hook reads
+// a few files of it) and are read through `bundleOutputText` when a hook
+// first asks, as a module's `code` is (bundleModuleInfo). An entry that came
+// with its text (an older oj, a direct-drive test) keeps it. Returns each
+// lazy entry's state, by file: its object, the text key, and what a hook
+// assigned.
+function installLazyOutputText(c, bundle) {
+  const lazy = new Map();
+  for (const [file, out] of Object.entries(bundle)) {
+    if (!out || typeof out !== "object") continue;
+    const key = out.type === "chunk" ? "code" : "source";
+    if (Object.prototype.hasOwnProperty.call(out, key)) continue;
+    const state = { obj: out, key, value: undefined, fetched: false, assigned: false };
+    Object.defineProperty(out, key, {
+      configurable: true,
+      enumerable: true,
+      get: () => {
+        if (!state.fetched && !state.assigned) {
+          const text = bundleRpc("bundleOutputText", [c.id, file]);
+          // A binary asset travels base64-encoded: its `source` is a
+          // Uint8Array, as rolldown's (never null).
+          state.value =
+            typeof text === "string" && text.startsWith("\0base64:")
+              ? new Uint8Array(Buffer.from(text.slice("\0base64:".length), "base64"))
+              : text;
+          state.fetched = true;
+        }
+        return state.value;
+      },
+      set: (v) => {
+        state.value = v;
+        state.assigned = true;
+      },
+    });
+    lazy.set(file, state);
+  }
+  return lazy;
+}
+
+// The environment's `assetFileNames`, resolved as Vite's build does
+// (outputFileNames), else Vite's default under its `build.assetsDir`.
+async function assetFileNamesOf(c) {
+  const { cfg, self, output } = environmentOutput(c);
+  const assetsDir = self.build?.assetsDir ?? cfg.build?.assetsDir ?? "assets";
+  return (await outputFileNames(c, cfg, output)).asset ?? posix.join(assetsDir, "[name]-[hash][extname]");
+}
+// The file name rolldown gives an asset a plugin emits by `name` while the
+// bundle is generated: `assetFileNames` over the content's hash (the first
+// 8 characters, or `[hash:N]`'s N).
+function hashedAssetName(c, name, source) {
+  const base = name ?? `asset-${emitCounter}`;
+  const dot = base.lastIndexOf(".");
+  const extname = dot > 0 ? base.slice(dot) : "";
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  let pattern = c.emitAssetFileNames ?? "assets/[name]-[hash][extname]";
+  if (typeof pattern === "function") {
+    pattern = pattern({
+      type: "asset",
+      name: base,
+      names: [base],
+      originalFileName: null,
+      originalFileNames: [],
+      source,
+    });
+  }
+  const hash = contentHash(source);
+  return String(pattern)
+    .replace(/\[hash(?::(\d+))?\]/g, (_, n) => hash.slice(0, n ? Math.min(Math.max(Number(n), 1), 21) : 8))
+    .replace(/\[name\]/g, stem)
+    .replace(/\[extname\]/g, extname)
+    .replace(/\[ext\]/g, extname.slice(1));
+}
+// rolldown's hash of an asset's bytes (xxh3-128 in url-safe base64), from
+// the engine; under plain `node` (the direct-drive tests) sha256 stands in.
+function contentHash(source) {
+  if (ojEngineRpc) {
+    try {
+      const raw = ojEngineRpc("contentHash", JSON.stringify([source]));
+      if (raw != null) return JSON.parse(raw);
+    } catch {}
+  }
+  return createHash("sha256").update(source).digest("base64url");
+}
+
+async function renderChunk(c, code, chunkJson, format) {
   const chunk = JSON.parse(chunkJson || "{}");
   // Rollup passes NormalizedOutputOptions as the 3rd arg; renderChunk hooks such
   // as UnoCSS's read `options.dir` (the resolved output dir) to key their
-  // vite:css-post lookup, so provide it resolved against the root.
-  const outDir = c.resolvedConfig?.build?.outDir ?? "dist";
-  const root = c.resolvedConfig?.root ?? initial.config?.root ?? process.cwd();
-  const options = { dir: pathResolve(root, outDir), format: "es" };
+  // vite:css-post lookup, and vite:esbuild-transpile reads `options.format`
+  // (a library build renders each format in turn).
+  const options = { ...(await normalizedOutputOptions(c)) };
+  if (format) options.format = format;
   let current = code;
   const maps = [];
   const mapPlugins = [];
@@ -6980,8 +8022,9 @@ async function renderChunk(c, code, chunkJson) {
 }
 
 async function writeBundle(c, bundleJson, isWrite) {
-  const bundle = JSON.parse(bundleJson || "{}");
-  const outputOptions = c.environment.config?.build ?? {};
+  const bundle = reviveViteMetadata(JSON.parse(bundleJson || "{}"));
+  installLazyOutputText(c, bundle);
+  const outputOptions = await normalizedOutputOptions(c);
   for (const { p, fn } of pluginsWithHook(c, "writeBundle")) {
     await runHookOrThrow(c, p, fn, [outputOptions, bundle, isWrite]);
   }
@@ -6999,6 +8042,33 @@ function assetsInlineLimit(envName, file) {
   if (typeof limit !== "function") return JSON.stringify({ limit: 4096 });
   const decided = limit(file, readFileSync(file));
   return JSON.stringify(decided == null ? { limit: 4096 } : { inline: !!decided });
+}
+// Vite's shouldInline (plugins/asset.ts) under a build: a function
+// `build.assetsInlineLimit` of the container's environment (its resolved
+// build options, else the top level's) is asked per file with the file (an
+// absolute path, or the public `/x` URL as Vite passes it) and its bytes;
+// what it returns, when not null/undefined, IS the decision (truthy inlines),
+// and null leaves the default limit to the caller. The answer is that result
+// as JSON (a number or boolean), or `null` when the limit is no function or
+// it answered nothing. The content is read here (the bundle sends the size
+// alone): the file, else the public directory's copy, else a buffer of that
+// size so `content.length` still reads.
+function buildAssetsInlineLimit(c, file, size) {
+  const limit = c.environment?.config?.build?.assetsInlineLimit ?? c.resolvedConfig?.build?.assetsInlineLimit;
+  if (typeof limit !== "function") return "null";
+  const decided = limit(file, assetContentOf(c, file, size));
+  return decided == null ? "null" : JSON.stringify(decided);
+}
+function assetContentOf(c, file, size) {
+  const candidates = isAbsolute(file) ? [file] : [];
+  const publicDir = c.environment?.config?.publicDir ?? c.resolvedConfig?.publicDir;
+  if (!isAbsolute(file) && typeof publicDir === "string") candidates.push(join(publicDir, file));
+  for (const path of candidates) {
+    try {
+      return readFileSync(path);
+    } catch {}
+  }
+  return Buffer.alloc(Math.max(0, Math.floor(Number(size)) || 0));
 }
 
 async function run(hook, args, c) {
@@ -7053,10 +8123,18 @@ async function run(hook, args, c) {
   if (hook === "watchChange") return watchChange(c, args[0], args[1]);
   if (hook === "importProtectionChanged") return importProtectionChanged(c, args[0]);
   if (hook === "getEmittedFiles") {
-    return JSON.stringify(c.emitted.map(({ fileName, source }) => ({ fileName, source })));
+    return JSON.stringify(c.emitted.filter((e) => !e.inBundle).map(({ fileName, source }) => ({ fileName, source })));
   }
   if (hook === "getPluginCss") return JSON.stringify(c.pluginCss);
-  if (hook === "assetsInlineLimit") return assetsInlineLimit(args[0], args[1]);
+  if (hook === "assetsInlineLimit") {
+    // A build asks `[file, size]` for the function's own answer (the file is
+    // a path or the public `/x` URL, never an environment name); dev asks
+    // `[envName, file]` for the decision.
+    if (typeof args[0] === "string" && (isAbsolute(args[0]) || args[0].startsWith("/"))) {
+      return buildAssetsInlineLimit(c, args[0], args[1]);
+    }
+    return assetsInlineLimit(args[0], args[1]);
+  }
   // Plugins wrap server.close() to dispose runtimes they started (@cloudflare/vite-plugin's workerd).
   if (hook === "closeDevServer") {
     await devServer?.close?.();
@@ -7090,16 +8168,17 @@ async function run(hook, args, c) {
       // module-info map this.getModuleInfo()/getModuleIds() read, so a hook
       // that may call them later (the manifest-plugin shape) pins it too. A
       // bundle's getters read the bundle's own graph (bundleModuleInfo).
+      // generateBundle, renderChunk and writeBundle never fire on a dev
+      // server (command "serve"), so a plugin that has them pins nothing
+      // there; buildEnd does fire (the container's close) and keeps its pin.
       const inBundle = command === "build" || c.bundle;
+      const bundleHooks =
+        command === "build" ? ["generateBundle", "renderChunk", "writeBundle", "buildEnd"] : ["buildEnd"];
       if (
         name === "transform" &&
         withCode &&
         ((!bundleBuildOf(c) && anyModuleParsed(c)) ||
-          (!inBundle &&
-            (pluginsWithHook(c, "generateBundle").length > 0 ||
-              pluginsWithHook(c, "renderChunk").length > 0 ||
-              pluginsWithHook(c, "writeBundle").length > 0 ||
-              pluginsWithHook(c, "buildEnd").length > 0)))
+          (!inBundle && bundleHooks.some((hook) => pluginsWithHook(c, hook).length > 0)))
       ) {
         return { present: true, unfiltered: true, unfilteredBeforeAsset: true, plugins: [] };
       }
@@ -7150,6 +8229,11 @@ async function run(hook, args, c) {
           runsInDevEnvironment(c, p, "perEnvironmentWatchChangeDuringDev"),
         ),
       hotUpdate: !runnerOwns(c) && hotUpdatePlugins(c).length > 0,
+      // A function `build.assetsInlineLimit`: the bundle asks the host per
+      // asset (the assetsInlineLimit RPC) instead of comparing a number.
+      assetsInlineLimit:
+        typeof (c.environment?.config?.build?.assetsInlineLimit ?? c.resolvedConfig?.build?.assetsInlineLimit) ===
+        "function",
     });
   }
   if (hook === "hasGenerateBundle") {
@@ -7160,7 +8244,7 @@ async function run(hook, args, c) {
   if (hook === "hasRenderChunk") {
     return String(pluginsWithHook(c, "renderChunk").length > 0);
   }
-  if (hook === "renderChunk") return renderChunk(c, args[0], args[1]);
+  if (hook === "renderChunk") return renderChunk(c, args[0], args[1], args[2]);
   if (hook === "hasWriteBundle") {
     return String(pluginsWithHook(c, "writeBundle").length > 0);
   }
@@ -7176,11 +8260,20 @@ async function run(hook, args, c) {
     // environments), and Vite layers it over the shared define.
     let define = null;
     try {
+      // The environment's own declaration (what the config or a hook wrote
+      // under `environments.<name>.define`), not the resolved entry, which
+      // inherits the shared define Rust already applies.
+      const cfg = c.ojConfig ?? c.resolvedConfig;
+      const own = rawEnvironmentOptions.get(cfg)?.[c.environment.name] ?? cfg?.environments?.[c.environment.name];
       const merged = {
         ...((c.configDelta ?? pluginConfigDelta).define ?? {}),
-        ...((c.ojConfig ?? c.resolvedConfig)?.environments?.[c.environment.name]?.define ?? {}),
+        ...(own?.define ?? {}),
         ...clientDefineEditsInPlace(c),
       };
+      // `define: { X: undefined }` replaces X with the text `undefined`
+      // (Vite's handleDefineValue); JSON would drop the key, so it travels
+      // as that text, which the Rust side takes verbatim as a string does.
+      for (const k of Object.keys(merged)) if (merged[k] === undefined) merged[k] = "undefined";
       define = Object.keys(merged).length ? JSON.parse(JSON.stringify(merged)) : null;
     } catch {}
     return JSON.stringify({ define });
@@ -7373,11 +8466,26 @@ function leavePlugin(outer) {
 // answers instantly, so no answer means the isolate is wedged in synchronous
 // JS or native code (the Rust side then declares the host gone). It answers
 // with the hooks in flight (see runningHooks).
+// It answers with how many hooks are in flight and the oldest few of them,
+// not the whole list: a build resolving a large graph has thousands in
+// flight, and a ping that described them all, asked by every call waiting
+// on one, kept the host busy with pings about itself.
 export function ojPing() {
   const now = Date.now();
-  return JSON.stringify(
-    [...runningHooks].map((r) => ({ hook: r.hook, id: r.id, phase: r.phase, plugin: r.plugin, ms: now - r.since })),
-  );
+  const oldest = [];
+  for (const r of runningHooks) {
+    if (oldest.length < 8) {
+      oldest.push(r);
+      oldest.sort((a, b) => a.since - b.since);
+    } else if (r.since < oldest[7].since) {
+      oldest[7] = r;
+      oldest.sort((a, b) => a.since - b.since);
+    }
+  }
+  return JSON.stringify({
+    total: runningHooks.size,
+    oldest: oldest.map((r) => ({ hook: r.hook, id: r.id, phase: r.phase, plugin: r.plugin, ms: now - r.since })),
+  });
 }
 
 // The configureServer hooks run here, after every top-level declaration of

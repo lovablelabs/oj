@@ -1,0 +1,1 @@
+var e=`.inline{color:#ff0}`;export{e as default};

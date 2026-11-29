@@ -183,22 +183,29 @@ test("an ssr generateBundle drops the assets emitted before vite:asset", async (
       "old.css": { type: "asset", fileName: "old.css", source: "a{}" },
       "entry.mjs": { type: "chunk", fileName: "entry.mjs", code: "" },
     };
-    const emitted = async () =>
-      JSON.parse((await host.send({ id: id++, hook: "getEmittedFiles", args: [] })).result)
-        .map((f) => f.fileName)
+    // What the hooks emitted joins the bundle they see, and rolldown writes it
+    // from the reply (as under Vite, where an emitFile in generateBundle lands
+    // in the bundle object); getEmittedFiles then lists nothing for them.
+    const emittedIn = (out) =>
+      Object.values(out)
+        .filter((o) => o?.type === "asset" && o.fileName !== "old.css")
+        .map((o) => o.fileName)
         .sort();
+    const emitted = async () =>
+      JSON.parse((await host.send({ id: id++, hook: "getEmittedFiles", args: [] })).result).map((f) => f.fileName);
     // The client keeps everything.
     const client = JSON.parse(
       (await host.send({ id: id++, hook: "generateBundle", args: [JSON.stringify(bundle), "true"] })).result,
     );
     assert.ok(client["old.css"]);
-    assert.deepEqual(await emitted(), [
+    assert.deepEqual(emittedIn(client), [
       "normal.txt",
       "pre-hook.txt",
       "pre-plugin-post-hook.txt",
       "pre-plugin.txt",
       "x.js.map",
     ]);
+    assert.deepEqual(await emitted(), [], "the emitted files ride in the bundle, not beside it");
 
     await host.send({ id: id++, hook: "switchEnvironment", args: ["ssr"] });
     assert.equal((await host.send({ id: id++, hook: "hasGenerateBundle", args: [] })).result, "true");
@@ -207,7 +214,7 @@ test("an ssr generateBundle drops the assets emitted before vite:asset", async (
     );
     assert.equal(ssr["old.css"], undefined, "the bundle's assets are deleted");
     assert.ok(ssr["entry.mjs"], "chunks stay");
-    assert.deepEqual(await emitted(), ["normal.txt", "pre-plugin-post-hook.txt", "x.js.map"]);
+    assert.deepEqual(emittedIn(ssr), ["normal.txt", "pre-plugin-post-hook.txt", "x.js.map"]);
   } finally {
     host.close();
     fx.cleanup();

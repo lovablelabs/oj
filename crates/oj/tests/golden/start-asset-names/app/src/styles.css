@@ -1,0 +1,8 @@
+.hero {
+  min-height: 100vh;
+  background: url(./bg.png) center / cover no-repeat;
+}
+
+h1 {
+  font-family: "Golden Sans", sans-serif;
+}

@@ -50,7 +50,7 @@ const wrappers = () =>
   fs
     .readdirSync(path.join(app, ".oj-cache"), { recursive: true })
     .map(String)
-    .filter((f) => path.basename(f) === "manifest-sheets.ts")
+    .filter((f) => path.basename(f) === "_tanstack-start-manifest_v.ts")
     .map((f) => path.join(app, ".oj-cache", f));
 if (fs.existsSync(path.join(app, ".oj-cache"))) for (const file of wrappers()) fs.rmSync(file);
 
@@ -70,7 +70,9 @@ try {
     if (!fs.existsSync(path.join(out, f))) throw new Error(`outDir is missing ${f}`);
   }
   const assets = path.join(out, "client", "assets");
-  const clientJs = fs.readdirSync(assets).find((f) => /^client-.*\.js$/.test(f));
+  // Start's client environment input is `{ index: <client entry> }`, so the
+  // entry chunk is `index-<hash>.js`, as under `vite build`.
+  const clientJs = fs.readdirSync(assets).find((f) => /^index-.*\.js$/.test(f));
   if (!clientJs) throw new Error("no client entry chunk in outDir");
   if (!fs.existsSync(path.join(assets, clientJs + ".map")))
     throw new Error("build.sourcemap: true emitted no client .map");
@@ -85,7 +87,7 @@ try {
   // it. It is the installed Start's own, as under `vite build`: the root
   // route's `preloads` and `scripts` name the client entry, which is what
   // start-server-core reads from 1.168 on. Start's manifest names no
-  // stylesheet of oj's, so oj's wrapper (`manifest-sheets.ts`) adds the
+  // stylesheet of oj's, so oj's wrapper (`_tanstack-start-manifest_v.ts`) adds the
   // client's sheets to the root route's `css`, and, for start-server-core
   // 1.167 and earlier, the fields those read: the top-level `clientEntry` (a
   // missing one renders `import(undefined)` and a page that never hydrates)
@@ -178,8 +180,9 @@ try {
   same(none.routes.__root__.css, [], "no sheet, css");
   same(none.routes.__root__.assets, [], "no sheet, assets");
   same(none.clientEntry, clientUrl, "no sheet, clientEntry");
-  // 1.167 and earlier: its own clientEntry and assets, kept as they are and
-  // first; a sheet it already tagged is not tagged twice, the others follow.
+  // 1.167 and earlier: its own clientEntry kept; its assets kept minus the
+  // link tags of sheets oj wrote, which the root links once each, after
+  // them, in the order oj linked them (the cascade follows the bundle).
   const meta = { tag: "meta", attrs: { name: "x" } };
   const older = await wrapped(
     {
@@ -189,18 +192,19 @@ try {
     [a, b, c],
   );
   same(older.clientEntry, "/app/assets/its-own.js", "over a manifest with a clientEntry");
-  same(older.routes.__root__.assets, [link(b), meta, link(a), link(c)], "over a manifest that tagged a sheet, assets");
+  same(older.routes.__root__.assets, [meta, link(a), link(b), link(c)], "over a manifest that tagged a sheet, assets");
   same(older.routes.__root__.css, [a, b, c], "over a manifest that tagged a sheet, css");
   same(older.routes["/about"], { preloads: ["/a.js"] }, "another route");
   // 1.168 on: css as hrefs or as objects, a sheet it already links either
-  // way, and one of its own that oj did not write.
+  // way (listed once, in oj's order), and one of its own that oj did not
+  // write (kept, after oj's).
   const theirs = "/app/assets/theirs.css";
   const newer = await wrapped({ routes: { __root__: { css: [{ href: c }, theirs, a], preloads: [clientUrl] } } }, [
     a,
     b,
     c,
   ]);
-  same(newer.routes.__root__.css, [{ href: c }, theirs, a, b], "over a manifest that links sheets, css");
+  same(newer.routes.__root__.css, [a, b, c, theirs], "over a manifest that links sheets, css");
   same(newer.routes.__root__.assets, [a, b, c].map(link), "over a manifest that links sheets, assets");
   same(newer.routes.__root__.preloads, [clientUrl], "the root route's preloads");
   same(newer.clientEntry, clientUrl, "over a manifest without a clientEntry");

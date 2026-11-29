@@ -27,7 +27,177 @@ pub fn no_alias(_: &str) -> Option<String> {
 /// takes the id (a string `find` as the id or a `find/` prefix, a RegExp as
 /// it tests), see [`oj_resolver::alias`].
 pub fn string_alias(entries: &[(String, String)], id: &str) -> Option<String> {
-    oj_resolver::alias::first_rewrite(entries, id)
+    oj_resolver::alias::first_rewrite(entries, id).map(|path| normalize_posix(&path))
+}
+
+/// Node's `path.posix.normalize`, as the native import-glob plugin
+/// normalizes what the resolver answers (`path_posix::normalize`): runs of
+/// `/` fold (an alias replacement ending in `/` ahead of a `/`-led pattern
+/// tail gave `//`, which matches nothing), a `.` part goes, a `..` part
+/// takes the part before it (and stays at the start of a relative path),
+/// and a trailing `/` stays.
+fn normalize_posix(path: &str) -> String {
+    if path.is_empty() {
+        return ".".to_string();
+    }
+    let absolute = path.starts_with('/');
+    let trailing = path.ends_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => match parts.last() {
+                Some(&last) if last != ".." => {
+                    parts.pop();
+                }
+                _ if absolute => {}
+                _ => parts.push(".."),
+            },
+            other => parts.push(other),
+        }
+    }
+    let mut out = String::with_capacity(path.len());
+    if absolute {
+        out.push('/');
+    }
+    out.push_str(&parts.join("/"));
+    if out.is_empty() {
+        out.push('.');
+    }
+    if trailing && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
+/// Vite's virtual-module convention, as the native import-glob plugin reads
+/// an importer's id: `virtual:`-led, NUL-led, or without any `/`. Such a
+/// module's patterns resolve from the root and its entries import
+/// root-relative (`/src/x.ts`) paths.
+pub fn is_virtual_id(id: &str) -> bool {
+    id.starts_with("virtual:") || id.starts_with('\0') || !id.contains('/')
+}
+
+/// The conditions Vite's client environment resolves a conditional
+/// `imports` target with: its default `resolve.conditions` (`module`,
+/// `browser`, and `development` or `production` by the mode) and the
+/// `import` and `default` conditions of an ES import.
+pub fn client_conditions(production: bool) -> [&'static str; 5] {
+    [
+        "module",
+        "browser",
+        if production {
+            "production"
+        } else {
+            "development"
+        },
+        "import",
+        "default",
+    ]
+}
+
+/// A `#`-led pattern through the nearest package.json `imports` above
+/// `importer_dir` (Vite's resolveSubpathImports for a glob, the native
+/// resolve plugin's sub-imports pattern): the key that matches, exact or
+/// with one `*`, maps the pattern onto its target, kept as a pattern (a
+/// `*` in the pattern's tail stays), and a `./` target is absolute under
+/// the package's directory. A conditional target is resolved with the
+/// production client's conditions ([`client_conditions`]); see
+/// [`subpath_imports_glob_with`] for another environment's. None when no
+/// key takes it or the target is not a path of the package.
+pub fn subpath_imports_glob(importer_dir: &Path, pattern: &str) -> Option<String> {
+    subpath_imports_glob_with(importer_dir, pattern, &client_conditions(true))
+}
+
+/// [`subpath_imports_glob`] with the environment's `conditions`: a
+/// conditional target's keys are walked in their own order and the first
+/// that is one of them, or `default`, is taken (resolve.exports, as Vite's
+/// resolver reads an `imports` map).
+pub fn subpath_imports_glob_with(
+    importer_dir: &Path,
+    pattern: &str,
+    conditions: &[&str],
+) -> Option<String> {
+    if !pattern.starts_with('#') {
+        return None;
+    }
+    let (pkg_dir, imports) = nearest_package_imports(importer_dir)?;
+    let target = subpath_imports_target(&imports, pattern, conditions)?;
+    let rel = target.strip_prefix("./")?;
+    Some(normalize_posix(&pkg_dir.join(rel).to_string_lossy()))
+}
+
+/// The nearest package.json with an `imports` map, walking up from `dir`.
+fn nearest_package_imports(
+    dir: &Path,
+) -> Option<(PathBuf, serde_json::Map<String, serde_json::Value>)> {
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        let file = d.join("package.json");
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            if let Ok(serde_json::Value::Object(pkg)) =
+                serde_json::from_str::<serde_json::Value>(&text)
+            {
+                if let Some(serde_json::Value::Object(imports)) = pkg.get("imports") {
+                    return Some((d.to_path_buf(), imports.clone()));
+                }
+                // Node stops at the nearest package.json (no `imports`: unresolved).
+                return None;
+            }
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+/// Node's PACKAGE_IMPORTS_RESOLVE over a pattern: an exact key, else the
+/// longest `*` key whose prefix and suffix enclose the id, its target with
+/// `*` filled. A conditional target's keys are walked in their order and
+/// the first that is one of `conditions`, or `default`, is taken (nested
+/// objects the same way, an array's first entry that resolves); a key that
+/// is no condition of the environment is skipped whatever its order.
+fn subpath_imports_target(
+    imports: &serde_json::Map<String, serde_json::Value>,
+    id: &str,
+    conditions: &[&str],
+) -> Option<String> {
+    fn target_string(v: &serde_json::Value, conditions: &[&str]) -> Option<String> {
+        match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Array(items) => items
+                .iter()
+                .find_map(|item| target_string(item, conditions)),
+            serde_json::Value::Object(o) => o
+                .iter()
+                .filter(|(k, _)| *k == "default" || conditions.contains(&k.as_str()))
+                .find_map(|(_, v)| target_string(v, conditions)),
+            _ => None,
+        }
+    }
+    let target_string = |v: &serde_json::Value| target_string(v, conditions);
+    if let Some(v) = imports.get(id) {
+        return target_string(v);
+    }
+    let mut best: Option<(usize, String)> = None;
+    for (key, v) in imports {
+        let Some((prefix, suffix)) = key.split_once('*') else {
+            continue;
+        };
+        if suffix.contains('*') || id.len() < prefix.len() + suffix.len() {
+            continue;
+        }
+        if !(id.starts_with(prefix) && id.ends_with(suffix)) {
+            continue;
+        }
+        if best.as_ref().is_some_and(|(len, _)| *len >= prefix.len()) {
+            continue;
+        }
+        let middle = &id[prefix.len()..id.len() - suffix.len()];
+        if let Some(target) = target_string(v) {
+            best = Some((prefix.len(), target.replace('*', middle)));
+        }
+    }
+    best.map(|(_, t)| t)
 }
 
 /// `root` is the app root (Vite's `config.root`) that `/` patterns resolve
@@ -95,13 +265,141 @@ pub fn expand_new_url_asset_source(source: &str, path: &Path) -> String {
 }
 
 pub fn expand_dynamic_import_vars_source(source: &str, path: &Path) -> String {
-    if !source.contains("import(") {
+    if !has_dynamic_import(source) {
         return source.to_string();
     }
     rewrite_source(source, path, |allocator, dir, program| {
         expand_dynamic_import_vars(allocator, dir, program, source)
     })
 }
+
+/// Whether `code` may hold a dynamic import, as the native dynamic-import-vars
+/// plugin decides which modules to parse (`has_dynamic_import`,
+/// `/\bimport\s*[(/]/`): the word `import`, then whitespace, then `(` or a
+/// `/` (a comment between the word and its parenthesis). `source.contains("import(")`
+/// missed `import (` and `import /* x */ (`, which the plugin rewrites.
+pub fn has_dynamic_import(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut from = 0;
+    while let Some(found) = memchr::memmem::find(&bytes[from..], b"import") {
+        let at = from + found;
+        let word_before = at > 0 && {
+            let prev = bytes[at - 1];
+            prev.is_ascii_alphanumeric() || prev == b'_'
+        };
+        let mut after = at + "import".len();
+        if !word_before {
+            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            if after < bytes.len() && (bytes[after] == b'(' || bytes[after] == b'/') {
+                return true;
+            }
+        }
+        from = after.max(at + 1);
+    }
+    false
+}
+
+/// Vite's dynamic-import-vars as `vite build` writes it (rolldown's native
+/// `builtin:vite-dynamic-import-vars`, which Vite 8 runs in a build): a
+/// variable import becomes
+/// `__variableDynamicImportRuntimeHelper(import.meta.glob(..), \`..\`, n)`
+/// and the helper's import ([`DYNAMIC_IMPORT_HELPER_ID`]) is prepended; the
+/// glob call is left for the import-glob expansion that runs after, and a
+/// template that matches no file is rewritten all the same (the helper
+/// rejects at run time). An import the plugin leaves as written (no `./` or
+/// `../` start, no file extension in the static part, a `*` in a literal, a
+/// `/* @vite-ignore */` comment, an `http:`/`https:`/`data:` URL) is left
+/// here too. The dev server keeps [`expand_dynamic_import_vars_source`]: it
+/// expands globs first and has no helper module to serve.
+///
+/// The edit is spliced into the source as the plugin's MagicString splices
+/// it: each rewritten `import(..)` is replaced where it stands and the
+/// helper's import is prepended without a line break, so every other byte
+/// of the module (whitespace, comments, quotes) is as written.
+pub fn expand_dynamic_import_vars_vite_source(source: &str, path: &Path) -> String {
+    expand_dynamic_import_vars_vite_source_aliased(source, path, &no_alias)
+}
+
+/// [`expand_dynamic_import_vars_vite_source`] with the app's `resolve.alias`:
+/// a template whose static part an alias rewrites to an absolute path
+/// (`import(\`@/pages/${n}.tsx\`)`) is expanded as the native plugin expands
+/// it through the resolver, relative to the importer.
+pub fn expand_dynamic_import_vars_vite_source_aliased(
+    source: &str,
+    path: &Path,
+    alias: GlobAlias,
+) -> String {
+    if !has_dynamic_import(source) {
+        return source.to_string();
+    }
+    let allocator = Allocator::default();
+    let Some(program) = parse_program(&allocator, source, path) else {
+        return source.to_string();
+    };
+    let mut v = DynImportVars {
+        allocator: &allocator,
+        dir: path.parent().unwrap_or(path),
+        vite: true,
+        alias,
+        source,
+        ignored: Vec::new(),
+        changed: false,
+        edits: Vec::new(),
+    };
+    Visit::visit_program(&mut v, &program);
+    if v.edits.is_empty() {
+        return source.to_string();
+    }
+    // The helper's id spelled with its NUL escaped (`"\0rolldown_…"`), the
+    // same string value as the plugin's text, which carries the byte raw.
+    let mut out = format!(
+        "import __variableDynamicImportRuntimeHelper from \"\\0{}\";",
+        DYNAMIC_IMPORT_HELPER_ID.trim_start_matches('\0')
+    );
+    out.reserve(source.len());
+    let mut last = 0;
+    for (start, end, text) in v.edits {
+        out.push_str(&source[last..start]);
+        out.push_str(&text);
+        last = end;
+    }
+    out.push_str(&source[last..]);
+    out
+}
+
+/// The id of rolldown's dynamic import helper module, which Vite's
+/// dynamic-import-vars (native in a build) imports as
+/// `__variableDynamicImportRuntimeHelper`; see [`DYNAMIC_IMPORT_HELPER_JS`].
+pub const DYNAMIC_IMPORT_HELPER_ID: &str = "\0rolldown_dynamic_import_helper.js";
+
+/// rolldown's dynamic import helper (`dynamic-import-helper.js`, which the
+/// native plugin's `load` hook serves), text for text: given the glob's
+/// object, the path the variables resolved to and the pattern's segment
+/// count, the matching module's import, or a rejection naming the path.
+pub const DYNAMIC_IMPORT_HELPER_JS: &str = r#"export default (glob, path, segments) => {
+  const query = path.lastIndexOf('?');
+  const v = glob[query === -1 || query < path.lastIndexOf('/') ? path : path.slice(0, query)];
+  if (v) {
+    return typeof v === 'function' ? v() : Promise.resolve(v);
+  }
+  return new Promise((_, reject) => {
+    (typeof queueMicrotask === 'function' ? queueMicrotask : setTimeout)(
+      reject.bind(
+        null,
+        new Error(
+          'Unknown variable dynamic import: ' +
+            path +
+            (path.split('/').length !== segments
+              ? '. Note that variables only represent file names one level deep.'
+              : ''),
+        ),
+      ),
+    );
+  });
+};
+"#;
 
 /// Parses `source` as the file at `path`, applies `rewrite` with the file's
 /// directory, and prints the program when `rewrite` reports a change.
@@ -261,41 +559,55 @@ impl GlobCall {
         GlobMatcher::new(self)
     }
 
-    /// The files the call expands to, absolute and lexically normalized,
-    /// sorted by path string as Vite sorts them: a walk from the patterns'
-    /// common scan base (Vite's getCommonBase), kept where the matcher
-    /// matches. Like tinyglobby with Vite's options, the walk enters neither
-    /// `node_modules` nor a dot-led directory unless the call is exhaustive
-    /// or a pattern spells a dot-led part.
+    /// The files the call expands to, absolute and lexically normalized, in
+    /// the order rolldown's native import-glob plugin (Vite 8's build) walks
+    /// them: a walk from the patterns' common scan base (the plugin's
+    /// `get_common_base`), each directory's entries sorted by file name and
+    /// a directory's files where the directory stands (so `about/index.tsx`
+    /// precedes `about.tsx`), kept where the matcher matches. Like the
+    /// plugin's `walk_files`, the walk skips every dot-led entry and every
+    /// `node_modules` below the base unless the call is exhaustive; the base
+    /// itself may be either.
     pub fn files(&self) -> Vec<PathBuf> {
+        self.files_from(None)
+    }
+
+    /// [`files`](Self::files) for a call made in the project at `root`
+    /// (Vite's `config.root`): the walk starts at the patterns' common scan
+    /// base, or at the root when they share none (the plugin's
+    /// `get_common_base` answers the root then), so a pattern an alias
+    /// takes outside the root matches nothing beside one inside it.
+    pub fn files_in(&self, root: &Path) -> Vec<PathBuf> {
+        self.files_from(Some(root))
+    }
+
+    /// The walk from the common base; with no root to fall back to, bases
+    /// that share nothing are each walked on their own (every file a
+    /// pattern matches lies under its base), never the filesystem's root.
+    fn files_from(&self, root: Option<&Path>) -> Vec<PathBuf> {
         let matcher = self.matcher();
         let bases: Vec<String> = matcher.bases().map(str::to_string).collect();
-        let Some(start) = common_base(&bases) else {
+        if bases.is_empty() {
             return Vec::new();
-        };
-        let enter_hidden = self.exhaustive
-            || matcher.affirmed.iter().any(|a| {
-                a.pattern
-                    .split('/')
-                    .any(|seg| seg.starts_with('.') && seg != "." && seg != "..")
-            });
-        let mut found = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        walk_files(
-            Path::new(&start),
-            self.exhaustive,
-            enter_hidden,
-            &mut seen,
-            &mut found,
-        );
-        let mut files = std::collections::BTreeMap::new();
-        for file in found {
-            let key = slash(&file);
-            if matcher.is_match(&key) {
-                files.insert(key, file);
-            }
         }
-        files.into_values().collect()
+        let starts: Vec<String> = match (common_base(&bases), root) {
+            (Some(common), _) => vec![common],
+            (None, Some(root)) => vec![slash(root)],
+            (None, None) => bases,
+        };
+        let mut found = Vec::new();
+        for start in &starts {
+            walk_files(
+                Path::new(start),
+                self.exhaustive,
+                &mut Vec::new(),
+                &mut found,
+            );
+        }
+        found
+            .into_iter()
+            .filter(|file| matcher.is_match(&slash(file)))
+            .collect()
     }
 }
 
@@ -479,7 +791,10 @@ fn escaped(path: &Path) -> PathBuf {
     PathBuf::from(out)
 }
 
-/// Vite's getCommonBase over the affirmed patterns' scan bases.
+/// The native import-glob plugin's `get_common_base` over the affirmed
+/// patterns' scan bases: the longest directory every base is or lies under.
+/// None when they share no part (the plugin walks from the project root
+/// then; an earlier oj walked from `/`).
 fn common_base(bases: &[String]) -> Option<String> {
     let first = bases.first()?;
     let parts: Vec<&str> = first.split('/').collect();
@@ -495,40 +810,43 @@ fn common_base(bases: &[String]) -> Option<String> {
             break;
         }
     }
-    Some(if common.is_empty() {
-        "/".into()
-    } else {
-        common
-    })
+    (!common.is_empty()).then_some(common)
 }
 
-fn walk_files(
-    dir: &Path,
-    exhaustive: bool,
-    enter_hidden: bool,
-    seen: &mut std::collections::HashSet<PathBuf>,
-    out: &mut Vec<PathBuf>,
-) {
-    // A symlinked directory is followed once (tinyglobby follows links).
-    if !seen.insert(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())) {
+/// The native import-glob plugin's `walk_files`: `dir`'s entries by file
+/// name (walkdir's `sort_by(file_name)`), a directory walked where it
+/// stands, and below the walk's root neither a dot-led entry nor
+/// `node_modules` unless `exhaustive` (its `filter_entry`). A symlinked
+/// directory is walked where the link stands, its files under the link's
+/// path (the plugin's `follow_link` opens a walk per link), unless it leads
+/// back into a directory the walk is inside (walkdir's loop check, the
+/// plugin's `walked` pairs): `chain` holds the canonical directories of
+/// the descent.
+fn walk_files(dir: &Path, exhaustive: bool, chain: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>) {
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if chain.iter().any(|walked| walked.starts_with(&canonical)) {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    chain.push(canonical);
+    for entry in entries {
+        let name = entry.file_name();
+        if !exhaustive && (name.as_encoded_bytes().first() == Some(&b'.') || name == "node_modules")
+        {
+            continue;
+        }
         let path = entry.path();
         if path.is_dir() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if !exhaustive && (name == "node_modules" || (name.starts_with('.') && !enter_hidden)) {
-                continue;
-            }
-            walk_files(&path, exhaustive, enter_hidden, seen, out);
+            walk_files(&path, exhaustive, chain, out);
         } else if path.is_file() {
             out.push(path);
         }
     }
+    chain.pop();
 }
 
 /// Expands every literal `import.meta.glob` in the module at `importer`, as
@@ -710,10 +1028,20 @@ pub fn to_absolute_glob(
     format!("{pre}{}", joined.to_string_lossy())
 }
 
+/// The native import-glob plugin's `needs_resolve`: a pattern that is not
+/// `/`, `**`, `./` or `../`-led goes through the resolver (here, the app's
+/// alias), and the call is left as written when that resolves nothing.
+pub(crate) fn glob_needs_resolve(glob: &str) -> bool {
+    !(glob.starts_with('/')
+        || glob.starts_with("**")
+        || glob.starts_with("./")
+        || glob.starts_with("../"))
+}
+
 /// A pattern the app's alias rewrites to an absolute path, with only that
 /// path's static part escaped: Vite's globSafeResolvedPath walks both strings
 /// back to their first difference and keeps the user's glob suffix as written.
-fn aliased_glob(pattern: &str, alias: GlobAlias) -> Option<String> {
+pub(crate) fn aliased_glob(pattern: &str, alias: GlobAlias) -> Option<String> {
     let resolved = alias(pattern)?;
     if !Path::new(&resolved).is_absolute() {
         return None;
@@ -800,7 +1128,8 @@ impl<'a> GlobExpander<'a, '_> {
             .iter()
             .all(|p| p.starts_with('.') || p.starts_with('!'));
         let mut entries: Vec<String> = Vec::new();
-        let files = GlobCall::resolve(&patterns, &opts, self.dir, self.root, self.alias)?.files();
+        let files = GlobCall::resolve(&patterns, &opts, self.dir, self.root, self.alias)?
+            .files_from(self.root);
         let importer = normalize(self.importer);
         for file in files.into_iter().filter(|f| *f != importer) {
             let import_path = relative_spec(self.dir, &file);
@@ -861,10 +1190,14 @@ pub fn expand_dynamic_import_vars<'a>(
     let mut v = DynImportVars {
         allocator,
         dir,
+        vite: false,
+        alias: &no_alias,
         source: source_text,
+        ignored: Vec::new(),
         changed: false,
+        edits: Vec::new(),
     };
-    v.visit_program(program);
+    VisitMut::visit_program(&mut v, program);
     v.changed
 }
 
@@ -1128,11 +1461,223 @@ impl<'a> VisitMut<'a> for NewUrlAsset<'a, '_, '_> {
     }
 }
 
+/// The dev server's form (`vite` unset) switches over the files the template
+/// matches, resolved here from `dir`, the importer's directory; the build's
+/// form (`vite` set) is rolldown's native plugin's.
 struct DynImportVars<'a, 'd, 's> {
     allocator: &'a Allocator,
     dir: &'d Path,
+    vite: bool,
+    alias: GlobAlias<'d>,
     source: &'s str,
+    /// The starts of the tokens a `/* @vite-ignore */` comment leads
+    /// (oxc's `Comment::attached_to`): a template so marked is left alone,
+    /// as the native plugin's `vite_ignored_starts` leaves it.
+    ignored: Vec<u32>,
     changed: bool,
+    /// The build form's edits, as `(start, end, replacement)` over the
+    /// source, in order: the native plugin's MagicString updates.
+    edits: Vec<(usize, usize, String)>,
+}
+
+impl DynImportVars<'_, '_, '_> {
+    fn note_ignored(&mut self, program: &Program<'_>) {
+        self.ignored = program
+            .comments
+            .iter()
+            .filter(|comment| comment.is_vite())
+            .map(|comment| comment.attached_to)
+            .collect();
+    }
+}
+
+/// The build form as source edits: each `import(..)` the plugin rewrites is
+/// noted with its replacement, and nothing inside it is visited (the plugin
+/// stops at a rewritten import).
+impl<'a> Visit<'a> for DynImportVars<'a, '_, '_> {
+    fn visit_expression(&mut self, expr: &Expression<'a>) {
+        if let Expression::ImportExpression(imp) = expr {
+            if let Some(text) = self.build(imp) {
+                self.edits
+                    .push((imp.span.start as usize, imp.span.end as usize, text));
+                return;
+            }
+        }
+        walk::walk_expression(self, expr);
+    }
+
+    fn visit_program(&mut self, program: &Program<'a>) {
+        self.note_ignored(program);
+        walk::walk_program(self, program);
+    }
+}
+
+/// rolldown's `dynamic_import_to_glob::should_ignore`: a URL is no file.
+fn dynamic_import_should_ignore(glob: &str) -> bool {
+    ["data:", "http:", "https:"]
+        .iter()
+        .any(|protocol| glob.starts_with(protocol))
+}
+
+/// rolldown's `has_special_query_param`: a query that asks for a string (or
+/// a worker constructor) rather than a module, whose glob entries import the
+/// namespace (`import: "*"`).
+fn has_special_query_param(query: &str) -> bool {
+    if query.len() < 2 {
+        return false;
+    }
+    query[1..]
+        .split('&')
+        .any(|param| ["raw", "sharedworker", "url", "worker"].contains(&param))
+}
+
+/// rolldown's `to_valid_glob`: the glob must start with `./` or `../` and
+/// its static part must carry a file extension (the plugin warns and leaves
+/// the import otherwise: `None`), and `?`, `[`, `]`, `{` and `}` are escaped
+/// as one-character classes (`[?]`).
+fn to_valid_dynamic_import_glob(glob: &str) -> Option<String> {
+    if !glob.starts_with("./") && !glob.starts_with("../") {
+        return None;
+    }
+    Path::new(glob).extension()?;
+    let mut escaped = String::with_capacity(glob.len());
+    for c in glob.chars() {
+        match c {
+            '?' | '[' | ']' | '{' | '}' => {
+                escaped.push('[');
+                escaped.push(c);
+                escaped.push(']');
+            }
+            c => escaped.push(c),
+        }
+    }
+    Some(escaped)
+}
+
+/// rolldown's `template_literal_to_glob` (ported from
+/// @rollup/plugin-dynamic-import-vars): the quasis' cooked text, each
+/// substitution as [`dynamic_import_expr_glob`] reads it. `None` where the
+/// plugin errors and leaves the import: an invalid escape, a `*` in a
+/// literal, a binary operator other than `+`.
+fn template_literal_to_glob(tpl: &TemplateLiteral, out: &mut String) -> Option<()> {
+    for (i, q) in tpl.quasis.iter().enumerate() {
+        let cooked = crate::lit_str(q.value.cooked?);
+        if cooked.contains('*') {
+            return None;
+        }
+        out.push_str(cooked);
+        if let Some(expr) = tpl.expressions.get(i) {
+            dynamic_import_expr_glob(expr, out)?;
+        }
+    }
+    Some(())
+}
+
+/// rolldown's `expr_to_glob`: a nested template, a `.concat(..)` call and a
+/// `+` concatenation are evaluated, a string literal is itself, and anything
+/// else is one `*`.
+fn dynamic_import_expr_glob(expr: &Expression, out: &mut String) -> Option<()> {
+    match expr {
+        Expression::TemplateLiteral(tpl) => template_literal_to_glob(tpl, out),
+        Expression::CallExpression(call) => {
+            if let Expression::StaticMemberExpression(member) = &call.callee {
+                if member.property.name == "concat" {
+                    dynamic_import_expr_glob(&member.object, out)?;
+                    for arg in &call.arguments {
+                        match arg.as_expression() {
+                            Some(arg) => dynamic_import_expr_glob(arg, out)?,
+                            None => out.push('*'),
+                        }
+                    }
+                    return Some(());
+                }
+            }
+            out.push('*');
+            Some(())
+        }
+        Expression::BinaryExpression(bin) => {
+            if bin.operator != oxc_ast::ast::BinaryOperator::Addition {
+                return None;
+            }
+            dynamic_import_expr_glob(&bin.left, out)?;
+            dynamic_import_expr_glob(&bin.right, out)
+        }
+        Expression::StringLiteral(s) => {
+            let s = crate::lit_str(s.value);
+            if s.contains('*') {
+                return None;
+            }
+            out.push_str(s);
+            Some(())
+        }
+        _ => {
+            out.push('*');
+            Some(())
+        }
+    }
+}
+
+/// rolldown's `to_string_literal`: `s` in double quotes, with `\n`, `\r`,
+/// `\` and `"` escaped.
+fn js_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// rolldown's `escape_string_for_template_literal`: `\`, `` ` `` and `$`
+/// escaped, a carriage return as `\r`.
+fn escape_for_template_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' | '`' | '$' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// rolldown's `relative_path_as_js_specifier`: `target` relative to `base`
+/// as a JS specifier, both normalized lexically: `.` for `base` itself,
+/// `..`/`../x` above it, `./x` below it.
+fn relative_js_specifier(target: &Path, base: &Path) -> String {
+    let target = normalize(target);
+    let base = normalize(base);
+    let t: Vec<_> = target.components().collect();
+    let b: Vec<_> = base.components().collect();
+    let common = t.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let mut parts: Vec<String> = vec!["..".to_string(); b.len() - common];
+    parts.extend(
+        t[common..]
+            .iter()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned()),
+    );
+    if parts.is_empty() {
+        return ".".to_string();
+    }
+    let slash = parts.join("/");
+    if slash == ".." || slash.starts_with("../") {
+        slash
+    } else {
+        format!("./{slash}")
+    }
 }
 
 impl<'a> DynImportVars<'a, '_, '_> {
@@ -1140,18 +1685,116 @@ impl<'a> DynImportVars<'a, '_, '_> {
         let Expression::TemplateLiteral(tpl) = &imp.source else {
             return None;
         };
+        // Respects @vite-ignore comment (e.g., import(/* @vite-ignore */ `..`))
+        if self.ignored.contains(&tpl.span.start) || tpl.expressions.is_empty() {
+            return None;
+        }
+        if self.vite {
+            return self.build_vite(tpl);
+        }
         let pattern = template_glob(tpl)?;
+        let arg = span_text(self.source, tpl.span)?;
         let matches = template_matches(self.dir, &pattern);
         if matches.is_empty() {
             return None;
         }
-        let arg = span_text(self.source, tpl.span)?;
         let cases: String = matches
             .iter()
             .map(|key| format!("case {key:?}: return import({key:?});"))
             .collect();
         Some(format!(
             "(function (p) {{ switch (p) {{ {cases}default: return Promise.reject(new Error(\"Unknown variable dynamic import: \" + p)); }} }})({arg})"
+        ))
+    }
+
+    /// The native plugin's `rewrite_variable_dynamic_import` and `rewrite`:
+    /// the template's glob (a `**` collapsed to `*`, a query after the last
+    /// `/` split off into the glob call's options), the runtime pattern (the
+    /// static prefix normalized against the importer's directory, the rest of
+    /// the template as written) and the glob's segment count. A relative glob
+    /// is taken as is; an aliased one (`@/pages/*.tsx`) is what the alias
+    /// makes of it, relative to the importer, as the plugin's resolver hands
+    /// it back. `None` leaves the import as written.
+    fn build_vite(&self, tpl: &TemplateLiteral<'a>) -> Option<String> {
+        let mut glob = String::new();
+        template_literal_to_glob(tpl, &mut glob)?;
+        if !glob.contains('*') || dynamic_import_should_ignore(&glob) {
+            return None;
+        }
+        let first_quasi = tpl.quasis.first()?;
+        // Oxc turns CRLF into LF in `raw`, so take the length from the span.
+        let first_quasi_len = (first_quasi.span.end - first_quasi.span.start) as usize;
+        let raw = span_text(
+            self.source,
+            Span::new(tpl.span.start + 1, tpl.span.end.checked_sub(1)?),
+        )?;
+        let (prefix, glob) = if glob.starts_with('.') || glob.starts_with('/') {
+            (crate::lit_str(first_quasi.value.cooked?).to_string(), glob)
+        } else {
+            // The app's alias, else the nearest package.json `imports` for a
+            // `#`-led template (dynamicImportVars.ts: resolveSubpathImports
+            // ahead of the plain resolve).
+            let resolved = (self.alias)(&glob).or_else(|| subpath_imports_glob(self.dir, &glob))?;
+            if !Path::new(&resolved).is_absolute() {
+                return None;
+            }
+            let id = relative_js_specifier(Path::new(&resolved), self.dir);
+            if id == "." {
+                return None;
+            }
+            let star = id.find('*')?;
+            (id[..star].to_string(), id)
+        };
+
+        let runtime_prefix = if prefix.is_empty() {
+            String::new()
+        } else {
+            // The final segment can be a partial filename, such as `..` in
+            // `..${name}.js`. Append a filename character so normalization
+            // preserves it, then remove that character.
+            let with_suffix = format!("{prefix}_");
+            let mut normalized = match with_suffix.strip_prefix('/') {
+                // A root-led prefix never passes `to_valid_glob`; the plugin
+                // resolves it against its root, which the glob check makes
+                // moot here.
+                Some(_) => return None,
+                None => relative_js_specifier(&self.dir.join(&with_suffix), self.dir),
+            };
+            normalized.truncate(normalized.len() - 1);
+            normalized
+        };
+        let runtime_pattern = format!(
+            "`{}{}`",
+            escape_for_template_literal(&runtime_prefix),
+            raw.get(first_quasi_len..)?
+        );
+
+        let glob = glob.replace("**", "*");
+        let (pattern, query) = {
+            let slash = glob.rfind('/').unwrap_or(0);
+            let index = glob[slash..].find('?').map_or(glob.len(), |i| i + slash);
+            glob.split_at(index)
+        };
+        let pattern = to_valid_dynamic_import_glob(pattern)?;
+        let params = if query.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", {{ query: {}{} }}",
+                js_string_literal(query),
+                if has_special_query_param(query) {
+                    ", import: \"*\""
+                } else {
+                    ""
+                }
+            )
+        };
+
+        // __variableDynamicImportRuntimeHelper((import.meta.glob(pattern, params)), expr, segments)
+        let segments = pattern.split('/').count();
+        Some(format!(
+            "__variableDynamicImportRuntimeHelper(import.meta.glob({}{params}), {runtime_pattern}, {segments})",
+            js_string_literal(&pattern)
         ))
     }
 }
@@ -1166,6 +1809,11 @@ impl<'a> VisitMut<'a> for DynImportVars<'a, '_, '_> {
             }
         }
         walk_mut::walk_expression(self, expr);
+    }
+
+    fn visit_program(&mut self, program: &mut Program<'a>) {
+        self.note_ignored(program);
+        walk_mut::walk_program(self, program);
     }
 }
 
@@ -1225,6 +1873,9 @@ fn collect_options(arg: &Argument) -> Option<GlobOptions> {
             ("base", Some(s), _) => opts.base = Some(s.to_string()),
             ("query", Some(q), _) if q.starts_with('?') => opts.query = q.to_string(),
             ("query", Some(q), _) => opts.query = format!("?{q}"),
+            // Vite's JS plugin, which an unbundled environment (the dev
+            // server) runs, reads the deprecated `as` as the query; a build
+            // runs rolldown's native plugin, which knows none (meta_glob).
             ("as", Some(s), _) => {
                 opts.query = format!("?{s}");
                 default_as = matches!(s, "raw" | "url");
@@ -1232,9 +1883,8 @@ fn collect_options(arg: &Argument) -> Option<GlobOptions> {
             _ => {}
         }
     }
-    // Vite's parseGlobOptions (`forceDefaultAs`): `as: "raw"` and `as: "url"`
-    // pick the default export unless `import` says otherwise, so the values
-    // are the strings and not module namespaces.
+    // parseGlobOptions (`forceDefaultAs`): `as: "raw"` and `as: "url"` pick
+    // the default export unless `import` says otherwise.
     if default_as && opts.import.is_none() {
         opts.import = Some("default".to_string());
     }
@@ -1806,12 +2456,21 @@ mod tests {
         );
         assert!(out.contains(".hidden.json"), "{out}");
         assert!(out.contains("node_modules/dep/x.json"), "{out}");
-        // A dot-led segment spelled out in the pattern is not hidden.
+        // rolldown's native import-glob plugin (utils.rs `walk_files`,
+        // `filter_entry`) skips every dot-led entry below the walk's root
+        // unless exhaustive, a file the pattern spells out included; Vite's
+        // JS plugin (picomatch) matched it.
         let out = expand_source(
             &dir,
             "const m = import.meta.glob('./locales/.hidden.json');\n",
         );
-        assert!(out.contains(".hidden.json"), "{out}");
+        assert!(!out.contains(".hidden.json"), "{out}");
+        // The walk's root itself may be dot-led: its entries are at depth 1
+        // and pass.
+        std::fs::create_dir_all(dir.join(".config")).unwrap();
+        std::fs::write(dir.join(".config/a.json"), "{}").unwrap();
+        let out = expand_source(&dir, "const m = import.meta.glob('./.config/*.json');\n");
+        assert!(out.contains("./.config/a.json"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1899,11 +2558,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // Vite's parseGlobOptions: `as: "raw"` and `as: "url"` pick the default
-    // export (the string), eager and lazy, unless `import` asks for `"*"`;
-    // any other `as` is only the query.
+    // Vite's JS import-glob plugin, the one an unbundled environment (the
+    // dev server) runs, still reads the deprecated `as` (parseGlobOptions:
+    // `as` is the query, and `as: "raw"` / `as: "url"` pick the default
+    // export unless `import` asks for `"*"`; any other `as` is only the
+    // query). A build runs rolldown's native plugin, which knows no `as`
+    // (see meta_glob).
     #[test]
-    fn as_raw_and_as_url_pick_the_default_export() {
+    fn as_raw_and_as_url_pick_the_default_export_in_dev() {
         let dir = fixture_dir("as-default");
         for kind in ["raw", "url"] {
             let eager = expand_source(
@@ -2048,10 +2710,25 @@ mod tests {
         assert!(none.contains("const m = {}"), "no root, no matches: {none}");
     }
 
-    // Vite sorts the matched paths as strings: `-` (0x2d) sorts before `/`.
+    // rolldown's native import-glob plugin (utils.rs `walk_files`:
+    // `WalkDir::sort_by(file_name)`) walks each directory's entries by name
+    // and a directory's files where it stands, so `a/b.ts` precedes
+    // `a-b/x.ts` and `about/index.tsx` precedes `about.tsx`, where a sort of
+    // the whole paths (Vite's JS plugin) put them the other way round.
     #[test]
-    fn matches_sort_by_path_string_like_vite() {
-        let root = app("sort", &["src/main.ts", "src/a/b.ts", "src/a-b/x.ts"]);
+    fn matches_come_in_the_native_plugins_walk_order() {
+        let root = app(
+            "sort",
+            &[
+                "src/main.ts",
+                "src/a/b.ts",
+                "src/a-b/x.ts",
+                "src/routes/about.tsx",
+                "src/routes/about/index.tsx",
+                "src/routes/index.tsx",
+                "src/routes/Zeta.tsx",
+            ],
+        );
         let out = super::expand_source(
             "const m = import.meta.glob('/src/**/*.ts');\n",
             &root.join("src/main.ts"),
@@ -2059,7 +2736,32 @@ mod tests {
         );
         let dash = out.find("/src/a-b/x.ts").expect("a-b matched");
         let slash = out.find("/src/a/b.ts").expect("a/b matched");
-        assert!(dash < slash, "a-b/x before a/b: {out}");
+        assert!(slash < dash, "a/b before a-b/x: {out}");
+        let out = super::expand_source(
+            "const m = import.meta.glob('./routes/**/*.tsx');\n",
+            &root.join("src/main.ts"),
+            Some(&root),
+        );
+        let keys: Vec<&str> = [
+            "./routes/Zeta.tsx",
+            "./routes/about/index.tsx",
+            "./routes/about.tsx",
+            "./routes/index.tsx",
+        ]
+        .into_iter()
+        .collect();
+        let positions: Vec<usize> = keys
+            .iter()
+            .map(|k| {
+                out.find(&format!("{k:?}:"))
+                    .unwrap_or_else(|| panic!("{k} in {out}"))
+            })
+            .collect();
+        assert!(
+            positions.windows(2).all(|w| w[0] < w[1]),
+            "bytewise names, directories where they stand: {out}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // Vite's toAbsoluteGlob hands `@/assets/*.png` to resolveId, where the
@@ -2150,5 +2852,398 @@ mod tests {
             string_alias(&regex, "#views/*.ts").as_deref(),
             Some("/app/src/views/*.ts")
         );
+    }
+
+    /// The build form's rewrite of `src` in `/app/src/main.js`.
+    fn vite_dyn(src: &str) -> String {
+        expand_dynamic_import_vars_vite_source(src, Path::new("/app/src/main.js"))
+    }
+
+    // rolldown's native dynamic-import-vars (ast_visit.rs `rewrite`): the
+    // glob call, the template with its static prefix normalized against the
+    // importer, the glob's `/`-separated segment count, and the helper's
+    // import first.
+    #[test]
+    fn a_variable_import_becomes_the_native_plugins_helper_call() {
+        let out = vite_dyn("const load = (l) => import(`./locales/${l}.js`);\n");
+        assert!(
+            out.starts_with(
+                "import __variableDynamicImportRuntimeHelper from \"\\0rolldown_dynamic_import_helper.js\";"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "__variableDynamicImportRuntimeHelper(import.meta.glob(\"./locales/*.js\"), `./locales/${l}.js`, 3)"
+            ),
+            "{out}"
+        );
+        // The prefix is normalized (`./a/../locales/` is `./locales/`), the
+        // rest of the template stays as written, and `segments` counts the
+        // glob's parts.
+        let out = vite_dyn("import(`./a/../locales/${l}.js`);\n");
+        assert!(
+            out.contains("import.meta.glob(\"./a/../locales/*.js\"), `./locales/${l}.js`, 5)"),
+            "{out}"
+        );
+        let out = vite_dyn("import(`../${dir}/${name}.js`);\n");
+        assert!(
+            out.contains("import.meta.glob(\"../*/*.js\"), `../${dir}/${name}.js`, 3)"),
+            "{out}"
+        );
+    }
+
+    // dynamic_import_to_glob.rs `to_valid_glob`: the static part must start
+    // with `./` or `../` and carry a file extension; `template_literal_to_glob`
+    // refuses a `*` in a literal. The plugin warns and leaves each as written.
+    #[test]
+    fn an_import_the_native_plugin_leaves_is_left() {
+        for src in [
+            "import(`./locales/${l}`);\n",
+            "import(`./pages/${p}/index`);\n",
+            "import(`locales/${l}.js`);\n",
+            "import(`/src/locales/${l}.js`);\n",
+            "import(`./*${l}.js`);\n",
+            "import(`https://cdn.example.com/${v}/index.js`);\n",
+            "import(`data:${x}`);\n",
+            "import(`./locales/en.js`);\n",
+            "import(/* @vite-ignore */ `./locales/${l}.js`);\n",
+            "import(\n  /* @vite-ignore */\n  `./locales/${l}.js`\n);\n",
+        ] {
+            let out = vite_dyn(src);
+            assert_eq!(out, src, "left as written");
+        }
+        // Another comment on the template is no ignore mark.
+        let out = vite_dyn("import(/* chunk */ `./locales/${l}.js`);\n");
+        assert!(
+            out.contains("__variableDynamicImportRuntimeHelper"),
+            "{out}"
+        );
+    }
+
+    // ast_visit.rs 146-163: a query after the last `/` is split off into the
+    // glob call's options, with `import: "*"` for `raw`, `url`, `worker` and
+    // `sharedworker` (dynamic_import_to_glob.rs `has_special_query_param`).
+    #[test]
+    fn a_query_on_a_variable_import_becomes_the_globs_query_option() {
+        // The codegen prints the options object over several lines.
+        let flat = |out: String| out.split_whitespace().collect::<Vec<_>>().join(" ");
+        let out = flat(vite_dyn("import(`./locales/${l}.js?raw`);\n"));
+        assert!(
+            out.contains(
+                "import.meta.glob(\"./locales/*.js\", { query: \"?raw\", import: \"*\" }), `./locales/${l}.js?raw`, 3)"
+            ),
+            "{out}"
+        );
+        let out = flat(vite_dyn("import(`./w/${n}.js?worker&inline`);\n"));
+        assert!(
+            out.contains("{ query: \"?worker&inline\", import: \"*\" }"),
+            "{out}"
+        );
+        let out = flat(vite_dyn("import(`./locales/${l}.js?lang=${l}`);\n"));
+        assert!(
+            out.contains(
+                "import.meta.glob(\"./locales/*.js\", { query: \"?lang=*\" }), `./locales/${l}.js?lang=${l}`, 3)"
+            ),
+            "{out}"
+        );
+        // A `?` before the last `/` is part of a name: escaped as a class.
+        let out = vite_dyn("import(`./a?b/${l}.js`);\n");
+        assert!(out.contains("import.meta.glob(\"./a[?]b/*.js\")"), "{out}");
+    }
+
+    // dynamic_import_to_glob.rs `expr_to_glob`: literals, `+` and `.concat`
+    // are evaluated into the glob, `**` collapses to `*` (ast_visit.rs 143),
+    // glob syntax in the static part is escaped (`to_valid_glob`), and the
+    // segment count is the glob's.
+    #[test]
+    fn the_glob_is_derived_as_the_native_plugin_derives_it() {
+        let out = vite_dyn("import(`./foo/${bar}${baz}/${x}${y}.js`);\n");
+        assert!(
+            out.contains(
+                "import.meta.glob(\"./foo/*/*.js\"), `./foo/${bar}${baz}/${x}${y}.js`, 4)"
+            ),
+            "{out}"
+        );
+        // The template's text after its first quasi is kept as written
+        // (the plugin's `raw`), the literal's quotes included.
+        let out = vite_dyn("import(`${'./foo/'}${bar}.js`);\n");
+        assert!(
+            out.contains("import.meta.glob(\"./foo/*.js\"), `${'./foo/'}${bar}.js`, 3)"),
+            "{out}"
+        );
+        let out = vite_dyn("import(`./${'a/' + b + '.js'}`);\n");
+        assert!(out.contains("import.meta.glob(\"./a/*.js\")"), "{out}");
+        let out = vite_dyn("import(`./${'a/'.concat(b, '.js')}`);\n");
+        assert!(out.contains("import.meta.glob(\"./a/*.js\")"), "{out}");
+        let out = vite_dyn("import(`./${'a' - b}.js`);\n");
+        assert_eq!(out, "import(`./${'a' - b}.js`);\n", "`-` is not supported");
+        let out = vite_dyn("import(`./${foo}/[foo].js`);\n");
+        assert!(
+            out.contains("import.meta.glob(\"./*/[[]foo[]].js\")"),
+            "{out}"
+        );
+        let out = vite_dyn("import(`./${foo}/(foo).js`);\n");
+        assert!(out.contains("import.meta.glob(\"./*/(foo).js\")"), "{out}");
+        // A template whose substitution spells `**` is one `*`; the runtime
+        // pattern keeps its `/` count apart from the glob's.
+        let out = vite_dyn("import(`./${a}${b}.js`);\n");
+        assert!(
+            out.contains("import.meta.glob(\"./*.js\"), `./${a}${b}.js`, 2)"),
+            "{out}"
+        );
+    }
+
+    // lib.rs 88-110: a glob that starts with neither `.` nor `/` goes to the
+    // resolver; the id it returns, relative to the importer, is the glob and
+    // its text up to the first `*` the runtime prefix.
+    #[test]
+    fn an_aliased_variable_import_resolves_through_the_alias() {
+        let entries = vec![("@".to_string(), "/app/src".to_string())];
+        let alias = |id: &str| string_alias(&entries, id);
+        let out = expand_dynamic_import_vars_vite_source_aliased(
+            "import(`@/pages/${n}.tsx`);\n",
+            Path::new("/app/src/main.ts"),
+            &alias,
+        );
+        assert!(
+            out.contains(
+                "__variableDynamicImportRuntimeHelper(import.meta.glob(\"./pages/*.tsx\"), `./pages/${n}.tsx`, 3)"
+            ),
+            "{out}"
+        );
+        let out = expand_dynamic_import_vars_vite_source_aliased(
+            "import(`@/pages/${n}.tsx`);\n",
+            Path::new("/app/src/routes/index.ts"),
+            &alias,
+        );
+        assert!(
+            out.contains("import.meta.glob(\"../pages/*.tsx\"), `../pages/${n}.tsx`, 3)"),
+            "{out}"
+        );
+        // No alias takes it: left as written, as the plugin leaves a glob its
+        // resolver returns nothing for.
+        let src = "import(`@/pages/${n}.tsx`);\n";
+        assert_eq!(vite_dyn(src), src);
+    }
+
+    #[test]
+    fn the_helper_is_rolldowns_text() {
+        assert!(DYNAMIC_IMPORT_HELPER_JS.contains("        new Error(\n"));
+        assert!(!DYNAMIC_IMPORT_HELPER_JS.contains("@__PURE__"));
+        assert!(DYNAMIC_IMPORT_HELPER_JS.starts_with(
+            "export default (glob, path, segments) => {\n  const query = path.lastIndexOf('?');\n"
+        ));
+    }
+
+    #[test]
+    fn relative_js_specifiers_spell_like_rolldowns() {
+        let base = Path::new("/app/src");
+        assert_eq!(relative_js_specifier(Path::new("/app/src"), base), ".");
+        assert_eq!(relative_js_specifier(Path::new("/app"), base), "..");
+        assert_eq!(
+            relative_js_specifier(Path::new("/app/lib/x.js"), base),
+            "../lib/x.js"
+        );
+        assert_eq!(
+            relative_js_specifier(Path::new("/app/src/./a/../b/_"), base),
+            "./b/_"
+        );
+        assert_eq!(
+            relative_js_specifier(Path::new("/app/src/.._"), base),
+            "./.._"
+        );
+    }
+
+    // The native plugin's `get_common_base` answers the project root when
+    // the patterns' bases share nothing, so a pattern an alias takes
+    // outside the root matches nothing beside one inside it; an earlier oj
+    // walked the filesystem from `/`. Without a root, the bases are each
+    // walked on their own, never `/`.
+    #[test]
+    fn bases_that_share_nothing_fall_back_to_the_root() {
+        assert_eq!(
+            common_base(&["/a/b/x".to_string(), "/a/b/y/z".to_string()]).as_deref(),
+            Some("/a/b")
+        );
+        assert_eq!(common_base(&["/a/x".to_string(), "/b/y".to_string()]), None);
+        assert_eq!(common_base(&[]), None);
+
+        // An alias to a directory under another top-level directory than
+        // the root's (one that does not exist: the walk must never reach
+        // `/`, where it would find it is not there the slow way).
+        let root = app("common-root", &["src/a.js", "src/b.js"]);
+        let outside = format!("/oj-glob-nowhere-{}/ext", std::process::id());
+        let entries = vec![("~ext".to_string(), outside.clone())];
+        let alias = |id: &str| string_alias(&entries, id);
+        let importer = root.join("src/main.js");
+        let out = expand_source_aliased(
+            "const m = import.meta.glob(['./*.js', '~ext/lib/*.js']);\n",
+            &importer,
+            Some(&root),
+            &alias,
+        );
+        assert!(out.contains("./a.js") && out.contains("./b.js"), "{out}");
+        // The call's own walk, with a root and without: the root, or each
+        // base on its own.
+        let calls = glob_patterns_aliased(
+            "import.meta.glob(['./*.js', '~ext/lib/*.js'])",
+            &importer,
+            Some(&root),
+            &alias,
+        );
+        let bases: Vec<String> = calls[0].matcher().bases().map(str::to_string).collect();
+        assert_eq!(common_base(&bases), None, "{bases:?}");
+        let in_root = calls[0].files_in(&root);
+        assert_eq!(in_root.len(), 2, "{in_root:?}");
+        let anywhere = calls[0].files();
+        assert_eq!(anywhere, in_root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The native plugin's `has_dynamic_import` (`/\bimport\s*[(/]/`): the
+    // word `import`, whitespace, then `(` or a comment's `/`. A
+    // `source.contains("import(")` gate missed `import (` and
+    // `import /* x */ (`, which the plugin rewrites.
+    #[test]
+    fn dynamic_imports_are_detected_as_the_native_plugin_detects_them() {
+        assert!(has_dynamic_import("import(`./a/${b}.js`)"));
+        assert!(has_dynamic_import("import (`./a/${b}.js`)"));
+        assert!(has_dynamic_import("import\n  (`./a/${b}.js`)"));
+        assert!(has_dynamic_import("import /* x */ (`./a/${b}.js`)"));
+        assert!(!has_dynamic_import("reimport(x)"));
+        assert!(!has_dynamic_import("import x from './x';"));
+        assert!(!has_dynamic_import("const important = 1;"));
+        assert!(!has_dynamic_import(""));
+        for src in [
+            "import (`./locales/${l}.js`);\n",
+            "import /* x */ (`./locales/${l}.js`);\n",
+        ] {
+            let out = vite_dyn(src);
+            assert!(
+                out.contains("__variableDynamicImportRuntimeHelper(import.meta.glob(\"./locales/*.js\"), `./locales/${l}.js`, 3)"),
+                "{src}: {out}"
+            );
+        }
+    }
+
+    // The plugin splices its replacement into the source (MagicString) and
+    // prepends the helper's import without a line break: every other byte
+    // stays as written, where a reprint through the codegen changed the
+    // module's whitespace and comments.
+    #[test]
+    fn the_vite_rewrite_splices_and_keeps_the_rest_byte_for_byte() {
+        let src = "const a = 1;  /* keep */\nimport(`./l/${l}.js`)\n";
+        let out = vite_dyn(src);
+        assert_eq!(
+            out,
+            "import __variableDynamicImportRuntimeHelper from \"\\0rolldown_dynamic_import_helper.js\";const a = 1;  /* keep */\n__variableDynamicImportRuntimeHelper(import.meta.glob(\"./l/*.js\"), `./l/${l}.js`, 3)\n"
+        );
+        // Two imports, and one inside another's argument list.
+        let src =
+            "f(import(`./a/${x}.js`), import(`./b/${y}.js`));\nconst z = import(`./c/${w}.js`);";
+        let out = vite_dyn(src);
+        assert!(out.ends_with(
+            "f(__variableDynamicImportRuntimeHelper(import.meta.glob(\"./a/*.js\"), `./a/${x}.js`, 3), __variableDynamicImportRuntimeHelper(import.meta.glob(\"./b/*.js\"), `./b/${y}.js`, 3));\nconst z = __variableDynamicImportRuntimeHelper(import.meta.glob(\"./c/*.js\"), `./c/${w}.js`, 3);"
+        ), "{out}");
+    }
+
+    // Vite resolves a conditional `imports` target with the environment's
+    // conditions (resolve.exports): the target's keys in their own order,
+    // the first that is a condition of the environment or `default`. The
+    // client's are `module`, `browser`, `development|production`, `import`,
+    // `default`; a fixed `import`, `browser`, `default` order took `./i/*`
+    // here.
+    #[test]
+    fn a_conditional_subpath_import_walks_the_targets_keys_in_order() {
+        let imports: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+            r##"{
+                "#x/*": { "browser": "./b/*", "import": "./i/*" },
+                "#y/*": { "node": "./n/*", "import": "./i/*", "browser": "./b/*" },
+                "#z/*": { "require": "./r/*", "default": { "production": "./p/*", "development": "./d/*" } },
+                "#w/*": { "node": "./n/*" },
+                "#arr/*": [{ "node": "./n/*" }, "./a/*"]
+            }"##,
+        )
+        .unwrap();
+        let client = client_conditions(true);
+        let target = |id: &str| subpath_imports_target(&imports, id, &client);
+        assert_eq!(target("#x/tail.js").as_deref(), Some("./b/tail.js"));
+        assert_eq!(target("#y/t.js").as_deref(), Some("./i/t.js"));
+        assert_eq!(target("#z/t.js").as_deref(), Some("./p/t.js"));
+        assert_eq!(target("#w/t.js"), None);
+        assert_eq!(target("#arr/t.js").as_deref(), Some("./a/t.js"));
+        let dev = client_conditions(false);
+        assert_eq!(
+            subpath_imports_target(&imports, "#z/t.js", &dev).as_deref(),
+            Some("./d/t.js")
+        );
+        assert_eq!(
+            subpath_imports_target(&imports, "#w/t.js", &["node", "default"]).as_deref(),
+            Some("./n/t.js")
+        );
+
+        let root = app("sub-conditions", &["b/one.js", "i/one.js"]);
+        std::fs::write(
+            root.join("package.json"),
+            r##"{ "name": "app", "imports": { "#x/*": { "browser": "./b/*", "import": "./i/*" } } }"##,
+        )
+        .unwrap();
+        let glob = subpath_imports_glob(&root.join("src"), "#x/*.js").unwrap();
+        assert!(glob.ends_with("/b/*.js"), "{glob}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The plugin normalizes what the resolver answers (`path_posix::normalize`):
+    // `.` and `..` parts fold as runs of `/` do, a `..` at the start of a
+    // relative path stays, and a trailing `/` stays.
+    #[test]
+    fn an_alias_replacement_is_posix_normalized() {
+        assert_eq!(
+            normalize_posix("/app/src//a/./b/../c.ts"),
+            "/app/src/a/c.ts"
+        );
+        assert_eq!(normalize_posix("/app/../../x"), "/x");
+        assert_eq!(normalize_posix("../a/../../b"), "../../b");
+        assert_eq!(normalize_posix("a/b/"), "a/b/");
+        assert_eq!(normalize_posix("./a"), "a");
+        assert_eq!(normalize_posix(""), ".");
+        assert_eq!(normalize_posix("a/.."), ".");
+        let entries = vec![("@".to_string(), "/app/src/./lib/..".to_string())];
+        assert_eq!(
+            string_alias(&entries, "@/a/*.ts").as_deref(),
+            Some("/app/src/a/*.ts")
+        );
+    }
+
+    // A symlinked directory is walked once where it stands, and a link that
+    // walks in circles stops at the directory already walked (the plugin's
+    // `follow_link`).
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_directory_is_walked_once_and_not_in_circles() {
+        let root = app("symlinks", &["src/real/a.js", "src/main.js"]);
+        std::os::unix::fs::symlink(root.join("src/real"), root.join("src/linked")).unwrap();
+        // A link back up to `src` itself: a cycle.
+        std::os::unix::fs::symlink(root.join("src"), root.join("src/real/loop")).unwrap();
+        let call = GlobCall {
+            patterns: vec![format!("{}/src/**/*.js", escape_glob_path(&root))],
+            exhaustive: false,
+            case_sensitive: true,
+        };
+        let files: Vec<String> = call
+            .files_in(&root)
+            .iter()
+            .map(|f| slash(f.strip_prefix(&root).unwrap()))
+            .collect();
+        assert!(files.contains(&"src/real/a.js".to_string()), "{files:?}");
+        assert!(files.contains(&"src/linked/a.js".to_string()), "{files:?}");
+        assert!(files.contains(&"src/main.js".to_string()), "{files:?}");
+        assert!(
+            !files.iter().any(|f| f.contains("loop/")),
+            "the cycle is not followed: {files:?}"
+        );
+        assert_eq!(files.len(), 3, "{files:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -179,11 +179,19 @@ async fn vite_config_ssr_no_external_is_applied() {
 /// `build.ssrManifest` in the client build maps root-relative source modules
 /// to their chunk + css urls (the entry has none), and, like Vite's css deps
 /// map, keys the dynamically imported chunk by file name with the stylesheets
-/// it brings in.
+/// it brings in. The deps map needs the chunk's code to hold the literal
+/// `__vitePreload` (ssrManifestPlugin: `chunk.code.includes(preloadMethod)`),
+/// which minification mangles: `minify: false` here, and no chunk key under
+/// the default (see `ssr_manifest_deps_map_needs_the_preload_literal`).
 #[tokio::test]
 async fn ssr_manifest_maps_modules_and_chunks_to_their_js_and_css() {
     let root = ssr_app("ssropts-manifest");
-    build_with(&root, "oj.config.json", r#"{"build":{"ssrManifest":true}}"#).await;
+    build_with(
+        &root,
+        "oj.config.json",
+        r#"{"build":{"ssrManifest":true,"minify":false}}"#,
+    )
+    .await;
     let m = ssr_manifest(&root, "dist/.vite/ssr-manifest.json");
     let keys: Vec<&String> = m.keys().collect();
     assert!(
@@ -216,6 +224,34 @@ async fn ssr_manifest_maps_modules_and_chunks_to_their_js_and_css() {
         chunk_urls.iter().any(|u| lazy_css.is_match(u)),
         "css deps of the lazy chunk listed: {chunk_urls:?}"
     );
+}
+
+/// Under the default minifier the preload helper's name is mangled, so the
+/// chunk's code holds no `__vitePreload` and Vite writes no css deps map:
+/// the dynamically imported chunk has no key of its own, while the modules'
+/// keys stay, sorted, the virtual ids (`\0vite/...`) as written.
+#[tokio::test]
+async fn ssr_manifest_deps_map_needs_the_preload_literal() {
+    let root = ssr_app("ssropts-manifest-minified");
+    build_with(&root, "oj.config.json", r#"{"build":{"ssrManifest":true}}"#).await;
+    let m = ssr_manifest(&root, "dist/.vite/ssr-manifest.json");
+    let keys: Vec<&String> = m.keys().collect();
+    let chunk_key = Regex::new(r"^lazy-.*\.js$").unwrap();
+    assert!(
+        !keys.iter().any(|k| chunk_key.is_match(k)),
+        "no css deps map under minification: {keys:?}"
+    );
+    assert!(
+        m.get("src/lazy.js").is_some_and(Value::is_array),
+        "{keys:?}"
+    );
+    assert!(
+        keys.iter().any(|k| k.starts_with("\0vite/")),
+        "virtual module ids keyed as written: {keys:?}"
+    );
+    let mut sorted = keys.clone();
+    sorted.sort();
+    assert_eq!(keys, sorted, "sortObjectKeys");
 }
 
 /// A string `build.ssrManifest` names the manifest file.
@@ -370,9 +406,46 @@ async fn advanced_chunks_groups_are_emitted() {
     );
 }
 
-/// A function-valued rollup option cannot cross the config's JSON boundary;
-/// it is warned about and ignored, and the build still succeeds, from an
-/// oj.config.mjs and from a vite.config.
+/// A group's `tags` reach rolldown: `$initial` with no `test` takes the
+/// modules the entry reaches by static imports (rolldown then folds so small
+/// a group into the entry chunk) and leaves the lazy ones in their own
+/// chunks. Dropped, the group takes every module.
+#[tokio::test]
+async fn an_initial_tagged_group_leaves_lazy_modules_out() {
+    let root = ssr_app("ssropts-initial-tags");
+    build_with(
+        &root,
+        "oj.config.json",
+        r#"{"build":{"rolldownOptions":{"output":{"advancedChunks":{"groups":[{"name":"boot","tags":["$initial"]}]}}}}}"#,
+    )
+    .await;
+    let chunks: Vec<(String, String)> = files_under(&root.join("dist/assets"))
+        .into_iter()
+        .filter(|(f, _)| f.ends_with(".js"))
+        .collect();
+    let holding = |marker: &str| -> Vec<&str> {
+        chunks
+            .iter()
+            .filter(|(_, code)| code.contains(marker))
+            .map(|(f, _)| f.as_str())
+            .collect()
+    };
+    let (eager, lazy) = (holding("UTIL_MARKER"), holding("LAZY_MARKER"));
+    assert!(
+        eager.len() == 1 && eager == holding("DEP_EXT_MARKER"),
+        "one chunk holds the entry's static imports: {eager:?}"
+    );
+    assert!(
+        lazy.len() == 1 && lazy != eager,
+        "the lazy module keeps its own chunk: {lazy:?} beside {eager:?}"
+    );
+}
+
+/// A function-valued rollup option in an oj.config.mjs cannot cross the
+/// config's JSON boundary: it is warned about and ignored, and the build
+/// still succeeds. In a vite.config the plugin host runs the function, as
+/// rolldown does under Vite, so a `manualChunks` function names its chunks
+/// and nothing is warned about.
 #[tokio::test]
 async fn function_valued_rollup_options_do_not_fail_the_build() {
     let root = ssr_app("ssropts-fn-oj-config");
@@ -409,10 +482,10 @@ async fn function_valued_rollup_options_do_not_fail_the_build() {
         "vite.config build still succeeds"
     );
     let warnings = crate::build::take_build_warnings();
+    // (A group taking every module, the entry included, leaves the entry
+    // chunk under its own name, as rolldown has it.)
     assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("output.manualChunks is a function")),
-        "vite.config warns about the manualChunks function: {warnings:?}"
+        !warnings.iter().any(|w| w.contains("is a function")),
+        "the host runs a vite.config's manualChunks function: {warnings:?}"
     );
 }

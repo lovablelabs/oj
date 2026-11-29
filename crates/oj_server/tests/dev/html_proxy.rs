@@ -39,7 +39,8 @@ fn src_of_proxy(html: &str) -> String {
         .unwrap_or_else(|| panic!("no html-proxy script:\n{html}"));
     let start = html[..at].rfind("src=\"").expect("proxy src") + 5;
     let end = start + html[start..].find('"').expect("src end");
-    html[start..end].to_string()
+    // Decoded as a browser requests it (the attribute is HTML-escaped).
+    html[start..end].replace("&amp;", "&")
 }
 
 #[tokio::test(flavor = "multi_thread")]

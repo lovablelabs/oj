@@ -18,13 +18,23 @@ use std::path::Path;
 
 use start_app::{app, build, Server};
 
-/// An ID3 header and a frame sync: bytes no UTF-8 decoder accepts.
-const MP3: &[u8] = b"ID3\x03\x00\x00\x00\x00\x00\x0a\xff\xfb\x90\x00\x80\x81\xfe\xfd";
+/// An ID3 header and a frame sync: bytes no UTF-8 decoder accepts, padded
+/// past `build.assetsInlineLimit` (4096) so a build emits the file rather
+/// than inlining it as a data URL, as Vite does under the limit.
+fn mp3() -> Vec<u8> {
+    padded(b"ID3\x03\x00\x00\x00\x00\x00\x0a\xff\xfb\x90\x00\x80\x81\xfe\xfd")
+}
+
+fn padded(head: &[u8]) -> Vec<u8> {
+    let mut bytes = head.to_vec();
+    bytes.resize(5000, 0);
+    bytes
+}
 
 /// The fixture app with an `<audio>` on its home route, its source an
 /// imported mp3.
 fn with_sound(root: &Path) {
-    std::fs::write(root.join("src/widgets/sound.mp3"), MP3).unwrap();
+    std::fs::write(root.join("src/widgets/sound.mp3"), mp3()).unwrap();
     std::fs::write(
         root.join("src/widgets/sound.jsx"),
         "import song from \"./sound.mp3\";\nexport function Sound() {\n  return <audio data-testid=\"sound\" src={song} />;\n}\n",
@@ -66,8 +76,11 @@ fn attr_of(home: &str, open: &str, attr: &str) -> String {
 }
 
 /// Bytes no UTF-8 decoder accepts, under a type Vite does not know: only the
-/// config's `assetsInclude` makes it an asset.
-const GLTF: &[u8] = b"glTF\x02\x00\x00\x00\x14\x00\x00\x00\xff\xfe\x80\x81";
+/// config's `assetsInclude` makes it an asset. Padded past the inline limit
+/// as the mp3 is.
+fn gltf() -> Vec<u8> {
+    padded(b"glTF\x02\x00\x00\x00\x14\x00\x00\x00\xff\xfe\x80\x81")
+}
 
 /// The fixture app with `assetsInclude: ["**/*.gltf"]` in its config and a
 /// link on its home route whose href is an imported `.gltf`.
@@ -81,7 +94,7 @@ fn with_scene(root: &Path) {
     );
     assert_ne!(patched, source, "the fixture's publicDir line moved");
     std::fs::write(&config, patched).unwrap();
-    std::fs::write(root.join("src/widgets/scene.gltf"), GLTF).unwrap();
+    std::fs::write(root.join("src/widgets/scene.gltf"), gltf()).unwrap();
     std::fs::write(
         root.join("src/widgets/scene.jsx"),
         "import scene from \"./scene.gltf\";\nexport function Scene() {\n  return <a data-testid=\"scene\" href={scene}>scene</a>;\n}\n",
@@ -147,7 +160,7 @@ fn an_mp3_import_is_its_url_in_dev() {
     let (status, head, body) = get_bytes(dev.port, &src);
     assert_eq!(status, 200, "{head}");
     assert!(head.contains("content-type: audio/mpeg"), "{head}");
-    assert_eq!(body, MP3, "the file's bytes, as they are");
+    assert_eq!(body, mp3(), "the file's bytes, as they are");
     // The client bundle took the import as an asset: its chunk names the
     // URL, and nothing read the bytes as source.
     let (status, entry) = dev.request("GET", "/@oj-start/client-entry.js", &[]);
@@ -185,7 +198,7 @@ fn an_mp3_import_is_an_emitted_asset_in_the_build() {
     }
     assert!(!emitted.is_empty(), "no mp3 emitted under dist");
     for file in &emitted {
-        assert_eq!(std::fs::read(file).unwrap(), MP3, "{}", file.display());
+        assert_eq!(std::fs::read(file).unwrap(), mp3(), "{}", file.display());
     }
 }
 
@@ -203,7 +216,7 @@ fn a_configured_asset_type_is_its_url_in_dev() {
     assert!(href.ends_with("/scene.gltf"), "{href}");
     let (status, head, body) = get_bytes(dev.port, &href);
     assert_eq!(status, 200, "{head}");
-    assert_eq!(body, GLTF, "the file's bytes, as they are");
+    assert_eq!(body, gltf(), "the file's bytes, as they are");
     let (status, entry) = dev.request("GET", "/@oj-start/client-entry.js", &[]);
     assert_eq!(status, 200);
     assert!(
@@ -239,6 +252,6 @@ fn a_configured_asset_type_is_an_emitted_asset_in_the_build() {
     }
     assert!(!emitted.is_empty(), "no gltf emitted under dist");
     for file in &emitted {
-        assert_eq!(std::fs::read(file).unwrap(), GLTF, "{}", file.display());
+        assert_eq!(std::fs::read(file).unwrap(), gltf(), "{}", file.display());
     }
 }

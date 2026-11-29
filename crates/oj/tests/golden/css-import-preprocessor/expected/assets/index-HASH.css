@@ -1,0 +1,17 @@
+.part {
+  color: red;
+}
+.part:hover {
+  color: blue;
+}
+.nested .part {
+  margin: 8px;
+}
+@media screen {
+.deep {
+  color: red;
+}
+}
+.own {
+  color: blue;
+}

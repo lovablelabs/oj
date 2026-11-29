@@ -50,6 +50,71 @@ fn extraction_returns_values_and_caches_them() {
 }
 
 #[test]
+fn extraction_carries_input_environments_json_and_jsx_inject() {
+    let _g = lock();
+    let dir = app(r#"export default {
+  input: { a: "a.js", page: "index.html" },
+  json: { stringify: true },
+  oxc: { jsxInject: "import React from 'react'" },
+  envPrefix: [],
+  envDir: false,
+  environments: { ssr: { build: { sourcemap: "inline", minify: true } } },
+};"#);
+    let root = dir.path();
+    let v = extract_vite_values_with(root, None, "build", "production", true)
+        .expect("a valid config extracts");
+    assert_eq!(
+        v.input,
+        Some(serde_json::json!({ "a": "a.js", "page": "index.html" }))
+    );
+    let environments = v
+        .environments
+        .clone()
+        .expect("every environment's build values");
+    // Without the app's Vite the config is read as written (a resolved one
+    // carries every environment with Vite's defaults filled in too).
+    assert_eq!(environments["ssr"]["build"]["sourcemap"], "inline");
+    assert_eq!(environments["ssr"]["build"]["minify"], true);
+    assert_eq!(
+        v.json.as_ref().and_then(|j| j.get("stringify")),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        v.oxc
+            .as_ref()
+            .and_then(|o| o.get("jsxInject"))
+            .and_then(|j| j.as_str()),
+        Some("import React from 'react'")
+    );
+    assert_eq!(v.env_prefix, Some(Vec::new()), "an empty list is a choice");
+    assert_eq!(v.env_dir, Some(oj_config::BoolOrString::Bool(false)));
+
+    let mut config = oj_config::OjConfig::default();
+    merge_vite_values(&mut config, v);
+    assert_eq!(
+        oj_config::build_inputs(&config),
+        vec!["a.js".to_string(), "index.html".to_string()]
+    );
+    assert_eq!(
+        oj_config::rolldown_options(&config).and_then(|ro| ro.get("input")),
+        Some(&serde_json::json!({ "a": "a.js", "page": "index.html" }))
+    );
+    assert_eq!(
+        config.jsx_inject().as_deref(),
+        Some("import React from 'react'")
+    );
+    assert_eq!(
+        oj_config::resolve_env_prefix(&config).unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(oj_config::env_dir(&config, root), None);
+    assert_eq!(
+        oj_config::environment_build_sourcemap(&config, "ssr"),
+        Some(oj_config::Sourcemap::Inline)
+    );
+}
+
+#[test]
 fn a_broken_config_is_none_not_an_empty_config() {
     let _g = lock();
     let dir = app("throw new Error('config exploded');\nexport default {};");
@@ -178,8 +243,13 @@ export default { base: "/loud/" };"#);
 #[test]
 fn worker_config_warns_only_in_an_spa_build() {
     let _g = lock();
-    let config = r#"export default { worker: { format: "es" } };"#;
-    let warning = "worker config is not applied";
+    // `worker.format`, `worker.plugins` and `worker.rolldownOptions` reach
+    // an SPA build's worker bundles; a key beyond those does not, and says
+    // so there.
+    let config =
+        r#"export default { worker: { format: "es", plugins: () => [], unknownOption: 1 } };"#;
+    let warning =
+        "worker config other than worker.format and worker.rolldownOptions is not applied";
     let spa = app(config);
     let root = spa.path();
     let vite = root.join("vite.config.mjs");

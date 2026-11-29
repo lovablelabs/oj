@@ -28,7 +28,10 @@ pub(crate) mod lazy;
 pub(crate) mod prod;
 pub(crate) mod refresh;
 pub(crate) mod route_tree;
+pub(crate) mod server_fn_provider;
 pub(crate) mod shims;
+pub(crate) mod side_effects;
+pub(crate) mod vite_transform;
 
 use std::path::{Path, PathBuf};
 
@@ -89,20 +92,30 @@ impl StartConfig {
         self.app_env.is_production()
     }
 
-    /// The app's router entry (`#tanstack-router-entry`): the package.json
-    /// `imports` mapping wins over the `src/router` convention, as in the SSR
-    /// host, since the framework makes this path configurable.
+    /// The app's router entry (`#tanstack-router-entry`) as Start resolved
+    /// it (see [`StartEntries`]).
     pub fn router_entry(&self) -> PathBuf {
-        router_entry(&self.root)
+        StartEntries::resolve(&self.config, &self.root).router
     }
 
-    /// `#tanstack-start-entry`: the app's `src/start.*` (or its `imports`
-    /// mapping) as upstream's resolveEntry finds it, else oj's stub of the
-    /// framework's default entry (`export const startInstance = undefined`).
-    /// The client needs the real file too: `functionMiddleware` wraps
-    /// server-fn calls in the browser.
+    /// `#tanstack-start-entry`: the app's start entry as Start resolved it
+    /// (see [`StartEntries`]); without one, a build enters the framework's
+    /// default entry file where the extracted alias points
+    /// (`@tanstack/react-start/dist/plugin/default-entry/start.ts`), as
+    /// `vite build` bundles it: the server's chunk is `assets/start-<hash>.js`,
+    /// keyed in the manifest by that file. The dev bundle (and a build with
+    /// no extracted alias) takes oj's stub of the same default (`export
+    /// const startInstance = undefined`). The client needs the real file
+    /// too: `functionMiddleware` wraps server-fn calls in the browser.
     pub fn start_entry(&self) -> PathBuf {
-        crate::start_host::app_start_entry(&self.root)
+        StartEntries::resolve(&self.config, &self.root)
+            .start
+            .or_else(|| match self.command {
+                Command::Build => {
+                    start_alias_file(&self.config, &self.root, "#tanstack-start-entry")
+                }
+                Command::Serve => None,
+            })
             .unwrap_or_else(|| self.cache.join("start-entry.ts"))
     }
 
@@ -118,6 +131,61 @@ impl StartConfig {
         crate::start_dev::configured_start_server_entry(&self.config, &self.root)
     }
 
+    /// The client bundle's entry: the app's own Start client entry
+    /// (`tanstackStart({ client: { entry } })`, or `<srcDirectory>/client.*`
+    /// by convention), as `virtual:tanstack-start-client-entry` resolves
+    /// under Vite. Without one, a build enters at the framework's default
+    /// entry file (`@tanstack/react-start/dist/plugin/default-entry/client.tsx`,
+    /// where the extracted alias points): the entry is the chunk's facade,
+    /// so `vite build`'s manifest keys the row by that file, root-relative.
+    /// The dev bundle (and a build with no extracted alias) enters at oj's
+    /// stub of the same default (hydrateRoot of StartClient).
+    pub fn client_entry(&self) -> PathBuf {
+        crate::start_dev::configured_start_client_entry(&self.config, &self.root)
+            .or_else(|| match self.command {
+                Command::Build => start_alias_file(
+                    &self.config,
+                    &self.root,
+                    "virtual:tanstack-start-client-entry",
+                ),
+                Command::Serve => None,
+            })
+            .unwrap_or_else(|| self.cache.join("client-entry.tsx"))
+    }
+
+    /// The client environment's output directory, as Start's config hook
+    /// declares it (`vite/output-directory.ts`): the config's own
+    /// `environments.client.build.outDir` first, else `<outDir>/client`
+    /// (`dist` is the `--out`/`build.outDir` the caller resolved).
+    pub fn client_out_dir(&self, dist: &Path) -> PathBuf {
+        match environment_build_str(&self.config, "client", "outDir") {
+            Some(dir) => self.root.join(dir),
+            None => dist.join("client"),
+        }
+    }
+
+    /// Whether the client build copies `publicDir` into its output: Vite's
+    /// prepareOutDir copies only when the environment's `build.copyPublicDir`
+    /// (default true) and `publicDir` are both on.
+    pub fn client_copies_public_dir(&self) -> bool {
+        oj_config::environment_build_bool(&self.config, "client", "copyPublicDir")
+            .or_else(|| self.config.build.as_ref().and_then(|b| b.copy_public_dir))
+            .unwrap_or(true)
+    }
+
+    /// `build.assetsDir` of the `env_name` environment (its own before the
+    /// top level's, Vite's default `assets`), normalized to an outDir-relative
+    /// directory with no surrounding slashes.
+    pub fn assets_dir(&self, env_name: &str) -> String {
+        environment_assets_dir(&self.config, env_name)
+    }
+
+    /// `tail` under the environment's assets directory, as Vite spells its
+    /// default output patterns (`<assetsDir>/[name]-[hash].js`).
+    pub fn assets_path(&self, env_name: &str, tail: &str) -> String {
+        oj_config::assets_dir_path(&self.assets_dir(env_name), tail)
+    }
+
     /// The framework seam every client bundle fills in (what TanStack's Vite
     /// plugin resolves): the router, the start instance, the plugin adapter
     /// list, the manifest, the injected head scripts and the fn stubs.
@@ -127,7 +195,7 @@ impl StartConfig {
             ("#tanstack-start-entry".into(), self.start_entry()),
             (
                 "#tanstack-start-plugin-adapters".into(),
-                self.cache.join("plugin-adapters.ts"),
+                self.cache.join("empty-plugin-adapters.ts"),
             ),
             (
                 "tanstack-start-manifest:v".into(),
@@ -161,34 +229,53 @@ impl StartConfig {
     }
 
     /// The client environment's export conditions: Vite's defaults with the
-    /// user's `resolve.conditions`, dev or prod flavored by the command.
+    /// user's `resolve.conditions`, the `development|production` placeholder
+    /// by NODE_ENV (Vite's `isProduction`): a build under `.env`
+    /// `NODE_ENV=development` resolves the development condition too.
     pub fn client_conditions(&self) -> Vec<String> {
-        oj_config::resolve_conditions_for(&self.config, "client", self.command == Command::Serve)
+        oj_config::resolve_conditions_for(&self.config, "client", !self.is_production())
+    }
+
+    /// Vite's define plugin's `process.env.NODE_ENV` for a bundle (under
+    /// `global` and `globalThis` too for the client): the app env's NODE_ENV
+    /// (the shell's, else `.env`'s `development`, else production). Applied
+    /// after the plugins' defines: Start's config hook defines the key from
+    /// `process.env.NODE_ENV` as the hook sees it, which under Vite is the
+    /// app env's already, while oj's plugin host resolves the config under
+    /// production, so its value would make a development build production.
+    fn node_env_defines(&self, client: bool) -> Vec<(String, String)> {
+        let node_env = serde_json::Value::String(self.node_env().to_string()).to_string();
+        let mut out = vec![("process.env.NODE_ENV".to_string(), node_env.clone())];
+        if client {
+            out.push(("global.process.env.NODE_ENV".to_string(), node_env.clone()));
+            out.push(("globalThis.process.env.NODE_ENV".to_string(), node_env));
+        }
+        out
     }
 
     /// The defines of a client bundle, in application order (a later key
-    /// wins): `process.env` as the Start runtime reads it, `global`,
-    /// `import.meta.env`, then the config's `define`, the client
-    /// environment's own and what plugin config hooks added, as Vite's define
-    /// plugin layers them.
+    /// wins): Vite's define plugin's `process.env` (an empty object, under
+    /// `global` and `globalThis` too), the server-fn base Start's plugin
+    /// defines, `import.meta.env`, then the config's `define`, the client
+    /// environment's own and what plugin config hooks added, as Vite's
+    /// define plugin layers them, and last NODE_ENV from the app env (see
+    /// [`StartConfig::node_env_defines`]). No `global` alias and no banner:
+    /// a chunk of `vite build` carries neither.
     pub fn client_defines(
         &self,
         env_delta: &[(String, String)],
         plugin_defines: &[(String, String)],
     ) -> Vec<(String, String)> {
-        let node_env = self.node_env();
-        let process_env = serde_json::json!({
-            "NODE_ENV": node_env,
-            "TSS_SERVER_FN_BASE": SERVER_FN_BASE,
-        })
-        .to_string();
+        let fn_base = serde_json::Value::String(SERVER_FN_BASE.to_string()).to_string();
         let mut out = vec![
-            ("process.env".to_string(), process_env),
+            ("process.env".to_string(), "{}".to_string()),
+            ("global.process.env".to_string(), "{}".to_string()),
+            ("globalThis.process.env".to_string(), "{}".to_string()),
             (
-                "process.env.NODE_ENV".to_string(),
-                serde_json::Value::String(node_env.to_string()).to_string(),
+                "process.env.TSS_SERVER_FN_BASE".to_string(),
+                fn_base.clone(),
             ),
-            ("global".to_string(), "globalThis".to_string()),
+            ("import.meta.env.TSS_SERVER_FN_BASE".to_string(), fn_base),
         ];
         out.extend(self.app_env.import_meta_env_defines(
             oj_env::get(),
@@ -198,18 +285,24 @@ impl StartConfig {
         ));
         if self.command == Command::Build {
             out.push(("import.meta.hot".into(), "undefined".into()));
+            // Vite's define for a bundled environment: a key the env has
+            // not is `undefined`, so a branch on `import.meta.env.VITE_X`
+            // the build has no value for is dead, its `import()` with it.
+            out.push(("import.meta.env.*".into(), "undefined".into()));
         }
         out.extend(oj_config::config_defines(&self.config));
         out.extend(oj_config::environment_defines(&self.config, "client"));
         out.extend(plugin_defines.iter().cloned());
+        out.extend(self.node_env_defines(true));
         // Later layers win, and an `import.meta.env.X` they define joins the
         // `import.meta.env` object, as Vite's define plugin folds the user's
         // env defines into the object it replaces `import.meta.env` with.
         oj_env::fold_env_keys_into_object(out)
     }
 
-    /// The server bundle's defines: NODE_ENV and the server-fn base the
-    /// framework reads, `import.meta.env` for the server, then the config's.
+    /// The server bundle's defines: the server-fn base the framework reads,
+    /// `import.meta.env` for the server, then the config's, and last NODE_ENV
+    /// from the app env (see [`StartConfig::node_env_defines`]).
     pub fn server_defines(
         &self,
         env_name: &str,
@@ -218,11 +311,11 @@ impl StartConfig {
     ) -> Vec<(String, String)> {
         let mut out = vec![
             (
-                "process.env.NODE_ENV".to_string(),
-                serde_json::Value::String(self.node_env().to_string()).to_string(),
+                "process.env.TSS_SERVER_FN_BASE".to_string(),
+                serde_json::Value::String(SERVER_FN_BASE.to_string()).to_string(),
             ),
             (
-                "process.env.TSS_SERVER_FN_BASE".to_string(),
+                "import.meta.env.TSS_SERVER_FN_BASE".to_string(),
                 serde_json::Value::String(SERVER_FN_BASE.to_string()).to_string(),
             ),
             ("import.meta.hot".to_string(), "undefined".to_string()),
@@ -233,9 +326,11 @@ impl StartConfig {
             &self.base,
             true,
         ));
+        out.push(("import.meta.env.*".into(), "undefined".into()));
         out.extend(oj_config::config_defines(&self.config));
         out.extend(oj_config::environment_defines(&self.config, env_name));
         out.extend(plugin_defines.iter().cloned());
+        out.extend(self.node_env_defines(false));
         oj_env::fold_env_keys_into_object(out)
     }
 
@@ -256,12 +351,19 @@ impl StartConfig {
         crate::build::bundle_graph::jsx_config(&self.config)
     }
 
-    /// rolldown's JSX transform: automatic by default, the config's runtime,
-    /// import source and pragmas, `development` following NODE_ENV.
+    /// rolldown's transform options as Vite's buildEnvironment passes them:
+    /// `target` is `build.target` (the baseline browsers by default), which
+    /// the lowering and rolldown's own passes read (a `new RegExp` of a
+    /// lookbehind folds to a literal only where the target supports it, so
+    /// `marked`'s `!!new RegExp("(?<=1)(?<!1)")` is `true` under Vite); the
+    /// JSX transform is automatic by default, the config's runtime, import
+    /// source and pragmas, `development` following NODE_ENV.
     pub fn transform_options(&self) -> rolldown_common::BundlerTransformOptions {
         let jsx = oj_config::jsx_settings(&self.config);
         let classic = jsx.runtime.as_deref() == Some("classic");
         rolldown_common::BundlerTransformOptions {
+            // `build.target: false` hands rolldown no target, as Vite does.
+            target: oj_config::build_targets_opt(&self.config).map(rolldown_common::Either::Right),
             jsx: Some(rolldown_common::Either::Right(
                 rolldown_common::JsxOptions {
                     runtime: Some(if classic { "classic" } else { "automatic" }.to_string()),
@@ -357,10 +459,14 @@ pub(crate) fn write_server_fn_resolver(
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if matches!(
-                path.extension().and_then(|e| e.to_str()),
-                Some("ts" | "tsx")
-            ) {
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                // Start's compiler takes `.[cm]?[tj]sx?` (its
+                // TRANSFORM_ID_REGEX): a server function in a .js, .jsx or
+                // .mts module has an entry too.
+                .is_some_and(code::is_script_ext)
+            {
                 files.push(path);
             }
         }
@@ -380,7 +486,25 @@ pub(crate) fn write_server_fn_resolver(
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let fns = oj_compiler::server_fns::find_server_fns(&code, &rel, &app_modules);
+        // Start's `serverFnsById` merges what the client and the ssr
+        // compiles each found (the two caller environments, whose candidate
+        // walks differ), so the manifest lists the union.
+        let mut fns = oj_compiler::server_fns::find_server_fns_for(
+            &code,
+            &rel,
+            &app_modules,
+            oj_compiler::server_fns::Env::Client,
+        );
+        for f in oj_compiler::server_fns::find_server_fns_for(
+            &code,
+            &rel,
+            &app_modules,
+            oj_compiler::server_fns::Env::Server,
+        ) {
+            if !fns.iter().any(|known| known.handler == f.handler) {
+                fns.push(f);
+            }
+        }
         if fns.is_empty() {
             continue;
         }
@@ -391,7 +515,15 @@ pub(crate) fn write_server_fn_resolver(
         // edited, as the engine keeps the errored module (Vite's too).
         let var = format!("__m{module_count}");
         module_count += 1;
-        let spec = server_fn_module(cache, path);
+        // A build's resolver imports the provider module (`?tss-serverfn-split`,
+        // the handlers alone), as Start's does; dev's imports the module.
+        // A build's resolver is served as Start's virtual module, so its
+        // imports are absolute, as Start's own resolver writes them.
+        let spec = if dev {
+            server_fn_module(cache, path)
+        } else {
+            json(&format!("{}?tss-serverfn-split", path.display()))
+        };
         modules.push_str(&format!(
             "let {var};\nconst {var}_load = async () => ({var} ??= await import({spec}));\n"
         ));
@@ -399,8 +531,10 @@ pub(crate) fn write_server_fn_resolver(
         // plugin gives it in Vite dev, which a file imported outside oj's
         // bundles calls under (a browser `import("/src/x.functions.ts")`).
         for f in fns {
-            let handler = json(&format!("{}_createServerFn_handler", f.name));
-            let mut ids = vec![oj_compiler::server_fns::server_fn_id(&rel, &f.name)];
+            // The handler sibling's name: `<name>_createServerFn_handler`,
+            // versioned (`_1`) for a name declared twice in one module.
+            let handler = json(&f.handler);
+            let mut ids = vec![oj_compiler::server_fns::handler_id(&rel, &f.handler)];
             if dev {
                 ids.push(oj_compiler::server_fns::vite_dev_server_fn_id(
                     &rel, &f.name,
@@ -511,9 +645,161 @@ pub(crate) const CLIENT_ROUTE_TREE: &str = "route-tree.client.js";
 /// not in the cache directory, which an `oj build` of the same app shares.
 pub(crate) type RouteTreeRefusal = std::sync::Arc<std::sync::Mutex<Option<String>>>;
 
-/// The router entry for `root`: package.json `imports["#tanstack-router-entry"]`
-/// when it names an existing file, else `src/router.{tsx,ts,jsx,js}`, else
-/// `src/router.tsx` (so the miss is reported against the conventional path).
+/// Start's extension ladder for its entries (start-plugin-core's
+/// resolve-entries.ts: exsolve with these extensions in this order, no
+/// directory index), so a bare `router` is `router.ts` before `router.tsx`.
+pub(crate) const START_ENTRY_EXTS: [&str; 6] = [".ts", ".js", ".mts", ".mjs", ".tsx", ".jsx"];
+
+/// Start's router and start entries for one app, as its Vite plugin
+/// resolved them (planning.ts `resolveStartEntryPlan`: `router.entry` and
+/// `start.entry` under `srcDirectory`, through the extension ladder). oj
+/// never runs `tanstack-start-core:config`, but its answer reaches oj
+/// through config extraction: the resolved `resolve.alias` carries
+/// `#tanstack-router-entry` and `#tanstack-start-entry` as Start aliased
+/// them. Without an extraction (a static config read, a test), the
+/// `src/`-rooted ladder stands in, with the package.json `imports` mapping
+/// oj's retired node loader honored still winning over it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StartEntries {
+    /// `#tanstack-router-entry`: Start requires one, so a miss is the
+    /// conventional `src/router.tsx` (reported against that path).
+    pub router: PathBuf,
+    /// `#tanstack-start-entry` when the app has one; `None` means the
+    /// framework's default entry (`export const startInstance = undefined`,
+    /// which oj's stub reproduces).
+    pub start: Option<PathBuf>,
+}
+
+impl StartEntries {
+    pub fn resolve(config: &oj_config::OjConfig, root: &Path) -> Self {
+        let router = start_alias_file(config, root, "#tanstack-router-entry")
+            .unwrap_or_else(|| router_entry(root));
+        // An alias target under node_modules is the framework's default:
+        // the ladder still runs after it, for a dev server whose cached
+        // extraction predates the app's `start.*` (Vite picks the file up
+        // on its restart; oj restarts on the flip and must see it).
+        let start = start_alias_file(config, root, "#tanstack-start-entry")
+            .filter(|p| !under_node_modules(p))
+            .or_else(|| crate::start_host::app_start_entry(root));
+        StartEntries { router, start }
+    }
+}
+
+/// The file an entry alias of the extracted config names (`find`:
+/// `#tanstack-router-entry`, `#tanstack-start-entry`,
+/// `virtual:tanstack-start-client-entry`, ...), when it exists: Start
+/// aliases its entries to absolute paths (normalizePath), and a relative
+/// one is read against the root. A `?query` is dropped.
+pub(crate) fn start_alias_file(
+    config: &oj_config::OjConfig,
+    root: &Path,
+    find: &str,
+) -> Option<PathBuf> {
+    let target = oj_config::resolve_alias(config, "client")
+        .into_iter()
+        .find(|(alias, _)| alias == find)
+        .map(|(_, replacement)| replacement)?;
+    let target = target.split('?').next().unwrap_or(&target);
+    if target.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(target);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    };
+    path.is_file().then_some(path)
+}
+
+fn under_node_modules(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == "node_modules")
+}
+
+/// `environments.<env_name>.build.<field>` as a string.
+fn environment_build_str(
+    config: &oj_config::OjConfig,
+    env_name: &str,
+    field: &str,
+) -> Option<String> {
+    config
+        .environments
+        .as_ref()
+        .and_then(|e| e.get(env_name))
+        .and_then(|e| e.get("build"))
+        .and_then(|b| b.get(field))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// `build.minify` of the `env_name` environment as the config states it
+/// (`environments.<name>.build.minify`: the resolved value when the config
+/// came through extraction, else the user's own; a top-level `build.minify`
+/// the user set reaches every environment, as Vite's resolveConfig merges
+/// it in): on or off, and the minifier it names. `None` when neither names
+/// one, so the caller applies the environment's Vite default (`'oxc'` for
+/// the client, `false` for a server).
+pub(crate) fn environment_minify_setting(
+    config: &oj_config::OjConfig,
+    env_name: &str,
+) -> Option<(bool, oj_config::Minifier)> {
+    let own = config
+        .environments
+        .as_ref()
+        .and_then(|e| e.get(env_name))
+        .and_then(|e| e.get("build"))
+        .and_then(|b| b.get("minify"))
+        .and_then(|v| match v {
+            serde_json::Value::Bool(b) => Some(oj_config::BoolOrString::Bool(*b)),
+            serde_json::Value::String(s) => Some(oj_config::BoolOrString::Str(s.clone())),
+            _ => None,
+        });
+    let value = own.or_else(|| config.build.as_ref().and_then(|b| b.minify.clone()))?;
+    Some(match value {
+        oj_config::BoolOrString::Bool(false) => (false, oj_config::Minifier::Off),
+        oj_config::BoolOrString::Str(s) if s == "false" => (false, oj_config::Minifier::Off),
+        oj_config::BoolOrString::Str(s) if s == "esbuild" => (true, oj_config::Minifier::Esbuild),
+        _ => (true, oj_config::Minifier::Oxc),
+    })
+}
+
+/// `build.sourcemap` of the `env_name` environment: its own
+/// (`environments.<name>.build.sourcemap`, the resolved value when the
+/// config came through extraction), else the top-level `build.sourcemap`
+/// when the user set one (Vite's resolveConfig merges it into every
+/// environment); `None` when neither sets it.
+pub(crate) fn environment_sourcemap_setting(
+    config: &oj_config::OjConfig,
+    env_name: &str,
+) -> Option<oj_config::Sourcemap> {
+    oj_config::environment_build_sourcemap(config, env_name).or_else(|| {
+        config
+            .build
+            .as_ref()
+            .and_then(|b| b.sourcemap.as_ref())
+            .is_some()
+            .then(|| oj_config::build_sourcemap(config))
+    })
+}
+
+/// `build.assetsDir` of the `env_name` environment: its own before the top
+/// level's (as Vite resolves an environment's build options), normalized as
+/// `oj_config::build_assets_dir` normalizes the top level's.
+pub(crate) fn environment_assets_dir(config: &oj_config::OjConfig, env_name: &str) -> String {
+    match environment_build_str(config, env_name, "assetsDir") {
+        Some(raw) => raw
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_matches('/')
+            .to_string(),
+        None => oj_config::build_assets_dir(config),
+    }
+}
+
+/// The router entry for `root` with no extracted alias: package.json
+/// `imports["#tanstack-router-entry"]` when it names an existing file, else
+/// `src/router.*` through Start's extension ladder, else `src/router.tsx`
+/// (so the miss is reported against the conventional path).
 pub(crate) fn router_entry(root: &Path) -> PathBuf {
     let declared = std::fs::read_to_string(root.join("package.json"))
         .ok()
@@ -529,8 +815,8 @@ pub(crate) fn router_entry(root: &Path) -> PathBuf {
     if let Some(p) = declared {
         return p;
     }
-    for ext in ["tsx", "ts", "jsx", "js"] {
-        let p = root.join(format!("src/router.{ext}"));
+    for ext in START_ENTRY_EXTS {
+        let p = root.join(format!("src/router{ext}"));
         if p.is_file() {
             return p;
         }
@@ -562,10 +848,24 @@ mod tests {
             root.join("src/router.tsx"),
             "the default"
         );
-        std::fs::write(root.join("src/router.ts"), "").unwrap();
-        assert_eq!(router_entry(root), root.join("src/router.ts"));
         std::fs::write(root.join("src/router.tsx"), "").unwrap();
-        assert_eq!(router_entry(root), root.join("src/router.tsx"), "tsx first");
+        assert_eq!(router_entry(root), root.join("src/router.tsx"));
+        // Start's ladder (resolve-entries.ts) tries `.ts` before `.tsx`.
+        std::fs::write(root.join("src/router.ts"), "").unwrap();
+        assert_eq!(router_entry(root), root.join("src/router.ts"), "ts first");
+        std::fs::write(root.join("src/router.js"), "").unwrap();
+        assert_eq!(
+            router_entry(root),
+            root.join("src/router.ts"),
+            "ts before js"
+        );
+        std::fs::remove_file(root.join("src/router.ts")).unwrap();
+        assert_eq!(
+            router_entry(root),
+            root.join("src/router.js"),
+            "js before tsx"
+        );
+        std::fs::remove_file(root.join("src/router.js")).unwrap();
         std::fs::create_dir_all(root.join("app")).unwrap();
         std::fs::write(root.join("app/routes.ts"), "").unwrap();
         std::fs::write(
@@ -587,6 +887,141 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // Start resolves `router.entry` and `start.entry` under `srcDirectory`
+    // and publishes the files as `resolve.alias` entries; the extracted
+    // config carries them, so an app with `srcDirectory: "app"` (or a
+    // configured entry name) bundles the file Start would, and the route
+    // tree footer imports `getRouter` from it. Without the aliases the
+    // `src/` ladder stands in.
+    #[test]
+    fn start_entries_come_from_the_extracted_aliases_then_the_ladder() {
+        let dir = tempfile_dir();
+        let root = dir.as_path();
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(
+            root.join("node_modules/@tanstack/react-start/dist/plugin/default-entry"),
+        )
+        .unwrap();
+        std::fs::write(root.join("app/router.tsx"), "").unwrap();
+        std::fs::write(root.join("app/start.ts"), "").unwrap();
+        std::fs::write(root.join("src/router.ts"), "").unwrap();
+        let default_start =
+            root.join("node_modules/@tanstack/react-start/dist/plugin/default-entry/start.ts");
+        std::fs::write(&default_start, "").unwrap();
+        let cfg = |alias: serde_json::Value| -> oj_config::OjConfig {
+            serde_json::from_value(serde_json::json!({ "resolve": { "alias": alias } })).unwrap()
+        };
+
+        let none = oj_config::OjConfig::default();
+        assert_eq!(
+            StartEntries::resolve(&none, root),
+            StartEntries {
+                router: root.join("src/router.ts"),
+                start: None,
+            },
+            "no alias: the src ladder, and no start entry"
+        );
+
+        let aliased = cfg(serde_json::json!({
+            "#tanstack-router-entry": root.join("app/router.tsx").to_string_lossy(),
+            "#tanstack-start-entry": root.join("app/start.ts").to_string_lossy(),
+        }));
+        assert_eq!(
+            StartEntries::resolve(&aliased, root),
+            StartEntries {
+                router: root.join("app/router.tsx"),
+                start: Some(root.join("app/start.ts")),
+            },
+            "the aliases name Start's files"
+        );
+
+        // Start's default start entry lives in the package: the app has none.
+        let default_entry = cfg(serde_json::json!({
+            "#tanstack-router-entry": "app/router.tsx",
+            "#tanstack-start-entry": default_start.to_string_lossy(),
+        }));
+        assert_eq!(
+            StartEntries::resolve(&default_entry, root),
+            StartEntries {
+                router: root.join("app/router.tsx"),
+                start: None,
+            },
+            "a root-relative alias resolves; the package default means no app entry"
+        );
+
+        // An alias naming a file that is gone falls back to the ladder.
+        let stale = cfg(
+            serde_json::json!({ "#tanstack-router-entry": root.join("app/gone.tsx").to_string_lossy() }),
+        );
+        assert_eq!(
+            StartEntries::resolve(&stale, root).router,
+            root.join("src/router.ts")
+        );
+        assert_eq!(
+            start_alias_file(&aliased, root, "virtual:tanstack-start-client-entry"),
+            None,
+            "an alias the config has not"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_client_environment_reads_its_own_build_options_before_the_top_level() {
+        let from = |json: &str| -> oj_config::OjConfig { serde_json::from_str(json).unwrap() };
+        let root = Path::new("/app");
+        let dist = Path::new("/app/dist");
+        let start = |config: oj_config::OjConfig| StartConfig {
+            config,
+            ..dev::tests::start_at(root)
+        };
+        let plain = start(from("{}"));
+        assert_eq!(
+            plain.client_out_dir(dist),
+            PathBuf::from("/app/dist/client")
+        );
+        assert!(plain.client_copies_public_dir());
+        assert_eq!(plain.assets_dir("client"), "assets");
+        assert_eq!(
+            plain.assets_path("client", "[name]-[hash].js"),
+            "assets/[name]-[hash].js"
+        );
+
+        let custom = start(from(
+            r#"{ "build": { "assetsDir": "./static/", "copyPublicDir": false, "outDir": "out" },
+                 "environments": { "client": { "build": { "outDir": "public/app", "assetsDir": "" } },
+                                   "ssr": { "build": { "copyPublicDir": true } } } }"#,
+        ));
+        assert_eq!(
+            custom.client_out_dir(Path::new("/app/out")),
+            PathBuf::from("/app/public/app"),
+            "environments.client.build.outDir wins over <outDir>/client"
+        );
+        assert!(!custom.client_copies_public_dir());
+        assert_eq!(
+            custom.assets_dir("client"),
+            "",
+            "the environment's own assetsDir, empty: the outDir root"
+        );
+        assert_eq!(
+            custom.assets_path("client", "[name]-[hash].js"),
+            "[name]-[hash].js"
+        );
+        assert_eq!(
+            custom.assets_dir("ssr"),
+            "static",
+            "the top level's, normalized"
+        );
+
+        let env_copy = start(from(
+            r#"{ "build": { "copyPublicDir": false }, "environments": { "client": { "build": { "copyPublicDir": true } } } }"#,
+        ));
+        assert!(
+            env_copy.client_copies_public_dir(),
+            "the environment's own copyPublicDir wins"
+        );
+    }
+
     #[test]
     fn the_server_fn_resolver_maps_every_id_to_its_handler() {
         let root = tempfile_dir();
@@ -595,16 +1030,30 @@ mod tests {
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(
             root.join("src/server/data.ts"),
-            "export const getA = createServerFn().handler(async () => 1);\nexport const getB = createServerFn({ method: \"POST\" }).handler(async () => 2);\n",
+            "import { createServerFn } from \"@tanstack/react-start\";\nexport const getA = createServerFn().handler(async () => 1);\nexport const getB = createServerFn({ method: \"POST\" }).handler(async () => 2);\n",
         )
         .unwrap();
         std::fs::write(root.join("src/plain.tsx"), "export const x = 1;\n").unwrap();
+        // Start's compiler takes `.[cm]?[tj]sx?`: a .jsx server function has
+        // an entry; a file of another kind never does. And only the factory
+        // imported from Start's package is one (the compiler looks it up by
+        // import source): a bare `createServerFn` is some other function.
         std::fs::write(
-            root.join("src/server/skip.js"),
-            "export const c = createServerFn().handler(() => 3);\n",
+            root.join("src/server/legacy.jsx"),
+            "import { createServerFn } from \"@tanstack/react-start\";\nexport const getC = createServerFn().handler(() => 3);\n",
         )
         .unwrap();
-        assert_eq!(write_server_fn_resolver(&root, &cache, true).unwrap(), 2);
+        std::fs::write(
+            root.join("src/server/bare.ts"),
+            "export const getD = createServerFn().handler(() => 4);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/server/notes.md"),
+            "createServerFn().handler(() => 4)\n",
+        )
+        .unwrap();
+        assert_eq!(write_server_fn_resolver(&root, &cache, true).unwrap(), 3);
         let out = std::fs::read_to_string(cache.join("server-fn-resolver.mjs")).unwrap();
         // Loaded on the first call, never imported statically: a static import
         // runs the module inside the framework's import of the resolver.
@@ -618,7 +1067,11 @@ mod tests {
             "{out}"
         );
         // Both functions of the file share its one importer.
-        assert_eq!(out.matches("import(").count(), 1, "{out}");
+        assert_eq!(out.matches("import(").count(), 2, "{out}");
+        assert!(
+            out.contains("src/server/legacy.jsx") && out.contains("getC_createServerFn_handler"),
+            "{out}"
+        );
         // Under oj's id and Start's Vite dev id alike.
         for id in [
             oj_compiler::server_fns::server_fn_id("src/server/data.ts", "getB"),
@@ -645,11 +1098,11 @@ mod tests {
         ] {
             assert!(out.contains(error), "{error}\n{out}");
         }
-        assert!(!out.contains("skip.js") && !out.contains("plain"), "{out}");
+        assert!(!out.contains("notes.md") && !out.contains("plain"), "{out}");
         assert!(out.contains("export async function getServerFnById(id)"));
         // A build maps oj's ids only: a Vite build knows no dev id.
         // Into its own file: the dev resolver stays as it was.
-        assert_eq!(write_server_fn_resolver(&root, &cache, false).unwrap(), 2);
+        assert_eq!(write_server_fn_resolver(&root, &cache, false).unwrap(), 3);
         let dev_out = std::fs::read_to_string(cache.join("server-fn-resolver.mjs")).unwrap();
         assert_eq!(dev_out, out);
         let out = std::fs::read_to_string(cache.join("server-fn-resolver.build.mjs")).unwrap();

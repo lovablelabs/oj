@@ -1,0 +1,11 @@
+@charset "utf-8";
+@import "./sub/part.css";
+
+.after {
+  color: blue;
+}
+
+@import url(./sub/part2.css);
+.after2 {
+  color: green;
+}

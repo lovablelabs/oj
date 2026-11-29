@@ -62,6 +62,16 @@ pub fn nearest_package_dir(dir: &Path) -> Option<&Path> {
         .find(|d| manifest_loads(&d.join("package.json")))
 }
 
+/// The `type` field of the package.json Vite's `findNearestPackageData(root)`
+/// answers with: the nearest at or above `root` that loads (an `app/` without
+/// a manifest under a `"type": "module"` package is `module`). None when no
+/// manifest is found or the nearest one has no `type`. The SSR output's
+/// extension follows it (build.ts: `.mjs`/`.cjs` against the package type).
+pub fn nearest_package_type(root: &Path) -> Option<String> {
+    let dir = nearest_package_dir(root)?;
+    manifest_type(&dir.join("package.json")).flatten()
+}
+
 /// Whether Vite's `loadPackageData` returns for this package.json.
 fn manifest_loads(path: &Path) -> bool {
     manifest_type(path).is_some()
@@ -116,14 +126,64 @@ pub fn server_strict_port(config: &OjConfig) -> bool {
         .unwrap_or(false)
 }
 
-/// `envPrefix` as a list; unset or empty means Vite's `VITE_`.
+/// `envDir`: the directory Vite's loadEnv reads the mode's `.env` files
+/// from, relative to the root (default the root itself); `None` for
+/// `envDir: false`, which reads no env file at all (env.ts
+/// getEnvFilesForMode). The deprecated `envFile: false` means `envDir:
+/// false` (config.ts: `envDir = config.envFile === false ? false : ...`).
+pub fn env_dir(config: &OjConfig, root: &Path) -> Option<PathBuf> {
+    if config.env_file == Some(false) {
+        return None;
+    }
+    match config.env_dir.as_ref() {
+        Some(BoolOrString::Bool(false)) => None,
+        Some(BoolOrString::Str(dir)) => Some(root.join(dir)),
+        Some(BoolOrString::Bool(true)) | None => Some(root.to_path_buf()),
+    }
+}
+
+/// Vite's `resolveEnvPrefix` (env.ts): `envPrefix` as a list, unset meaning
+/// `VITE_` (an empty list exposes nothing: the default is only a default),
+/// refusing a list with an empty prefix in it, which would expose every
+/// variable of the process to client code. Vite's resolveConfig throws on
+/// it, so a build or dev server never starts; an extraction of such a
+/// config fails the same way and hands oj the raw `envPrefix`, so oj
+/// refuses it here.
+pub fn resolve_env_prefix(config: &OjConfig) -> Result<Vec<String>, String> {
+    let prefixes = written_env_prefixes(config);
+    if prefixes.iter().any(|p| p.is_empty()) {
+        return Err(
+            "envPrefix option contains value '', which could lead unexpected exposure of sensitive information."
+                .to_string(),
+        );
+    }
+    if prefixes.iter().any(|p| p.chars().any(char::is_whitespace)) {
+        eprintln!(
+            "[vite] Warning: envPrefix option contains values with whitespace, which does not work in practice."
+        );
+    }
+    Ok(prefixes)
+}
+
+/// [`resolve_env_prefix`] for a reader that cannot fail: an empty prefix is
+/// left out instead of matching every variable (a list of only empty ones
+/// exposes nothing). The server and build entry points reject the config
+/// through `resolve_env_prefix` first.
 pub fn env_prefixes(config: &OjConfig) -> Vec<String> {
+    written_env_prefixes(config)
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// `envPrefix` as written, a string as a list of one; unset means Vite's
+/// `VITE_` (env.ts: the default applies to `undefined` alone, so `[]` is
+/// an empty list).
+fn written_env_prefixes(config: &OjConfig) -> Vec<String> {
     config
         .env_prefix
         .as_ref()
-        .map(|p| p.to_vec())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| vec!["VITE_".to_string()])
+        .map_or_else(|| vec!["VITE_".to_string()], StringOrList::to_vec)
 }
 
 /// `server.fs.deny` as written (Vite's defaults are applied by the caller).
@@ -232,7 +292,7 @@ mod public_dir_tests {
                 "localsConvention":"camelCaseOnly",
                 "generateScopedName":"__oj_fn__",
                 "scopeBehaviour":"global",
-                "globalModulePaths":[{"__oj_regex__":"global\\.css$"},"legacy"],
+                "globalModulePaths":[{"__oj_regex__":"global\\.css$"},"legacy",{"__oj_regex__":"\\.Global\\.css$","flags":"i"}],
                 "getJSON":"__oj_fn__"
             }}}"#,
         )
@@ -243,7 +303,12 @@ mod public_dir_tests {
         assert!(m.global_scope);
         assert_eq!(
             m.global_module_paths,
-            vec!["global\\.css$".to_string(), "legacy".to_string()]
+            vec![
+                "global\\.css$".to_string(),
+                "legacy".to_string(),
+                "(?i)\\.Global\\.css$".to_string()
+            ],
+            "a RegExp's `i` flag is kept inline for the regex crate"
         );
         assert_eq!(
             css_modules(&serde_json::from_str("{}").unwrap()),
@@ -271,6 +336,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn env_file_false_is_env_dir_false() {
+        let root = Path::new("/app");
+        let off: OjConfig = serde_json::from_str(r#"{"envFile":false}"#).unwrap();
+        assert_eq!(
+            env_dir(&off, root),
+            None,
+            "the deprecated alias reads no env file"
+        );
+        let dir: OjConfig = serde_json::from_str(r#"{"envFile":false,"envDir":"env"}"#).unwrap();
+        assert_eq!(
+            env_dir(&dir, root),
+            None,
+            "envFile: false wins over a directory"
+        );
+        let on: OjConfig = serde_json::from_str(r#"{"envDir":"env"}"#).unwrap();
+        assert_eq!(env_dir(&on, root), Some(root.join("env")));
+        assert_eq!(
+            env_dir(&OjConfig::default(), root),
+            Some(root.to_path_buf())
+        );
+    }
+
+    #[test]
     fn env_prefix_accepts_string_or_array_and_defaults() {
         // A single string stays a one-element list (back-compat).
         let one: OjConfig = serde_json::from_str(r#"{"envPrefix":"PUBLIC_"}"#).unwrap();
@@ -284,8 +372,81 @@ mod tests {
         // Absent (or empty) falls back to Vite's default VITE_.
         let none: OjConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(env_prefixes(&none), vec!["VITE_".to_string()]);
+        // Vite's default applies to an unset option alone: `[]` exposes
+        // nothing (resolveEnvPrefix's `envPrefix = 'VITE_'` parameter default).
         let empty: OjConfig = serde_json::from_str(r#"{"envPrefix":[]}"#).unwrap();
-        assert_eq!(env_prefixes(&empty), vec!["VITE_".to_string()]);
+        assert_eq!(env_prefixes(&empty), Vec::<String>::new());
+        assert_eq!(resolve_env_prefix(&empty).unwrap(), Vec::<String>::new());
+    }
+
+    // Vite's resolveEnvPrefix throws on an empty prefix: `"".startsWith`
+    // matches every key, so `envPrefix: ""` would bake the whole process
+    // environment into the client bundle.
+    #[test]
+    fn an_empty_env_prefix_is_refused_as_vite_refuses_it() {
+        for json in [
+            r#"{"envPrefix":""}"#,
+            r#"{"envPrefix":["VITE_",""]}"#,
+            r#"{"envPrefix":[""]}"#,
+        ] {
+            let cfg: OjConfig = serde_json::from_str(json).unwrap();
+            let err = resolve_env_prefix(&cfg).unwrap_err();
+            assert!(
+                err.starts_with("envPrefix option contains value ''"),
+                "{json}: {err}"
+            );
+            // The lenient reader never answers with the empty prefix.
+            assert!(
+                env_prefixes(&cfg).iter().all(|p| !p.is_empty()),
+                "{json}: {:?}",
+                env_prefixes(&cfg)
+            );
+        }
+        let only_empty: OjConfig = serde_json::from_str(r#"{"envPrefix":[""]}"#).unwrap();
+        assert_eq!(
+            env_prefixes(&only_empty),
+            Vec::<String>::new(),
+            "the lenient reader exposes nothing, never everything"
+        );
+        let mixed: OjConfig = serde_json::from_str(r#"{"envPrefix":["VITE_",""]}"#).unwrap();
+        assert_eq!(env_prefixes(&mixed), vec!["VITE_".to_string()]);
+        let fine: OjConfig = serde_json::from_str(r#"{"envPrefix":["VITE_","PUBLIC_"]}"#).unwrap();
+        assert_eq!(
+            resolve_env_prefix(&fine).unwrap(),
+            vec!["VITE_".to_string(), "PUBLIC_".to_string()]
+        );
+        let none: OjConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            resolve_env_prefix(&none).unwrap(),
+            vec!["VITE_".to_string()]
+        );
+    }
+
+    // Vite's define plugin writes a key defined `undefined` as the text
+    // `undefined` (handleDefineValue); extraction hands it over as that
+    // text, and a string define is its replacement verbatim.
+    #[test]
+    fn an_undefined_define_is_the_text_undefined() {
+        let cfg: OjConfig = serde_json::from_str(
+            r#"{"define":{"__X__":"undefined","__N__":null,"__S__":"\"s\"","__O__":{"a":1}},
+                "environments":{"client":{"define":{"__E__":"undefined"}}}}"#,
+        )
+        .unwrap();
+        let defines = config_defines(&cfg);
+        let of = |k: &str| {
+            defines
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(of("__X__"), Some("undefined"));
+        assert_eq!(of("__N__"), Some("null"), "a null define is JSON null");
+        assert_eq!(of("__S__"), Some("\"s\""));
+        assert_eq!(of("__O__"), Some("{\"a\":1}"));
+        assert_eq!(
+            environment_defines(&cfg, "client"),
+            vec![("__E__".to_string(), "undefined".to_string())]
+        );
     }
 
     #[test]
@@ -460,5 +621,33 @@ mod cache_dir_tests {
         assert_eq!(cache_dir(&none, &root), root.join(".vite"));
         std::fs::create_dir_all(root.join("node_modules")).unwrap();
         assert_eq!(cache_dir(&none, &root), root.join("node_modules/.vite"));
+    }
+}
+
+#[cfg(test)]
+mod nearest_package_type_tests {
+    use super::*;
+
+    /// Vite's `findNearestPackageData(root)` walks up from the root: an `app/`
+    /// without a manifest under a `"type": "module"` package is `module`.
+    #[test]
+    fn walks_up_to_the_nearest_manifests_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("pkg");
+        let app = pkg.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(pkg.join("package.json"), r#"{ "type": "module" }"#).unwrap();
+        assert_eq!(nearest_package_type(&app).as_deref(), Some("module"));
+        assert_eq!(nearest_package_type(&pkg).as_deref(), Some("module"));
+
+        // The app's own manifest answers first, with or without a type.
+        std::fs::write(app.join("package.json"), r#"{ "name": "app" }"#).unwrap();
+        assert_eq!(nearest_package_type(&app), None, "the nearest has no type");
+        std::fs::write(app.join("package.json"), r#"{ "type": "commonjs" }"#).unwrap();
+        assert_eq!(nearest_package_type(&app).as_deref(), Some("commonjs"));
+
+        // A manifest Vite's loadPackageData throws on is walked past.
+        std::fs::write(app.join("package.json"), "not json").unwrap();
+        assert_eq!(nearest_package_type(&app).as_deref(), Some("module"));
     }
 }

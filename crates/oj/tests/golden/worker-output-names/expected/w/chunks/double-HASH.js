@@ -1,0 +1,1 @@
+const e=e=>e*2;export{e as double};

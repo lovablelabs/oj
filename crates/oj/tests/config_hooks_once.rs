@@ -549,7 +549,9 @@ fn a_replaced_define_changes_nothing_as_in_vite() {
 // host takes the run over) and a warm one (the stored values).
 #[test]
 fn a_builds_config_warnings_are_the_same_cold_and_warm() {
-    let Some(app) = Spa::new(", build: { target: false }") else {
+    // `build.terserOptions` is a config value oj warns about (it minifies
+    // with oxc); `build.target: false` used to be one, and is applied now.
+    let Some(app) = Spa::new(", build: { terserOptions: { compress: true } }") else {
         return;
     };
     let oj_build = || -> Vec<String> {

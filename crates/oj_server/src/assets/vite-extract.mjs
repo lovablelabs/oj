@@ -91,6 +91,9 @@ let keepForHost = false;
 // The command line's inline config (`--port`, `--host`) the resolve runs
 // under, as Vite's CLI passes it: the config hooks see it.
 let cliInline = null;
+// Vite's isSsrBuild (config.ts, computed from the inline config before the
+// file loads): a build whose command line names `--ssr`.
+const inlineSsrBuild = () => command === "build" && !!(cliInline && cliInline.build && cliInline.build.ssr);
 // The kept run, published once the values are emitted.
 let keptRun = null;
 // Whether an extraction is running: the process wrappers below (stdio,
@@ -351,6 +354,8 @@ function installConfigReadRecorder() {
 // of four known paths, so they join the stamp directly, outside the
 // recorder's overflow accounting.
 function recordEnvFilesForMode(resolvedMode, envDir) {
+  // `envDir: false`: Vite reads no env file, so none is a dependency.
+  if (envDir === false) return;
   const dir = resolve(appRoot, envDir || ".");
   for (const name of [".env", ".env.local", `.env.${resolvedMode}`, `.env.${resolvedMode}.local`]) {
     observedConfigReads.add(resolve(dir, name));
@@ -1017,9 +1022,13 @@ async function loadConfig() {
         try {
           // The configEnv Vite computes before the file loads: mode from the
           // inline config only, isSsrBuild from the inline config only (see
-          // the emit below for the isSsrBuild rule).
-          const configEnv = { mode, command, isSsrBuild: false, isPreview: false };
-          loaded = (await asNode(() => vite.loadConfigFromFile(configEnv, configPath, appRoot))) ?? null;
+          // the emit below for the isSsrBuild rule): `vite build --ssr` sets
+          // it, the file's own build.ssr never does.
+          const configEnv = { mode, command, isSsrBuild: inlineSsrBuild(), isPreview: false };
+          loaded =
+            (await asNode(() =>
+              vite.loadConfigFromFile(configEnv, configPath, appRoot, undefined, quietNativeLoaderLogger(vite)),
+            )) ?? null;
         } catch (e) {
           loadErr = e;
         }
@@ -1051,7 +1060,10 @@ async function loadConfig() {
             // The file's config as it evaluated, its plugins the instances
             // themselves, for a host that takes this run over.
             const pristine = keepForHost ? hostCopy(loaded.config) : null;
-            detect = detectionSentinel(loaded.config.build?.ssr);
+            // The file's build.ssr is reattached by the sentinel only when
+            // the command line set none: Vite merges the inline config over
+            // the file's, so `--ssr <entry>` wins over the file's value.
+            detect = detectionSentinel(cliInline?.build?.ssr === undefined ? loaded.config.build?.ssr : undefined);
             const inline = modeExplicit ? { root: appRoot, mode } : { root: appRoot };
             let merged = vite.mergeConfig(loaded.config, inline);
             merged.configFile = false;
@@ -1089,7 +1101,14 @@ async function loadConfig() {
             const unrecord = recorded.undo;
             unsetOjNodeEnvForResolve();
             try {
-              resolved = await vite.resolveConfig(merged, command, mode, defaultNodeEnv);
+              resolved = await vite.resolveConfig(
+                merged,
+                command,
+                mode,
+                defaultNodeEnv,
+                false,
+                environmentBuildsBeforeCompat,
+              );
             } finally {
               unrecord();
             }
@@ -1118,9 +1137,13 @@ async function loadConfig() {
             }
           } else {
             const inline = { root: appRoot, configFile: configPath, ...(cliInline ?? {}) };
+            const customLogger = quietNativeLoaderLogger(vite);
+            if (customLogger) inline.customLogger = customLogger;
             if (modeExplicit) inline.mode = mode;
             unsetOjNodeEnvForResolve();
-            resolved = await asNode(() => vite.resolveConfig(inline, command, mode, defaultNodeEnv));
+            resolved = await asNode(() =>
+              vite.resolveConfig(inline, command, mode, defaultNodeEnv, false, environmentBuildsBeforeCompat),
+            );
           }
           if (resolved) {
             // The raw user file, for the "not applied" warnings: the resolved
@@ -1262,6 +1285,36 @@ function relativeImportDeps(entry) {
 
 const VITE_CLIENT_ALIAS = /^\^\\\/\?@vite\\\/(env|client)$/;
 
+// Vite's config loader warns, per incompatibility, that the config would
+// not load under `configLoader: "native"`: advice for a Vite the app is not
+// running, dropped at the logger. Not through VITE_CONFIG_NATIVE_IGNORE_WARNING
+// in process.env (the plugin host's rule too): the config reads that
+// environment (`loadEnv(mode, root, "")` gathers it whole), the host serves
+// on this run's env and diffs it against the pre-config snapshot, and the
+// variable carries Vite's own prefix, so it reached every build's
+// `import.meta.env`.
+function quietNativeLoaderLogger(vite) {
+  if (typeof vite.createLogger !== "function") return undefined;
+  const logger = vite.createLogger();
+  const warn = logger.warn.bind(logger);
+  logger.warn = (msg, options) => {
+    if (typeof msg === "string" && msg.includes("configLoader: 'native'")) return;
+    warn(msg, options);
+  };
+  return logger;
+}
+
+// The config's `define`, JSON-safe: a key defined `undefined` is replaced
+// with the text `undefined` by Vite's define plugin (handleDefineValue), so
+// it travels as that text, which the Rust side takes verbatim as it takes
+// any string value; JSON alone would drop the key.
+function extractDefine(define) {
+  if (!define || typeof define !== "object") return null;
+  const out = {};
+  for (const [k, v] of Object.entries(define)) out[k] = v === undefined ? "undefined" : v;
+  return out;
+}
+
 function extractAlias(alias) {
   const out = {};
   if (!alias) return out;
@@ -1383,6 +1436,14 @@ function extractOptimizeDeps(od, rawOd) {
 // shapes oj adopts match its own defaults for those, and the special target
 // names (which rolldown's transform does not parse) are skipped so oj's default
 // lowering stands.
+// A `build.target` / `build.cssTarget` value: an engine string, a list of
+// them, or `false` (no lowering); anything else is left out (undefined).
+function extractTarget(t) {
+  if (typeof t === "string") return t;
+  if (Array.isArray(t)) return t.filter((x) => typeof x === "string");
+  if (t === false) return false;
+  return undefined;
+}
 function extractBuild(b) {
   if (!b || typeof b !== "object") return null;
   const out = {};
@@ -1390,12 +1451,11 @@ function extractBuild(b) {
   if (typeof b.sourcemap === "boolean" || typeof b.sourcemap === "string") out.sourcemap = b.sourcemap;
   if (typeof b.minify === "boolean" || typeof b.minify === "string") out.minify = b.minify;
   if (typeof b.cssCodeSplit === "boolean") out.cssCodeSplit = b.cssCodeSplit;
-  if (typeof b.target === "string") out.target = b.target;
-  else if (Array.isArray(b.target)) out.target = b.target.filter((t) => typeof t === "string");
-  else if (b.target === false) warn("build.target false is not supported; the default baseline is used");
-  if (typeof b.cssTarget === "string") out.cssTarget = b.cssTarget;
-  else if (Array.isArray(b.cssTarget)) out.cssTarget = b.cssTarget.filter((t) => typeof t === "string");
-  else if (b.cssTarget === false) warn("build.cssTarget false is not supported; build.target is used");
+  // `false` travels as written: no lowering at all (oj_config's BuildTarget::Off).
+  const target = extractTarget(b.target);
+  if (target !== undefined) out.target = target;
+  const cssTarget = extractTarget(b.cssTarget);
+  if (cssTarget !== undefined) out.cssTarget = cssTarget;
   if (typeof b.cssMinify === "boolean" || typeof b.cssMinify === "string") out.cssMinify = b.cssMinify;
   if (typeof b.emptyOutDir === "boolean") out.emptyOutDir = b.emptyOutDir;
   if (b.modulePreload === false) out.modulePreload = false;
@@ -1449,10 +1509,11 @@ function extractBuild(b) {
 
 // rollup/rolldown options travel as JSON. A function (manualChunks, *FileNames,
 // external) or RegExp cannot; mark them so oj warns instead of silently
-// dropping the option.
+// dropping the option. A RegExp keeps its flags: `/^@scope\//i` must still
+// match case-insensitively once oj rebuilds it (oj_config::js_regex_of).
 function markFunctions(v) {
   if (typeof v === "function") return "__oj_fn__";
-  if (v instanceof RegExp) return { __oj_regex__: v.source };
+  if (v instanceof RegExp) return { __oj_regex__: v.source, flags: v.flags };
   if (Array.isArray(v)) return v.map(markFunctions);
   if (v && typeof v === "object") {
     const out = {};
@@ -1463,19 +1524,112 @@ function markFunctions(v) {
 }
 
 const JSX_ESBUILD_KEYS = ["jsx", "jsxImportSource", "jsxFactory", "jsxFragment"];
+// `oxc.jsx` and `oxc.jsxInject` (the text vite:oxc prepends to every module
+// it lowers); the `development` flag Vite resolves into `jsx` is not a choice.
 function extractOxc(oxc) {
-  const jsx = oxc && typeof oxc === "object" ? oxc.jsx : null;
-  if (!jsx || typeof jsx !== "object") return null;
+  if (!oxc || typeof oxc !== "object") return null;
   const out = {};
-  for (const k of ["runtime", "importSource", "pragma", "pragmaFrag"]) {
-    if (typeof jsx[k] === "string") out[k] = jsx[k];
+  const jsx = oxc.jsx && typeof oxc.jsx === "object" ? oxc.jsx : null;
+  if (jsx) {
+    const j = {};
+    for (const k of ["runtime", "importSource", "pragma", "pragmaFrag"]) {
+      if (typeof jsx[k] === "string") j[k] = jsx[k];
+    }
+    if (Object.keys(j).length) out.jsx = j;
   }
-  return Object.keys(out).length ? { jsx: out } : null;
+  if (typeof oxc.jsxInject === "string") out.jsxInject = oxc.jsxInject;
+  return Object.keys(out).length ? out : null;
 }
 function extractEsbuild(es) {
   if (!es || typeof es !== "object") return null;
   const out = {};
-  for (const k of JSX_ESBUILD_KEYS) if (typeof es[k] === "string") out[k] = es[k];
+  for (const k of [...JSX_ESBUILD_KEYS, "jsxInject"]) if (typeof es[k] === "string") out[k] = es[k];
+  return Object.keys(out).length ? out : null;
+}
+
+// Vite's `json` block as resolved (`namedExports`, `stringify`: a boolean or
+// "auto"), which decides what a JSON module exports and how.
+function extractJson(json) {
+  if (!json || typeof json !== "object") return null;
+  const out = {};
+  if (typeof json.namedExports === "boolean") out.namedExports = json.namedExports;
+  if (typeof json.stringify === "boolean" || json.stringify === "auto") out.stringify = json.stringify;
+  return Object.keys(out).length ? out : null;
+}
+
+// The `build` values each environment resolved to, which Vite's build takes
+// per environment (`environments.ssr.build.minify` is false where the
+// client's is "oxc"), and the environment's `input` (`environments.<name>.input`,
+// the client's filled from the top-level `input`). The shape the direct
+// loader gives `environments`, so the Rust readers of
+// `environments.<name>.build.<field>` serve both.
+// `own` is the environment's build as it resolved BEFORE config.ts's
+// ssrEmitAssets back-compat (see environmentBuildsBeforeCompat): that step
+// overwrites `environments.ssr.build.emitAssets` with the TOP-LEVEL
+// `build.ssrEmitAssets || build.emitAssets` of this single resolve, losing
+// an environment-declared `true`. Vite's builder resolves the ssr
+// environment again on its own build options, where the same step reads
+// the environment's own value (`ssrEmitAssets ?? own ?? inherited ?? false`,
+// the value `own` holds), so that is what travels.
+const ENVIRONMENT_BUILD_FLAGS = ["copyPublicDir", "cssCodeSplit", "emptyOutDir", "emitAssets"];
+// The `worker` keys a build applies (`plugins` run in the worker's own
+// container, not through the extraction).
+const WORKER_KEYS_APPLIED = ["format", "rolldownOptions", "rollupOptions", "plugins"];
+
+// `worker.rolldownOptions` as written (`rollupOptions` is Vite's older
+// name), functions marked so oj can warn about the ones it cannot call.
+function extractWorkerRolldownOptions(worker) {
+  const value = worker?.rolldownOptions ?? worker?.rollupOptions ?? null;
+  return value && typeof value === "object" ? markFunctions(value) : null;
+}
+
+function extractEnvironmentBuild(b, own) {
+  if (!b || typeof b !== "object") return null;
+  const out = {};
+  if (typeof b.sourcemap === "boolean" || typeof b.sourcemap === "string") out.sourcemap = b.sourcemap;
+  if (typeof b.minify === "boolean" || typeof b.minify === "string") out.minify = b.minify;
+  if (typeof b.outDir === "string") out.outDir = b.outDir;
+  if (typeof b.assetsDir === "string") out.assetsDir = b.assetsDir;
+  if (typeof b.manifest === "boolean" || typeof b.manifest === "string") out.manifest = b.manifest;
+  for (const k of ENVIRONMENT_BUILD_FLAGS) if (typeof b[k] === "boolean") out[k] = b[k];
+  if (own && typeof own.emitAssets === "boolean") out.emitAssets = own.emitAssets;
+  const target = extractTarget(b.target);
+  if (target !== undefined) out.target = target;
+  // The resolved cssTarget defaults to the target: only a choice travels.
+  const cssTarget = extractTarget(b.cssTarget);
+  if (cssTarget !== undefined && JSON.stringify(cssTarget) !== JSON.stringify(target)) out.cssTarget = cssTarget;
+  if (typeof b.cssMinify === "boolean" || typeof b.cssMinify === "string") out.cssMinify = b.cssMinify;
+  if (typeof b.assetsInlineLimit === "number") out.assetsInlineLimit = b.assetsInlineLimit;
+  return Object.keys(out).length ? out : null;
+}
+// A `patchConfig` for vite.resolveConfig (its internal sixth argument, run
+// on the resolved config before the ssrEmitAssets back-compat and before
+// the plugins resolve): keeps every environment's build options as they
+// resolved, on the config itself (not enumerable: the config is spread and
+// serialized elsewhere), for extractEnvironments.
+const ENVIRONMENT_BUILDS = Symbol("oj.environmentBuilds");
+function environmentBuildsBeforeCompat(resolved) {
+  const builds = {};
+  for (const [name, options] of Object.entries(resolved?.environments ?? {})) {
+    if (options?.build && typeof options.build === "object") builds[name] = { ...options.build };
+  }
+  const keep = { value: builds, enumerable: false, configurable: true };
+  Object.defineProperty(resolved, ENVIRONMENT_BUILDS, keep);
+  if (resolved?.environments && typeof resolved.environments === "object") {
+    Object.defineProperty(resolved.environments, ENVIRONMENT_BUILDS, keep);
+  }
+}
+function extractEnvironments(environments, ownBuilds = environments?.[ENVIRONMENT_BUILDS]) {
+  if (!environments || typeof environments !== "object") return null;
+  const out = {};
+  for (const [name, env] of Object.entries(environments)) {
+    if (!env || typeof env !== "object") continue;
+    const one = {};
+    const build = extractEnvironmentBuild(env.build, ownBuilds?.[name]);
+    if (build) one.build = build;
+    if (env.input != null) one.input = markFunctions(env.input);
+    if (Object.keys(one).length) out[name] = one;
+  }
   return Object.keys(out).length ? out : null;
 }
 
@@ -1505,7 +1659,7 @@ function extractSsr(ssr, ssrEnvironment) {
     const out = [];
     for (const e of arr) {
       if (typeof e === "string") out.push(e);
-      else if (e instanceof RegExp) out.push({ regex: e.source });
+      else if (e instanceof RegExp) out.push({ regex: e.source, flags: e.flags });
     }
     return out;
   };
@@ -1888,7 +2042,9 @@ function warnUnsupported(c, spaBuild = false) {
     const rest = Object.keys(c.esbuild).filter((k) => !JSX_ESBUILD_KEYS.includes(k));
     if (rest.length) warn(`esbuild options ${rest.join(", ")} are not applied (jsx* are)`);
   }
-  if (c.worker && spaBuild) warn("worker config is not applied");
+  if (c.worker && spaBuild && Object.keys(c.worker).some((k) => !WORKER_KEYS_APPLIED.includes(k))) {
+    warn("worker config other than worker.format and worker.rolldownOptions is not applied");
+  }
   if (Array.isArray(c.optimizeDeps?.esbuildOptions?.plugins) && c.optimizeDeps.esbuildOptions.plugins.length) {
     warn("optimizeDeps.esbuildOptions.plugins are not applied (scalar esbuild options are)");
   }
@@ -1914,12 +2070,18 @@ function warnUnsupported(c, spaBuild = false) {
 
 export {
   detectSsrRunnerBacked,
+  environmentBuildsBeforeCompat,
   extractAlias,
+  extractBuild,
+  extractEnvironmentBuild,
+  extractWorkerRolldownOptions,
+  extractEnvironments,
   extractOptimizeDeps,
   extractProxy,
   extractResolve,
   extractEnvironmentDedupe,
   extractSsr,
+  markFunctions,
   mergeConfigLite,
   startRouterOptions,
   warnUnsupported,
@@ -1961,8 +2123,8 @@ async function hasEditorHmrGate(raw) {
   }
 }
 
-// The option values that cross to Rust: functions (cssInjectionTarget) and
-// other non-JSON values are dropped.
+// The option values that cross to Rust: functions (`cssInjectionTarget`, which
+// the plugin host asks on its own) and other non-JSON values are dropped.
 function jsonOptions(value) {
   try {
     return JSON.parse(JSON.stringify(value, (_, v) => (typeof v === "function" ? undefined : v)));
@@ -1987,9 +2149,6 @@ async function stylexPlugin(raw) {
           "its options and compiles StyleX with the defaults",
       );
       return { options: {} };
-    }
-    if (typeof options.cssInjectionTarget === "function") {
-      warn("@stylexjs/unplugin cssInjectionTarget is not applied: the StyleX sheet joins the build's entry stylesheet");
     }
     const babel = options.babelConfig;
     if (babel && ((babel.plugins ?? []).length || (babel.presets ?? []).length)) {
@@ -2042,7 +2201,6 @@ async function extractValues(input) {
   observedEnvReads.clear();
   observedEnvEnumerated = false;
   isolateProcessForExtraction();
-  process.env.VITE_CONFIG_NATIVE_IGNORE_WARNING ??= "true";
   defaultNodeEnv = command === "build" ? "production" : "development";
   nodeEnvWasSet = !!process.env.NODE_ENV;
   if (!nodeEnvWasSet) process.env.NODE_ENV = defaultNodeEnv;
@@ -2079,8 +2237,8 @@ async function extractValues(input) {
     // the INLINE config BEFORE the file loads (`config = inlineConfig`;
     // `isSsrBuild: command === "build" && !!config.build?.ssr`) and never
     // recomputes it, so a build.ssr that only the config FILE sets is invisible
-    // to config hooks under Vite too; oj has no inline build.ssr at extraction
-    // time, so it is false for serve AND build.
+    // to config hooks under Vite too; the command line's `--ssr` is the one
+    // inline build.ssr, so it is true for a build with that flag alone.
     const ssrRunnerBacked =
       typeof runnerBacked === "boolean"
         ? runnerBacked
@@ -2089,13 +2247,18 @@ async function extractValues(input) {
             {
               command,
               mode: modeExplicit ? mode : typeof raw?.mode === "string" ? raw.mode : mode,
-              isSsrBuild: false,
+              isSsrBuild: inlineSsrBuild(),
             },
             merge ?? mergeConfigLite,
           );
     // The values, read off a resolved config: this one, and on the host's
     // engine again once the host ran the configResolved hooks on it (Vite
     // runs them inside resolveConfig, on the config it then serves from).
+    // The environments' build options as they resolved before config.ts's
+    // ssrEmitAssets back-compat (a symbol property of this resolve): the
+    // host's plain copy of the config carries no symbol, so the values read
+    // off that copy take this resolve's.
+    const ownEnvironmentBuilds = c?.[ENVIRONMENT_BUILDS];
     const valuesOf = async (c, { quiet = false } = {}) => {
       quietWarnings = quiet;
       try {
@@ -2142,7 +2305,10 @@ async function extractValues(input) {
         tsconfigPathsPlugin,
         tsconfigFile: typeof c.tsconfig === "string" ? c.tsconfig : null,
       };
-      recordEnvFilesForMode(typeof c.mode === "string" ? c.mode : mode, typeof c.envDir === "string" ? c.envDir : null);
+      recordEnvFilesForMode(
+        typeof c.mode === "string" ? c.mode : mode,
+        c.envDir === false || c.envFile === false ? false : typeof c.envDir === "string" ? c.envDir : null,
+      );
       return {
         __ok: true,
         // Config imports plus the config-shaped files (.json/.jsonc/.toml,
@@ -2173,11 +2339,16 @@ async function extractValues(input) {
         // in the user's own config. String globs only; RegExp and function
         // matchers cannot cross the bridge (same rule as oj's WatchConfig).
         watchIgnored: extractWatchIgnored(c.server?.watch?.ignored),
-        define: c.define && typeof c.define === "object" ? c.define : null,
+        define: extractDefine(c.define),
         alias: extractAlias(c.resolve?.alias),
         headers: stringMap(c.server?.headers),
         proxy: extractProxy(c.server?.proxy),
         rollupOptions: markFunctions(c.build?.rolldownOptions ?? c.build?.rollupOptions ?? null),
+        // Vite 8's top-level `input`: the build's entries when
+        // `rolldownOptions.input` names none (build.ts), every environment's
+        // own `input` filled from it (config.ts).
+        input: c.input == null ? null : markFunctions(c.input),
+        environments: extractEnvironments(c.environments, c[ENVIRONMENT_BUILDS] ?? ownEnvironmentBuilds),
         assetsInlineLimit: typeof c.build?.assetsInlineLimit === "number" ? c.build.assetsInlineLimit : null,
         // The function itself stays in the plugin host, which dev asks per file.
         assetsInlineLimitFn: typeof c.build?.assetsInlineLimit === "function" ? true : null,
@@ -2196,8 +2367,15 @@ async function extractValues(input) {
         ssrDedupe: extractEnvironmentDedupe(c, "ssr"),
         optimizeDeps: extractOptimizeDeps(c.optimizeDeps, raw?.optimizeDeps),
         build: extractBuild(c.build),
+        // `worker.format`: "iife" (Vite's default) or "es", which decides how a
+        // build's worker bundles are wrapped and started.
+        workerFormat: typeof c.worker?.format === "string" ? c.worker.format : null,
+        // `worker.rolldownOptions` (`rollupOptions` before it): spread into a
+        // worker's own bundle and generate call by Vite's worker plugin.
+        workerRolldownOptions: extractWorkerRolldownOptions(c.worker),
         oxc: extractOxc(c.oxc),
         esbuild: extractEsbuild(c.esbuild),
+        json: extractJson(c.json),
         ssr: ssrRunnerBacked ? { ...(ssr ?? {}), runnerBacked: true } : ssr,
         mode: typeof c.mode === "string" ? c.mode : null,
         resolve: resolveOut,
@@ -2210,7 +2388,9 @@ async function extractValues(input) {
         serverFlags: extractServerFlags(c.server, c.legacy, c.appType),
         css: extractCss(c.css),
         envPrefix: extractEnvPrefix(c.envPrefix),
-        envDir: typeof c.envDir === "string" ? c.envDir : null,
+        // `envDir: false` loads no .env file at all (env.ts getEnvFilesForMode
+        // returns []); it travels as `false`.
+        envDir: c.envDir === false || c.envFile === false ? false : typeof c.envDir === "string" ? c.envDir : null,
         // Only when Start's generator ran: a plain app's output stays the one
         // the Rust static reader's template holds (static_config_parity).
         ...(startRouterPaths ? { startRouter: startRouterPaths } : {}),

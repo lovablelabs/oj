@@ -55,9 +55,12 @@ function envSeenByPlugins(extraEnv, prepare) {
   }
 }
 
-test("children inherit the native config-loader warning suppression", () => {
+// The native loader's warning is dropped at the logger, not through this
+// variable: the config reads its environment too (`loadEnv(mode, root, "")`
+// gathers it whole, and a Cloudflare Worker's wrangler.json carried it).
+test("the native config-loader warning suppression is not pre-set in the environment", () => {
   const seen = envSeenByPlugins({ VITE_CONFIG_NATIVE_IGNORE_WARNING: undefined });
-  assert.equal(seen.ignoreWarning, "true", "main() pre-sets the variable for every child");
+  assert.equal(seen.ignoreWarning, null, "main() leaves the variable to the user");
 });
 
 test("a user-set suppression value is never overridden", () => {

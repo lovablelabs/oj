@@ -2,9 +2,10 @@
 // Copyright (c) 2026 Raphael Amorim
 
 //! `oj build` writes the same files as `vite build`, byte for byte: each app
-//! here is built by the real Vite (8.3.5, from e2e/fixtures/stylex-app's
-//! install, whose react/vite/plugin-react they share) and by oj, and every
-//! page, JS chunk, stylesheet and asset must be identical under the same name.
+//! here is built by the real Vite (8.4.0-beta.1, from e2e/fixtures/start-app's
+//! install, whose react/vite/plugin-react they share: the Vite whose output
+//! oj's build reproduces) and by oj, and every page, JS chunk, stylesheet and
+//! asset must be identical under the same name.
 //!
 //! Without the fixture installed the tests skip, unless `OJ_REQUIRE_FIXTURES`.
 
@@ -14,16 +15,16 @@ use std::process::Command;
 
 fn node_modules() -> Option<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../e2e/fixtures/stylex-app/node_modules")
+        .join("../../e2e/fixtures/start-app/node_modules")
         .canonicalize()
         .ok()
         .filter(|d| d.join("vite/bin/vite.js").is_file());
     if dir.is_none() {
         assert!(
             std::env::var_os("OJ_REQUIRE_FIXTURES").is_none(),
-            "OJ_REQUIRE_FIXTURES is set but the stylex-app fixture is not installed"
+            "OJ_REQUIRE_FIXTURES is set but the start-app fixture is not installed"
         );
-        eprintln!("skipping: npm ci --prefix e2e/fixtures/stylex-app");
+        eprintln!("skipping: npm ci --prefix e2e/fixtures/start-app");
     }
     dir
 }

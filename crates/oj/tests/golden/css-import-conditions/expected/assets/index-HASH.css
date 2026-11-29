@@ -1,0 +1,35 @@
+@import 'data:text/css;base64,QGxheWVyIHk=' print;@import 'data:text/css;base64,QGltcG9ydCB1cmwoaHR0cHM6Ly94L2YuY3NzKSBwcmludA==' screen;@import url(https://x/y.css);
+
+
+@media screen{
+@layer n1 }
+@media print{
+.a { color: red } }
+@media screen{
+@supports (display: grid){
+@layer x{
+.c {
+  color: cyan
+} } } }
+@media screen{
+@supports (display: grid){
+@layer x{
+.b {
+  color: blue
+} } } }
+@media (min-width: 1px){
+
+/* d */
+
+.d {
+  color: red
+}
+
+.d2 {
+  color: red
+} }
+@media screen{
+.e { color: red } }
+.own {
+  color: blue
+}

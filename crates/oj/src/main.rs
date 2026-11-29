@@ -147,8 +147,9 @@ enum Command {
         /// Output directory (default: dist). `--out` is accepted as an alias.
         #[arg(long = "outDir", alias = "out")]
         out: Option<PathBuf>,
-        /// Build the given entry for server-side rendering.
-        #[arg(long)]
+        /// Build the given entry for server-side rendering; a bare `--ssr`
+        /// is `build.ssr: true` (the configured inputs).
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         ssr: Option<String>,
         /// Set env mode (Vite's -m/--mode).
         #[arg(short = 'm', long)]
@@ -156,9 +157,10 @@ enum Command {
         /// Use this vite.config instead of the one found in the root.
         #[arg(short = 'c', long)]
         config: Option<PathBuf>,
-        /// Empty outDir even when it is outside the project root (Vite's --emptyOutDir).
-        #[arg(long = "emptyOutDir")]
-        empty_out_dir: bool,
+        /// Empty outDir even when it is outside the project root (Vite's
+        /// --emptyOutDir); `--emptyOutDir false` never empties it.
+        #[arg(long = "emptyOutDir", num_args = 0..=1, default_missing_value = "true")]
+        empty_out_dir: Option<String>,
         /// Public base path (default: /).
         #[arg(long)]
         base: Option<String>,
@@ -506,16 +508,6 @@ fn main() -> anyhow::Result<()> {
         Some("headless") => std::process::exit(lint::headless(rest()).into()),
         _ => {}
     }
-    // Every engine and one-shot child that loads the app's vite.config through
-    // rolldown-vite's native loader inherits this: the migration warning it
-    // suppresses (one line per incompatibility in the config graph, 200+ on
-    // big monorepos) is advice for a Vite the app is not running: oj IS the
-    // native-loader world. Set while single-threaded; user overrides win, and
-    // an explicitly EMPTY value re-enables the warning (empty is falsy under
-    // Vite's gate but survives this is_none check and the JS-side ??= belts).
-    if std::env::var_os("VITE_CONFIG_NATIVE_IGNORE_WARNING").is_none() {
-        std::env::set_var("VITE_CONFIG_NATIVE_IGNORE_WARNING", "true");
-    }
     // The npm rolldown binding the plugin host loads (Vite 8 runs on it)
     // ships mimalloc, which keeps the arena memory rolldown's idle worker
     // threads freed (rolldown#10985, #11143): a Cloudflare Start app's dev
@@ -811,31 +803,27 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
         } => {
             let root = root.unwrap_or_else(default_root);
             let config = resolve_config_arg(&root, config);
+            let cli = build::CliOptions {
+                out,
+                ssr,
+                empty_out_dir: empty_out_dir.map(|v| v != "false"),
+                mode: mode.clone(),
+                base,
+                assets_dir,
+                assets_inline_limit,
+                target,
+                sourcemap,
+                minify,
+                manifest,
+                ssr_manifest,
+                watch,
+                config,
+            };
             if oj_server::is_tanstack_start_app(&root) {
                 let mode = mode.unwrap_or_else(|| "production".to_string());
-                start_dev::start_build(root, config, &mode, out, empty_out_dir, rolldown).await
+                start_dev::start_build(root, &mode, cli, rolldown).await
             } else {
-                build::build(
-                    root,
-                    mode.as_deref(),
-                    &rolldown,
-                    build::CliOptions {
-                        out,
-                        ssr,
-                        empty_out_dir,
-                        base,
-                        assets_dir,
-                        assets_inline_limit,
-                        target,
-                        sourcemap,
-                        minify,
-                        manifest,
-                        ssr_manifest,
-                        watch,
-                        config,
-                    },
-                )
-                .await
+                build::build(root, mode.as_deref(), &rolldown, cli).await
             }
         }
         Command::Preview {

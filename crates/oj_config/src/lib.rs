@@ -6,6 +6,7 @@
 
 mod build;
 mod css;
+mod js_regex;
 mod jsx;
 mod load;
 mod optimize;
@@ -17,14 +18,18 @@ mod start;
 
 pub use build::{
     assets_dir_path, build_assets_dir, build_chunk_size_warning_limit, build_css_minify,
-    build_css_targets, build_inputs, build_manifest_name, build_minify, build_out_dir,
-    build_report_compressed_size, build_sourcemap, build_ssr_entry, build_targets,
-    environment_build_bool, module_preload_links, module_preload_polyfill, rolldown_options,
-    ssr_manifest_name, Sourcemap, BASELINE_WIDELY_AVAILABLE, MODULES_TARGET,
+    build_css_targets, build_css_targets_opt, build_inputs, build_manifest_name, build_minifier,
+    build_minify, build_out_dir, build_report_compressed_size, build_sourcemap, build_ssr_entries,
+    build_ssr_entry, build_targets, build_targets_opt, environment_build_bool,
+    environment_build_sourcemap, environment_manifest_name, json_options, module_preload_links,
+    module_preload_polyfill, resolve_build_input, rolldown_options, ssr_emit_assets,
+    ssr_manifest_name, JsonOptions, JsonStringify, Minifier, Sourcemap, BASELINE_WIDELY_AVAILABLE,
+    MODULES_TARGET,
 };
 pub use css::{
     css_additional_data, css_load_paths, css_modules, css_preprocessor_json, CssModulesSettings,
 };
+pub use js_regex::{inline_flags, js_regex_of};
 pub use jsx::{jsx_settings, JsxSettings};
 pub use load::{load, load_with, ConfigError};
 pub use optimize::{
@@ -40,8 +45,9 @@ pub use resolve::{
 };
 pub use schema::*;
 pub use server::{
-    cache_dir, config_defines, env_prefixes, environment_defines, html_csp_nonce, manifest_type,
-    nearest_package_dir, public_dir, server_fs_deny, server_strict_port, server_warmup_files,
+    cache_dir, config_defines, env_dir, env_prefixes, environment_defines, html_csp_nonce,
+    manifest_type, nearest_package_dir, nearest_package_type, public_dir, resolve_env_prefix,
+    server_fs_deny, server_strict_port, server_warmup_files,
 };
 pub use ssr::{package_name_of, ssr_externals, ssr_runner_backed, SsrExternals};
 pub use start::{start_route_tree, start_routes_dir, StartRouterPaths};

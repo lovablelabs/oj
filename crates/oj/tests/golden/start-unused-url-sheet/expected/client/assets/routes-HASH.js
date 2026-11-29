@@ -1,0 +1,1 @@
+import{n as e,t}from"./index-HASH.js";import{n}from"./preload-helper-HASH.js";var r=`/assets/logo-HASH.svg`,i=n();function a(){let n=t.useLoaderData();return(0,i.jsxs)(`main`,{children:[(0,i.jsx)(`img`,{src:r,alt:``,width:24,height:24}),(0,i.jsx)(`h1`,{children:n.text}),(0,i.jsx)(e,{to:`/about`,children:`about`})]})}export{a as component};

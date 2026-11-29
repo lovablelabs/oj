@@ -13,6 +13,10 @@ pub struct OjConfig {
     /// the CLI's `--mode` wins over it.
     pub mode: Option<String>,
     pub base: Option<String>,
+    /// Vite 8's top-level `input`: the build's entries (a string, list or
+    /// name-to-file object) when `build.rolldownOptions.input` names none.
+    /// See `resolve_build_input`.
+    pub input: Option<serde_json::Value>,
     /// Vite's `publicDir`: a directory (default `public`), or `false` for no
     /// public directory at all. See `public_dir`.
     pub public_dir: Option<BoolOrString>,
@@ -30,7 +34,13 @@ pub struct OjConfig {
     pub css: Option<CssConfig>,
     pub define: Option<BTreeMap<String, serde_json::Value>>,
     pub env_prefix: Option<StringOrList>,
-    pub env_dir: Option<String>,
+    /// Vite's `envDir`: the directory the mode's `.env` files are read
+    /// from (default the root), or `false` for no env files at all. See
+    /// `env_dir`.
+    pub env_dir: Option<BoolOrString>,
+    /// Vite's deprecated `envFile: false`, the older spelling of
+    /// `envDir: false` (config.ts maps one to the other). See `env_dir`.
+    pub env_file: Option<bool>,
     pub build: Option<BuildConfig>,
     pub preview: Option<PreviewConfig>,
     /// Vite's `appType`: `spa` (default, html fallback to index.html), `mpa`
@@ -51,6 +61,10 @@ pub struct OjConfig {
     pub ssr: Option<serde_json::Value>,
     /// Vite's `html` block (`cspNonce`).
     pub html: Option<HtmlConfig>,
+    /// Vite's `json` block (`namedExports`, `stringify`); see `json_options`.
+    pub json: Option<JsonConfig>,
+    /// Vite's `worker` block: `format` (see [`WorkerConfig`]).
+    pub worker: Option<WorkerConfig>,
     /// Vite's `assetsInclude`: files beyond the known asset types whose
     /// import is their URL. String globs (resolved against the root) and
     /// RegExps (extracted as `{ regex, flags }`, tested against the file's
@@ -75,6 +89,66 @@ pub struct OjConfig {
     /// `recordStartImportProtection` writes.
     #[serde(skip)]
     pub vite_start_import_protection: Option<serde_json::Value>,
+}
+
+/// Vite's `worker` block, the part a build's worker bundles take.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WorkerConfig {
+    /// `worker.format`: "iife" (Vite's default), a classic script wrapped in
+    /// a function, or "es", a module. See [`worker_is_module`].
+    pub format: Option<String>,
+    /// `worker.rolldownOptions` (`worker.rollupOptions` before it), as
+    /// written: the options Vite's bundleWorkerEntry spreads into a worker's
+    /// own bundle, its `output` (file name patterns) spread into the
+    /// generate call. See [`worker_rolldown_options`].
+    pub rolldown_options: Option<serde_json::Value>,
+    pub rollup_options: Option<serde_json::Value>,
+}
+
+/// A build's `worker.rolldownOptions` (else `worker.rollupOptions`), as
+/// Vite's worker plugin reads `config.worker.rolldownOptions` (its resolved
+/// config aliases the older name).
+pub fn worker_rolldown_options(config: &OjConfig) -> Option<&serde_json::Value> {
+    let worker = config.worker.as_ref()?;
+    worker
+        .rolldown_options
+        .as_ref()
+        .or(worker.rollup_options.as_ref())
+        .filter(|v| v.is_object())
+}
+
+/// Whether a build's worker bundles are modules: `worker.format: "es"`.
+/// Vite's default, "iife", bundles a worker as one classic script, started
+/// without `type: "module"`, its `import.meta` rewritten.
+pub fn worker_is_module(config: &OjConfig) -> bool {
+    config
+        .worker
+        .as_ref()
+        .and_then(|w| w.format.as_deref())
+        .is_some_and(|f| f == "es")
+}
+
+impl OjConfig {
+    /// Vite's `oxc.jsxInject` (its `esbuild.jsxInject` before it): the
+    /// text the transform prepends to every module it lowers.
+    pub fn jsx_inject(&self) -> Option<String> {
+        [self.oxc.as_ref(), self.esbuild.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|block| block.get("jsxInject"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    }
+}
+
+/// Vite's `json` block: `namedExports` (default true) and `stringify`
+/// (`true`, `false`, or Vite's default `"auto"`).
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct JsonConfig {
+    pub named_exports: Option<bool>,
+    pub stringify: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -104,7 +178,7 @@ impl From<String> for BoolOrString {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum StringOrList {
     One(String),
@@ -120,6 +194,39 @@ impl StringOrList {
     }
 }
 
+/// Vite's `build.target` / `build.cssTarget`: an engine string or list, or
+/// `false` for no lowering at all (build.ts passes rolldown no transform
+/// target then). `true` is no target and is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildTarget {
+    Off,
+    Targets(StringOrList),
+}
+
+impl BuildTarget {
+    /// The engines named, as written; None for `false`.
+    pub fn to_vec(&self) -> Option<Vec<String>> {
+        match self {
+            BuildTarget::Off => None,
+            BuildTarget::Targets(t) => Some(t.to_vec()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BuildTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match serde_json::Value::deserialize(d)? {
+            serde_json::Value::Bool(false) => Ok(BuildTarget::Off),
+            serde_json::Value::Bool(true) => Err(serde::de::Error::custom(
+                "a build target is an engine string, a list of them, or `false`; `true` names none",
+            )),
+            other => serde_json::from_value(other)
+                .map(BuildTarget::Targets)
+                .map_err(serde::de::Error::custom),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CssConfig {
@@ -131,6 +238,10 @@ pub struct CssConfig {
     /// Vite's `css.lightningcss`, as JSON (its build minify spreads it into
     /// lightningcss; see oj_css's `LightningOptions`).
     pub lightningcss: Option<serde_json::Value>,
+    /// Vite's `css.transformer`: `"postcss"` (its default) or
+    /// `"lightningcss"`, which has its compile pass lower every sheet to the
+    /// baseline browsers.
+    pub transformer: Option<String>,
 }
 
 /// Vite's `css.modules` as it crosses the config boundary: functions arrive
@@ -552,15 +663,16 @@ pub struct ResolveConfig {
 #[serde(default, rename_all = "camelCase")]
 pub struct BuildConfig {
     pub out_dir: Option<String>,
-    /// `build.target`: an esbuild/oxc target string or array, or Vite's
-    /// `"baseline-widely-available"` / `"modules"` names (see `build_targets`).
-    pub target: Option<StringOrList>,
+    /// `build.target`: an esbuild/oxc target string or array, Vite's
+    /// `"baseline-widely-available"` / `"modules"` names, or `false` for no
+    /// lowering (see `build_targets_opt`).
+    pub target: Option<BuildTarget>,
     /// `true`/`false`, or a minifier name (`"oxc"`, `"esbuild"`, `"terser"`),
     /// which all mean "minify" (oj minifies with oxc).
     pub minify: Option<BoolOrString>,
-    /// Vite's `build.cssTarget`: browser targets for CSS lowering; defaults to
-    /// `build.target` (see `build_css_targets`).
-    pub css_target: Option<StringOrList>,
+    /// Vite's `build.cssTarget`: browser targets for CSS lowering, or `false`;
+    /// defaults to `build.target` (see `build_css_targets_opt`).
+    pub css_target: Option<BuildTarget>,
     /// Vite's `build.cssMinify`: `true`/`false` or a minifier name (all mean
     /// "minify"); defaults to `build.minify` (see `build_css_minify`).
     pub css_minify: Option<BoolOrString>,
@@ -589,6 +701,12 @@ pub struct BuildConfig {
     pub assets_inline_limit_envs: Option<serde_json::Value>,
     pub css_code_split: Option<bool>,
     pub copy_public_dir: Option<bool>,
+    /// Vite's `build.emitAssets`: whether a server environment's build writes
+    /// its assets (the client's always does). See `ssr_emit_assets`.
+    pub emit_assets: Option<bool>,
+    /// Vite's `build.ssrEmitAssets`: the ssr environment's `emitAssets`,
+    /// over the environment's own declaration. See `ssr_emit_assets`.
+    pub ssr_emit_assets: Option<bool>,
     /// Vite's `build.assetsDir` (default `assets`): where hashed chunks and
     /// assets go under outDir.
     pub assets_dir: Option<String>,
@@ -629,4 +747,32 @@ pub struct LibConfig {
     pub file_name: Option<String>,
     /// Name of the emitted stylesheet without extension (Vite `build.lib.cssFileName`).
     pub css_file_name: Option<String>,
+}
+
+#[cfg(test)]
+mod worker_options_tests {
+    use super::*;
+
+    /// Vite's worker plugin reads `config.worker.rolldownOptions`, the
+    /// resolved config aliasing the older `rollupOptions`; a non-object
+    /// (or nothing) is none.
+    #[test]
+    fn worker_rolldown_options_take_either_name() {
+        let cfg = |json: &str| serde_json::from_str::<OjConfig>(json).unwrap();
+        let rolldown = cfg(
+            r#"{"worker":{"format":"es","rolldownOptions":{"output":{"entryFileNames":"w/[name].js"}}}}"#,
+        );
+        assert_eq!(
+            worker_rolldown_options(&rolldown).and_then(|v| v["output"]["entryFileNames"].as_str()),
+            Some("w/[name].js")
+        );
+        let rollup = cfg(r#"{"worker":{"rollupOptions":{"external":["fs"]}}}"#);
+        assert_eq!(
+            worker_rolldown_options(&rollup).and_then(|v| v["external"][0].as_str()),
+            Some("fs")
+        );
+        assert!(worker_rolldown_options(&cfg(r#"{"worker":{"format":"iife"}}"#)).is_none());
+        assert!(worker_rolldown_options(&cfg(r#"{"worker":{"rolldownOptions":1}}"#)).is_none());
+        assert!(worker_rolldown_options(&cfg("{}")).is_none());
+    }
 }

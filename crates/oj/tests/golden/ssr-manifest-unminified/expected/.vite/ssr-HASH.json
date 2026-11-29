@@ -1,0 +1,20 @@
+{
+  "\u0000vite/modulepreload-HASH.js": [],
+  "\u0000vite/preload-helper.js": [],
+  "index.html": [],
+  "index.html?html-proxy&index=1.js": [],
+  "lazy-HASH.js": [
+    "/assets/lazy-HASH.css"
+  ],
+  "src/a.css": [],
+  "src/lazy.css": [
+    "/assets/lazy-HASH.js",
+    "/assets/lazy-HASH.css"
+  ],
+  "src/lazy.js": [
+    "/assets/lazy-HASH.js",
+    "/assets/lazy-HASH.css"
+  ],
+  "src/main.js": [],
+  "src/other.js": []
+}

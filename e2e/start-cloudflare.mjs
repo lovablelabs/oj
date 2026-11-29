@@ -96,7 +96,10 @@ function makeApp() {
 
 function assertLayout() {
   const dist = path.join(app, "dist");
-  const must = ["client", "ssr/index.js", "ssr/wrangler.json", "client/.assetsignore"];
+  // The Worker environment's outDir is Start's `<outDir>/server`: Start's
+  // config hook declares it before the Cloudflare plugin's, which keeps a
+  // declared one (as under `vite build`).
+  const must = ["client", "server/index.js", "server/wrangler.json", "client/.assetsignore"];
   for (const rel of must) {
     if (!fs.existsSync(path.join(dist, rel))) throw new Error(`missing dist/${rel}`);
   }
@@ -110,9 +113,9 @@ function assertLayout() {
     throw new Error("client/.assetsignore lacks wrangler.json (the plugin's client generateBundle did not run)");
   }
 
-  const wrangler = JSON.parse(fs.readFileSync(path.join(dist, "ssr", "wrangler.json"), "utf8"));
+  const wrangler = JSON.parse(fs.readFileSync(path.join(dist, "server", "wrangler.json"), "utf8"));
   const expect = (cond, what) => {
-    if (!cond) throw new Error(`dist/ssr/wrangler.json: ${what}: ${JSON.stringify(wrangler)}`);
+    if (!cond) throw new Error(`dist/server/wrangler.json: ${what}: ${JSON.stringify(wrangler)}`);
   };
   expect(wrangler.name === "oj-start-fixture", "worker name");
   expect(wrangler.main === "index.js", "main is the entry chunk");
@@ -123,14 +126,14 @@ function assertLayout() {
   expect(Array.isArray(wrangler.rules) && wrangler.rules[0]?.type === "ESModule", "ESModule rules");
 
   const deploy = JSON.parse(fs.readFileSync(path.join(app, ".wrangler", "deploy", "config.json"), "utf8"));
-  if (path.resolve(app, ".wrangler/deploy", deploy.configPath) !== path.join(dist, "ssr", "wrangler.json")) {
+  if (path.resolve(app, ".wrangler/deploy", deploy.configPath) !== path.join(dist, "server", "wrangler.json")) {
     throw new Error(`deploy redirect points elsewhere: ${JSON.stringify(deploy)}`);
   }
 
   // Bundle shape: bundled for workerd, every bare import an external the
   // runtime provides, no Node server wrapper, no createRequire banner.
-  const files = [path.join(dist, "ssr", "index.js")];
-  const assets = path.join(dist, "ssr", "assets");
+  const files = [path.join(dist, "server", "index.js")];
+  const assets = path.join(dist, "server", "assets");
   if (fs.existsSync(assets))
     for (const f of fs.readdirSync(assets)) if (f.endsWith(".js")) files.push(path.join(assets, f));
   const bare = new Set();
@@ -203,7 +206,7 @@ async function runInWorkerd() {
       { timeoutMs: 120000, pollMs: 500 },
     );
     if (!up) throw new Error(`wrangler dev did not serve on :${PORT}; log:\n${log.slice(-3000)}`);
-    if (!/redirected Wrangler configuration/i.test(log) || !log.includes("dist/ssr/wrangler.json")) {
+    if (!/redirected Wrangler configuration/i.test(log) || !log.includes("dist/server/wrangler.json")) {
       throw new Error(`wrangler did not pick up the plugin's deploy redirect; log:\n${log.slice(0, 2000)}`);
     }
 
@@ -213,7 +216,7 @@ async function runInWorkerd() {
     const want = [
       ["#lib alias (shout)", "HOME!"],
       ["server function ran in the worker", "server-fn-marker"],
-      ["wrangler var via getCloudflareContext().env", "fixture-edition"],
+      ["wrangler var via the cloudflare:workers env", "fixture-edition"],
       ["tsconfig paths alias", "ALIAS!"],
       ["commonjs dep facade", "[INTEROP]"],
       ["commonjs subpath (extensionless)", "[deep:ok]"],

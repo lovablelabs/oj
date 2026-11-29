@@ -56,9 +56,12 @@ pub fn load_in(
     let value: serde_json::Value = serde_json::from_str(&json)
         .map_err(|e| ConfigError::Schema(path.clone(), e.to_string()))?;
     match &value {
-        serde_json::Value::Object(_) => {
-            serde_json::from_value(value).map_err(|e| ConfigError::Schema(path, e.to_string()))
-        }
+        serde_json::Value::Object(_) => serde_json::from_value(value)
+            .map(|mut config: OjConfig| {
+                crate::build::resolve_build_input(&mut config);
+                config
+            })
+            .map_err(|e| ConfigError::Schema(path, e.to_string())),
         serde_json::Value::Null => Err(ConfigError::Eval(
             path,
             "no config was exported; a config file must `export default` an object".into(),
@@ -148,7 +151,7 @@ fn config_script(env: &oj_env::Env, script: &str, command: &str, mode: &str) -> 
            for (var k in o) {{\n\
              var v = o[k];\n\
              if (typeof v === 'function') o[k] = '__oj_fn__';\n\
-             else if (v instanceof RegExp) o[k] = {{ __oj_regex__: v.source }};\n\
+             else if (v instanceof RegExp) o[k] = {{ __oj_regex__: v.source, flags: v.flags }};\n\
              else __ojMark(v);\n\
            }}\n\
          }}\n\
@@ -316,6 +319,37 @@ mod tests {
         assert_eq!(
             cfg.resolve.unwrap().alias.unwrap().get("@").unwrap(),
             "./src"
+        );
+    }
+
+    /// A RegExp in an option bag crosses as `{ __oj_regex__, flags }`: without
+    /// the flags, `/^@scope\//i` would be rebuilt case-sensitively.
+    #[test]
+    fn a_regexp_crosses_with_its_flags() {
+        let cfg = eval_config_in(
+            "regexflags",
+            "export default {\n\
+               build: { rollupOptions: { external: [/^@Scope\\//i, 'left-pad'] } },\n\
+               css: { modules: { globalModulePaths: [/global\\.css$/] } },\n\
+             };\n",
+        );
+        let external = crate::build::rolldown_options(&cfg).unwrap()["external"].clone();
+        assert_eq!(
+            crate::js_regex::js_regex_of(&external[0]),
+            Some(("^@Scope\\/".to_string(), "i".to_string()))
+        );
+        assert_eq!(external[1], "left-pad");
+        let paths = cfg
+            .css
+            .unwrap()
+            .modules
+            .unwrap()
+            .global_module_paths
+            .unwrap();
+        assert_eq!(
+            crate::js_regex::js_regex_of(&paths[0]),
+            Some(("global\\.css$".to_string(), String::new())),
+            "no flags read as none"
         );
     }
 

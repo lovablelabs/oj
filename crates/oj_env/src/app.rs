@@ -3,7 +3,10 @@
 use std::path::Path;
 
 use crate::defines::has_prefix;
-use crate::{import_meta_env_defines_with, load_with, resolve_node_env, with_process_env, Env};
+use crate::{
+    import_meta_env_defines_with, load_parsed_with, resolve_node_env_from, with_process_env, Env,
+    LoadedEnv,
+};
 
 /// The `.env` files of one root and mode, the NODE_ENV they resolve to, and
 /// the prefixes that decide which vars reach client code.
@@ -25,8 +28,38 @@ impl AppEnv {
         prefixes: Vec<String>,
         default_node_env: &str,
     ) -> Self {
-        let loaded = load_with(env, dir, mode);
-        let node_env = resolve_node_env(env.knobs.node_env.as_deref(), &loaded, default_node_env);
+        Self::resolve_in(env, Some(dir), mode, prefixes, default_node_env)
+    }
+
+    /// [`Self::resolve`] with the env directory as Vite resolves `envDir`:
+    /// `None` is `envDir: false`, under which no `.env` file is read at all
+    /// (env.ts getEnvFilesForMode), so NODE_ENV is the shell's or the
+    /// command's default.
+    pub fn resolve_in(
+        env: &Env,
+        env_dir: Option<&Path>,
+        mode: &str,
+        prefixes: Vec<String>,
+        default_node_env: &str,
+    ) -> Self {
+        let LoadedEnv {
+            vars: loaded,
+            node_env: file_node_env,
+        } = env_dir
+            .map(|dir| load_parsed_with(env, dir, mode))
+            .unwrap_or_default();
+        // Vite's loadEnv writes the files' NODE_ENV into VITE_USER_NODE_ENV
+        // only when the shell left it undefined (`process.env.VITE_USER_NODE_ENV
+        // === undefined`), so a shell VITE_USER_NODE_ENV is what config.ts
+        // then reads in place of the files' value.
+        let node_env = resolve_node_env_from(
+            env.knobs.node_env.as_deref(),
+            env.knobs
+                .vite_user_node_env
+                .as_deref()
+                .or(file_node_env.as_deref()),
+            default_node_env,
+        );
         AppEnv {
             mode: mode.to_string(),
             loaded,
@@ -140,6 +173,83 @@ mod tests {
         let none = Env::from_vars(Vec::<(String, String)>::new());
         let app = AppEnv::resolve(&none, dir.path(), "production", vec![], "production");
         assert_eq!(app.node_env(), "development", ".env NODE_ENV=development");
+    }
+
+    /// Vite reads the file's NODE_ENV before dotenv-expand runs (env.ts sets
+    /// VITE_USER_NODE_ENV from `parsed.NODE_ENV` first), so `NODE_ENV=${A}`
+    /// is the literal `${A}` to it: not `development`, whatever `A` holds.
+    #[test]
+    fn node_env_is_the_files_raw_value_not_its_expansion() {
+        let dir = dir_with(&[(".env", "NODE_ENV=${A}\nA=development\n")]);
+        let none = Env::from_vars(Vec::<(String, String)>::new());
+        let app = AppEnv::resolve(&none, dir.path(), "production", vec![], "production");
+        assert_eq!(
+            app.node_env(),
+            "production",
+            "the raw `${{A}}` is not `development`"
+        );
+        assert!(
+            app.loaded()
+                .contains(&("NODE_ENV".to_string(), "development".to_string())),
+            "the expanded variable itself still reads as development"
+        );
+        let parsed = load_parsed_with(&none, dir.path(), "production");
+        assert_eq!(parsed.node_env.as_deref(), Some("${A}"));
+    }
+
+    /// config.ts: `userNodeEnv = process.env.VITE_USER_NODE_ENV`, which
+    /// loadEnv filled from the files only when the shell left it undefined.
+    #[test]
+    fn a_shell_vite_user_node_env_stands_in_for_the_files() {
+        let dir = dir_with(&[(".env", "NODE_ENV=production\n")]);
+        let shell = Env::from_vars([("VITE_USER_NODE_ENV", "development")]);
+        let app = AppEnv::resolve(&shell, dir.path(), "production", vec![], "production");
+        assert_eq!(
+            app.node_env(),
+            "development",
+            "the shell's VITE_USER_NODE_ENV"
+        );
+        let empty = Env::from_vars([("VITE_USER_NODE_ENV", "")]);
+        let dev = dir_with(&[(".env", "NODE_ENV=development\n")]);
+        let app = AppEnv::resolve(&empty, dev.path(), "production", vec![], "production");
+        assert_eq!(
+            app.node_env(),
+            "production",
+            "an empty shell value is set (loadEnv leaves it) and not development"
+        );
+        let both = Env::from_vars([("NODE_ENV", "test"), ("VITE_USER_NODE_ENV", "development")]);
+        let app = AppEnv::resolve(&both, dev.path(), "production", vec![], "production");
+        assert_eq!(
+            app.node_env(),
+            "test",
+            "a set NODE_ENV wins over everything"
+        );
+    }
+
+    #[test]
+    fn env_dir_false_reads_no_file() {
+        let dir = dir_with(&[(".env", "VITE_A=file\nNODE_ENV=development\n")]);
+        let env = Env::from_vars([("VITE_B", "shell")]);
+        let app = AppEnv::resolve_in(&env, None, "production", vec!["VITE_".into()], "production");
+        assert!(app.loaded().is_empty(), "no env file is read");
+        assert_eq!(app.node_env(), "production", "the command's default stands");
+        assert_eq!(
+            app.exposed_vars(&env, &[]),
+            vec![("VITE_B".to_string(), "shell".to_string())],
+            "the process env still reaches client code"
+        );
+        let with = AppEnv::resolve_in(
+            &env,
+            Some(dir.path()),
+            "production",
+            vec!["VITE_".into()],
+            "production",
+        );
+        assert_eq!(
+            with.node_env(),
+            "development",
+            "the same files read through Some"
+        );
     }
 
     #[test]

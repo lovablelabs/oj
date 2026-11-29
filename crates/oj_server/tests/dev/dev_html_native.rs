@@ -46,11 +46,13 @@ fn app(plugins: &str) -> App {
 async fn page_and_module(app: &App) -> (String, String) {
     let server = app.serve().await;
     let html = server.text("/dashboard/settings").await;
+    // The attribute is HTML-escaped (Vite 8.4's escapeHTML): the URL a
+    // browser requests is the decoded one.
     let src = Regex::new(r#"src="([^"]*html-proxy[^"]*)""#)
         .unwrap()
         .captures(&html)
         .unwrap_or_else(|| panic!("an inline module was lifted:\n{html}"))[1]
-        .to_string();
+        .replace("&amp;", "&");
     let module = server.text(&src).await;
     // The source map names the app's own (temporary) root.
     let code = module
@@ -78,7 +80,7 @@ async fn the_native_transform_matches_the_hosts() {
         "srcset=\"/a.png 1x, /a@2x.png 2x\"",
         "import('/src/lazy.js')",
         // The style attribute before it takes index 0 (Vite counts both).
-        "/index.html?html-proxy&index=1.js",
+        "/index.html?html-proxy&amp;index=1.js",
     ] {
         assert!(native_html.contains(want), "{want}:\n{native_html}");
     }

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use oj_env::{html_env_map, import_meta_env_defines, parse, replace_html_env};
+use oj_env::{html_env_map, import_meta_env_defines, parse, parse_env, replace_html_env};
 use proptest::prelude::*;
 
 /// Text that looks like a dotenv file: mostly assignment-shaped, with quotes,
@@ -38,9 +38,11 @@ proptest! {
     #[test]
     fn parse_is_total(src in ".{0,400}") {
         let out = parse(&src, &BTreeMap::new());
+        // node's tokenizer trims ASCII whitespace (C's isspace), not Unicode's.
+        let ascii_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r');
         for (key, _) in &out {
             prop_assert!(!key.is_empty(), "empty key from {src:?}");
-            prop_assert_eq!(key.trim(), key.as_str(), "key not trimmed: {:?}", key);
+            prop_assert_eq!(key.trim_matches(ascii_space), key.as_str(), "key not trimmed: {:?}", key);
             prop_assert!(!key.contains('='), "key contains '=': {:?}", key);
         }
     }
@@ -52,12 +54,12 @@ proptest! {
         prop_assert!(out.len() <= src.lines().filter(|l| l.contains('=')).count());
     }
 
-    /// Assignments come back in file order, one per line, unchanged: a build
-    /// applies them in sequence, so both the order and the count matter.
+    /// Assignments come back one per key, sorted by key as node's parseEnv
+    /// answers them, the last assignment of a key standing, unchanged.
     #[test]
-    fn well_formed_assignments_round_trip_in_order(
+    fn well_formed_assignments_round_trip_sorted(
         lines in proptest::collection::vec(
-            ("[A-Z][A-Z0-9_]{0,6}", "[^\\s$\\\\#'\"]{0,16}"),
+            ("[A-Z][A-Z0-9_]{0,6}", "[^\\s$\\\\#'\"`]{0,16}"),
             0..8,
         ),
     ) {
@@ -65,21 +67,24 @@ proptest! {
             .iter()
             .map(|(k, v)| format!("{k}={v}\n"))
             .collect();
-        prop_assert_eq!(parse(&file, &BTreeMap::new()), lines);
+        let expected: BTreeMap<String, String> = lines.iter().cloned().collect();
+        prop_assert_eq!(parse(&file, &BTreeMap::new()), expected.into_iter().collect::<Vec<_>>());
     }
 
-    /// Single quotes are literal: the value is exactly the bytes between them,
-    /// whatever they are.
+    /// The tokenizer keeps a single-quoted value byte for byte, whatever it
+    /// is, a CR aside (node drops every CR before tokenizing). (Vite 8
+    /// expands "$" references in it afterwards all the same: node's
+    /// parseEnv hands dotenv-expand values without their quotes.)
     #[test]
-    fn single_quoted_values_are_byte_exact(raw in "[^'\\n]{0,40}") {
-        let out = parse(&format!("K='{raw}'\n"), &BTreeMap::new());
+    fn single_quoted_values_are_byte_exact(raw in "[^'\\n\\r]{0,40}") {
+        let out = parse_env(&format!("K='{raw}'\n"));
         prop_assert_eq!(out, vec![("K".to_string(), raw)]);
     }
 
     /// Values with no dotenv metacharacters survive verbatim, including
     /// multi-byte UTF-8.
     #[test]
-    fn plain_values_survive_expansion_verbatim(raw in "[^\\s$\\\\#'\"]{0,40}") {
+    fn plain_values_survive_expansion_verbatim(raw in "[^\\s$\\\\#'\"`]{0,40}") {
         let out = parse(&format!("K={raw}\n"), &BTreeMap::new());
         prop_assert_eq!(out, vec![("K".to_string(), raw)]);
     }

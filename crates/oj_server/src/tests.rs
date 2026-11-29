@@ -753,7 +753,7 @@ fn restart_triggers_are_the_files_oj_loaded() {
     let root = Path::new("/app");
     let files = restart_files(
         root,
-        &root.join("config/../env"),
+        Some(&root.join("config/../env")),
         "staging",
         Some(Path::new("/elsewhere/custom.config.ts")),
     );

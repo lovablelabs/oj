@@ -1,0 +1,1 @@
+{"version":3,"file":"lazy-HASH.js","names":[],"sources":["../../src/lazy.js"],"sourcesContent":["import \"./lazy.css\";\n\nexport function lazy() {\n  document.querySelector(\"#app\").classList.add(\"lazy\");\n}\n"],"mappings":";AAEA,SAAgB,OAAO;CACrB,SAAS,cAAc,MAAM,CAAC,CAAC,UAAU,IAAI,MAAM;AACrD"}

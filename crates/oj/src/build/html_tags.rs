@@ -157,9 +157,7 @@ pub(super) fn page_refs(html: &str, is_css_request: impl Fn(&str) -> bool) -> Ve
     let mut out = Vec::new();
     for (_, tag, name) in tags(html) {
         if name.eq_ignore_ascii_case("script") {
-            if !html_attr(tag, "type").is_some_and(|t| t.eq_ignore_ascii_case("module"))
-                || has_attr(tag, "vite-ignore")
-            {
+            if html_attr(tag, "type") != Some("module") || has_attr(tag, "vite-ignore") {
                 continue;
             }
             if let Some(src) = html_attr(tag, "src").filter(|s| !is_excluded_url(s)) {
@@ -171,6 +169,24 @@ pub(super) fn page_refs(html: &str, is_css_request: impl Fn(&str) -> bool) -> Ve
         } else if let Some(href) = bundled_stylesheet(tag, &is_css_request) {
             out.push(PageRef::Style(href.to_string()));
         }
+    }
+    out
+}
+
+/// The `async` attribute of every `<script type="module">` of the page, in
+/// document order, a `vite-ignore`d one excepted: public and external
+/// scripts and inline modules count, as html.ts counts them for the
+/// modulepreload polyfill and the entry tag's `async`.
+pub(super) fn module_script_async_flags(html: &str) -> Vec<bool> {
+    let mut out = Vec::new();
+    for (_, tag, name) in tags(html) {
+        if !name.eq_ignore_ascii_case("script")
+            || html_attr(tag, "type") != Some("module")
+            || has_attr(tag, "vite-ignore")
+        {
+            continue;
+        }
+        out.push(has_attr(tag, "async"));
     }
     out
 }
@@ -201,7 +217,7 @@ pub(super) fn strip_page_refs(html: &str, refs: &[PageRef]) -> String {
         }
         let tag_end = start + tag.len() + 1;
         let end = if name.eq_ignore_ascii_case("script") {
-            let module = html_attr(tag, "type").is_some_and(|t| t.eq_ignore_ascii_case("module"));
+            let module = html_attr(tag, "type") == Some("module");
             if !module || !html_attr(tag, "src").is_some_and(|s| scripts.contains(&s)) {
                 continue;
             }
@@ -231,7 +247,7 @@ fn line_start_if_blank(html: &str, start: usize) -> usize {
 
 /// `<script` and `<link` tags: their offset, the text between `<` and `>`,
 /// and the tag name.
-fn tags(html: &str) -> impl Iterator<Item = (usize, &str, &str)> {
+pub(super) fn tags(html: &str) -> impl Iterator<Item = (usize, &str, &str)> {
     html.match_indices('<').filter_map(move |(start, _)| {
         let rest = &html[start + 1..];
         let name_len = rest
@@ -245,6 +261,147 @@ fn tags(html: &str) -> impl Iterator<Item = (usize, &str, &str)> {
         let end = rest.find('>')?;
         Some((start, &html[start..start + 1 + end], name))
     })
+}
+
+/// Every element's start tag: its offset, the text between `<` and `>`, and
+/// the tag name as written (a closing tag, a comment or the doctype is not
+/// one).
+pub(super) fn elements(html: &str) -> impl Iterator<Item = (usize, &str, &str)> {
+    html.match_indices('<').filter_map(move |(start, _)| {
+        let rest = &html[start + 1..];
+        let name_len = rest
+            .bytes()
+            .position(|b| !b.is_ascii_alphanumeric())
+            .unwrap_or(rest.len());
+        if name_len == 0 {
+            return None;
+        }
+        let end = rest.find('>')?;
+        Some((start, &html[start..start + 1 + end], &rest[..name_len]))
+    })
+}
+
+/// An inline `<script type="module">` of the page (no `src`, a text child,
+/// blank or not).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct InlineScript<'a> {
+    /// The byte range of the whole element.
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) body: &'a str,
+    pub(super) is_async: bool,
+    /// Vite's `inlineModuleIndex` for it (html.ts): one running count, in
+    /// document order, over every `<script type="module">` (one with a `src`
+    /// or an inline one, a `vite-ignore`d one excepted), every `style=""`
+    /// attribute holding a `url(` or `image-set(` and every `<style>` with
+    /// content; the inline script's proxy module is
+    /// `<page>?html-proxy&index=N.js`, which its source map and the ssr
+    /// manifest name.
+    pub(super) index: usize,
+}
+
+/// The inline module scripts of the page, in document order. The `type`
+/// must read exactly `module` (`getScriptInfo`: `p.value === 'module'`); a
+/// `type="MODULE"` script is a classic one.
+pub(super) fn inline_module_scripts(html: &str) -> Vec<InlineScript<'_>> {
+    let mut out = Vec::new();
+    let mut index: usize = 0;
+    for (start, tag, name) in elements(html) {
+        let tag_end = start + tag.len() + 1;
+        if name.eq_ignore_ascii_case("script")
+            && html_attr(tag, "type") == Some("module")
+            && !has_attr(tag, "vite-ignore")
+        {
+            index += 1;
+            if html_attr(tag, "src").is_none() && !tag.ends_with('/') {
+                if let Some(close) = find_ci(&html[tag_end..], "</script>") {
+                    if close > 0 {
+                        out.push(InlineScript {
+                            start,
+                            end: tag_end + close + "</script>".len(),
+                            body: &html[tag_end..tag_end + close],
+                            is_async: has_attr(tag, "async"),
+                            index: index - 1,
+                        });
+                    }
+                }
+            }
+        }
+        if html_attr(tag, "style")
+            .is_some_and(|style| style.contains("url(") || style.contains("image-set("))
+        {
+            index += 1;
+        }
+        if name.eq_ignore_ascii_case("style")
+            && find_ci(&html[tag_end..], "</style>").is_some_and(|close| close > 0)
+        {
+            index += 1;
+        }
+    }
+    out
+}
+
+/// Vite's `preImportMapHook` warning: an import map written after the first
+/// module script or modulepreload link of `/<rel>` (the post hook moves it
+/// ahead of them).
+pub(super) fn import_map_order_warning(html: &str, rel: &str) -> Option<String> {
+    static IMPORT_MAP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)[ \t]*<script[^>]*type\s*=\s*(?:"importmap"|'importmap'|importmap)[^>]*>.*?</script>"#)
+            .unwrap()
+    });
+    static IMPORT_MAP_APPEND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)[ \t]*<script[^>]*type\s*=\s*(?:"module"|'module'|module)[^>]*>|[ \t]*<link[^>]*rel\s*=\s*(?:"modulepreload"|'modulepreload'|modulepreload)[\s\S]*?>"#,
+        )
+        .unwrap()
+    });
+    let map_at = IMPORT_MAP.find(html)?.start();
+    let append_at = IMPORT_MAP_APPEND.find(html)?.start();
+    (append_at < map_at).then(|| {
+        format!(
+            "(!) <script type=\"importmap\"> should come before <script type=\"module\"> and <link rel=\"modulepreload\"> in /{rel}"
+        )
+    })
+}
+
+/// Vite's "mixed async and defer" warning for a page whose module scripts
+/// (`flags`: each one's `async`, see [`module_script_async_flags`]) are not
+/// all one or the other: the entry tag falls back to defer.
+pub(super) fn mixed_async_warning(flags: &[bool], page: &str) -> Option<String> {
+    (flags.iter().any(|a| *a) && flags.iter().any(|a| !*a)).then(|| {
+        format!(
+            "\nMixed async and defer script modules in {page}, output script will fallback to defer. Every script, including inline ones, need to be marked as async for your output script to be async."
+        )
+    })
+}
+
+/// Vite's warning for a `<script src>` without the exact `type="module"`
+/// that is neither a public file (`is_public`) nor an excluded URL: it stays
+/// on the page as written, unbundled.
+pub(super) fn classic_script_warnings(
+    html: &str,
+    rel: &str,
+    is_public: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (_, tag, name) in tags(html) {
+        if !name.eq_ignore_ascii_case("script")
+            || html_attr(tag, "type") == Some("module")
+            || has_attr(tag, "vite-ignore")
+        {
+            continue;
+        }
+        let Some(src) = html_attr(tag, "src").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if is_public(src) || is_excluded_url(src) {
+            continue;
+        }
+        out.push(format!(
+            "<script src=\"{src}\"> in \"/{rel}\" can't be bundled without type=\"module\" attribute"
+        ));
+    }
+    out
 }
 
 fn bundled_stylesheet<'a>(tag: &'a str, is_css_request: &dyn Fn(&str) -> bool) -> Option<&'a str> {
@@ -362,5 +519,91 @@ mod tests {
             strip_page_refs(page, &refs),
             "<head>\n    <title>t</title>\n  </head>\n  <body>\n  <p>x</p></body>"
         );
+    }
+
+    #[test]
+    fn inline_module_index_counts_every_module_script_style_and_styled_attribute() {
+        // html.ts's `inlineModuleIndex`: the src module script is 0, the
+        // `<style>` 1, the blank inline script 2 (any text child is a
+        // module), the styled body 3, the last inline script 4; a
+        // `type="MODULE"` script, a `vite-ignore`d one, an empty `<style>`
+        // and a `style` attribute without a url are not counted.
+        let page = "<script type=\"module\" src=\"/src/main.js\"></script>\n\
+                    <script type=\"MODULE\">classic()</script>\n\
+                    <script type=\"module\" vite-ignore>skip()</script>\n\
+                    <style>body{color:red}</style><style></style>\n\
+                    <script type=\"module\">   </script>\n\
+                    <body style=\"background:url(/src/bg.png)\"><p style=\"color:red\"></p>\n\
+                    <script type=module async>run()</SCRIPT>";
+        let scripts = inline_module_scripts(page);
+        assert_eq!(scripts.len(), 2, "{scripts:?}");
+        assert_eq!(scripts[0].body, "   ");
+        assert_eq!(scripts[0].index, 2);
+        assert!(!scripts[0].is_async);
+        assert_eq!(scripts[1].body, "run()");
+        assert_eq!(scripts[1].index, 4);
+        assert!(scripts[1].is_async);
+        assert_eq!(
+            &page[scripts[1].start..scripts[1].end],
+            "<script type=module async>run()</SCRIPT>"
+        );
+        // An element without a text child is no inline module.
+        assert!(inline_module_scripts("<script type=\"module\"></script>").is_empty());
+    }
+
+    #[test]
+    fn module_scripts_need_the_exact_type_value() {
+        let page = "<script type=\"MODULE\" src=\"/a.js\"></script><script type=module src=\"/b.js\" async></script>";
+        assert_eq!(
+            page_refs(page, |_| true),
+            [PageRef::Script {
+                src: "/b.js".into(),
+                is_async: true
+            }]
+        );
+        assert_eq!(module_script_async_flags(page), [true]);
+        assert_eq!(
+            strip_page_refs(page, &page_refs(page, |_| true)),
+            "<script type=\"MODULE\" src=\"/a.js\"></script>"
+        );
+    }
+
+    #[test]
+    fn html_warnings_follow_vites_text() {
+        assert_eq!(
+            classic_script_warnings(
+                "<script src=\"/src/main.js\"></script><script type=\"MODULE\" src=\"./x.js\"></script>\
+                 <script src=\"/pub.js\"></script><script src=\"https://cdn/x.js\"></script>\
+                 <script vite-ignore src=\"/skip.js\"></script><script type=\"module\" src=\"/m.js\"></script>\
+                 <script src=\"\"></script>",
+                "index.html",
+                |src| src == "/pub.js",
+            ),
+            [
+                "<script src=\"/src/main.js\"> in \"/index.html\" can't be bundled without type=\"module\" attribute",
+                "<script src=\"./x.js\"> in \"/index.html\" can't be bundled without type=\"module\" attribute",
+            ]
+        );
+        assert_eq!(
+            mixed_async_warning(&[true, false], "/app/index.html").as_deref(),
+            Some("\nMixed async and defer script modules in /app/index.html, output script will fallback to defer. Every script, including inline ones, need to be marked as async for your output script to be async.")
+        );
+        assert_eq!(mixed_async_warning(&[true, true], "/app/index.html"), None);
+        assert_eq!(mixed_async_warning(&[], "/app/index.html"), None);
+        let late = "<script type=\"module\" src=\"/m.js\"></script>\n<script type=\"importmap\">{}</script>";
+        assert_eq!(
+            import_map_order_warning(late, "nested/index.html").as_deref(),
+            Some("(!) <script type=\"importmap\"> should come before <script type=\"module\"> and <link rel=\"modulepreload\"> in /nested/index.html")
+        );
+        let early =
+            "<script type='importmap'>{}</script><link rel=\"modulepreload\" href=\"/p.js\">";
+        assert_eq!(import_map_order_warning(early, "index.html"), None);
+        assert_eq!(
+            import_map_order_warning("<p>no map</p>", "index.html"),
+            None
+        );
+        let before_link =
+            "<link rel=modulepreload\n href=\"/p.js\"><script type=importmap>{}</script>";
+        assert!(import_map_order_warning(before_link, "index.html").is_some());
     }
 }

@@ -97,7 +97,15 @@ try {
   await waitUp(`http://localhost:${PORT}/`);
   for (const f of names) {
     const mod = await (await fetch(`http://localhost:${PORT}/src/${f}`)).text();
-    const map = JSON.parse(/export default (\{.*?\});/s.exec(mod)?.[1] ?? "null");
+    // The module is Vite's dev shape (dataToEsm with named exports: a const
+    // per class, the default object naming them), so it is evaluated, not
+    // parsed as JSON; the client's helpers are stubbed.
+    const code = mod.replace(
+      /^import \{[^}]*\} from "\/@oj\/client\.js";\n/m,
+      "const __oj_hot = () => ({ prune() {} }); const __oj_updateStyle = () => {}; const __oj_removeStyle = () => {};\n",
+    );
+    assert.notEqual(code, mod, `[dev] ${f}: no client import to stub:\n${mod}`);
+    const { default: map } = await import("data:text/javascript," + encodeURIComponent(code));
     assert.deepEqual(map, VITE[f], `[dev] ${f} class map:\n${mod}`);
   }
   console.log("[dev] class maps are Vite's");

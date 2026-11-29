@@ -24,6 +24,15 @@ pub struct ViteValues {
     pub alias: Option<serde_json::Map<String, serde_json::Value>>,
     pub headers: Option<serde_json::Map<String, serde_json::Value>>,
     pub rollup_options: Option<serde_json::Value>,
+    /// Vite 8's top-level `input`: the build's entries when
+    /// `rolldownOptions.input` names none (a string, list or object).
+    pub input: Option<serde_json::Value>,
+    /// Each environment's resolved `build` values and `input`
+    /// (`{ <name>: { build: { sourcemap, minify, outDir, ... }, input } }`;
+    /// see `extractEnvironments` in vite-extract.mjs).
+    pub environments: Option<serde_json::Map<String, serde_json::Value>>,
+    /// `json` (`namedExports`, `stringify`) as resolved.
+    pub json: Option<serde_json::Value>,
     pub assets_inline_limit: Option<u64>,
     /// `build.assetsInlineLimit` is a function (kept in the plugin host).
     pub assets_inline_limit_fn: bool,
@@ -38,6 +47,10 @@ pub struct ViteValues {
     pub optimize_deps: Option<serde_json::Value>,
     /// The `build` block as the extractor normalized it; see `extractBuild` in vite-extract.mjs.
     pub build: Option<serde_json::Value>,
+    /// `worker.format`: "iife" (Vite's default) or "es".
+    pub worker_format: Option<String>,
+    /// `worker.rolldownOptions` as written (functions marked).
+    pub worker_rolldown_options: Option<serde_json::Value>,
     /// `oxc.jsx` as normalized by the extractor (`{ jsx: { runtime, importSource,
     /// pragma, pragmaFrag } }`), and the `esbuild.jsx*` fields for older configs.
     pub oxc: Option<serde_json::Value>,
@@ -57,7 +70,8 @@ pub struct ViteValues {
     /// `css.preprocessorOptions.<lang>.additionalData` (string form).
     pub css: Option<serde_json::Value>,
     pub env_prefix: Option<Vec<String>>,
-    pub env_dir: Option<String>,
+    /// `envDir`: a directory, or `false` for no env files at all.
+    pub env_dir: Option<oj_config::BoolOrString>,
     /// `server.cors` (bool or options object) and `server.allowedHosts` (true or list).
     pub cors: Option<serde_json::Value>,
     pub allowed_hosts: Option<serde_json::Value>,
@@ -178,6 +192,12 @@ pub fn set_cli_inline(root: &Path, cli: serde_json::Value) {
     } else {
         map.remove(root);
     }
+}
+
+/// The command line's inline config an app's hosts and extraction run
+/// under, `{}` when none was set.
+pub fn cli_inline_config(root: &Path) -> serde_json::Value {
+    cli_inline(root).unwrap_or_else(|| serde_json::json!({}))
 }
 
 fn cli_inline(root: &Path) -> Option<serde_json::Value> {
@@ -1238,6 +1258,14 @@ fn string_or_list(v: Option<&serde_json::Value>) -> Option<oj_config::StringOrLi
     }
 }
 
+/// `build.target` / `build.cssTarget`: engines, or `false` for no lowering.
+fn build_target(v: Option<&serde_json::Value>) -> Option<oj_config::BuildTarget> {
+    match v {
+        Some(serde_json::Value::Bool(false)) => Some(oj_config::BuildTarget::Off),
+        other => string_or_list(other).map(oj_config::BuildTarget::Targets),
+    }
+}
+
 #[inline]
 pub(crate) fn parse_vite_values(json: &serde_json::Value) -> ViteValues {
     ViteValues {
@@ -1259,6 +1287,12 @@ pub(crate) fn parse_vite_values(json: &serde_json::Value) -> ViteValues {
         alias: json.get("alias").and_then(|v| v.as_object()).cloned(),
         headers: json.get("headers").and_then(|v| v.as_object()).cloned(),
         rollup_options: non_null(json, "rollupOptions"),
+        input: non_null(json, "input"),
+        environments: json
+            .get("environments")
+            .and_then(|v| v.as_object())
+            .cloned(),
+        json: non_null(json, "json"),
         assets_inline_limit: json.get("assetsInlineLimit").and_then(|v| v.as_u64()),
         assets_inline_limit_fn: json.get("assetsInlineLimitFn").and_then(|v| v.as_bool())
             == Some(true),
@@ -1272,6 +1306,14 @@ pub(crate) fn parse_vite_values(json: &serde_json::Value) -> ViteValues {
         ssr_dedupe: json.get("ssrDedupe").and_then(string_list),
         optimize_deps: non_null(json, "optimizeDeps"),
         build: non_null(json, "build"),
+        worker_format: json
+            .get("workerFormat")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        worker_rolldown_options: json
+            .get("workerRolldownOptions")
+            .filter(|v| v.is_object())
+            .cloned(),
         oxc: non_null(json, "oxc"),
         esbuild: non_null(json, "esbuild"),
         ssr: non_null(json, "ssr"),
@@ -1281,7 +1323,11 @@ pub(crate) fn parse_vite_values(json: &serde_json::Value) -> ViteValues {
         server_flags: non_null(json, "serverFlags"),
         css: non_null(json, "css"),
         env_prefix: json.get("envPrefix").and_then(string_list),
-        env_dir: str_field(json, "envDir"),
+        env_dir: match json.get("envDir") {
+            Some(serde_json::Value::String(dir)) => Some(oj_config::BoolOrString::Str(dir.clone())),
+            Some(serde_json::Value::Bool(false)) => Some(oj_config::BoolOrString::Bool(false)),
+            _ => None,
+        },
         cors: non_null(json, "cors"),
         allowed_hosts: non_null(json, "allowedHosts"),
         preview: non_null(json, "preview"),
@@ -1506,6 +1552,24 @@ pub(crate) fn merge_vite_values(config: &mut oj_config::OjConfig, v: ViteValues)
             build.rollup_options = Some(ro);
         }
     }
+    if config.input.is_none() {
+        config.input = v.input;
+    }
+    if let Some(environments) = v.environments {
+        merge_environments(config, environments);
+    }
+    if let Some(vj) = v.json.as_ref().and_then(|j| j.as_object()) {
+        let json = config.json.get_or_insert_with(Default::default);
+        if json.named_exports.is_none() {
+            json.named_exports = vj.get("namedExports").and_then(|v| v.as_bool());
+        }
+        if json.stringify.is_none() {
+            json.stringify = vj
+                .get("stringify")
+                .filter(|v| v.is_boolean() || v.as_str() == Some("auto"))
+                .cloned();
+        }
+    }
     if let Some(limit) = v.assets_inline_limit {
         let build = config.build.get_or_insert_with(Default::default);
         build.assets_inline_limit.get_or_insert(limit);
@@ -1549,6 +1613,18 @@ pub(crate) fn merge_vite_values(config: &mut oj_config::OjConfig, v: ViteValues)
     }
     if let Some(vb) = v.build.as_ref().and_then(|b| b.as_object()) {
         merge_build_block(config.build.get_or_insert_with(Default::default), vb);
+    }
+    if let Some(format) = v.worker_format {
+        let worker = config.worker.get_or_insert_with(Default::default);
+        if worker.format.is_none() {
+            worker.format = Some(format);
+        }
+    }
+    if let Some(options) = v.worker_rolldown_options {
+        let worker = config.worker.get_or_insert_with(Default::default);
+        if worker.rolldown_options.is_none() && worker.rollup_options.is_none() {
+            worker.rolldown_options = Some(options);
+        }
     }
     if v.cors.is_some() || v.allowed_hosts.is_some() {
         let sc = config.server.get_or_insert_with(Default::default);
@@ -1598,13 +1674,57 @@ pub(crate) fn merge_vite_values(config: &mut oj_config::OjConfig, v: ViteValues)
             config.assets_include = Some(a);
         }
     }
+    // An empty list is a choice (expose nothing), not the unset default.
     if config.env_prefix.is_none() {
-        if let Some(p) = v.env_prefix.filter(|p| !p.is_empty()) {
+        if let Some(p) = v.env_prefix {
             config.env_prefix = Some(oj_config::StringOrList::Many(p));
         }
     }
     if config.env_dir.is_none() {
         config.env_dir = v.env_dir;
+    }
+    // With the entries known: the top-level or environment `input` as the
+    // build's `rolldownOptions.input` where that names none.
+    oj_config::resolve_build_input(config);
+}
+
+/// Each environment's resolved `build` values and `input` (see
+/// `extractEnvironments` in vite-extract.mjs) under
+/// `environments.<name>`, a key the config file set left as it is.
+fn merge_environments(
+    config: &mut oj_config::OjConfig,
+    environments: serde_json::Map<String, serde_json::Value>,
+) {
+    use serde_json::{Map, Value};
+    for (name, env) in environments {
+        let Value::Object(env) = env else {
+            continue;
+        };
+        let slot = config
+            .environments
+            .get_or_insert_with(Default::default)
+            .entry(name)
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Some(slot) = slot.as_object_mut() else {
+            continue;
+        };
+        for (key, value) in env {
+            match (key.as_str(), value) {
+                ("build", Value::Object(build)) => {
+                    let own = slot
+                        .entry("build")
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(own) = own.as_object_mut() {
+                        for (field, value) in build {
+                            own.entry(field).or_insert(value);
+                        }
+                    }
+                }
+                (_, value) => {
+                    slot.entry(key).or_insert(value);
+                }
+            }
+        }
     }
 }
 
@@ -1724,7 +1844,7 @@ fn merge_build_block(
         build.css_code_split = bool_of("cssCodeSplit");
     }
     if build.target.is_none() {
-        build.target = string_or_list(vb.get("target"));
+        build.target = build_target(vb.get("target"));
     }
     if build.empty_out_dir.is_none() {
         build.empty_out_dir = bool_of("emptyOutDir");
@@ -1769,7 +1889,7 @@ fn merge_build_block(
         }
     }
     if build.css_target.is_none() {
-        build.css_target = string_or_list(vb.get("cssTarget"));
+        build.css_target = build_target(vb.get("cssTarget"));
     }
     if build.lib.is_none() {
         build.lib = vb

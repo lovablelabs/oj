@@ -89,14 +89,15 @@ try {
     /__vitePreload|document\./,
     `worker chunk ${workerFile} is free of document-only helpers; emitted:\n${emitted}`,
   );
-  assert.match(workerChunk, /import\(/, "the worker keeps its dynamic import");
-  const lazyChunk = files.find((f) => /^w-lazy-[^.]+\.js$/.test(f));
-  assert.ok(lazyChunk, `worker-only lazy chunk emitted: ${files}`);
-  assert.doesNotMatch(
-    fs.readFileSync(path.join(assets, lazyChunk), "utf8"),
-    /document\./,
-    "worker-only chunk has no document access",
+  // Vite's default `worker.format` is "iife": the worker is one classic
+  // script with its dynamic import inlined (rolldown's inlineDynamicImports),
+  // so no `import(` and no lazy chunk of its own, as `vite build` writes it.
+  assert.doesNotMatch(workerChunk, /import\(/, "the worker's dynamic import is inlined (iife worker)");
+  assert.ok(
+    workerChunk.includes("suffix"),
+    `the lazy module's code is in the worker chunk: ${workerChunk.slice(0, 300)}`,
   );
+  assert.ok(!files.some((f) => /^w-lazy-[^.]+\.js$/.test(f)), `no worker-only lazy chunk is written: ${files}`);
 
   srv = spawn(oj, ["preview", app, "--port", String(PORT)], { stdio: "ignore" });
   await waitUp(`http://localhost:${PORT}/`);

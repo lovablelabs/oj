@@ -1,0 +1,1 @@
+(function(){let e=/* @__PURE__ */ function(e){return e[e.A=1]=`A`,e[e.B=2]=`B`,e}({}),t=e.B;self.onmessage=n=>{self.postMessage(t+e.A+n.data)}})();

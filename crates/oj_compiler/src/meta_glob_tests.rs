@@ -81,7 +81,19 @@ fn wildcards_omit_hidden_paths_unless_asked_or_exhaustive() {
         !normal.contains(".hidden.md") && !normal.contains(".draft"),
         "{normal}"
     );
-    assert!(explicit.contains("./content/.hidden.md"), "{explicit}");
+    // rolldown's native plugin (utils.rs `walk_files`) skips every dot-led
+    // entry below the walk's root unless exhaustive, spelled out or not;
+    // Vite's JS plugin matched a spelled-out one.
+    assert!(!explicit.contains(".hidden.md"), "{explicit}");
+    let own_root = glob(
+        "const m = import.meta.glob(\"./content/.draft/*.md\");",
+        &file,
+        &r,
+    );
+    assert!(
+        own_root.contains("./content/.draft/nested.md"),
+        "the walk's root may be dot-led: {own_root}"
+    );
 
     fs::create_dir_all(r.join("content/node_modules")).unwrap();
     fs::write(r.join("content/node_modules/dep.md"), "dep").unwrap();
@@ -165,7 +177,7 @@ fn eager_query_and_import_default_produce_static_imports() {
         &r.join("index.ts"),
         &r,
     );
-    assert!(out.starts_with("import __oj_glob0_0 from \"./content/a.md?raw\"; import __oj_glob0_1 from \"./content/b.md?raw\";"), "{out}");
+    assert!(out.starts_with("import { default as __import_glob__0_0_ } from \"./content/a.md?raw\";import { default as __import_glob__0_1_ } from \"./content/b.md?raw\";"), "{out}");
     assert!(!out.contains("=> import"), "{out}");
     let lazy = glob(
         "const s = import.meta.glob(\"./content/*.md\", { import: \"default\" });",
@@ -173,25 +185,35 @@ fn eager_query_and_import_default_produce_static_imports() {
         &r,
     );
     assert!(
-        lazy.contains("() => import(\"./content/a.md\").then((m) => m.default)"),
+        lazy.contains("() => import(\"./content/a.md\").then((m) => m[\"default\"])"),
         "{lazy}"
     );
 }
 
+// rolldown's native import-glob plugin (utils.rs `update_options`, the
+// `query` object arm): `key=value` joined by `&`, written raw, a boolean,
+// number or `null` as its text, an array or object skipped, and no `?` at
+// all when nothing is left.
 #[test]
-fn query_objects_serialize_like_url_search_params() {
+fn query_objects_serialize_like_the_native_plugin() {
     let dir = fixture();
     let r = root(&dir);
     let out = glob(
-        "const m = import.meta.glob(\"./content/*.md\", { query: { raw: \"\", locale: \"en US\" } });",
+        "const m = import.meta.glob(\"./content/*.md\", { query: { raw: \"\", locale: \"en US\", n: 1.5, i: 2, t: true, z: null, list: [1], o: {} } });",
         &r.join("index.ts"),
         &r,
     );
     assert!(
-        out.contains("import(\"./content/a.md?raw=&locale=en+US\")"),
+        out.contains("import(\"./content/a.md?raw=&locale=en US&n=1.5&i=2&t=true&z=null\")"),
         "{out}"
     );
     assert!(out.contains("\"./content/a.md\":"), "{out}");
+    let empty = glob(
+        "const m = import.meta.glob(\"./content/*.md\", { query: { list: [1] } });",
+        &r.join("index.ts"),
+        &r,
+    );
+    assert!(empty.contains("import(\"./content/a.md\")"), "{empty}");
 }
 
 #[test]
@@ -214,7 +236,7 @@ fn named_imports_select_the_export_in_both_modes() {
         "{lazy}"
     );
     assert!(
-        eager.starts_with("import { metadata as __oj_glob0_0 } from \"./content/a.md\";"),
+        eager.starts_with("import { metadata as __import_glob__0_0_ } from \"./content/a.md\";"),
         "{eager}"
     );
     let namespace = glob(
@@ -223,7 +245,7 @@ fn named_imports_select_the_export_in_both_modes() {
         &r,
     );
     assert!(
-        namespace.contains("() => import(\"./content/a.md\")}")
+        namespace.contains("() => import(\"./content/a.md\")})")
             || namespace.contains("() => import(\"./content/a.md\"),"),
         "{namespace}"
     );
@@ -317,7 +339,7 @@ fn an_empty_glob_yields_an_empty_map() {
         &r.join("index.ts"),
         &r,
     );
-    assert_eq!(out, "const m = {};");
+    assert_eq!(out, "const m = /* #__PURE__ */ Object.assign({});");
 }
 
 #[test]
@@ -339,15 +361,15 @@ fn the_rewrite_adds_no_lines() {
     assert_eq!(lines.len(), code.split('\n').count(), "{out}");
     assert_eq!(
         lines[0],
-        "import * as __oj_glob0_0 from \"./content/a.md\"; import * as __oj_glob0_1 from \"./content/b.md\"; // header"
+        "import * as __import_glob__0_0_ from \"./content/a.md\";import * as __import_glob__0_1_ from \"./content/b.md\";// header"
     );
     assert_eq!(
         lines[1],
-        "const eager = {\"./content/a.md\": __oj_glob0_0, \"./content/b.md\": __oj_glob0_1"
+        "const eager = /* #__PURE__ */ Object.assign({\"./content/a.md\": __import_glob__0_0_,\"./content/b.md\": __import_glob__0_1_"
     );
-    assert_eq!(lines[4], "} as Record<string, unknown>;");
+    assert_eq!(lines[4], "}) as Record<string, unknown>;");
     assert!(
-        re(r"^const lazy = \{.*\};$").is_match(lines[5]),
+        re(r"^const lazy = /\* #__PURE__ \*/ Object\.assign\(\{.*\}\);$").is_match(lines[5]),
         "{}",
         lines[5]
     );
@@ -375,15 +397,25 @@ fn the_base_option_resolves_patterns_and_keys_against_the_base() {
         );
         assert!(out.contains("\"./b.md\":"), "{base}: {out}");
     }
-    let err = transform_glob(
-        "const m = import.meta.glob(\"./*.md\", { base: \"content\" });",
-        &importer,
-        &r,
-        &no_alias,
-        &mut Vec::new(),
-    )
-    .unwrap_err();
-    assert!(err.0.contains("Option \"base\" must start with"), "{err}");
+    // The native plugin's `update_options` takes any non-empty `base` and
+    // joins it to the importer's directory (`path_posix::join`), so
+    // `"content"` is `./content`; a template literal is one too. Vite's JS
+    // plugin required a `/`, `./` or `../` start, which an earlier oj
+    // enforced.
+    fs::create_dir_all(r.join("app/deep/content")).unwrap();
+    fs::write(r.join("app/deep/content/c.md"), "# c").unwrap();
+    for base in ["\"content\"", "`content`"] {
+        let out = glob(
+            &format!("const m = import.meta.glob(\"./*.md\", {{ base: {base} }});"),
+            &importer,
+            &r,
+        );
+        assert!(
+            out.contains("\"./c.md\": () => import(\"./content/c.md\")"),
+            "{base}: {out}"
+        );
+        assert!(!out.contains("a.md"), "{base}: {out}");
+    }
 }
 
 #[test]
@@ -403,10 +435,13 @@ fn root_relative_patterns_resolve_from_the_root_with_slash_keys() {
     assert!(out.contains("\"/pages/about/page.tsx\":"), "{out}");
 }
 
-// The deprecated `as` option is `query` by another name; `as: 'raw' | 'url'`
-// forces the default import, and mixing `as` with `query` is rejected.
+// rolldown's native import-glob plugin, which Vite 8's build runs, has no
+// `as` arm in its `update_options`: the deprecated `as: "raw"` is no query
+// and no default import (Vite's JS plugin read it as `query` with `import:
+// "default"`, and rejected `as` beside `query`), so `vite build` writes a
+// plain import of each module, and the option's checks are gone with it.
 #[test]
-fn the_as_option_maps_to_a_query() {
+fn the_as_option_is_not_the_native_plugins() {
     let dir = fixture();
     let r = root(&dir);
     let file = r.join("index.ts");
@@ -416,7 +451,7 @@ fn the_as_option_maps_to_a_query() {
         &r,
     );
     assert!(
-        raw.starts_with("import __oj_glob0_0 from \"./content/a.md?raw\";"),
+        raw.starts_with("import * as __import_glob__0_0_ from \"./content/a.md\";"),
         "{raw}"
     );
     let url = glob(
@@ -425,18 +460,8 @@ fn the_as_option_maps_to_a_query() {
         &r,
     );
     assert!(
-        url.contains("import(\"./content/a.md?url\").then((m) => m.default)"),
+        url.contains("() => import(\"./content/a.md\")") && !url.contains(".then("),
         "{url}"
-    );
-    // An explicit namespace import beside `as` stays a namespace.
-    let star = glob(
-        "const m = import.meta.glob(\"./content/*.md\", { as: \"raw\", eager: true, import: \"*\" });",
-        &file,
-        &r,
-    );
-    assert!(
-        star.starts_with("import * as __oj_glob0_0 from \"./content/a.md?raw\";"),
-        "{star}"
     );
     let bare = glob(
         "const m = import.meta.glob(\"./content/*.md\", { query: \"raw\" });",
@@ -444,30 +469,85 @@ fn the_as_option_maps_to_a_query() {
         &r,
     );
     assert!(bare.contains("import(\"./content/a.md?raw\")"), "{bare}");
-    let both = transform_glob(
+    // Beside `query` or `import`, `as` changes nothing.
+    let both = glob(
         "const m = import.meta.glob(\"./content/*.md\", { as: \"raw\", query: \"?x\" });",
         &file,
         &r,
-        &no_alias,
-        &mut Vec::new(),
-    )
-    .unwrap_err();
-    assert!(
-        both.0
-            .contains("\"as\" and \"query\" cannot be used together"),
-        "{both}"
     );
-    let named = transform_glob(
+    assert!(both.contains("import(\"./content/a.md?x\")"), "{both}");
+    let named = glob(
         "const m = import.meta.glob(\"./content/*.md\", { as: \"raw\", import: \"named\" });",
         &file,
         &r,
-        &no_alias,
-        &mut Vec::new(),
-    )
-    .unwrap_err();
+    );
     assert!(
-        named.0.contains("can only be \"default\" or \"*\""),
+        named.contains("import(\"./content/a.md\").then((m) => m[\"named\"])"),
         "{named}"
+    );
+}
+
+// Vite's JS import-glob plugin, which an unbundled environment (the dev
+// server) runs, still reads `as` (parseGlobOptions): the query, with the
+// default export for `raw`/`url`, and its two refusals.
+#[test]
+fn the_dev_plugin_reads_the_deprecated_as_option() {
+    let dir = fixture();
+    let r = root(&dir);
+    let file = r.join("index.ts");
+    let dev = |code: &str| {
+        let mut scopes = Vec::new();
+        transform_glob_as(code, &file, &r, &no_alias, &mut scopes, GlobPlugin::Dev)
+    };
+    let raw = dev("const m = import.meta.glob(\"./content/*.md\", { as: \"raw\", eager: true });")
+        .unwrap();
+    assert!(
+        raw.starts_with("import { default as __import_glob__0_0_ } from \"./content/a.md?raw\";"),
+        "{raw}"
+    );
+    let url = dev("const m = import.meta.glob(\"./content/*.md\", { as: \"url\" });").unwrap();
+    assert!(
+        url.contains("import(\"./content/a.md?url\").then((m) => m[\"default\"])"),
+        "{url}"
+    );
+    let other = dev("const m = import.meta.glob(\"./content/*.md\", { as: \"inline\" });").unwrap();
+    assert!(
+        other.contains("import(\"./content/a.md?inline\")") && !other.contains(".then("),
+        "{other}"
+    );
+    let both =
+        dev("const m = import.meta.glob(\"./content/*.md\", { as: \"raw\", query: \"?x\" });");
+    assert!(both
+        .unwrap_err()
+        .to_string()
+        .contains("cannot be used together"));
+    let named =
+        dev("const m = import.meta.glob(\"./content/*.md\", { as: \"raw\", import: \"named\" });");
+    assert!(named
+        .unwrap_err()
+        .to_string()
+        .contains("can only be \"default\" or \"*\""));
+}
+
+// The literal target is the final URL the caller hands in, written as it
+// is: Vite keeps a site's `#hash` on a file's URL (the caller appends it)
+// and none on a data URL (the caller does not).
+#[test]
+fn a_literal_target_is_written_as_the_caller_hands_it() {
+    let code = "const a = new URL(\"./img/a.png#frag\", import.meta.url);\nconst b = new URL(\"./img/b.png#frag\", import.meta.url);\n";
+    let sites = scan_import_meta_urls(code, "/app/index.ts").unwrap();
+    assert_eq!(sites.len(), 2);
+    let out = apply_import_meta_urls(
+        code,
+        &sites,
+        &[
+            MetaUrlTarget::Literal("data:image/png;base64,AAAA".into()),
+            MetaUrlTarget::Literal("/assets/b-abc123.png#frag".into()),
+        ],
+    );
+    assert_eq!(
+        out,
+        "const a = new URL(\"data:image/png;base64,AAAA\", '' + import.meta.url);\nconst b = new URL(\"/assets/b-abc123.png#frag\", '' + import.meta.url);\n"
     );
 }
 
@@ -495,10 +575,137 @@ fn case_insensitive_matching_and_the_importer_itself_is_skipped() {
     assert!(!own.contains("\"./index.ts\""), "{own}");
 }
 
+// rolldown's native plugin (utils.rs `glob_values`, `update_options`) reads
+// only the literal arguments: a variable pattern is no pattern (an empty
+// object), variable options are the defaults. `globEager` is no call of it.
 #[test]
-fn a_call_with_non_static_arguments_is_left_as_written() {
+fn arguments_that_are_not_literals_count_for_nothing() {
     let code = "const m = import.meta.glob(pattern);\nconst n = import.meta.globEager(\"./x\");";
-    assert_eq!(glob(code, Path::new("/app/x.ts"), Path::new("/app")), code);
+    assert_eq!(
+        glob(code, Path::new("/app/x.ts"), Path::new("/app")),
+        "const m = /* #__PURE__ */ Object.assign({});\nconst n = import.meta.globEager(\"./x\");"
+    );
+    let dir = fixture();
+    let r = root(&dir);
+    let out = glob(
+        "const m = import.meta.glob([\"./content/*.md\", other, `./content/*.json`], opts);",
+        &r.join("index.ts"),
+        &r,
+    );
+    assert!(
+        out.contains("\"./content/a.md\": () => import(\"./content/a.md\")"),
+        "{out}"
+    );
+    assert!(out.contains("\"./content/index.json\":"), "{out}");
+    let out = glob(
+        "const m = import.meta.glob(\"./content/*.md\", { eager, import: \"default\" });",
+        &r.join("index.ts"),
+        &r,
+    );
+    assert!(
+        out.contains("() => import(\"./content/a.md\").then((m) => m[\"default\"])"),
+        "{out}"
+    );
+}
+
+// The native plugin's `to_absolute_glob`: a pattern that is neither `/`,
+// `**`, `./` nor `../`-led and that the resolver (oj: the alias) cannot
+// make absolute warns and leaves the call as written. The call still
+// counts in the eager binding numbering of the calls after it.
+/// A virtual module (`\0`-led id) globs from the root and imports
+/// root-relative paths; its keys are root-relative, or base-relative with a
+/// `base` (the native plugin's `is_virtual_module`).
+#[test]
+fn a_virtual_module_globs_from_the_root_with_root_relative_imports() {
+    let dir = fixture();
+    let r = root(&dir);
+    let out = glob(
+        "export const v = import.meta.glob('/content/*.md');\nexport const vb = import.meta.glob('./*.md', { base: '/content' });",
+        Path::new("\0virtual:globs"),
+        &r,
+    );
+    assert!(
+        re(r#""/content/a\.md":\s*\(\)\s*=>\s*import\("/content/a\.md"\)"#).is_match(&out),
+        "{out}"
+    );
+    assert!(
+        re(r#""\./a\.md":\s*\(\)\s*=>\s*import\("/content/a\.md"\)"#).is_match(&out),
+        "{out}"
+    );
+    assert!(!out.contains(".//"), "{out}");
+}
+
+/// An alias replacement ending in `/` meets a `/`-led tail: the `//` folds.
+#[test]
+fn an_alias_replacement_with_a_trailing_slash_still_matches() {
+    let dir = fixture();
+    let r = root(&dir);
+    let content = format!("{}/", r.join("content").display());
+    let entries = vec![("~c".to_string(), content)];
+    let alias = |spec: &str| crate::glob::string_alias(&entries, spec);
+    let out = transform_glob(
+        "const m = import.meta.glob('~c/*.md');",
+        &r.join("index.ts"),
+        &r,
+        &alias,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(
+        out.contains("\"/content/a.md\": () => import(\"./content/a.md\")"),
+        "{out}"
+    );
+}
+
+/// A `#`-led pattern maps through the nearest package.json `imports`.
+#[test]
+fn a_subpath_imports_pattern_resolves_through_the_package_json() {
+    let dir = fixture();
+    let r = root(&dir);
+    fs::write(
+        r.join("package.json"),
+        r##"{ "name": "app", "imports": { "#content/*": "./content/*", "#pages": "./pages" } }"##,
+    )
+    .unwrap();
+    let out = glob(
+        "const m = import.meta.glob('#content/*.md', { eager: true });",
+        &r.join("src/index.ts"),
+        &r,
+    );
+    assert!(
+        out.contains("\"/content/a.md\": __import_glob__0_0_"),
+        "{out}"
+    );
+    assert!(out.contains("from \"../content/a.md\""), "{out}");
+    assert_eq!(
+        crate::glob::subpath_imports_glob(&r.join("src"), "#pages/*/page.tsx").as_deref(),
+        None,
+        "an exact key takes no tail"
+    );
+    assert_eq!(
+        crate::glob::subpath_imports_glob(&r.join("src"), "#content/x/*.md"),
+        Some(r.join("content/x/*.md").to_string_lossy().into_owned())
+    );
+}
+
+#[test]
+fn an_unresolvable_bare_pattern_leaves_the_call_as_written() {
+    let dir = fixture();
+    let r = root(&dir);
+    let code = "const m = import.meta.glob(\"pkg/*.md\");\nconst n = import.meta.glob([\"./content/*.md\", \"!pkg/*.md\"]);\nconst e = import.meta.glob(\"./content/*.md\", { eager: true });";
+    let out = glob(code, &r.join("index.ts"), &r);
+    assert!(
+        out.contains("const m = import.meta.glob(\"pkg/*.md\");\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("const n = import.meta.glob([\"./content/*.md\", \"!pkg/*.md\"]);\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("import * as __import_glob__2_0_ from \"./content/a.md\";"),
+        "{out}"
+    );
 }
 
 // Vite's vite:worker-import-meta-url and vite:asset-import-meta-url on a
@@ -615,11 +822,11 @@ fn a_template_asset_url_becomes_the_eager_url_glob_lookup() {
     );
     let expanded = glob(&out, &id, &r);
     assert!(
-        expanded.contains("import __oj_glob0_0 from \"./img/a.png?url\";"),
+        expanded.contains("import { default as __import_glob__0_0_ } from \"./img/a.png?url\";"),
         "{expanded}"
     );
     assert!(
-        expanded.contains("\"./img/b.png\": __oj_glob0_1"),
+        expanded.contains("\"./img/b.png\": __import_glob__0_1_"),
         "{expanded}"
     );
 }
@@ -775,7 +982,7 @@ fn a_glob_inside_a_string_or_comment_is_left_alone() {
         "{out}"
     );
     assert!(
-        !out.contains("import __oj_glob"),
+        !out.contains("__import_glob__"),
         "a comment's eager glob hoists nothing:\n{out}"
     );
     assert!(
@@ -851,4 +1058,203 @@ fn a_worker_url_carries_the_options_worker_type() {
         ));
         assert!(out.contains(&spec), "{code}: {out}");
     }
+}
+
+// The native plugin's text for a named lazy import (utils.rs
+// `generate_glob_object_expression`): `.then((m) => m["x"])`, the parameter
+// in parentheses.
+#[test]
+fn a_named_lazy_import_is_written_as_the_native_plugin_writes_it() {
+    let dir = fixture();
+    let r = root(&dir);
+    let out = glob(
+        "const m = import.meta.glob(\"./content/*.md\", { import: \"x\" });",
+        &r.join("index.ts"),
+        &r,
+    );
+    assert!(
+        out.contains("\"./content/a.md\": () => import(\"./content/a.md\").then((m) => m[\"x\"])"),
+        "{out}"
+    );
+    assert!(!out.contains("then(m =>"), "{out}");
+}
+
+// The native plugin's `update_options`: properties are read in order and
+// the last of the right type wins; a template literal is skipped as a
+// `query` string and as a query object's value (`_ => continue`), while a
+// pattern may be one; the arguments parse as the file does, so a TypeScript
+// `as const` on a pattern is looked through.
+#[test]
+fn options_are_read_as_the_native_plugin_reads_them() {
+    let dir = fixture();
+    let r = root(&dir);
+    let file = r.join("index.ts");
+    let eager = glob(
+        "const m = import.meta.glob(\"./content/*.md\", { eager: false, eager: true });",
+        &file,
+        &r,
+    );
+    assert!(
+        eager.starts_with("import * as __import_glob__0_0_ from \"./content/a.md\";"),
+        "{eager}"
+    );
+    let lazy = glob(
+        "const m = import.meta.glob(\"./content/*.md\", { eager: true, eager: false });",
+        &file,
+        &r,
+    );
+    assert!(lazy.contains("() => import(\"./content/a.md\")"), "{lazy}");
+    let no_query = glob(
+        "const m = import.meta.glob(\"./content/*.md\", { query: { lang: `en`, raw: true } });",
+        &file,
+        &r,
+    );
+    assert!(
+        no_query.contains("() => import(\"./content/a.md?raw=true\")"),
+        "{no_query}"
+    );
+    let only_template = glob(
+        "const m = import.meta.glob(\"./content/*.md\", { query: { lang: `en` } });",
+        &file,
+        &r,
+    );
+    assert!(
+        only_template.contains("() => import(\"./content/a.md\")"),
+        "{only_template}"
+    );
+    let template_query = glob(
+        "const m = import.meta.glob(\"./content/*.md\", { query: `?raw` });",
+        &file,
+        &r,
+    );
+    assert!(
+        template_query.contains("() => import(\"./content/a.md\")"),
+        "{template_query}"
+    );
+    let as_const = glob(
+        "const m = import.meta.glob('./content/*.md' as const, { eager: true } as const);",
+        &file,
+        &r,
+    );
+    assert!(
+        as_const.starts_with("import * as __import_glob__0_0_ from \"./content/a.md\";"),
+        "{as_const}"
+    );
+    // In a JavaScript module the same text does not parse and the call is
+    // left as written.
+    let js = glob(
+        "const m = import.meta.glob('./content/*.md' as const);",
+        &r.join("index.js"),
+        &r,
+    );
+    assert!(
+        js.contains("import.meta.glob('./content/*.md' as const)"),
+        "{js}"
+    );
+}
+
+// An eager named import of an export that is no identifier name is quoted
+// (`to_module_import_export_name_with_ascii`).
+#[test]
+fn an_eager_import_of_a_non_identifier_export_is_quoted() {
+    let dir = fixture();
+    let r = root(&dir);
+    let out = glob(
+        "const m = import.meta.glob(\"./content/*.md\", { eager: true, import: \"foo-bar\" });",
+        &r.join("index.ts"),
+        &r,
+    );
+    assert!(
+        out.starts_with("import { \"foo-bar\" as __import_glob__0_0_ } from \"./content/a.md\";import { \"foo-bar\" as __import_glob__0_1_ } from \"./content/b.md\";"),
+        "{out}"
+    );
+    let plain = glob(
+        "const m = import.meta.glob(\"./content/*.md\", { eager: true, import: \"fooBar\" });",
+        &r.join("index.ts"),
+        &r,
+    );
+    assert!(
+        plain.starts_with("import { fooBar as __import_glob__0_0_ } from \"./content/a.md\";"),
+        "{plain}"
+    );
+}
+
+// `import.meta.glob()` with no argument returns early in the plugin
+// (utils.rs: `let Some(arg) = call_expr.arguments.first() else { return
+// true }`) before a call is collected: it stays as written and the calls
+// after it are numbered as if it were not there.
+#[test]
+fn a_glob_call_without_arguments_is_left_as_written_and_not_numbered() {
+    let dir = fixture();
+    let r = root(&dir);
+    let out = glob(
+        "const m = import.meta.glob();\nconst e = import.meta.glob('./content/*.md', { eager: true });",
+        &r.join("index.ts"),
+        &r,
+    );
+    assert!(out.contains("const m = import.meta.glob();\n"), "{out}");
+    assert!(
+        out.starts_with("import * as __import_glob__0_0_ from \"./content/a.md\";"),
+        "{out}"
+    );
+    assert!(!out.contains("__import_glob__1_"), "{out}");
+}
+
+// A virtual module has no directory for a relative pattern to resolve
+// from: `In virtual modules, all globs must start with '/'` (utils.rs
+// `eval_glob_expr`), unless `base` gives it one.
+#[test]
+fn a_virtual_modules_relative_pattern_without_a_base_is_an_error() {
+    let dir = fixture();
+    let r = root(&dir);
+    let err = transform_glob(
+        "export const v = import.meta.glob('./content/*.md');",
+        Path::new("\0virtual:globs"),
+        &r,
+        &no_alias,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(
+        err.0
+            .contains("In virtual modules, all globs must start with '/'"),
+        "{err}"
+    );
+    // A `/` pattern, a based one, or no pattern at all is fine.
+    let out = glob(
+        "export const a = import.meta.glob('/content/*.md');\nexport const b = import.meta.glob('./*.md', { base: '/content' });\nexport const c = import.meta.glob([]);",
+        Path::new("\0virtual:globs"),
+        &r,
+    );
+    assert!(out.contains("\"/content/a.md\""), "{out}");
+    assert!(
+        out.contains("export const c = /* #__PURE__ */ Object.assign({});"),
+        "{out}"
+    );
+}
+
+// The plugin's `Object.keys(…)` / `Object.values(…)` forms take the glob
+// call as the method's one argument (`let [arg] = call_expr.arguments`);
+// with another argument, the glob is an ordinary call.
+#[test]
+fn object_keys_with_another_argument_is_an_ordinary_glob() {
+    let dir = fixture();
+    let r = root(&dir);
+    let file = r.join("index.ts");
+    let keys = glob(
+        "const k = Object.keys(import.meta.glob(\"./content/*.md\"));",
+        &file,
+        &r,
+    );
+    assert!(keys.contains("\"./content/a.md\": 0"), "{keys}");
+    let extra = glob(
+        "const k = Object.keys(import.meta.glob(\"./content/*.md\"), extra);",
+        &file,
+        &r,
+    );
+    assert!(
+        extra.contains("\"./content/a.md\": () => import(\"./content/a.md\")"),
+        "{extra}"
+    );
+    assert!(!extra.contains(": 0"), "{extra}");
 }
