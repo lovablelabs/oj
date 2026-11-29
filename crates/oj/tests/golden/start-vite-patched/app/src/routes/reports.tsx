@@ -21,7 +21,13 @@ function Reports() {
   }, []);
   return (
     <section>
-      <ReportTable rows={[["q1", 3], ["q2", 4], ["q3", 5]]} />
+      <ReportTable
+        rows={[
+          ["q1", 3],
+          ["q2", 4],
+          ["q3", 5],
+        ]}
+      />
       <p>total {total}</p>
     </section>
   );

@@ -9,5 +9,12 @@ export const Route = createFileRoute("/docs")({
 });
 
 function Docs() {
-  return <pre>{renderTable([["install", 1], ["configure", 2]])}</pre>;
+  return (
+    <pre>
+      {renderTable([
+        ["install", 1],
+        ["configure", 2],
+      ])}
+    </pre>
+  );
 }

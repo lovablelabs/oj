@@ -59,7 +59,13 @@ function stylexOptions(side: "ui" | "app") {
 // for the side's files and its `generateBundle` over the side's rules.
 function side(instance: StylexPlugin, name: string, owns: (id: string) => boolean): Plugin {
   const mine = new Set<string>();
-  const { writeBundle: _write, configureServer: _serve, handleHotUpdate: _hmr, transformIndexHtml: _html, ...hooks } = instance;
+  const {
+    writeBundle: _write,
+    configureServer: _serve,
+    handleHotUpdate: _hmr,
+    transformIndexHtml: _html,
+    ...hooks
+  } = instance;
   const transform = instance.transform as (this: unknown, code: string, id: string) => unknown;
   const generateBundle = instance.generateBundle as (this: unknown, options: unknown, bundle: unknown) => unknown;
   return {
