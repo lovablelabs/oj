@@ -103,18 +103,19 @@ fn etag_of(res: &crate::Response) -> String {
     res.headers["etag"].to_str().unwrap().to_string()
 }
 
-/// Polls `/src/main.js` with `etag` until the watcher's work shows: a 200
-/// whose body `is_new` accepts. A 304 is the old output still standing; a
-/// 200 of another body, or a 500, is a compile that raced the write and
-/// read it half done.
+/// Polls `path` with `etag` until the watcher's work shows: a 200 whose
+/// body `is_new` accepts. A 304 is the old output still standing; a 200 of
+/// another body, or a 500, is a compile that raced the write and read it
+/// half done.
 async fn served_anew(
     server: &crate::Server,
+    path: &str,
     etag: &str,
     is_new: impl Fn(&str) -> bool,
 ) -> crate::Response {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
-        let res = server.request(with_etag("/src/main.js", etag)).await;
+        let res = server.request(with_etag(path, etag)).await;
         if res.status == 200 && is_new(&res.body) {
             return res;
         }
@@ -163,7 +164,10 @@ async fn a_glob_whose_matches_changed_gets_a_new_etag_with_its_file_unchanged() 
 
     // A page joins the glob. The importer's file is as it was.
     app.write(&[("src/pages/b.js", "export default \"b\";\n")]);
-    let joined = served_anew(&server, &etag, |body| body.contains("/src/pages/b.js")).await;
+    let joined = served_anew(&server, "/src/main.js", &etag, |body| {
+        body.contains("/src/pages/b.js")
+    })
+    .await;
     assert!(
         joined.body.contains("/src/pages/a.js"),
         "the importer lost the first page:\n{}",
@@ -180,7 +184,10 @@ async fn a_glob_whose_matches_changed_gets_a_new_etag_with_its_file_unchanged() 
     // tag (Vite's is of the code alone, so a browser holding the first
     // copy has the current one).
     std::fs::remove_file(app.root.join("src/pages/b.js")).unwrap();
-    let left = served_anew(&server, &joined_etag, |body| body == first.body).await;
+    let left = served_anew(&server, "/src/main.js", &joined_etag, |body| {
+        body == first.body
+    })
+    .await;
     assert_eq!(etag_of(&left), etag);
 }
 
@@ -201,7 +208,7 @@ async fn an_edit_within_one_server_gets_a_new_etag() {
     assert_eq!(again.status, 304, "{}", again.body);
 
     app.write(&[("src/main.js", "export const n = 1234;\n")]);
-    let edited = served_anew(&server, &etag, |body| body.contains("1234")).await;
+    let edited = served_anew(&server, "/src/main.js", &etag, |body| body.contains("1234")).await;
     let edited_etag = etag_of(&edited);
     assert_ne!(edited_etag, etag);
     let current = server
@@ -211,14 +218,45 @@ async fn an_edit_within_one_server_gets_a_new_etag() {
 
     // Back to the first source: the first output, and the first tag.
     app.write(&[("src/main.js", "export const n = 1;\n")]);
-    let back = served_anew(&server, &edited_etag, |body| body == first.body).await;
+    let back = served_anew(&server, "/src/main.js", &edited_etag, |body| {
+        body == first.body
+    })
+    .await;
     assert_eq!(etag_of(&back), etag);
+}
 
-    // An edit above the code moves the map and nothing else the browser
-    // sees. The tag is of the whole body, map included, so the browser gets
-    // the new map (Vite's tag is of the code, and it answers 304 here).
-    app.write(&[("src/main.js", "// a note\n\nexport const n = 1;\n")]);
-    let noted = served_anew(&server, &etag, |body| body != first.body).await;
-    assert!(noted.body.contains("sourceMappingURL="), "{}", noted.body);
-    assert_ne!(etag_of(&noted), etag, "the tag follows the map");
+/// The code before its `sourceMappingURL` line.
+fn code_of(body: &str) -> &str {
+    body.split("\n//# sourceMappingURL=").next().unwrap()
+}
+
+/// An edit the compile drops, a type annotation, moves the map and nothing
+/// else the browser sees. The tag is of the whole body, map included, so
+/// the browser gets the new map. Vite's tag is of the code and its `send`
+/// appends the map after the comparison, so it answers 304 here.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_that_moves_only_the_map_gets_a_new_etag() {
+    let app = App::new(&[
+        ("package.json", r#"{"name":"etag-map","version":"1.0.0"}"#),
+        ("src/main.ts", "export const n = 1;\n"),
+        ("index.html", INDEX_HTML),
+    ]);
+    let server = app.serve().await;
+    let first = server.get("/src/main.ts").await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert!(first.body.contains("sourceMappingURL="), "{}", first.body);
+    let etag = etag_of(&first);
+
+    app.write(&[("src/main.ts", "export const n: number = 1;\n")]);
+    let typed = served_anew(&server, "/src/main.ts", &etag, |body| body != first.body).await;
+    assert_eq!(
+        code_of(&typed.body),
+        code_of(&first.body),
+        "the compile dropped the annotation: the code is as it was"
+    );
+    assert_ne!(etag_of(&typed), etag, "the tag follows the map");
+    let current = server
+        .request(with_etag("/src/main.ts", &etag_of(&typed)))
+        .await;
+    assert_eq!(current.status, 304, "{}", current.body);
 }

@@ -775,8 +775,8 @@ async fn serve_compiled_from(
     // rather than the compiled code alone: the glue, the env values a
     // classic script gets inline and the map are in it, so the tag follows
     // each with no stamp of its own, and an edit that moves only the map (a
-    // comment above the code) reaches the browser, where Vite, whose `send`
-    // appends the map after its comparison, answers 304.
+    // type annotation, which the compile drops) reaches the browser, where
+    // Vite's `send`, appending the map after its comparison, answers 304.
     let etag = crate::etag::weak_etag(&blake3::hash(body.as_bytes()).to_hex()[..16]);
     if query.is_none() && crate::etag::not_modified(headers, &etag) {
         return (
