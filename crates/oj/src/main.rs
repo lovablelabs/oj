@@ -147,8 +147,9 @@ enum Command {
         /// Output directory (default: dist). `--out` is accepted as an alias.
         #[arg(long = "outDir", alias = "out")]
         out: Option<PathBuf>,
-        /// Build the given entry for server-side rendering.
-        #[arg(long)]
+        /// Build the given entry for server-side rendering; a bare `--ssr`
+        /// is `build.ssr: true` (the configured inputs).
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         ssr: Option<String>,
         /// Set env mode (Vite's -m/--mode).
         #[arg(short = 'm', long)]

@@ -99,13 +99,23 @@ impl StartConfig {
     }
 
     /// `#tanstack-start-entry`: the app's start entry as Start resolved it
-    /// (see [`StartEntries`]), else oj's stub of the framework's default
-    /// entry (`export const startInstance = undefined`). The client needs
-    /// the real file too: `functionMiddleware` wraps server-fn calls in the
-    /// browser.
+    /// (see [`StartEntries`]); without one, a build enters the framework's
+    /// default entry file where the extracted alias points
+    /// (`@tanstack/react-start/dist/plugin/default-entry/start.ts`), as
+    /// `vite build` bundles it: the server's chunk is `assets/start-<hash>.js`,
+    /// keyed in the manifest by that file. The dev bundle (and a build with
+    /// no extracted alias) takes oj's stub of the same default (`export
+    /// const startInstance = undefined`). The client needs the real file
+    /// too: `functionMiddleware` wraps server-fn calls in the browser.
     pub fn start_entry(&self) -> PathBuf {
         StartEntries::resolve(&self.config, &self.root)
             .start
+            .or_else(|| match self.command {
+                Command::Build => {
+                    start_alias_file(&self.config, &self.root, "#tanstack-start-entry")
+                }
+                Command::Serve => None,
+            })
             .unwrap_or_else(|| self.cache.join("start-entry.ts"))
     }
 
@@ -219,32 +229,48 @@ impl StartConfig {
     }
 
     /// The client environment's export conditions: Vite's defaults with the
-    /// user's `resolve.conditions`, dev or prod flavored by the command.
+    /// user's `resolve.conditions`, the `development|production` placeholder
+    /// by NODE_ENV (Vite's `isProduction`): a build under `.env`
+    /// `NODE_ENV=development` resolves the development condition too.
     pub fn client_conditions(&self) -> Vec<String> {
-        oj_config::resolve_conditions_for(&self.config, "client", self.command == Command::Serve)
+        oj_config::resolve_conditions_for(&self.config, "client", !self.is_production())
+    }
+
+    /// Vite's define plugin's `process.env.NODE_ENV` for a bundle (under
+    /// `global` and `globalThis` too for the client): the app env's NODE_ENV
+    /// (the shell's, else `.env`'s `development`, else production). Applied
+    /// after the plugins' defines: Start's config hook defines the key from
+    /// `process.env.NODE_ENV` as the hook sees it, which under Vite is the
+    /// app env's already, while oj's plugin host resolves the config under
+    /// production, so its value would make a development build production.
+    fn node_env_defines(&self, client: bool) -> Vec<(String, String)> {
+        let node_env = serde_json::Value::String(self.node_env().to_string()).to_string();
+        let mut out = vec![("process.env.NODE_ENV".to_string(), node_env.clone())];
+        if client {
+            out.push(("global.process.env.NODE_ENV".to_string(), node_env.clone()));
+            out.push(("globalThis.process.env.NODE_ENV".to_string(), node_env));
+        }
+        out
     }
 
     /// The defines of a client bundle, in application order (a later key
-    /// wins): Vite's define plugin's `process.env` (an empty object, NODE_ENV
-    /// its one key, under `global` and `globalThis` too), the server-fn base
-    /// Start's plugin defines, `import.meta.env`, then the config's `define`,
-    /// the client environment's own and what plugin config hooks added, as
-    /// Vite's define plugin layers them. No `global` alias and no banner: a
-    /// chunk of `vite build` carries neither.
+    /// wins): Vite's define plugin's `process.env` (an empty object, under
+    /// `global` and `globalThis` too), the server-fn base Start's plugin
+    /// defines, `import.meta.env`, then the config's `define`, the client
+    /// environment's own and what plugin config hooks added, as Vite's
+    /// define plugin layers them, and last NODE_ENV from the app env (see
+    /// [`StartConfig::node_env_defines`]). No `global` alias and no banner:
+    /// a chunk of `vite build` carries neither.
     pub fn client_defines(
         &self,
         env_delta: &[(String, String)],
         plugin_defines: &[(String, String)],
     ) -> Vec<(String, String)> {
-        let node_env = serde_json::Value::String(self.node_env().to_string()).to_string();
         let fn_base = serde_json::Value::String(SERVER_FN_BASE.to_string()).to_string();
         let mut out = vec![
             ("process.env".to_string(), "{}".to_string()),
             ("global.process.env".to_string(), "{}".to_string()),
             ("globalThis.process.env".to_string(), "{}".to_string()),
-            ("process.env.NODE_ENV".to_string(), node_env.clone()),
-            ("global.process.env.NODE_ENV".to_string(), node_env.clone()),
-            ("globalThis.process.env.NODE_ENV".to_string(), node_env),
             (
                 "process.env.TSS_SERVER_FN_BASE".to_string(),
                 fn_base.clone(),
@@ -267,14 +293,16 @@ impl StartConfig {
         out.extend(oj_config::config_defines(&self.config));
         out.extend(oj_config::environment_defines(&self.config, "client"));
         out.extend(plugin_defines.iter().cloned());
+        out.extend(self.node_env_defines(true));
         // Later layers win, and an `import.meta.env.X` they define joins the
         // `import.meta.env` object, as Vite's define plugin folds the user's
         // env defines into the object it replaces `import.meta.env` with.
         oj_env::fold_env_keys_into_object(out)
     }
 
-    /// The server bundle's defines: NODE_ENV and the server-fn base the
-    /// framework reads, `import.meta.env` for the server, then the config's.
+    /// The server bundle's defines: the server-fn base the framework reads,
+    /// `import.meta.env` for the server, then the config's, and last NODE_ENV
+    /// from the app env (see [`StartConfig::node_env_defines`]).
     pub fn server_defines(
         &self,
         env_name: &str,
@@ -282,10 +310,6 @@ impl StartConfig {
         plugin_defines: &[(String, String)],
     ) -> Vec<(String, String)> {
         let mut out = vec![
-            (
-                "process.env.NODE_ENV".to_string(),
-                serde_json::Value::String(self.node_env().to_string()).to_string(),
-            ),
             (
                 "process.env.TSS_SERVER_FN_BASE".to_string(),
                 serde_json::Value::String(SERVER_FN_BASE.to_string()).to_string(),
@@ -306,6 +330,7 @@ impl StartConfig {
         out.extend(oj_config::config_defines(&self.config));
         out.extend(oj_config::environment_defines(&self.config, env_name));
         out.extend(plugin_defines.iter().cloned());
+        out.extend(self.node_env_defines(false));
         oj_env::fold_env_keys_into_object(out)
     }
 
@@ -434,12 +459,14 @@ pub(crate) fn write_server_fn_resolver(
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if matches!(
-                path.extension().and_then(|e| e.to_str()),
-                // Start's compiler takes `.[cm]?[tj]sx?`: a server function
-                // in a .js or .jsx module has an entry too.
-                Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs")
-            ) {
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                // Start's compiler takes `.[cm]?[tj]sx?` (its
+                // TRANSFORM_ID_REGEX): a server function in a .js, .jsx or
+                // .mts module has an entry too.
+                .is_some_and(code::is_script_ext)
+            {
                 files.push(path);
             }
         }
@@ -459,7 +486,25 @@ pub(crate) fn write_server_fn_resolver(
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let fns = oj_compiler::server_fns::find_server_fns(&code, &rel, &app_modules);
+        // Start's `serverFnsById` merges what the client and the ssr
+        // compiles each found (the two caller environments, whose candidate
+        // walks differ), so the manifest lists the union.
+        let mut fns = oj_compiler::server_fns::find_server_fns_for(
+            &code,
+            &rel,
+            &app_modules,
+            oj_compiler::server_fns::Env::Client,
+        );
+        for f in oj_compiler::server_fns::find_server_fns_for(
+            &code,
+            &rel,
+            &app_modules,
+            oj_compiler::server_fns::Env::Server,
+        ) {
+            if !fns.iter().any(|known| known.handler == f.handler) {
+                fns.push(f);
+            }
+        }
         if fns.is_empty() {
             continue;
         }
@@ -685,6 +730,56 @@ fn environment_build_str(
         .and_then(|b| b.get(field))
         .and_then(|v| v.as_str())
         .map(str::to_string)
+}
+
+/// `build.minify` of the `env_name` environment as the config states it
+/// (`environments.<name>.build.minify`: the resolved value when the config
+/// came through extraction, else the user's own; a top-level `build.minify`
+/// the user set reaches every environment, as Vite's resolveConfig merges
+/// it in): on or off, and the minifier it names. `None` when neither names
+/// one, so the caller applies the environment's Vite default (`'oxc'` for
+/// the client, `false` for a server).
+pub(crate) fn environment_minify_setting(
+    config: &oj_config::OjConfig,
+    env_name: &str,
+) -> Option<(bool, oj_config::Minifier)> {
+    let own = config
+        .environments
+        .as_ref()
+        .and_then(|e| e.get(env_name))
+        .and_then(|e| e.get("build"))
+        .and_then(|b| b.get("minify"))
+        .and_then(|v| match v {
+            serde_json::Value::Bool(b) => Some(oj_config::BoolOrString::Bool(*b)),
+            serde_json::Value::String(s) => Some(oj_config::BoolOrString::Str(s.clone())),
+            _ => None,
+        });
+    let value = own.or_else(|| config.build.as_ref().and_then(|b| b.minify.clone()))?;
+    Some(match value {
+        oj_config::BoolOrString::Bool(false) => (false, oj_config::Minifier::Off),
+        oj_config::BoolOrString::Str(s) if s == "false" => (false, oj_config::Minifier::Off),
+        oj_config::BoolOrString::Str(s) if s == "esbuild" => (true, oj_config::Minifier::Esbuild),
+        _ => (true, oj_config::Minifier::Oxc),
+    })
+}
+
+/// `build.sourcemap` of the `env_name` environment: its own
+/// (`environments.<name>.build.sourcemap`, the resolved value when the
+/// config came through extraction), else the top-level `build.sourcemap`
+/// when the user set one (Vite's resolveConfig merges it into every
+/// environment); `None` when neither sets it.
+pub(crate) fn environment_sourcemap_setting(
+    config: &oj_config::OjConfig,
+    env_name: &str,
+) -> Option<oj_config::Sourcemap> {
+    oj_config::environment_build_sourcemap(config, env_name).or_else(|| {
+        config
+            .build
+            .as_ref()
+            .and_then(|b| b.sourcemap.as_ref())
+            .is_some()
+            .then(|| oj_config::build_sourcemap(config))
+    })
 }
 
 /// `build.assetsDir` of the `env_name` environment: its own before the top

@@ -858,11 +858,14 @@ fn strip_type_exports(code: &str, path: &str) -> Option<(String, Vec<Applied>)> 
             Statement::ExportAllDeclaration(e) if e.export_kind.is_type() => {
                 whole(&mut edits, &mut whole_statements, e.span);
             }
+            // `export declare const|function|class|enum|namespace …` is
+            // type-only too: Babel's parser gives an `export declare` the
+            // export kind `type`.
             Statement::ExportDeclaration(e)
                 if matches!(
                     e.declaration,
                     Declaration::TSTypeAliasDeclaration(_) | Declaration::TSInterfaceDeclaration(_)
-                ) =>
+                ) || e.declaration.declare() =>
             {
                 whole(&mut edits, &mut whole_statements, e.span);
             }
@@ -1448,6 +1451,38 @@ mod tests {
         let out = dce(before, "() => h");
         assert!(!out.lines().any(|l| l.trim() == ";"), "{out}");
         assert!(!out.contains("const h") && !out.contains("type T"), "{out}");
+    }
+
+    // router-utils' `stripTypeExports` drops every `ExportNamedDeclaration`
+    // whose `exportKind` is `type`, which Babel's parser gives an `export
+    // declare …` of any kind; a plain `export const` stays. An import only
+    // a declaration's type annotation named stays as Babel's scope leaves
+    // it (a type annotation's reference is no reference to it, so the
+    // import was never a candidate), while one a type alias read goes.
+    #[test]
+    fn an_export_declare_is_a_type_export() {
+        let before = "import type { T } from './t'\nimport { U } from './u'\nimport { V } from './v'\nimport { W } from './w'\nexport declare const x: U\nexport declare function f(v: V): void\nexport declare class C {}\nexport declare enum E { A }\nexport declare namespace N { const n: number }\nexport declare type A = W\nexport const keep = keep1(() => 1)\nexport const s = keep(() => helper)\nfunction helper() { return 1 }\n";
+        let out = dce(before, "() => helper");
+        for gone in [
+            "export declare",
+            "declare const x",
+            "declare function f",
+            "declare class C",
+            "declare enum E",
+            "declare namespace N",
+            "type A",
+            "import type { T }",
+            "import { W }",
+            "helper",
+        ] {
+            assert!(!out.contains(gone), "{gone} left in:\n{out}");
+        }
+        assert!(
+            out.contains("import { U } from './u'\nimport { V } from './v'\n"),
+            "{out}"
+        );
+        assert!(out.contains("export const keep = keep1(() => 1)"), "{out}");
+        assert_eq!(out.split('\n').count(), before.split('\n').count(), "{out}");
     }
 
     // The reviewer's cases, each with what babel-dead-code-elimination

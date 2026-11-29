@@ -1,0 +1,1 @@
+(function(){function e(e){return new Worker(`/assets/inner-HASH.js`,{name:e?.name})}new e,self.onmessage=()=>{self.postMessage([`/assets/big-HASH.png`,`/assets/a-HASH.css`,new URL(`/assets/big-HASH.png`,``+self.location.href).href,`/assets/inner-HASH.js`])}})();

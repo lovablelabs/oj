@@ -1,0 +1,1 @@
+(function(){self.onmessage=()=>{self.postMessage([`production`,!1,self.location.href,`/`])}})();

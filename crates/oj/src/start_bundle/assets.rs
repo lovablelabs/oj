@@ -243,13 +243,31 @@ impl Styles {
     }
 
     pub fn new(start: &StartConfig) -> Styles {
+        /// The client environment's `build.cssMinify`, as Vite resolves it
+        /// (build.ts: the user's `cssMinify`, else whether the environment's
+        /// own `build.minify` is on, `environments.client.build.minify`
+        /// before the top level's): `environments.client.build.minify:
+        /// false` leaves the client's sheets unminified too.
+        fn client_css_minify(config: &oj_config::OjConfig) -> bool {
+            let css_minify_set = config
+                .build
+                .as_ref()
+                .and_then(|b| b.css_minify.as_ref())
+                .is_some();
+            if css_minify_set {
+                return oj_config::build_css_minify(config, false);
+            }
+            super::environment_minify_setting(config, "client")
+                .map(|(on, _)| on)
+                .unwrap_or_else(|| oj_config::build_css_minify(config, false))
+        }
         Styles {
             root: start.root.clone(),
             css: start.config.css.clone(),
             inline_limit: client_inline_limit(&start.config),
             modules: oj_server::css_modules_options(&start.config),
             engines: StyleEngines::default(),
-            minify_client: oj_config::build_css_minify(&start.config, false),
+            minify_client: client_css_minify(&start.config),
             minify_ssr: oj_config::build_css_minify(&start.config, true),
             dev: !start.is_production(),
             targets: oj_config::build_css_targets(&start.config),
@@ -257,6 +275,12 @@ impl Styles {
             dev_sheets: Mutex::new(HashMap::new()),
             dev_stamp: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The client's `cssMinify`, for the tests.
+    #[cfg(test)]
+    pub fn minify_client_for_tests(&self) -> bool {
+        self.minify_client
     }
 
     pub fn root(&self) -> &Path {
@@ -426,6 +450,49 @@ pub(crate) struct WorkerBundle {
     pub css: Vec<String>,
 }
 
+/// The first plugin of a client or server bundle: once the chunks are
+/// rendered, its generateBundle drops the `?url` sheets no chunk's code
+/// uses (see [`Emitter::prune_unused_url_sheets`]), ahead of the hooks that
+/// read the bundle's assets (the host's generateBundle, the manifest).
+pub(crate) struct UrlSheetPruner {
+    pub emitter: Arc<Emitter>,
+}
+
+impl std::fmt::Debug for UrlSheetPruner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UrlSheetPruner")
+    }
+}
+
+impl Plugin for UrlSheetPruner {
+    fn name(&self) -> Cow<'static, str> {
+        Cow::Borrowed("oj:start-url-sheets")
+    }
+
+    fn register_hook_usage(&self) -> rolldown_plugin::HookUsage {
+        rolldown_plugin::HookUsage::GenerateBundle
+    }
+
+    async fn generate_bundle(
+        &self,
+        _ctx: &PluginContext,
+        args: &mut rolldown_plugin::HookGenerateBundleArgs<'_>,
+    ) -> rolldown_plugin::HookNoopReturn {
+        let workers = self.emitter.worker_bundle_codes();
+        let codes: Vec<&str> = args
+            .bundle
+            .iter()
+            .filter_map(|o| match o {
+                rolldown_common::Output::Chunk(c) => Some(c.code.as_str()),
+                rolldown_common::Output::Asset(_) => None,
+            })
+            .chain(workers.iter().map(String::as_str))
+            .collect();
+        self.emitter.prune_unused_url_sheets(&codes);
+        Ok(())
+    }
+}
+
 /// Bundles a worker entry on its own (Vite's bundleWorkerEntry), given the
 /// entry and its bundle chain (the workers importing it, then the entry).
 pub(crate) type WorkerBundler = Arc<
@@ -593,6 +660,14 @@ pub(crate) struct Emitter {
     /// The first worker bundle that failed: the parent bundle reports it as a
     /// failed load of the worker, and the worker's own error is what Vite shows.
     worker_error: Mutex<Option<String>>,
+    /// The `?url` sheets written since the last bundle's pruning, by the
+    /// `?url` module's id with the URL written into it (see
+    /// [`Emitter::prune_unused_url_sheets`]).
+    url_sheets: Mutex<Vec<(String, String)>>,
+    /// The `?url` sheet URLs a pruned bundle's chunks use: a later bundle
+    /// on this emitter (the server's, sharing the client's) never removes
+    /// their files.
+    kept_url_sheets: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Emitter {
@@ -629,7 +704,82 @@ impl Emitter {
             worker_bundling: Mutex::new(HashMap::new()),
             worker_files: Mutex::new(Default::default()),
             worker_error: Mutex::new(None),
+            url_sheets: Mutex::new(Vec::new()),
+            kept_url_sheets: Mutex::new(Default::default()),
         }
+    }
+
+    /// Vite's css-post emits a `?url` stylesheet for a `__VITE_CSS_URL__`
+    /// placeholder it finds in a rendered chunk's code: a `?url` import
+    /// whose binding no chunk uses (its module tree-shaken, or kept for its
+    /// imports' side effects with the unused export dropped) emits no sheet,
+    /// so the sheet has no manifest row and no chunk lists it under
+    /// `assets`. oj writes the sheet as the import loads (the module takes
+    /// its URL as a string), so once the bundle is rendered the sheets whose
+    /// URL no chunk of `codes` carries go: the file, its row, the record of
+    /// it as the module's asset. A sheet of the same bytes as a chunk's
+    /// sheet (which rolldown's emitter would have given the first name)
+    /// stays. The sheets kept are remembered: a later bundle on this emitter
+    /// (the server's, sharing the client's) prunes its own loads only and
+    /// never removes a file the client's chunks use.
+    pub fn prune_unused_url_sheets(&self, codes: &[&str]) {
+        let records: Vec<(String, String)> = std::mem::take(&mut *self.url_sheets.lock().unwrap());
+        if records.is_empty() {
+            return;
+        }
+        // The URL as a string literal of the rendered code, whichever
+        // quotes the printer chose (a minifier prints a template literal).
+        let quoted = |url: &str| ['"', '\'', '`'].map(|q| format!("{q}{url}{q}"));
+        let used: std::collections::HashSet<String> = records
+            .iter()
+            .filter(|(_, url)| {
+                let forms = quoted(url);
+                codes
+                    .iter()
+                    .any(|code| forms.iter().any(|form| code.contains(form.as_str())))
+            })
+            .map(|(_, url)| url.clone())
+            .collect();
+        let mut kept = self.kept_url_sheets.lock().unwrap();
+        kept.extend(used.iter().cloned());
+        for (id, url) in &records {
+            if used.contains(url) {
+                continue;
+            }
+            self.module_assets.lock().unwrap().remove(id);
+            if kept.contains(url) {
+                continue;
+            }
+            let file = self.file_of(url);
+            let chunk_sheet = self
+                .chunk_sheets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.file == file);
+            if chunk_sheet {
+                continue;
+            }
+            self.emitted_css.lock().unwrap().retain(|u| u != url);
+            self.asset_rows.lock().unwrap().retain(|(_, f)| *f != file);
+            self.written.lock().unwrap().remove(&file);
+            self.by_source.lock().unwrap().retain(|_, f| *f != file);
+            for files in self.module_assets.lock().unwrap().values_mut() {
+                files.retain(|f| *f != file);
+            }
+            let _ = std::fs::remove_file(self.out_dir.join(&file));
+        }
+    }
+
+    /// The finished worker bundles' code, for [`Emitter::prune_unused_url_sheets`]
+    /// of the bundle that holds them.
+    pub fn worker_bundle_codes(&self) -> Vec<String> {
+        self.worker_codes
+            .lock()
+            .unwrap()
+            .values()
+            .map(|b| b.code.clone())
+            .collect()
     }
 
     /// The build's worker bundler; `module` when `worker.format` is "es".
@@ -1683,6 +1833,13 @@ impl Emitter {
                 let mut emitted = self.emitted_css.lock().unwrap();
                 if !emitted.contains(&url) {
                     emitted.push(url.clone());
+                }
+                drop(emitted);
+                if let Some(id) = owner {
+                    self.url_sheets
+                        .lock()
+                        .unwrap()
+                        .push((id.to_string(), url.clone()));
                 }
                 return Ok(url);
             }

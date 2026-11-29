@@ -49,6 +49,8 @@ pub struct ViteValues {
     pub build: Option<serde_json::Value>,
     /// `worker.format`: "iife" (Vite's default) or "es".
     pub worker_format: Option<String>,
+    /// `worker.rolldownOptions` as written (functions marked).
+    pub worker_rolldown_options: Option<serde_json::Value>,
     /// `oxc.jsx` as normalized by the extractor (`{ jsx: { runtime, importSource,
     /// pragma, pragmaFrag } }`), and the `esbuild.jsx*` fields for older configs.
     pub oxc: Option<serde_json::Value>,
@@ -1308,6 +1310,10 @@ pub(crate) fn parse_vite_values(json: &serde_json::Value) -> ViteValues {
             .get("workerFormat")
             .and_then(|v| v.as_str())
             .map(str::to_string),
+        worker_rolldown_options: json
+            .get("workerRolldownOptions")
+            .filter(|v| v.is_object())
+            .cloned(),
         oxc: non_null(json, "oxc"),
         esbuild: non_null(json, "esbuild"),
         ssr: non_null(json, "ssr"),
@@ -1612,6 +1618,12 @@ pub(crate) fn merge_vite_values(config: &mut oj_config::OjConfig, v: ViteValues)
         let worker = config.worker.get_or_insert_with(Default::default);
         if worker.format.is_none() {
             worker.format = Some(format);
+        }
+    }
+    if let Some(options) = v.worker_rolldown_options {
+        let worker = config.worker.get_or_insert_with(Default::default);
+        if worker.rolldown_options.is_none() && worker.rollup_options.is_none() {
+            worker.rolldown_options = Some(options);
         }
     }
     if v.cors.is_some() || v.allowed_hosts.is_some() {

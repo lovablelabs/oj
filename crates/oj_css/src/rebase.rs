@@ -14,6 +14,10 @@ use crate::resolve::CssResolve;
 /// Rewrite the relative urls of a stylesheet in `from_dir` so they are
 /// correct from `to_dir`, where it is being inlined. Text-based like Vite's
 /// `rebaseUrls`: `url()`, `@import "x.css"` and `image-set()` strings.
+/// Only a url naming a file in `from_dir` moves: Vite's url rewrite
+/// resolves each url from the file that wrote it (the PostCSS node's
+/// source) and leaves one that resolves nowhere as written, with a
+/// warning, so an inlined file's `url(./nope.png)` stays `./nope.png`.
 pub(crate) fn rebase_to_dir(
     css: &str,
     from_dir: &Path,
@@ -30,6 +34,10 @@ pub(crate) fn rebase_to_dir(
             return None;
         }
         let (path, suffix) = split_query(url);
+        // Vite resolves `decodeURI(url)` minus its query and fragment.
+        if !normalize(&from_dir.join(percent_decode(path))).is_file() {
+            return None;
+        }
         Some(format!("{}{suffix}", join_relative(&base, path)))
     };
     let mut out = css.to_string();
@@ -208,7 +216,9 @@ pub fn rewrite_css_asset_urls(css: &str, rebase: &Rebase<'_>) -> String {
 
 /// Vite's `rewriteCssImageSet` (its url-rewrite PostCSS plugin): each
 /// candidate of `image-set()` through `rebase`, a bare string one wrapped in
-/// `url()`, gradients and other images left alone, the list re-joined.
+/// `url()` (one `rebase` does not resolve too: Vite's replacer answers the
+/// url as written, with a warning, and `doUrlReplace` wraps it all the
+/// same), gradients and other images left alone, the list re-joined.
 pub fn rewrite_css_image_set(css: &str, rebase: &Rebase<'_>) -> String {
     static NOT_PROCESSED_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?:gradient|element|cross-fade|image)\(").unwrap());
@@ -222,7 +232,8 @@ pub fn rewrite_css_image_set(css: &str, rebase: &Rebase<'_>) -> String {
                 } else if !NOT_PROCESSED_RE.is_match(&url) {
                     match url_replace(&url, rebase) {
                         Some((wrap, new)) => format!("url({wrap}{new}{wrap})"),
-                        None => url,
+                        None if skip_url(unquote(&url).1) => url,
+                        None => format!("url({url})"),
                     }
                 } else {
                     url
@@ -822,14 +833,40 @@ mod tests {
             alias: vec![("@".into(), "/abs/src".into())],
             ..Default::default()
         };
-        let rebase = |css: &str| {
-            rebase_to_dir(
-                css,
-                Path::new("/p/src/base"),
-                Path::new("/p/src"),
-                &resolve.as_ref(),
-            )
-        };
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("src/base")).unwrap();
+        for file in [
+            "src/base/x.png",
+            "src/up.png",
+            "src/base/my file.png",
+            "src/base/a.css",
+            "src/base/y.png",
+            "src/base/z.png",
+        ] {
+            std::fs::write(p.join(file), b"x").unwrap();
+        }
+        let rebase =
+            |css: &str| rebase_to_dir(css, &p.join("src/base"), &p.join("src"), &resolve.as_ref());
+        // A url naming no file stays as written: Vite's url rewrite leaves
+        // it, with a warning, and so must the entry's resolution.
+        assert_eq!(
+            rebase(".a{background:url(./nope.png)}"),
+            ".a{background:url(./nope.png)}"
+        );
+        assert_eq!(
+            rebase(r#".a{b:image-set("./nope.png" 2x, "x.png" 1x)}"#),
+            r#".a{b:image-set("./nope.png" 2x, "./base/x.png" 1x)}"#
+        );
+        assert_eq!(
+            rebase(".a{background:url(./x.png?v=2#frag)}"),
+            ".a{background:url(./base/x.png?v=2#frag)}"
+        );
+        assert_eq!(
+            rebase(".a{background:url(./my%20file.png)}"),
+            ".a{background:url(\"./base/my%20file.png\")}",
+            "resolved decoded, written as spelled (quoted, as doUrlReplace quotes a `%`)"
+        );
         assert_eq!(
             rebase(".a{background:url(./x.png)}"),
             ".a{background:url(./base/x.png)}"
@@ -887,5 +924,28 @@ mod tests {
             &resolve.as_ref(),
         );
         assert_eq!(same, ".a{b:url(x.png)}");
+    }
+
+    /// Vite's `rewriteCssImageSet` wraps every string candidate in `url()`,
+    /// resolved or not: its replacer answers an unresolved url as written
+    /// (warning) and `doUrlReplace` wraps it with its quote.
+    #[test]
+    fn image_set_strings_are_wrapped_in_url_even_when_unresolved() {
+        let rebase = |url: &str| (url == "./ok.png").then(|| "/assets/ok-HASH.png".to_string());
+        assert_eq!(
+            rewrite_css_image_set(
+                r#".a{b:image-set("./ok.png" 1x, "./nope.png" 2x, 'n.png' 3x, url(./nope.png) 4x, linear-gradient(red, blue) 5x)}"#,
+                &rebase
+            ),
+            r#".a{b:image-set(url("/assets/ok-HASH.png") 1x, url("./nope.png") 2x, url('n.png') 3x, url(./nope.png) 4x, linear-gradient(red, blue) 5x)}"#
+        );
+        // An external or data url is left as the string it is.
+        assert_eq!(
+            rewrite_css_image_set(
+                r#"image-set("https://x/a.png" 1x, "data:image/png;base64,AA" 2x)"#,
+                &rebase
+            ),
+            r#"image-set("https://x/a.png" 1x, "data:image/png;base64,AA" 2x)"#
+        );
     }
 }

@@ -13,3 +13,8 @@ const robots = new URL("/robots.txt", import.meta.url).href;
 const missing = new URL("./missing.txt", import.meta.url).href;
 const data = new URL("data:text/plain,hi", import.meta.url).href;
 console.log(icon, robots, missing, data);
+
+// `?url` stays on the built URL (Vite keeps the query), as any other param.
+const withUrl = new URL("./big.txt?url", import.meta.url).href;
+const withUrlAndMore = new URL("./big.txt?url&x=1", import.meta.url).href;
+console.log(withUrl, withUrlAndMore);

@@ -914,3 +914,46 @@ test("real vite: a config that throws is evaluated once", { skip: skipNoVite }, 
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+// config.ts overwrites the resolved `environments.ssr.build.emitAssets` with
+// the TOP-LEVEL `ssrEmitAssets || emitAssets` after the plugins resolve; the
+// builder resolves the ssr environment again on its own options, where that
+// reads the environment's declaration. The extraction (one resolve) keeps
+// the declared value through resolveConfig's patchConfig.
+test("real vite: an ssr environment's declared emitAssets survives extraction", { skip: skipNoVite }, () => {
+  const base = realViteDir("oj-vite-extract-ssremit-");
+  try {
+    writeFileSync(
+      join(base, "vite.config.mjs"),
+      `export default {
+        build: { target: false },
+        environments: { ssr: { build: { emitAssets: true, target: ["es2020"] } } },
+        plugins: [{ name: "declares", config() { return { environments: { worker: { consumer: "server", build: { emitAssets: true } } } }; } }],
+      };\n`,
+    );
+    const out = JSON.parse(runExtractor(base, "vite.config.mjs", ["build", "production"]));
+    assert.equal(out.__ok, true);
+    assert.equal(out.environments.ssr.build.emitAssets, true, "the environment's own declaration");
+    assert.deepEqual(out.environments.ssr.build.target, ["es2020"]);
+    assert.equal(out.environments.worker.build.emitAssets, true, "a config hook's declaration");
+    assert.equal(out.environments.client.build.emitAssets, true);
+    assert.equal(out.build.target, false, "build.target false travels as written");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("real vite: build.ssrEmitAssets overrides the ssr environment's declaration", { skip: skipNoVite }, () => {
+  const base = realViteDir("oj-vite-extract-ssremit-off-");
+  try {
+    writeFileSync(
+      join(base, "vite.config.mjs"),
+      `export default { build: { ssrEmitAssets: false }, environments: { ssr: { build: { emitAssets: true } } } };\n`,
+    );
+    const out = JSON.parse(runExtractor(base, "vite.config.mjs", ["build", "production"]));
+    assert.equal(out.__ok, true);
+    assert.equal(out.environments.ssr.build.emitAssets, false);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});

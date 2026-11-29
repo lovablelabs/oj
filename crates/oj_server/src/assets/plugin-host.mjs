@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { createHash } from "node:crypto";
 import { readFile, stat as fsStat } from "node:fs/promises";
-import { createRequire, isBuiltin } from "node:module";
+import { builtinModules, createRequire, isBuiltin } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, isAbsolute, join, posix, relative, resolve as pathResolve } from "node:path";
 import { foldIncludeSnapshot } from "./discovered-deps.mjs";
@@ -113,12 +113,14 @@ function mergeConfigLite(defaults, overrides, rootPath = "") {
 // Vite's mergeWithDefaults: a default is replaced by the user's value, never
 // joined with it (mergeConfigLite joins arrays, as Vite's mergeConfig does
 // for two user configs: a string default and the user's `build.target` list
-// made `["modules", ...]`).
+// made `["modules", ...]`). Only `undefined` leaves the default standing: a
+// `null` is the user's value (utils.ts: "let null to set the value (e.g.
+// `server.watch: null`)").
 function mergeWithDefaults(defaults, value) {
   const out = { ...defaults };
   for (const key of Object.keys(value ?? {})) {
     const v = value[key];
-    if (v == null) continue;
+    if (v === undefined) continue;
     const d = out[key];
     out[key] = isPlainObject(d) && isPlainObject(v) ? mergeWithDefaults(d, v) : v;
   }
@@ -127,6 +129,18 @@ function mergeWithDefaults(defaults, value) {
 
 const pluginsPath = ojEngineBoot ? ojEngineBoot.pluginsPath : process.argv[2];
 const initial = JSON.parse((ojEngineBoot ? ojEngineBoot.initialJson : process.argv[3]) ?? "{}");
+// A `null` in oj's own config values is an option oj did not set (an unset
+// Rust Option serializes as null), never a user's `null`: Vite's inline
+// config carries no nulls, and mergeWithDefaults takes a null as a value (as
+// Vite's does, for `server.watch: null`). Dropped here, once.
+function withoutNulls(v) {
+  if (Array.isArray(v)) return v.map(withoutNulls);
+  if (!v || typeof v !== "object") return v;
+  const out = {};
+  for (const [k, x] of Object.entries(v)) if (x !== null) out[k] = withoutNulls(x);
+  return out;
+}
+if (initial.config && typeof initial.config === "object") initial.config = withoutNulls(initial.config);
 
 // PROCESS ISOLATION for the in-process host, before any plugin or config code
 // (and before the NODE_ENV pre-set below) can observe it. The node child kept
@@ -275,6 +289,84 @@ const unsetOjNodeEnvForResolve = () => {
 const ssrEnvBase = globalThis.__ojConfigRun?.envBefore
   ? { ...globalThis.__ojConfigRun.envBefore, NODE_ENV: globalThis.__ojConfigRun.envBefore.NODE_ENV ?? defaultNodeEnv }
   : { ...process.env };
+
+// Vite's NODE_ENV from the mode's `.env` files (config.ts 1855-1872):
+// loadEnv reads them under `envDir` and sets VITE_USER_NODE_ENV from their
+// NODE_ENV when the shell left it undefined; `development` there makes
+// process.env.NODE_ENV "development" unless the shell set NODE_ENV, any other
+// value is ignored (Rust prints Vite's warning). A single resolve runs its
+// config hooks before that step, but Vite's builder (every build here)
+// resolves the config again per environment with process.env.NODE_ENV
+// already set, so the plugins' config hooks see the resolved value (Start's
+// createViteDefineConfig defines `process.env.NODE_ENV` from it). Set before
+// the hooks run; the value Rust resolved (`initial.env.nodeEnv`), when it
+// sends one, stands in for reading the files here. The config-hook env delta
+// starts from the value set here, not the pre-set.
+function applyUserNodeEnv(userConfig) {
+  if (nodeEnvWasSet) return;
+  const fromRust = initial.env?.nodeEnv;
+  let nodeEnv = typeof fromRust === "string" && fromRust ? fromRust : null;
+  if (!nodeEnv) {
+    let userNodeEnv = process.env.VITE_USER_NODE_ENV;
+    if (userNodeEnv === undefined) {
+      userNodeEnv = dotenvNodeEnv(userConfig);
+      if (userNodeEnv) {
+        process.env.VITE_USER_NODE_ENV = userNodeEnv;
+        ssrEnvBase.VITE_USER_NODE_ENV = userNodeEnv;
+      }
+    }
+    nodeEnv = userNodeEnv === "development" ? "development" : defaultNodeEnv;
+  }
+  process.env.NODE_ENV = nodeEnv;
+  ssrEnvBase.NODE_ENV = nodeEnv;
+}
+// The NODE_ENV the mode's `.env` files assign, as Vite's loadEnv reads it
+// (env.ts getEnvFilesForMode: `.env`, `.env.local`, `.env.<mode>`,
+// `.env.<mode>.local` under `envDir`, a later file's value over an earlier
+// one's, read before any expansion; `envDir: false`, or the deprecated
+// `envFile: false`, reads none). An empty value is unset, as `parsed.NODE_ENV
+// &&` leaves it.
+function dotenvNodeEnv(userConfig) {
+  const root = initial.config?.root ?? process.cwd();
+  const configured = userConfig?.envDir ?? initial.config?.envDir;
+  if (userConfig?.envFile === false || configured === false) return undefined;
+  const envDir = typeof configured === "string" ? pathResolve(root, configured) : root;
+  let value;
+  for (const file of [".env", ".env.local", `.env.${env.mode}`, `.env.${env.mode}.local`]) {
+    const path = join(envDir, file);
+    let text;
+    try {
+      const st = statSync(path);
+      if (!st.isFile() && !st.isFIFO()) continue;
+      text = readFileSync(path, "utf8");
+    } catch {
+      continue;
+    }
+    const parsed = parseDotenv(text);
+    if (Object.hasOwn(parsed, "NODE_ENV")) value = parsed.NODE_ENV;
+  }
+  return value || undefined;
+}
+// dotenv's parse (what node's util.parseEnv and Vite's loadEnv follow):
+// `KEY=value` lines, an optional `export`, single, double or backtick quotes
+// (a double-quoted value expands `\n`), `#` comments; a key assigned twice
+// in one file takes the later value.
+function parseDotenv(text) {
+  const out = {};
+  const LINE =
+    /(?:^|^)\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)/gm;
+  const lines = text.replace(/\r\n?/gm, "\n");
+  let match;
+  while ((match = LINE.exec(lines)) != null) {
+    const key = match[1];
+    let value = (match[2] || "").trim();
+    const quote = value[0];
+    value = value.replace(/^(['"`])([\s\S]*)\1$/gm, "$2");
+    if (quote === '"') value = value.replace(/\\n/g, "\n").replace(/\\r/g, "\r");
+    out[key] = value;
+  }
+  return out;
+}
 
 // resolve.alias from the app's own vite config (loaded below for its plugins).
 // oj applies aliases in its Rust resolver and does not forward them in the
@@ -693,7 +785,7 @@ function withResolvedDefaults(config) {
       // `config.environments.client`). Absent, those hooks throw and get
       // skipped though they only meant to inspect the shape.
       plugins: [],
-      environments: { client: {}, ssr: {} },
+      environments: defaultEnvironments(c),
     },
     c,
   );
@@ -797,6 +889,227 @@ function withResolvedDefaults(config) {
     };
   }
   return merged;
+}
+// Vite's resolveConfig ensures the `client` environment always, and `ssr`
+// on a dev server always but on a build only when the config asks for it
+// (`ssr`, `build.ssr`, or an `environments.ssr` of its own) — config.ts
+// 1591-1603. A config Vite already resolved (its client entry carries the
+// `consumer` Vite's resolveEnvironmentOptions stamps) lists exactly the
+// environments it resolved, so nothing is added to it.
+function defaultEnvironments(c) {
+  if (c.environments?.client?.consumer) return {};
+  const ssr = env.command !== "build" || !!c.ssr || !!c.build?.ssr || hostEnvName === "ssr";
+  return ssr ? { client: {}, ssr: {} } : { client: {} };
+}
+
+// Vite's per-environment resolution (config.ts resolveEnvironmentOptions,
+// build.ts resolveBuildEnvironmentOptions), for a config Vite did not
+// resolve itself (no Vite in the app, or an oj plugins file): each
+// environment's options are the user's top-level ones (every environment
+// inherits `define`, `build`, `dev`, and `resolve` less `mainFields` and
+// `conditions`; the client also `input`, `optimizeDeps` and the whole
+// `resolve`) under its own `environments.<name>` block, defaulted by the
+// environment's consumer.
+const DEFAULT_CLIENT_CONDITIONS = ["module", "browser", "development|production"];
+const DEFAULT_SERVER_CONDITIONS = ["module", "node", "development|production"];
+const DEFAULT_CLIENT_MAIN_FIELDS = ["browser", "module", "jsnext:main", "jsnext"];
+const DEFAULT_SERVER_MAIN_FIELDS = ["module", "jsnext:main", "jsnext"];
+const DEFAULT_EXTENSIONS = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"];
+const DEFAULT_EXTERNAL_CONDITIONS = ["node", "module-sync"];
+// build.ts resolveBuildEnvironmentOptions over `raw`, the environment's
+// build options with the top level's under them: consumer-aware defaults
+// (`minify` off and `ssr` on for a server, `emitAssets` for the client, the
+// rolldown `platform`), the baseline target's browser list, `minify: true`
+// as oxc, cssTarget/cssMinify/modulePreload resolved to their final shapes.
+function resolveEnvironmentBuild(raw, consumer, { webworker = false, input } = {}) {
+  raw = raw && typeof raw === "object" ? { ...raw } : {};
+  if (raw.polyfillModulePreload === false && raw.modulePreload === undefined) raw.modulePreload = { polyfill: false };
+  delete raw.polyfillModulePreload;
+  const merged = mergeWithDefaults(
+    {
+      target: "baseline-widely-available",
+      modulePreload: true,
+      outDir: "dist",
+      assetsDir: "assets",
+      assetsInlineLimit: 4096,
+      sourcemap: false,
+      terserOptions: {},
+      chunkImportMap: false,
+      rolldownOptions: {},
+      commonjsOptions: { include: [/node_modules/], extensions: [".js", ".cjs"] },
+      dynamicImportVarsOptions: { exclude: [/node_modules/] },
+      write: true,
+      emptyOutDir: null,
+      copyPublicDir: true,
+      license: false,
+      manifest: false,
+      lib: false,
+      ssrManifest: false,
+      ssrEmitAssets: false,
+      reportCompressedSize: true,
+      chunkSizeWarningLimit: 500,
+      watch: null,
+      cssCodeSplit: !raw.lib,
+      minify: consumer === "server" ? false : "oxc",
+      rollupOptions: {},
+      ssr: consumer === "server",
+      emitAssets: consumer === "client",
+    },
+    raw,
+  );
+  // utils.ts setupRollupOptionCompat: `rolldownOptions` is the one read,
+  // `rollupOptions` its older name (both present, rolldownOptions wins).
+  const rolldown = Object.keys(merged.rolldownOptions ?? {}).length ? merged.rolldownOptions : merged.rollupOptions;
+  merged.rolldownOptions = { platform: consumer === "client" || webworker ? "browser" : "node", ...(rolldown ?? {}) };
+  merged.rollupOptions = merged.rolldownOptions;
+  if (merged.lib && merged.lib.entry == null && input != null) merged.lib = { ...merged.lib, entry: input };
+  if (merged.target === "baseline-widely-available") merged.target = [...BASELINE_WIDELY_AVAILABLE_TARGET];
+  if (Array.isArray(merged.target)) merged.target = [...new Set(merged.target)];
+  if (merged.minify === "false") merged.minify = false;
+  else if (merged.minify === true) merged.minify = "oxc";
+  return {
+    ...merged,
+    cssTarget: merged.cssTarget ?? merged.target,
+    cssMinify: merged.cssMinify ?? (consumer === "server" ? "lightningcss" : !!merged.minify),
+    modulePreload:
+      merged.modulePreload === false
+        ? false
+        : merged.modulePreload === true
+          ? { polyfill: true }
+          : { polyfill: true, ...merged.modulePreload },
+  };
+}
+// config.ts resolveEnvironmentResolveOptions over the environment's resolve
+// (the top level's under it, less mainFields and conditions for a non-client
+// environment): the consumer's default conditions and main fields (a server
+// never gets `browser`), Vite's extensions, and the Node-like builtins for a
+// server. `alias` and `preserveSymlinks` are the top level's.
+function resolveEnvironmentResolve(top, own, consumer, webworker) {
+  const inherited = { ...(top ?? {}) };
+  // `consumer` undefined resolves the top level itself, which keeps its own.
+  if (consumer !== undefined && consumer !== "client") {
+    delete inherited.mainFields;
+    delete inherited.conditions;
+  }
+  const raw = mergeConfigLite(inherited, own ?? {}, "resolve");
+  const clientLike = consumer === undefined || consumer === "client" || webworker;
+  return mergeWithDefaults(
+    {
+      mainFields: clientLike ? [...DEFAULT_CLIENT_MAIN_FIELDS] : [...DEFAULT_SERVER_MAIN_FIELDS],
+      conditions: clientLike ? [...DEFAULT_CLIENT_CONDITIONS] : [...DEFAULT_SERVER_CONDITIONS],
+      externalConditions: [...DEFAULT_EXTERNAL_CONDITIONS],
+      extensions: [...DEFAULT_EXTENSIONS],
+      dedupe: [],
+      noExternal: [],
+      external: [],
+      preserveSymlinks: false,
+      tsconfigPaths: false,
+      builtins:
+        raw.builtins ??
+        (consumer === "server"
+          ? webworker && raw.noExternal === true
+            ? []
+            : [...builtinModules, /^node:/, /^bun:/]
+          : []),
+    },
+    raw,
+  );
+}
+// One environment's resolved options over `config` (the user config after
+// the config hooks, Vite's `config` at this point of resolveConfig).
+function resolveEnvironmentOptions(name, config, own) {
+  own = own && typeof own === "object" ? own : {};
+  const consumer = own.consumer ?? (name === "client" ? "client" : "server");
+  const webworker = name === "ssr" && config.ssr?.target === "webworker";
+  const client = name === "client";
+  let ownBuild = own.build ?? {};
+  let ownResolve = own.resolve ?? {};
+  let input = own.input;
+  if (name === "ssr") {
+    // config.ts 1690-1716: the deprecated `ssr.*` options are the ssr
+    // environment's, under its own block; `build.ssrEmitAssets` is its
+    // `build.emitAssets`; `build.ssr: true` takes the top-level input.
+    const ssr = config.ssr ?? {};
+    ownResolve = mergeConfigLite(
+      {
+        ...(ssr.resolve ?? {}),
+        ...(ssr.external !== undefined ? { external: ssr.external } : {}),
+        ...(ssr.noExternal !== undefined ? { noExternal: ssr.noExternal } : {}),
+      },
+      ownResolve,
+      "resolve",
+    );
+    if (config.build?.ssrEmitAssets !== undefined) ownBuild = { ...ownBuild, emitAssets: config.build.ssrEmitAssets };
+    if (env.command === "build" && config.build?.ssr === true) input ??= config.input;
+  }
+  if (client) input ??= config.input;
+  const topBuild = { ...(config.build ?? {}) };
+  delete topBuild.ssrEmitAssets;
+  return {
+    input,
+    define: own.define ?? config.define,
+    resolve: resolveEnvironmentResolve(config.resolve, ownResolve, consumer, webworker),
+    keepProcessEnv: own.keepProcessEnv ?? (webworker ? false : consumer === "server"),
+    consumer,
+    optimizeDeps: client
+      ? mergeConfigLite(config.optimizeDeps ?? {}, own.optimizeDeps ?? {})
+      : (own.optimizeDeps ?? {}),
+    dev: mergeConfigLite(config.dev ?? {}, own.dev ?? {}),
+    build: resolveEnvironmentBuild(mergeConfigLite(topBuild, ownBuild, "build"), consumer, { webworker, input }),
+    isBundled: own.isBundled ?? env.command === "build",
+    plugins: own.plugins,
+  };
+}
+// The resolved environments of `resolved`, Vite's own where it resolved the
+// config (`viteResolved`: every entry carries its `consumer`), each other one
+// resolved here over `config`. Then Vite's builder's patchConfig (build.ts
+// 1861-1872, 1959-1967): the resolved `build` every plugin reads as
+// `config.build` is the built environment's own, and so is `keepProcessEnv`.
+// The raw `environments.<name>` blocks stay readable (rawEnvironmentOptions)
+// for what Rust is told of an environment's own `resolve`.
+const rawEnvironmentOptions = new WeakMap();
+function resolveEnvironments(resolved, config, viteResolved) {
+  const raw = {};
+  const out = {};
+  for (const [name, own] of Object.entries(resolved.environments ?? {})) {
+    raw[name] = own ?? {};
+    out[name] = viteResolved && own?.consumer ? own : resolveEnvironmentOptions(name, config, own);
+  }
+  resolved.environments = out;
+  rawEnvironmentOptions.set(resolved, raw);
+  // config.ts resolveResolveOptions: the top-level `resolve` is resolved as
+  // a client's (its conditions, main fields and extensions filled), with no
+  // consumer; the user's `alias` stays as written (Vite normalizes it into
+  // entries; the host's alias readers take either shape).
+  if (!viteResolved) resolved.resolve = resolveEnvironmentResolve(config.resolve, undefined, undefined, false);
+  const built = out[hostEnvName] ? hostEnvName : resolved.build?.ssr ? "ssr" : "client";
+  if (out[built]?.build) resolved.build = { ...out[built].build };
+  if (out[built]) resolved.keepProcessEnv = out[built].keepProcessEnv;
+  return resolved;
+}
+// The resolved options of environment `name` under `resolvedConfig`: its
+// entry, else (an environment Vite's resolve did not list: an `ssr`
+// container of a plain build) one resolved now over the hooked user config.
+function environmentOptionsOf(resolvedConfig, name, hooked = hookedUserConfig) {
+  const own = resolvedConfig?.environments?.[name];
+  // Every resolved entry carries its consumer (Vite's and resolveEnvironments').
+  if (own?.consumer) return own;
+  return resolveEnvironmentOptions(name, hooked ?? {}, own);
+}
+// Vite's environment.config (baseEnvironment.ts 47-60): a Proxy whose keys
+// present in the environment's resolved options REPLACE the top-level
+// config's — no merge, so a list is never doubled and a server environment
+// never inherits the client's `browser` condition — plus the environment's
+// consumer. The host's own environment on a config patched for it is that
+// config itself.
+function environmentConfigOf(resolvedConfig, name, hooked) {
+  const own = environmentOptionsOf(resolvedConfig, name, hooked);
+  const config =
+    name === hostEnvName && resolvedConfig?.environments?.[name] === own
+      ? resolvedConfig
+      : { ...resolvedConfig, ...own };
+  config.consumer = own.consumer ?? (name === "client" ? "client" : "server");
+  return config;
 }
 
 // The environment the host's hooks run in. A Start build's host serves every
@@ -1892,21 +2205,22 @@ function hostedPlugins(list, userConfig, c = main) {
     }
   });
   out.sort((a, b) => enforceRank(a) - enforceRank(b));
-  // Vite's build post plugins come after the user's own post plugins. The
-  // minifier is the user config's with the command line's over it (what
-  // build.ts reads as config.build.minify once the config resolves); the
-  // host's own resolved config is only Vite's defaults at this point (the
-  // config hooks run after the plugins are listed), so it stands in only
-  // where the config says nothing.
-  // Vite's builder resolves each environment's plugins on that environment's
-  // `build` (patchConfig), so an environment whose own `build.minify` is
-  // esbuild gets the plugin too; its renderChunk checks per environment.
-  const minifies = [
-    applyConfig.build?.minify ?? main.resolvedConfig?.build?.minify,
-    ...Object.values(applyConfig.environments ?? {}).map((e) => e?.build?.minify),
-  ];
-  if (env.command === "build" && minifies.includes("esbuild")) out.push(esbuildMinifyPlugin());
+  // Vite's build post plugins (vite:esbuild-transpile among them) join per
+  // environment, from that environment's resolved `build.minify`
+  // (environmentPlugins): the config hooks have not run yet here.
   return out;
+}
+// Vite decides vite:esbuild-transpile after the config hooks, from the
+// resolved `build.minify` (config.ts: resolvePlugins after runConfigHook;
+// build.ts resolveBuildPlugins: `config.build.minify === 'esbuild'`), and
+// its builder resolves each environment's plugins on that environment's
+// `build` (patchConfig), so an environment whose own `build.minify` is
+// esbuild gets the plugin too. One instance: the loaded esbuild is shared.
+let esbuildPlugin = null;
+function withEsbuildMinifier(environment, candidates) {
+  if (command !== "build" || environment.config?.build?.minify !== "esbuild") return candidates;
+  if (candidates.some((p) => p && p.name === "vite:esbuild-transpile")) return candidates;
+  return [...candidates, (esbuildPlugin ??= esbuildMinifyPlugin())];
 }
 // Vite's vite:esbuild-transpile for `build.minify: "esbuild"`: every chunk
 // minified by esbuild's transform in renderChunk, after every other plugin's
@@ -2033,6 +2347,9 @@ try {
     const mod = await import(pathToFileURL(pluginsPath).href);
     list = mod.default ?? mod.plugins;
   }
+  // The config file evaluated under the command's default NODE_ENV, as Vite
+  // loads it; the hooks below run under the resolved one.
+  applyUserNodeEnv(userConfig);
   allPlugins = (await flattenPlugins(list)).map(nativeStylexStandIn);
   nativePlugins = allPlugins.filter((p) => OJ_NATIVE_PLUGIN_NAMES.has(p && p.name));
   main.rawPlugins = allPlugins;
@@ -2883,6 +3200,9 @@ async function hostConfig(rc, list, { replay = false, container = main } = {}) {
   coerceBundledDevOff(config);
   const resolved = withResolvedDefaults(config);
   resolved.plugins = configPlugins;
+  // Each environment's resolved options, and the builder's patchConfig
+  // (`resolved.build` is the built environment's build).
+  resolveEnvironments(resolved, config, !!rc);
   return { config, resolved, delta };
 }
 async function runConfigHooks() {
@@ -2897,7 +3217,12 @@ async function runConfigHooks() {
   configResolvedRefs = { define: resolved.define, optimizeDeps: resolved.optimizeDeps, env: resolved.env };
   await runConfigResolved(main.plugins, main.resolvedConfig);
   configResolvedEdits = editsOf(before, main.resolvedConfig);
+  const ssrEmitAssets = main.resolvedConfig.build?.ssrEmitAssets;
+  if (ssrEmitAssets !== before.build?.ssrEmitAssets) configResolvedSsrEmitAssets = ssrEmitAssets;
 }
+// What a configResolved hook wrote to `build.ssrEmitAssets` (vike's way,
+// which config.ts 2269 names): it overrides the ssr environment's emitAssets.
+let configResolvedSsrEmitAssets;
 // What the configResolved hooks changed on the resolved config: Vite builds
 // the environments after them, off the object they changed.
 let configResolvedEdits = [];
@@ -2943,15 +3268,19 @@ function splitsStartCss(config) {
 async function resolveEnvironment(c, name) {
   const { environment, resolvedConfig } = c;
   environment.name = name;
-  const own = (resolvedConfig.environments ?? {})[name] ?? {};
-  environment.config = name === "client" ? resolvedConfig : withResolvedDefaults(mergeConfigLite(resolvedConfig, own));
-  // The environment's own consumer: the client's config is the resolved
-  // config itself, whose consumer every other environment would inherit.
-  environment.config.consumer = own.consumer ?? (name === "client" ? "client" : "server");
+  // Vite's environment.config: the environment's resolved options over the
+  // top-level config, key by key (environmentConfigOf).
+  environment.config = environmentConfigOf(resolvedConfig, name, c.hookedConfig ?? hookedUserConfig);
   splitsStartCss(environment.config);
   environment.logger = resolvedConfig.logger;
   environment.getTopLevelConfig = () => resolvedConfig;
-  if (name !== "client") await reportEnvironmentResolve(name, own.resolve, environment.config.consumer);
+  if (name !== "client") {
+    // What the config itself (or Vite's resolve of it) says of the
+    // environment's resolve, not the defaults filled above: oj's own
+    // defaults stand where the config says nothing.
+    const raw = rawEnvironmentOptions.get(resolvedConfig)?.[name] ?? resolvedConfig.environments?.[name] ?? {};
+    await reportEnvironmentResolve(name, raw.resolve, environment.config.consumer);
+  }
   c.plugins = await environmentPlugins(environment, c.topLevelPlugins, c);
   environment.plugins = c.plugins;
 }
@@ -3009,7 +3338,7 @@ function applyToEnvironmentOnce(p, environment) {
 async function environmentPlugins(environment, candidates, c = main) {
   const ignoredEnvironmentPluginHooks = ["config", "configEnvironment", "configureServer", "configResolved"];
   const next = [];
-  for (const p of candidates) {
+  for (const p of withEsbuildMinifier(environment, candidates)) {
     if (typeof p.applyToEnvironment !== "function") {
       next.push(p);
       continue;
@@ -4521,11 +4850,9 @@ function containerEnvironment(name, server) {
 function stubEnvironment(name, server) {
   const isClient = name === "client";
   const base = main.resolvedConfig ?? {};
-  const config = isClient ? base : withResolvedDefaults(mergeConfigLite(base, (base.environments ?? {})[name] ?? {}));
-  // Vite tags each environment's config with its consumer; the merge above
-  // inherits the host environment's tag, so set it per environment.
-  if (isClient) config.consumer = config.consumer ?? "client";
-  else config.consumer = (base.environments ?? {})[name]?.consumer ?? "server";
+  // Vite's environment.config: the environment's resolved options over the
+  // top-level config, tagged with its consumer.
+  const config = environmentConfigOf(base, name);
   const mg = isClient ? moduleGraph : createModuleGraph({ seenIds: main.seenIds, environment: { name } });
   return {
     __ojStub: true,
@@ -6050,6 +6377,7 @@ async function switchEnvironment(c, name) {
   c.emitted.length = 0;
   c.moduleInfoCache.clear();
   c.seenIds.clear();
+  c.normalizedOutput = null;
   return null;
 }
 
@@ -6061,6 +6389,7 @@ function nextBuild(c) {
   c.emitted.length = 0;
   c.moduleInfoCache.clear();
   c.seenIds.clear();
+  c.normalizedOutput = null;
   return null;
 }
 
@@ -6132,8 +6461,9 @@ async function buildApp(builtJson) {
   const names = new Set(["client", "ssr", ...Object.keys(main.resolvedConfig?.environments ?? {})]);
   const environments = {};
   for (const name of names) {
-    const own = main.resolvedConfig?.environments?.[name] ?? {};
-    const config = withResolvedDefaults(mergeConfigLite(main.resolvedConfig ?? {}, own));
+    // Vite's environment.config: the environment's resolved options over
+    // the top-level config (a copy: the build below is this environment's).
+    const config = { ...environmentConfigOf(main.resolvedConfig ?? {}, name) };
     const ojBuild = built[name];
     if (ojBuild) {
       config.build = {
@@ -6193,12 +6523,35 @@ async function buildApp(builtJson) {
 // Vite's resolved `build.emitAssets`: `build.ssrEmitAssets` for ssr, then the
 // environment's own setting, then the top-level `build` every environment
 // inherits, else true on the client only.
+// `build.emitAssets` of the container's environment: Vite's default is on
+// for the client and off for a server. The environment named `ssr` is
+// special: resolveConfig overrides its value with `build.ssrEmitAssets ||
+// the top level's`, but Vite's builder (no `sharedConfigBuild`, Start's way)
+// resolves each environment's config again on that environment's own build
+// options, so for `ssr` the override reads the environment's own declared
+// value: `ssrEmitAssets || what the plugins' config hooks or the config
+// declared` (a Worker environment's hook declares true). (config.ts: a
+// `build.ssrEmitAssets` the config or a config hook wrote overrides the ssr
+// environment's own value, `false` included; the resolved default is no
+// override. Without one the environment's own setting, else the top-level
+// `build` every environment inherits, else off.)
 function environmentEmitAssets(c) {
-  const cfg = c.resolvedConfig ?? {};
   const name = c.environment.name;
-  if (name === "ssr" && cfg.build?.ssrEmitAssets !== undefined) return !!cfg.build.ssrEmitAssets;
-  const own = cfg.environments?.[name]?.build?.emitAssets ?? cfg.build?.emitAssets;
-  return own === undefined ? c.environment.config.consumer === "client" : !!own;
+  if (name === "ssr") {
+    return (
+      configResolvedSsrEmitAssets ??
+      pluginConfigDelta?.build?.ssrEmitAssets ??
+      userViteConfig?.build?.ssrEmitAssets ??
+      pluginConfigDelta?.environments?.ssr?.build?.emitAssets ??
+      userViteConfig?.environments?.ssr?.build?.emitAssets ??
+      pluginConfigDelta?.build?.emitAssets ??
+      userViteConfig?.build?.emitAssets ??
+      false
+    );
+  }
+  const cfg = c.ojConfig ?? c.resolvedConfig ?? {};
+  const own = cfg.environments?.[name]?.build?.emitAssets ?? c.environment.config?.build?.emitAssets;
+  return own === undefined ? c.environment.config?.consumer === "client" : !!own;
 }
 // What vite:asset keeps of an environment's assets without emitAssets.
 const keptWithoutEmitAssets = (fileName) => /ssr-manifest\.json$/.test(fileName) || /\.[cm]?js\.map$/.test(fileName);
@@ -6520,15 +6873,7 @@ function factValue(v, fns, seen = new Set()) {
 // registry as it was or as it will be, never one half filled.
 async function startFacts(c) {
   const fns = [];
-  const cfg = c.ojConfig ?? c.resolvedConfig ?? {};
-  const envOf = (name) => cfg.environments?.[name] ?? {};
-  const self = envOf(c.environment.name);
-  const top = cfg.build?.rolldownOptions ?? cfg.build?.rollupOptions ?? {};
-  const own = self.build?.rolldownOptions ?? {};
-  // An `output` array is one bundle per element under `vite build`; the
-  // client bundle here is one, the first, as Vite's bundled dev takes it.
-  const firstOutput = (o) => (Array.isArray(o) ? o[0] : o) ?? {};
-  const output = { ...firstOutput(top.output), ...firstOutput(own.output) };
+  const { cfg, self, top, own, output } = environmentOutput(c);
   const codeSplitting = chunkPolicy(output, command === "build");
   const chunkOptimization = { ...(top.experimental ?? {}), ...(own.experimental ?? {}) }.chunkOptimization;
   const external = own.external ?? cfg.build?.rolldownOptions?.external ?? cfg.build?.rollupOptions?.external;
@@ -6554,16 +6899,7 @@ async function startFacts(c) {
     // the resolved default is no override. Without one the environment's
     // own setting, else the top-level `build` every environment inherits,
     // else off.)
-    emitAssets:
-      c.environment.name === "ssr"
-        ? (pluginConfigDelta?.build?.ssrEmitAssets ??
-          userViteConfig?.build?.ssrEmitAssets ??
-          pluginConfigDelta?.environments?.ssr?.build?.emitAssets ??
-          userViteConfig?.environments?.ssr?.build?.emitAssets ??
-          pluginConfigDelta?.build?.emitAssets ??
-          userViteConfig?.build?.emitAssets ??
-          false)
-        : (self.build?.emitAssets ?? c.environment.name === "client"),
+    emitAssets: environmentEmitAssets(c),
     alias: factValue(cfg.resolve?.alias ?? userResolveAlias ?? null, fns),
     external: external === undefined ? null : factValue(external, fns),
     codeSplitting: codeSplitting === undefined ? null : factValue(codeSplitting, fns),
@@ -6706,41 +7042,61 @@ function chunkPolicy(output, build) {
 // defaults under the environment's `build.assetsDir`, which the bundle's own
 // fixed `assets/` pattern would not follow.
 // Vite's output extension for a server environment (build.ts
-// resolveOutputJsExtension): `js` under a `"type": "module"` package
-// (the nearest package.json above the root) or a webworker target, `mjs`
-// otherwise; a client's is always `js`.
-function outputJsExtension(c) {
+// resolveOutputJsExtension, by the output's format and the nearest
+// package.json's type above the root): under `"type": "module"` a `cjs` or
+// `umd` output is `.cjs` and any other `.js`; under commonjs an `es` output
+// is `.mjs` and any other `.js`. A webworker target's and a client's are
+// always `js`.
+function outputJsExtension(c, format = "es") {
   if (c.environment?.config?.consumer !== "server") return "js";
   if (c.environment?.config?.ssr?.target === "webworker") return "js";
+  let type = "commonjs";
   let dir = c.resolvedConfig?.root ?? initial.config?.root ?? process.cwd();
   for (;;) {
     try {
       const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
-      return pkg.type === "module" ? "js" : "mjs";
+      type = pkg.type ?? "commonjs";
+      break;
     } catch {}
     const parent = dirname(dir);
-    if (parent === dir) return "mjs";
+    if (parent === dir) break;
     dir = parent;
   }
+  if (type === "module") return format === "cjs" || format === "umd" ? "cjs" : "js";
+  return format === "es" ? "mjs" : "js";
 }
 // Vite's default output file names (build.ts buildOutputOptions): a server
 // environment's entry is `[name].<ext>` at the outDir root, its chunks and
-// every client file under `assetsDir`.
-function defaultOutputFileNames(c, assetsDir) {
-  const ext = outputJsExtension(c);
+// every client file under `assetsDir`, joined as `path.posix.join` joins
+// (`static/js/` or `./static` give `static/js/[name]-[hash].js`, an empty
+// assetsDir the bare pattern).
+function defaultOutputFileNames(c, assetsDir, format = "es") {
+  const ext = outputJsExtension(c, format);
   const server = c.environment?.config?.consumer === "server";
-  const under = (tail) => [assetsDir, tail].filter(Boolean).join("/");
+  const under = (tail) => posix.join(assetsDir ?? "assets", tail);
   return {
     entryFileNames: server ? `[name].${ext}` : under(`[name]-[hash].${ext}`),
     chunkFileNames: under(`[name]-[hash].${ext}`),
     assetFileNames: under("[name]-[hash].[ext]"),
   };
 }
+// The environment's `build` output a container's bundle takes: the
+// environment's own `rolldownOptions.output` (`rollupOptions` its older name)
+// over the top level's; an `output` array is one bundle per element under
+// `vite build`, and the client bundle here is the first.
+function environmentOutput(c) {
+  const cfg = c.ojConfig ?? c.resolvedConfig ?? {};
+  const self = cfg.environments?.[c.environment.name] ?? {};
+  const top = cfg.build?.rolldownOptions ?? cfg.build?.rollupOptions ?? {};
+  const own = self.build?.rolldownOptions ?? self.build?.rollupOptions ?? {};
+  const firstOutput = (o) => (Array.isArray(o) ? o[0] : o) ?? {};
+  return { cfg, self, top, own, output: { ...firstOutput(top.output), ...firstOutput(own.output) } };
+}
 async function outputFileNames(c, cfg, output) {
   if (command !== "build") return {};
   const hooks = pluginsWithHook(c, "outputOptions");
   const assetsDir = cfg.environments?.[c.environment.name]?.build?.assetsDir ?? cfg.build?.assetsDir ?? "assets";
-  const defaults = defaultOutputFileNames(c, assetsDir);
+  const defaults = defaultOutputFileNames(c, assetsDir, output.format || "es");
   let options = { ...output };
   options.entryFileNames ??= defaults.entryFileNames;
   options.chunkFileNames ??= defaults.chunkFileNames;
@@ -7417,25 +7773,61 @@ function reviveViteMetadata(bundle) {
 }
 
 // The output options a renderChunk, generateBundle or writeBundle hook gets:
-// rolldown's normalized output options as Vite's build passes them, the
-// bundle's directory resolved against the root (a plugin writing beside the
-// bundle joins `options.dir`), the format, the environment's source map
-// setting and the file name patterns (the config's, else Vite's defaults
-// under `build.assetsDir`). A function pattern stays a function.
-function normalizedOutputOptions(c) {
-  const build = c.environment?.config?.build ?? c.resolvedConfig?.build ?? {};
-  const root = c.resolvedConfig?.root ?? initial.config?.root ?? process.cwd();
-  const ro = build.rolldownOptions ?? build.rollupOptions ?? {};
-  const output = (Array.isArray(ro.output) ? ro.output[0] : ro.output) ?? {};
-  const assetsDir = build.assetsDir ?? "assets";
-  return {
-    format: "es",
-    exports: "auto",
-    sourcemap: build.sourcemap ?? false,
-    ...defaultOutputFileNames(c, assetsDir),
-    ...output,
-    dir: pathResolve(root, build.outDir ?? "dist"),
-  };
+// rolldown's normalized output options as Vite's build makes them (build.ts
+// buildOutputOptions): the bundle's directory (`build.outDir` resolved
+// against the root, or the config's own `output.dir` as written, which is
+// what Vite's `...output` leaves there; a plugin writing beside the bundle
+// joins `options.dir`), the format, `exports:
+// "auto"`, `topLevelVar: true`, the environment's source map setting, the
+// file name patterns as startFacts hands them to the bundle (the config's
+// over Vite's defaults under `build.assetsDir`, then every `outputOptions`
+// hook; a function pattern stays a function), and `minify`/`comments` as
+// Vite derives them from `build.minify` (oxc minifies; `false` keeps the
+// dead-code pass and every comment). Resolved once per container and
+// environment (switchEnvironment and nextBuild start over).
+async function normalizedOutputOptions(c) {
+  return (c.normalizedOutput ??= (async () => {
+    const { cfg, self, output } = environmentOutput(c);
+    const build = c.environment?.config?.build ?? self.build ?? cfg.build ?? {};
+    const root = cfg.root ?? c.resolvedConfig?.root ?? initial.config?.root ?? process.cwd();
+    const format = output.format || "es";
+    const defaults = defaultOutputFileNames(c, build.assetsDir ?? "assets", format);
+    const names = await outputFileNames(c, cfg, output);
+    const lib = build.lib && typeof build.lib === "object" ? build.lib : null;
+    const esLib = !!lib && (format === "es" || format === "esm");
+    const minify = build.minify;
+    const resolvedMinify =
+      minify === "oxc"
+        ? esLib
+          ? { compress: true, mangle: true, codegen: false }
+          : true
+        : minify === false
+          ? "dce-only"
+          : false;
+    return {
+      dir: typeof output.dir === "string" && output.dir ? output.dir : pathResolve(root, build.outDir ?? "dist"),
+      format,
+      exports: "auto",
+      sourcemap: build.sourcemap ?? false,
+      name: lib ? lib.name : undefined,
+      generatedCode: { preset: "es2015" },
+      topLevelVar: true,
+      ...output,
+      entryFileNames: names.entry ?? defaults.entryFileNames,
+      chunkFileNames: names.chunk ?? defaults.chunkFileNames,
+      assetFileNames: names.asset ?? defaults.assetFileNames,
+      minify:
+        output.minify === undefined
+          ? resolvedMinify
+          : typeof output.minify === "object" && typeof resolvedMinify === "object"
+            ? { ...resolvedMinify, ...output.minify }
+            : output.minify,
+      comments:
+        typeof output.comments === "boolean"
+          ? output.comments
+          : { annotation: !minify || esLib, jsdoc: !minify, legal: !minify, ...output.comments },
+    };
+  })());
 }
 
 async function generateBundle(c, bundleJson, isWrite) {
@@ -7458,7 +7850,7 @@ async function generateBundle(c, bundleJson, isWrite) {
     };
     e.inBundle = true;
   }
-  const outputOptions = normalizedOutputOptions(c);
+  const outputOptions = await normalizedOutputOptions(c);
   // Without `build.emitAssets` (the default off the client) vite:asset's
   // generateBundle deletes the bundle's assets, an ssr-manifest.json and JS
   // source maps aside. A core plugin with an unordered hook, it runs after
@@ -7558,16 +7950,9 @@ function installLazyOutputText(c, bundle) {
 // The environment's `assetFileNames`, resolved as Vite's build does
 // (outputFileNames), else Vite's default under its `build.assetsDir`.
 async function assetFileNamesOf(c) {
-  const cfg = c.ojConfig ?? c.resolvedConfig ?? {};
-  const self = cfg.environments?.[c.environment.name] ?? {};
-  const top = cfg.build?.rolldownOptions ?? cfg.build?.rollupOptions ?? {};
-  const own = self.build?.rolldownOptions ?? {};
-  const firstOutput = (o) => (Array.isArray(o) ? o[0] : o) ?? {};
-  const output = { ...firstOutput(top.output), ...firstOutput(own.output) };
+  const { cfg, self, output } = environmentOutput(c);
   const assetsDir = self.build?.assetsDir ?? cfg.build?.assetsDir ?? "assets";
-  return (
-    (await outputFileNames(c, cfg, output)).asset ?? [assetsDir, "[name]-[hash][extname]"].filter(Boolean).join("/")
-  );
+  return (await outputFileNames(c, cfg, output)).asset ?? posix.join(assetsDir, "[name]-[hash][extname]");
 }
 // The file name rolldown gives an asset a plugin emits by `name` while the
 // bundle is generated: `assetFileNames` over the content's hash (the first
@@ -7613,7 +7998,7 @@ async function renderChunk(c, code, chunkJson, format) {
   // as UnoCSS's read `options.dir` (the resolved output dir) to key their
   // vite:css-post lookup, and vite:esbuild-transpile reads `options.format`
   // (a library build renders each format in turn).
-  const options = normalizedOutputOptions(c);
+  const options = { ...(await normalizedOutputOptions(c)) };
   if (format) options.format = format;
   let current = code;
   const maps = [];
@@ -7639,7 +8024,7 @@ async function renderChunk(c, code, chunkJson, format) {
 async function writeBundle(c, bundleJson, isWrite) {
   const bundle = reviveViteMetadata(JSON.parse(bundleJson || "{}"));
   installLazyOutputText(c, bundle);
-  const outputOptions = normalizedOutputOptions(c);
+  const outputOptions = await normalizedOutputOptions(c);
   for (const { p, fn } of pluginsWithHook(c, "writeBundle")) {
     await runHookOrThrow(c, p, fn, [outputOptions, bundle, isWrite]);
   }
@@ -7657,6 +8042,33 @@ function assetsInlineLimit(envName, file) {
   if (typeof limit !== "function") return JSON.stringify({ limit: 4096 });
   const decided = limit(file, readFileSync(file));
   return JSON.stringify(decided == null ? { limit: 4096 } : { inline: !!decided });
+}
+// Vite's shouldInline (plugins/asset.ts) under a build: a function
+// `build.assetsInlineLimit` of the container's environment (its resolved
+// build options, else the top level's) is asked per file with the file (an
+// absolute path, or the public `/x` URL as Vite passes it) and its bytes;
+// what it returns, when not null/undefined, IS the decision (truthy inlines),
+// and null leaves the default limit to the caller. The answer is that result
+// as JSON (a number or boolean), or `null` when the limit is no function or
+// it answered nothing. The content is read here (the bundle sends the size
+// alone): the file, else the public directory's copy, else a buffer of that
+// size so `content.length` still reads.
+function buildAssetsInlineLimit(c, file, size) {
+  const limit = c.environment?.config?.build?.assetsInlineLimit ?? c.resolvedConfig?.build?.assetsInlineLimit;
+  if (typeof limit !== "function") return "null";
+  const decided = limit(file, assetContentOf(c, file, size));
+  return decided == null ? "null" : JSON.stringify(decided);
+}
+function assetContentOf(c, file, size) {
+  const candidates = isAbsolute(file) ? [file] : [];
+  const publicDir = c.environment?.config?.publicDir ?? c.resolvedConfig?.publicDir;
+  if (!isAbsolute(file) && typeof publicDir === "string") candidates.push(join(publicDir, file));
+  for (const path of candidates) {
+    try {
+      return readFileSync(path);
+    } catch {}
+  }
+  return Buffer.alloc(Math.max(0, Math.floor(Number(size)) || 0));
 }
 
 async function run(hook, args, c) {
@@ -7714,7 +8126,15 @@ async function run(hook, args, c) {
     return JSON.stringify(c.emitted.filter((e) => !e.inBundle).map(({ fileName, source }) => ({ fileName, source })));
   }
   if (hook === "getPluginCss") return JSON.stringify(c.pluginCss);
-  if (hook === "assetsInlineLimit") return assetsInlineLimit(args[0], args[1]);
+  if (hook === "assetsInlineLimit") {
+    // A build asks `[file, size]` for the function's own answer (the file is
+    // a path or the public `/x` URL, never an environment name); dev asks
+    // `[envName, file]` for the decision.
+    if (typeof args[0] === "string" && (isAbsolute(args[0]) || args[0].startsWith("/"))) {
+      return buildAssetsInlineLimit(c, args[0], args[1]);
+    }
+    return assetsInlineLimit(args[0], args[1]);
+  }
   // Plugins wrap server.close() to dispose runtimes they started (@cloudflare/vite-plugin's workerd).
   if (hook === "closeDevServer") {
     await devServer?.close?.();
@@ -7809,6 +8229,11 @@ async function run(hook, args, c) {
           runsInDevEnvironment(c, p, "perEnvironmentWatchChangeDuringDev"),
         ),
       hotUpdate: !runnerOwns(c) && hotUpdatePlugins(c).length > 0,
+      // A function `build.assetsInlineLimit`: the bundle asks the host per
+      // asset (the assetsInlineLimit RPC) instead of comparing a number.
+      assetsInlineLimit:
+        typeof (c.environment?.config?.build?.assetsInlineLimit ?? c.resolvedConfig?.build?.assetsInlineLimit) ===
+        "function",
     });
   }
   if (hook === "hasGenerateBundle") {
@@ -7835,9 +8260,14 @@ async function run(hook, args, c) {
     // environments), and Vite layers it over the shared define.
     let define = null;
     try {
+      // The environment's own declaration (what the config or a hook wrote
+      // under `environments.<name>.define`), not the resolved entry, which
+      // inherits the shared define Rust already applies.
+      const cfg = c.ojConfig ?? c.resolvedConfig;
+      const own = rawEnvironmentOptions.get(cfg)?.[c.environment.name] ?? cfg?.environments?.[c.environment.name];
       const merged = {
         ...((c.configDelta ?? pluginConfigDelta).define ?? {}),
-        ...((c.ojConfig ?? c.resolvedConfig)?.environments?.[c.environment.name]?.define ?? {}),
+        ...(own?.define ?? {}),
         ...clientDefineEditsInPlace(c),
       };
       // `define: { X: undefined }` replaces X with the text `undefined`

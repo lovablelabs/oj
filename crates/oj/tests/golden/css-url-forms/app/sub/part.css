@@ -2,3 +2,12 @@
 .part {
   background: url(../big.png);
 }
+.nope {
+  background: url(./nope.png);
+}
+.nope2 {
+  background: url("./nope2.png?x=1");
+}
+.set {
+  background-image: image-set("./nope.png" 2x, "../small.png" 1x);
+}

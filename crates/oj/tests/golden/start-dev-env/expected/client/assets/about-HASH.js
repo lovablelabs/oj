@@ -1,0 +1,1 @@
+import{t as e}from"./index-HASH.js";import{i as t}from"./env-HASH.js";var n=t(),r=`/ROOT/src/routes/about.tsx?tsr-split=component`,i=()=>(0,n.jsxDEV)(`p`,{children:e.useLoaderData().hidden},void 0,!1,{fileName:r,lineNumber:2,columnNumber:30},void 0);export{i as component};

@@ -48,9 +48,16 @@ impl AppEnv {
         } = env_dir
             .map(|dir| load_parsed_with(env, dir, mode))
             .unwrap_or_default();
+        // Vite's loadEnv writes the files' NODE_ENV into VITE_USER_NODE_ENV
+        // only when the shell left it undefined (`process.env.VITE_USER_NODE_ENV
+        // === undefined`), so a shell VITE_USER_NODE_ENV is what config.ts
+        // then reads in place of the files' value.
         let node_env = resolve_node_env_from(
             env.knobs.node_env.as_deref(),
-            file_node_env.as_deref(),
+            env.knobs
+                .vite_user_node_env
+                .as_deref()
+                .or(file_node_env.as_deref()),
             default_node_env,
         );
         AppEnv {
@@ -188,6 +195,35 @@ mod tests {
         );
         let parsed = load_parsed_with(&none, dir.path(), "production");
         assert_eq!(parsed.node_env.as_deref(), Some("${A}"));
+    }
+
+    /// config.ts: `userNodeEnv = process.env.VITE_USER_NODE_ENV`, which
+    /// loadEnv filled from the files only when the shell left it undefined.
+    #[test]
+    fn a_shell_vite_user_node_env_stands_in_for_the_files() {
+        let dir = dir_with(&[(".env", "NODE_ENV=production\n")]);
+        let shell = Env::from_vars([("VITE_USER_NODE_ENV", "development")]);
+        let app = AppEnv::resolve(&shell, dir.path(), "production", vec![], "production");
+        assert_eq!(
+            app.node_env(),
+            "development",
+            "the shell's VITE_USER_NODE_ENV"
+        );
+        let empty = Env::from_vars([("VITE_USER_NODE_ENV", "")]);
+        let dev = dir_with(&[(".env", "NODE_ENV=development\n")]);
+        let app = AppEnv::resolve(&empty, dev.path(), "production", vec![], "production");
+        assert_eq!(
+            app.node_env(),
+            "production",
+            "an empty shell value is set (loadEnv leaves it) and not development"
+        );
+        let both = Env::from_vars([("NODE_ENV", "test"), ("VITE_USER_NODE_ENV", "development")]);
+        let app = AppEnv::resolve(&both, dev.path(), "production", vec![], "production");
+        assert_eq!(
+            app.node_env(),
+            "test",
+            "a set NODE_ENV wins over everything"
+        );
     }
 
     #[test]

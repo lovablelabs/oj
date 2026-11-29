@@ -16,17 +16,15 @@ fn flag_on(v: &BoolOrString) -> bool {
     }
 }
 
-/// A manifest option: `true` (or `"true"`) writes `default`, a string names the
-/// file, unset or `false` writes none.
+/// A manifest option: `true` writes `default`, a string names the file
+/// (manifest.ts: `typeof manifest === 'string' ? manifest : default`, so
+/// `--manifest false` reaches Vite as the string `"false"` and names the
+/// file `false`), unset or `false` writes none.
 fn manifest_name(v: Option<&BoolOrString>, default: &str) -> Option<String> {
     match v? {
         BoolOrString::Bool(false) => None,
         BoolOrString::Bool(true) => Some(default.to_string()),
-        BoolOrString::Str(s) => match s.as_str() {
-            "false" => None,
-            "true" => Some(default.to_string()),
-            _ => Some(s.clone()),
-        },
+        BoolOrString::Str(s) => Some(s.clone()),
     }
 }
 
@@ -275,32 +273,64 @@ pub fn module_preload_polyfill(config: &OjConfig) -> bool {
     }
 }
 
-/// The first entry of a `rollupOptions.input` string, array or object.
-fn first_input(input: Option<&serde_json::Value>) -> Option<String> {
-    let first = match input? {
-        serde_json::Value::String(s) => return Some(s.clone()),
-        serde_json::Value::Array(a) => a.first(),
-        serde_json::Value::Object(o) => o.values().next(),
-        _ => None,
+/// The entries of a rolldown `input` (a string, a list or `{ name: path }`),
+/// each with its name: an object's key, else the path's file stem.
+fn input_entries(input: &serde_json::Value) -> Vec<(String, String)> {
+    let stem = |p: &str| {
+        std::path::Path::new(p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("index")
+            .to_string()
     };
-    first.and_then(|v| v.as_str()).map(str::to_string)
+    match input {
+        serde_json::Value::String(s) => vec![(stem(s), s.clone())],
+        serde_json::Value::Array(list) => list
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| (stem(s), s.to_string()))
+            .collect(),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
-/// The SSR entry `oj build` uses when none is given on the command line:
-/// `build.ssr` as a path, or with `build.ssr: true` the `rollupOptions.input`
-/// entry (Vite's contract).
-pub fn build_ssr_entry(config: &OjConfig) -> Result<Option<String>, String> {
+/// The SSR entries `oj build` builds when `build.ssr` is set, each with its
+/// name (the chunk's `[name]`): a path, named by its stem; or with
+/// `build.ssr: true` every entry of `rollupOptions.input`, else of the
+/// top-level `input` (build.ts: `options.rolldownOptions.input ||
+/// topLevelInput`), where Vite's `index.html` default is refused as an SSR
+/// entry.
+pub fn build_ssr_entries(config: &OjConfig) -> Result<Option<Vec<(String, String)>>, String> {
     match build_opt(config, |b| b.ssr.as_ref()) {
         None | Some(BoolOrString::Bool(false)) => Ok(None),
-        Some(BoolOrString::Str(s)) => Ok(Some(s.clone())),
+        Some(BoolOrString::Str(s)) => {
+            Ok(Some(input_entries(&serde_json::Value::String(s.clone()))))
+        }
         Some(BoolOrString::Bool(true)) => {
-            first_input(rolldown_options(config).and_then(|ro| ro.get("input")))
-                .map(Some)
-                .ok_or_else(|| {
-                    "build.ssr: true needs the SSR entry in build.rollupOptions.input".to_string()
-                })
+            let entries = rolldown_options(config)
+                .and_then(|ro| ro.get("input"))
+                .filter(|v| !v.is_null())
+                .or(config.input.as_ref())
+                .map(input_entries)
+                .unwrap_or_default();
+            if entries.is_empty() {
+                return Err(
+                    "rolldownOptions.input should not be an html file when building for SSR. Please specify a dedicated SSR entry."
+                        .to_string(),
+                );
+            }
+            Ok(Some(entries))
         }
     }
+}
+
+/// The first of [`build_ssr_entries`], as a path.
+pub fn build_ssr_entry(config: &OjConfig) -> Result<Option<String>, String> {
+    Ok(build_ssr_entries(config)?.and_then(|entries| entries.into_iter().next().map(|(_, p)| p)))
 }
 
 /// `build.ssrManifest`: the manifest file name to write, if any.
@@ -328,11 +358,77 @@ fn environment_input<'a>(config: &'a OjConfig, env_name: &str) -> Option<&'a ser
         .filter(|v| !v.is_null())
 }
 
-/// Vite 8's top-level `input` as the client environment sees it:
-/// `environments.client.input`, else the top level's (config.ts fills the
-/// client environment's from it).
-fn client_input(config: &OjConfig) -> Option<&serde_json::Value> {
-    environment_input(config, "client").or(config.input.as_ref().filter(|v| !v.is_null()))
+/// Vite 8's top-level `input` as the client environment sees it: the top
+/// level's MERGED with `environments.client.input` (config.ts: the client
+/// environment's defaults carry `input: config.input`, and mergeConfig
+/// joins the two with [`merge_input`]).
+fn client_input(config: &OjConfig) -> Option<serde_json::Value> {
+    merge_input(
+        config.input.as_ref().filter(|v| !v.is_null()),
+        environment_input(config, "client"),
+    )
+}
+
+/// Vite's `mergeInput` (utils.ts): two strings make a list, a list and a
+/// string or list concatenate, and an object (`{ name: file }`) takes the
+/// other side's entries over it, a string or list normalized to an object
+/// keyed by each file's stem (`normalizeToInputObject`).
+fn merge_input(
+    a: Option<&serde_json::Value>,
+    b: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    let (a, b) = match (a, b) {
+        (None, b) => return b.cloned(),
+        (a, None) => return a.cloned(),
+        (Some(a), Some(b)) => (a, b),
+    };
+    let list = |v: &Value| -> Option<Vec<Value>> {
+        match v {
+            Value::String(_) => Some(vec![v.clone()]),
+            Value::Array(items) => Some(items.clone()),
+            _ => None,
+        }
+    };
+    if let (Some(mut left), Some(right)) = (list(a), list(b)) {
+        left.extend(right);
+        return Some(Value::Array(left));
+    }
+    let object = |v: &Value| -> serde_json::Map<String, Value> {
+        match v {
+            Value::Object(o) => o.clone(),
+            _ => list(v)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|entry| {
+                    let file = entry.as_str()?.to_string();
+                    let stem = std::path::Path::new(&file)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| file.clone());
+                    Some((stem, Value::String(file)))
+                })
+                .collect(),
+        }
+    };
+    let mut merged = object(a);
+    merged.extend(object(b));
+    Some(Value::Object(merged))
+}
+
+/// Vite's `build.emitAssets` for the ssr environment, as the builder
+/// resolves it (config.ts: a `build.ssrEmitAssets` the config wrote
+/// overrides the environment's own `build.emitAssets`, `false` included;
+/// without one the environment's own setting, else the top-level `build`
+/// every environment inherits, else off for a server). A vite.config's
+/// extraction writes the resolved answer into
+/// `environments.ssr.build.emitAssets` and never a top-level
+/// `ssrEmitAssets`, so the order serves both sources.
+pub fn ssr_emit_assets(config: &OjConfig) -> bool {
+    build_opt(config, |b| b.ssr_emit_assets)
+        .or_else(|| environment_build_bool(config, "ssr", "emitAssets"))
+        .or_else(|| build_opt(config, |b| b.emit_assets))
+        .unwrap_or(false)
 }
 
 /// Writes the build's entries into `build.rolldownOptions.input` where that
@@ -343,7 +439,7 @@ fn client_input(config: &OjConfig) -> Option<&serde_json::Value> {
 /// reader of the merged options sees the entries `vite build` bundles. The
 /// loader and the vite.config adoption run it once the config is whole.
 pub fn resolve_build_input(config: &mut OjConfig) {
-    let Some(input) = client_input(config).cloned() else {
+    let Some(input) = client_input(config) else {
         return;
     };
     let build = config.build.get_or_insert_with(Default::default);
@@ -366,12 +462,14 @@ pub fn resolve_build_input(config: &mut OjConfig) {
 /// `build.rolldownOptions.input` (else rollupOptions), as written (scan.ts:
 /// `environment.config.input ?? build.rolldownOptions.input`).
 pub fn build_inputs(config: &OjConfig) -> Vec<String> {
-    let Some(input) =
-        client_input(config).or_else(|| rolldown_options(config).and_then(|v| v.get("input")))
-    else {
+    let Some(input) = client_input(config).or_else(|| {
+        rolldown_options(config)
+            .and_then(|v| v.get("input"))
+            .cloned()
+    }) else {
         return Vec::new();
     };
-    match input {
+    match &input {
         serde_json::Value::String(s) => vec![s.clone()],
         serde_json::Value::Array(a) => a
             .iter()
@@ -750,8 +848,12 @@ mod build_manifest_css_minify_tests {
         resolve_build_input(&mut env);
         assert_eq!(
             rolldown_options(&env).and_then(|ro| ro.get("input")),
-            Some(&serde_json::json!("client.js")),
-            "the client environment's own input comes before the top level's"
+            Some(&serde_json::json!(["top.js", "client.js"])),
+            "the client environment's own input is merged after the top level's (Vite's mergeInput)"
+        );
+        assert_eq!(
+            build_inputs(&env),
+            vec!["top.js".to_string(), "client.js".to_string()]
         );
 
         let mut written =
@@ -772,6 +874,82 @@ mod build_manifest_css_minify_tests {
         let mut null = cfg(r#"{"input":null}"#);
         resolve_build_input(&mut null);
         assert_eq!(rolldown_options(&null), None);
+    }
+
+    #[test]
+    fn the_client_input_merges_as_vites_merge_input() {
+        let j = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        let m = |a: &str, b: &str| merge_input(Some(&j(a)), Some(&j(b)));
+        assert_eq!(m(r#""a.js""#, r#""b.js""#), Some(j(r#"["a.js","b.js"]"#)));
+        assert_eq!(
+            m(r#"["a.js"]"#, r#"["b.js","c.js"]"#),
+            Some(j(r#"["a.js","b.js","c.js"]"#))
+        );
+        assert_eq!(m(r#"["a.js"]"#, r#""b.js""#), Some(j(r#"["a.js","b.js"]"#)));
+        assert_eq!(m(r#""a.js""#, r#"["b.js"]"#), Some(j(r#"["a.js","b.js"]"#)));
+        assert_eq!(
+            m(
+                r#"{"a":"a.js","shared":"x.js"}"#,
+                r#"{"b":"b.js","shared":"y.js"}"#
+            ),
+            Some(j(r#"{"a":"a.js","shared":"y.js","b":"b.js"}"#)),
+            "objects merge, the client's entries winning"
+        );
+        assert_eq!(
+            m(r#"{"a":"a.js"}"#, r#""src/b.html""#),
+            Some(j(r#"{"a":"a.js","b":"src/b.html"}"#)),
+            "a file joins an object under its stem"
+        );
+        assert_eq!(
+            m(r#"["src/a.js"]"#, r#"{"b":"b.js"}"#),
+            Some(j(r#"{"a":"src/a.js","b":"b.js"}"#))
+        );
+        assert_eq!(
+            merge_input(None, Some(&j(r#""b.js""#))),
+            Some(j(r#""b.js""#))
+        );
+        assert_eq!(
+            merge_input(Some(&j(r#""a.js""#)), None),
+            Some(j(r#""a.js""#))
+        );
+        assert_eq!(merge_input(None, None), None);
+    }
+
+    #[test]
+    fn ssr_emit_assets_follows_the_builders_precedence() {
+        let cfg = |json: &str| -> OjConfig { serde_json::from_str(json).unwrap() };
+        assert!(
+            !ssr_emit_assets(&OjConfig::default()),
+            "off for a server by default"
+        );
+        assert!(
+            ssr_emit_assets(&cfg(r#"{"build":{"emitAssets":true}}"#)),
+            "the top level is inherited"
+        );
+        assert!(
+            ssr_emit_assets(&cfg(
+                r#"{"environments":{"ssr":{"build":{"emitAssets":true}}}}"#
+            )),
+            "the environment's own declaration (or the extractor's resolved answer)"
+        );
+        assert!(
+            !ssr_emit_assets(&cfg(
+                r#"{"build":{"ssrEmitAssets":false},"environments":{"ssr":{"build":{"emitAssets":true}}}}"#
+            )),
+            "ssrEmitAssets overrides the environment, false included"
+        );
+        assert!(
+            ssr_emit_assets(&cfg(
+                r#"{"build":{"ssrEmitAssets":true,"emitAssets":false}}"#
+            )),
+            "ssrEmitAssets wins over the top-level emitAssets"
+        );
+        assert!(
+            !ssr_emit_assets(&cfg(
+                r#"{"build":{"emitAssets":true},"environments":{"ssr":{"build":{"emitAssets":false}}}}"#
+            )),
+            "the environment's own false stands over the inherited true"
+        );
     }
 
     #[test]
@@ -834,9 +1012,8 @@ mod build_manifest_css_minify_tests {
             build_css_minify(&cfg, false),
             "an explicit cssMinify is independent of minify"
         );
-        assert_eq!(
-            ssr_manifest_name(&cfg).as_deref(),
-            Some(".vite/ssr-manifest.json")
-        );
+        // manifest.ts: `typeof manifest === 'string' ? manifest : default`,
+        // so the string `"true"` names the file (Vite writes `dist/true`).
+        assert_eq!(ssr_manifest_name(&cfg).as_deref(), Some("true"));
     }
 }

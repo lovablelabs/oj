@@ -38,6 +38,9 @@ pub struct OjConfig {
     /// from (default the root), or `false` for no env files at all. See
     /// `env_dir`.
     pub env_dir: Option<BoolOrString>,
+    /// Vite's deprecated `envFile: false`, the older spelling of
+    /// `envDir: false` (config.ts maps one to the other). See `env_dir`.
+    pub env_file: Option<bool>,
     pub build: Option<BuildConfig>,
     pub preview: Option<PreviewConfig>,
     /// Vite's `appType`: `spa` (default, html fallback to index.html), `mpa`
@@ -95,6 +98,24 @@ pub struct WorkerConfig {
     /// `worker.format`: "iife" (Vite's default), a classic script wrapped in
     /// a function, or "es", a module. See [`worker_is_module`].
     pub format: Option<String>,
+    /// `worker.rolldownOptions` (`worker.rollupOptions` before it), as
+    /// written: the options Vite's bundleWorkerEntry spreads into a worker's
+    /// own bundle, its `output` (file name patterns) spread into the
+    /// generate call. See [`worker_rolldown_options`].
+    pub rolldown_options: Option<serde_json::Value>,
+    pub rollup_options: Option<serde_json::Value>,
+}
+
+/// A build's `worker.rolldownOptions` (else `worker.rollupOptions`), as
+/// Vite's worker plugin reads `config.worker.rolldownOptions` (its resolved
+/// config aliases the older name).
+pub fn worker_rolldown_options(config: &OjConfig) -> Option<&serde_json::Value> {
+    let worker = config.worker.as_ref()?;
+    worker
+        .rolldown_options
+        .as_ref()
+        .or(worker.rollup_options.as_ref())
+        .filter(|v| v.is_object())
 }
 
 /// Whether a build's worker bundles are modules: `worker.format: "es"`.
@@ -680,6 +701,12 @@ pub struct BuildConfig {
     pub assets_inline_limit_envs: Option<serde_json::Value>,
     pub css_code_split: Option<bool>,
     pub copy_public_dir: Option<bool>,
+    /// Vite's `build.emitAssets`: whether a server environment's build writes
+    /// its assets (the client's always does). See `ssr_emit_assets`.
+    pub emit_assets: Option<bool>,
+    /// Vite's `build.ssrEmitAssets`: the ssr environment's `emitAssets`,
+    /// over the environment's own declaration. See `ssr_emit_assets`.
+    pub ssr_emit_assets: Option<bool>,
     /// Vite's `build.assetsDir` (default `assets`): where hashed chunks and
     /// assets go under outDir.
     pub assets_dir: Option<String>,
@@ -720,4 +747,32 @@ pub struct LibConfig {
     pub file_name: Option<String>,
     /// Name of the emitted stylesheet without extension (Vite `build.lib.cssFileName`).
     pub css_file_name: Option<String>,
+}
+
+#[cfg(test)]
+mod worker_options_tests {
+    use super::*;
+
+    /// Vite's worker plugin reads `config.worker.rolldownOptions`, the
+    /// resolved config aliasing the older `rollupOptions`; a non-object
+    /// (or nothing) is none.
+    #[test]
+    fn worker_rolldown_options_take_either_name() {
+        let cfg = |json: &str| serde_json::from_str::<OjConfig>(json).unwrap();
+        let rolldown = cfg(
+            r#"{"worker":{"format":"es","rolldownOptions":{"output":{"entryFileNames":"w/[name].js"}}}}"#,
+        );
+        assert_eq!(
+            worker_rolldown_options(&rolldown).and_then(|v| v["output"]["entryFileNames"].as_str()),
+            Some("w/[name].js")
+        );
+        let rollup = cfg(r#"{"worker":{"rollupOptions":{"external":["fs"]}}}"#);
+        assert_eq!(
+            worker_rolldown_options(&rollup).and_then(|v| v["external"][0].as_str()),
+            Some("fs")
+        );
+        assert!(worker_rolldown_options(&cfg(r#"{"worker":{"format":"iife"}}"#)).is_none());
+        assert!(worker_rolldown_options(&cfg(r#"{"worker":{"rolldownOptions":1}}"#)).is_none());
+        assert!(worker_rolldown_options(&cfg("{}")).is_none());
+    }
 }

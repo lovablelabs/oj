@@ -2,7 +2,8 @@
 @import "./b.css" layer(x) supports(display: grid) screen;
 @import "./d.css" (min-width: 1px);
 @import url(https://x/y.css);
+@import "./e.css" screen;
 
 .own {
-  color: blue;
+  color: blue
 }

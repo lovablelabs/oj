@@ -1,0 +1,19 @@
+{
+  "_shared-HASH.js": {
+    "file": "assets/shared-HASH.js",
+    "name": "shared"
+  },
+  "nested/index.html": {
+    "file": "assets/nested-HASH.js",
+    "name": "nested",
+    "src": "nested/index.html",
+    "isEntry": true,
+    "imports": [
+      "_shared-HASH.js"
+    ]
+  },
+  "src/bg.png": {
+    "file": "assets/bg-HASH.png",
+    "src": "src/bg.png"
+  }
+}

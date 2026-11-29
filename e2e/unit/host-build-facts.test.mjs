@@ -165,3 +165,389 @@ test("a build container's transform plan stays pinned by a generateBundle hook",
     fx.cleanup();
   }
 });
+
+// A plugin that writes what it observes to `<root>/<file>` as JSON.
+const RECORDER = `import { writeFileSync } from "node:fs";
+const record = (file, value) => writeFileSync(new URL("./" + file, import.meta.url), JSON.stringify(value));`;
+const readJson = (fx, file) => JSON.parse(fs.readFileSync(path.join(fx.root, file), "utf8"));
+
+// Vite's environment.config is a Proxy (baseEnvironment.ts): a key present
+// in the environment's resolved options REPLACES the top-level value, so a
+// list is never doubled and a server environment never inherits the client's
+// `browser` condition; the build is the consumer's (minify off, platform
+// node, no emitAssets for a server).
+test("a non-client environment.config replaces the top level key by key, as Vite's proxy does", async () => {
+  const fx = tmpProject({ prefix: "oj-host-envconfig-" });
+  fx.write("package.json", '{"name":"a","type":"module"}');
+  fx.write(
+    "vite.config.mjs",
+    `${RECORDER}
+     export default {
+       resolve: { dedupe: ["react"] },
+       build: { target: ["es2020"] },
+       plugins: [{
+         name: "env-recorder",
+         applyToEnvironment(environment) {
+           const c = environment.config;
+           record("env-" + environment.name + ".json", {
+             consumer: c.consumer, target: c.build.target, minify: c.build.minify, emitAssets: c.build.emitAssets,
+             platform: c.build.rolldownOptions.platform, conditions: c.resolve.conditions,
+             mainFields: c.resolve.mainFields, dedupe: c.resolve.dedupe, keepProcessEnv: c.keepProcessEnv,
+             cssMinify: c.build.cssMinify, ssr: c.build.ssr,
+           });
+           return true;
+         },
+       }],
+     };\n`,
+  );
+  const host = buildHost(fx);
+  try {
+    await ssrFacts(host);
+    const ssr = readJson(fx, "env-ssr.json");
+    assert.deepEqual(ssr.target, ["es2020"], "the top-level list, once");
+    assert.deepEqual(ssr.dedupe, ["react"], "the inherited dedupe list, once");
+    assert.deepEqual(ssr.conditions, ["module", "node", "development|production"], "Vite's server conditions");
+    assert.deepEqual(ssr.mainFields, ["module", "jsnext:main", "jsnext"]);
+    assert.equal(ssr.consumer, "server");
+    assert.equal(ssr.minify, false);
+    assert.equal(ssr.emitAssets, false);
+    assert.equal(ssr.platform, "node");
+    assert.equal(ssr.keepProcessEnv, true);
+    assert.equal(ssr.cssMinify, "lightningcss");
+    assert.equal(ssr.ssr, true);
+    const client = readJson(fx, "env-client.json");
+    assert.deepEqual(client.target, ["es2020"]);
+    assert.deepEqual(client.conditions, ["module", "browser", "development|production"]);
+    assert.equal(client.minify, "oxc");
+    assert.equal(client.emitAssets, true);
+    assert.equal(client.platform, "browser");
+    assert.equal(client.keepProcessEnv, false);
+  } finally {
+    host.close();
+    fx.cleanup();
+  }
+});
+
+// createBuilder's patchConfig (build.ts): the resolved `config.build` every
+// configResolved hook reads is the built environment's own build.
+test("configResolved sees the client environment's patched build", async () => {
+  const fx = tmpProject({ prefix: "oj-host-patched-" });
+  fx.write("package.json", '{"name":"a","type":"module"}');
+  fx.write(
+    "vite.config.mjs",
+    `${RECORDER}
+     export default {
+       plugins: [{
+         name: "resolved-recorder",
+         configResolved(config) {
+           record("resolved.json", {
+             emitAssets: config.build.emitAssets,
+             platform: config.build.rolldownOptions.platform,
+             keepProcessEnv: config.keepProcessEnv,
+             minify: config.build.minify,
+             environments: Object.keys(config.environments),
+           });
+         },
+       }],
+     };\n`,
+  );
+  const host = buildHost(fx);
+  try {
+    await host.initSignal();
+    const r = await host.send({ id: 1, hook: "startFacts", args: [] });
+    assert.equal(r.error, undefined, host.stderr());
+    const seen = readJson(fx, "resolved.json");
+    assert.equal(seen.emitAssets, true);
+    assert.equal(seen.platform, "browser");
+    assert.equal(seen.keepProcessEnv, false);
+    assert.equal(seen.minify, "oxc");
+    assert.deepEqual(seen.environments, ["client"], "a plain build resolves no ssr environment (config.ts)");
+  } finally {
+    host.close();
+    fx.cleanup();
+  }
+});
+
+// Vite decides vite:esbuild-transpile AFTER the config hooks, from the
+// resolved `build.minify` (config.ts resolvePlugins; build.ts
+// resolveBuildPlugins), so a plugin's config hook can ask for it.
+test("a config hook's build.minify esbuild gets the esbuild minifier", async () => {
+  const fx = tmpProject({ prefix: "oj-host-esbuild-hook-" });
+  fx.write("package.json", '{"name":"a","type":"module"}');
+  fx.write(
+    "vite.config.mjs",
+    `export default { plugins: [{ name: "wants-esbuild", config() { return { build: { minify: "esbuild" } }; } }] };\n`,
+  );
+  const host = buildHost(fx);
+  try {
+    await host.initSignal();
+    const r = await host.send({ id: 1, hook: "hasRenderChunk", args: [] });
+    assert.equal(r.error, undefined, host.stderr());
+    assert.equal(r.result, "true", "the esbuild minifier's renderChunk is hosted for the client environment");
+    const names = JSON.parse((await host.send({ id: 2, hook: "getPluginNames", args: [] })).result);
+    assert.equal(names.at(-1), "vite:esbuild-transpile", "after the user's own plugins, as Vite's post plugins");
+  } finally {
+    host.close();
+    fx.cleanup();
+  }
+});
+
+test("without an esbuild minifier no renderChunk is hosted", async () => {
+  const fx = tmpProject({ prefix: "oj-host-no-esbuild-" });
+  fx.write("package.json", '{"name":"a","type":"module"}');
+  fx.write("vite.config.mjs", `export default { build: { minify: "oxc" }, plugins: [] };\n`);
+  const host = buildHost(fx);
+  try {
+    await host.initSignal();
+    const r = await host.send({ id: 1, hook: "hasRenderChunk", args: [] });
+    assert.equal(r.result, "false", host.stderr());
+  } finally {
+    host.close();
+    fx.cleanup();
+  }
+});
+
+// build.ts buildOutputOptions joins `assetsDir` with path.posix.join: a
+// trailing slash or `./` never doubles a separator, an empty assetsDir is
+// the bare pattern.
+test("the default file name patterns join build.assetsDir as path.posix.join does", async () => {
+  for (const [assetsDir, want] of [
+    ["static/js/", "static/js/[name]-[hash].js"],
+    ["./static", "static/[name]-[hash].js"],
+    ["", "[name]-[hash].js"],
+  ]) {
+    const fx = tmpProject({ prefix: "oj-host-assetsdir-" });
+    fx.write("package.json", '{"name":"a","type":"module"}');
+    fx.write(
+      "vite.config.mjs",
+      `export default { build: { assetsDir: ${JSON.stringify(assetsDir)} }, plugins: [] };\n`,
+    );
+    const host = buildHost(fx);
+    try {
+      await host.initSignal();
+      const r = await host.send({ id: 1, hook: "startFacts", args: [] });
+      assert.equal(r.error, undefined, host.stderr());
+      const facts = JSON.parse(r.result);
+      assert.equal(facts.entryFileNames, want, `assetsDir ${JSON.stringify(assetsDir)}`);
+      assert.equal(facts.chunkFileNames, want);
+      assert.equal(facts.assetFileNames, want.replace(".js", ".[ext]"));
+    } finally {
+      host.close();
+      fx.cleanup();
+    }
+  }
+});
+
+// build.ts resolveOutputJsExtension: the output's format decides with the
+// package type (`cjs` under "type": "module" is `.cjs`; `es` under commonjs
+// is `.mjs`, any other format `.js`).
+test("a server environment's output extension follows the output format and the package type", async () => {
+  for (const [pkg, format, ext] of [
+    ['{"name":"a","type":"module"}', "cjs", "cjs"],
+    ['{"name":"a","type":"module"}', "es", "js"],
+    ['{"name":"a"}', "cjs", "js"],
+    ['{"name":"a"}', "es", "mjs"],
+  ]) {
+    const fx = tmpProject({ prefix: "oj-host-jsext-" });
+    fx.write("package.json", pkg);
+    fx.write(
+      "vite.config.mjs",
+      `export default { environments: { ssr: { build: { rollupOptions: { output: { format: ${JSON.stringify(format)} } } } } }, plugins: [] };\n`,
+    );
+    const host = buildHost(fx);
+    try {
+      const { facts } = await ssrFacts(host);
+      assert.equal(facts.entryFileNames, `[name].${ext}`, `${pkg} ${format}`);
+      assert.equal(facts.chunkFileNames, `assets/[name]-[hash].${ext}`);
+    } finally {
+      host.close();
+      fx.cleanup();
+    }
+  }
+});
+
+// The output options a generateBundle hook gets are rolldown's normalized
+// ones as Vite's build makes them (build.ts buildOutputOptions): `dir` the
+// config's `output.dir` as written over the resolved `build.outDir`, the
+// file name patterns after every `outputOptions` hook, `exports: "auto"`,
+// `topLevelVar: true`, and `minify`/`comments` from `build.minify`.
+test("generateBundle's options are Vite's normalized output options", async () => {
+  const fx = tmpProject({ prefix: "oj-host-gb-options-" });
+  fx.write("package.json", '{"name":"a","type":"module"}');
+  fx.write(
+    "vite.config.mjs",
+    `${RECORDER}
+     export default {
+       build: { outDir: "out1", rollupOptions: { output: { dir: "out2" } } },
+       plugins: [{
+         name: "gb-recorder",
+         outputOptions(o) { return { ...o, chunkFileNames: "hooked/[name].js" }; },
+         generateBundle(options, bundle) {
+           record("gb.json", {
+             dir: options.dir, format: options.format, exports: options.exports, topLevelVar: options.topLevelVar,
+             entryFileNames: options.entryFileNames, chunkFileNames: options.chunkFileNames,
+             assetFileNames: options.assetFileNames, sourcemap: options.sourcemap, minify: options.minify,
+             comments: options.comments, files: Object.keys(bundle),
+           });
+         },
+       }],
+     };\n`,
+  );
+  const host = buildHost(fx);
+  try {
+    await host.initSignal();
+    const bundle = {
+      "assets/a-x.js": { type: "chunk", fileName: "assets/a-x.js", code: "x", isEntry: true, imports: [] },
+    };
+    const facts = JSON.parse((await host.send({ id: 1, hook: "startFacts", args: [] })).result);
+    assert.equal(facts.chunkFileNames, "hooked/[name].js", "the bundle takes the hooked pattern too");
+    const g = await host.send({ id: 2, hook: "generateBundle", args: [JSON.stringify(bundle), "true"] }, 20000);
+    assert.equal(g.error, undefined, host.stderr());
+    const seen = readJson(fx, "gb.json");
+    assert.equal(seen.dir, "out2", "the config's own output.dir as written (Vite's `...output`)");
+    assert.equal(seen.format, "es");
+    assert.equal(seen.exports, "auto");
+    assert.equal(seen.topLevelVar, true);
+    assert.equal(seen.entryFileNames, "assets/[name]-[hash].js");
+    assert.equal(seen.chunkFileNames, "hooked/[name].js");
+    assert.equal(seen.assetFileNames, "assets/[name]-[hash].[ext]");
+    assert.equal(seen.sourcemap, false);
+    assert.equal(seen.minify, true, "oxc minifies");
+    assert.deepEqual(seen.comments, { annotation: false, jsdoc: false, legal: false });
+    assert.deepEqual(seen.files, ["assets/a-x.js"]);
+  } finally {
+    host.close();
+    fx.cleanup();
+  }
+});
+
+// Vite's builder resolves the config per environment with process.env.NODE_ENV
+// already set from the mode's `.env` files (`NODE_ENV=development` ->
+// VITE_USER_NODE_ENV -> process.env.NODE_ENV, config.ts 1855-1874), so the
+// plugins' config hooks see the resolved value, not the command's default.
+test("a .env NODE_ENV=development reaches the config hooks of a build", async () => {
+  const fx = tmpProject({ prefix: "oj-host-nodeenv-" });
+  fx.write("package.json", '{"name":"a","type":"module"}');
+  fx.write(".env", "NODE_ENV=development\n");
+  fx.write(
+    "vite.config.mjs",
+    `${RECORDER}
+     record("module.json", { nodeEnv: process.env.NODE_ENV });
+     export default {
+       plugins: [{
+         name: "node-env-recorder",
+         config() { record("hook.json", { nodeEnv: process.env.NODE_ENV }); },
+         configResolved(config) { record("resolved.json", { isProduction: config.isProduction }); },
+       }],
+     };\n`,
+  );
+  const host = rpcSidecar("plugin-host.mjs", {
+    args: [
+      path.join(fx.root, "vite.config.mjs"),
+      JSON.stringify({
+        pluginsFormat: "vite",
+        config: { root: fx.root, base: "/", mode: "production", command: "build" },
+        env: { command: "build", mode: "production" },
+        environment: { name: "client", mode: "build" },
+        ojStartMode: true,
+      }),
+    ],
+    // A shell NODE_ENV would win, as in Vite; the test's shell sets none.
+    env: { OJ_CACHE_ROOT: fx.root, NODE_ENV: "" },
+    cwd: fx.root,
+  });
+  try {
+    await host.initSignal();
+    const r = await host.send({ id: 1, hook: "startFacts", args: [] });
+    assert.equal(r.error, undefined, host.stderr());
+    assert.equal(readJson(fx, "module.json").nodeEnv, "production", "the file evaluates under the command's default");
+    assert.equal(readJson(fx, "hook.json").nodeEnv, "development", "the config hooks see the resolved value");
+    assert.equal(readJson(fx, "resolved.json").isProduction, false);
+  } finally {
+    host.close();
+    fx.cleanup();
+  }
+});
+
+test("a .env NODE_ENV other than development leaves the command's default", async () => {
+  const fx = tmpProject({ prefix: "oj-host-nodeenv-prod-" });
+  fx.write("package.json", '{"name":"a","type":"module"}');
+  fx.write(".env", "NODE_ENV=staging\n");
+  fx.write(
+    "vite.config.mjs",
+    `${RECORDER}
+     export default { plugins: [{ name: "r", config() { record("hook.json", { nodeEnv: process.env.NODE_ENV }); } }] };\n`,
+  );
+  const host = rpcSidecar("plugin-host.mjs", {
+    args: [
+      path.join(fx.root, "vite.config.mjs"),
+      JSON.stringify({
+        pluginsFormat: "vite",
+        config: { root: fx.root, base: "/", mode: "production", command: "build" },
+        env: { command: "build", mode: "production" },
+        environment: { name: "client", mode: "build" },
+      }),
+    ],
+    env: { OJ_CACHE_ROOT: fx.root, NODE_ENV: "" },
+    cwd: fx.root,
+  });
+  try {
+    await host.initSignal();
+    const r = await host.send({ id: 1, hook: "startFacts", args: [] });
+    assert.equal(r.error, undefined, host.stderr());
+    assert.equal(readJson(fx, "hook.json").nodeEnv, "production");
+  } finally {
+    host.close();
+    fx.cleanup();
+  }
+});
+
+// Vite's shouldInline (plugins/asset.ts): a function `build.assetsInlineLimit`
+// is asked per file, its non-null answer the decision. The bundle asks the
+// host with the file and its size; the answer is the function's result, or
+// null when the limit is a number.
+test("a build asks a function build.assetsInlineLimit per file", async () => {
+  const fx = tmpProject({ prefix: "oj-host-inline-fn-" });
+  fx.write("package.json", '{"name":"a","type":"module"}');
+  fx.write("big.png", "xxxxxxxxxx");
+  fx.write(
+    "vite.config.mjs",
+    `export default {
+       build: { assetsInlineLimit: (file, content) => file.endsWith("big.png") ? 1e9 : content.length === 7 ? undefined : 0 },
+       plugins: [],
+     };\n`,
+  );
+  const host = buildHost(fx);
+  try {
+    await host.initSignal();
+    const big = await host.send({ id: 1, hook: "assetsInlineLimit", args: [path.join(fx.root, "big.png"), "10"] });
+    assert.equal(big.error, undefined, host.stderr());
+    assert.equal(big.result, "1000000000");
+    const small = await host.send({ id: 2, hook: "assetsInlineLimit", args: ["/small.png", "10"] });
+    assert.equal(small.result, "0");
+    const none = await host.send({ id: 3, hook: "assetsInlineLimit", args: ["/other.png", "7"] });
+    assert.equal(none.result, "null", "undefined from the function falls back to the default limit");
+    const plan = JSON.parse((await host.send({ id: 4, hook: "getBuildHookPlan", args: [] })).result);
+    assert.equal(plan.assetsInlineLimit, true, "the plan says the bundle must ask");
+  } finally {
+    host.close();
+    fx.cleanup();
+  }
+});
+
+test("a numeric build.assetsInlineLimit answers null to the build's question", async () => {
+  const fx = tmpProject({ prefix: "oj-host-inline-num-" });
+  fx.write("package.json", '{"name":"a","type":"module"}');
+  fx.write("vite.config.mjs", `export default { build: { assetsInlineLimit: 1024 }, plugins: [] };\n`);
+  const host = buildHost(fx);
+  try {
+    await host.initSignal();
+    const r = await host.send({ id: 1, hook: "assetsInlineLimit", args: [path.join(fx.root, "a.png"), "10"] });
+    assert.equal(r.result, "null", host.stderr());
+    const plan = JSON.parse((await host.send({ id: 2, hook: "getBuildHookPlan", args: [] })).result);
+    assert.equal(plan.assetsInlineLimit, false);
+  } finally {
+    host.close();
+    fx.cleanup();
+  }
+});

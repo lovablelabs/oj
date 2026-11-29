@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>asset query</title>
+    <script>
+      import("/assets/big-HASH.png?v=1").then(console.log);
+    </script>
+    <script type="module" crossorigin src="/assets/index-HASH.js"></script>
+  </head>
+  <body>
+    <img src="/assets/big-HASH.png?v=2#frag">
+    <img src="data:image/png;base64,iVBORw0KGgo=">
+    <img src="/pub.png?v=1#x">
+    <video poster="/assets/big-HASH.png?a=1&b=2"></video>
+    <img srcset="/assets/bg-HASH.png 1x, /assets/bg-HASH.png?v=2 2x">
+    <img src="/assets/big-HASH.png?v=2">
+  </body>
+</html>

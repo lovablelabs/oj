@@ -1,0 +1,2 @@
+import{a as e,i as t,n,o as r}from"./index-HASH.js";var i=r(e());function a(e){return`${e.toUpperCase()}!`}var o=t();function s(){let[e,t]=(0,i.useState)(``);return(0,i.useEffect)(()=>{n(()=>import(`./heavy-HASH.js`).then(e=>t(e.heavy())),[])},[]),(0,o.jsxs)(`section`,{className:`about`,children:[(0,o.jsx)(`h1`,{children:a(`about`)}),(0,o.jsx)(`p`,{children:e})]})}export{s as component};
+//# sourceMappingURL=about-HASH.js.map

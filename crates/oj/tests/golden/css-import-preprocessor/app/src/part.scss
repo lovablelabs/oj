@@ -1,0 +1,11 @@
+@use "vars";
+
+.part {
+  color: vars.$c;
+  &:hover {
+    color: blue;
+  }
+  .nested & {
+    margin: vars.$gap * 2;
+  }
+}

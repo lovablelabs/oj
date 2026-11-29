@@ -1,0 +1,2 @@
+(function(){self.onmessage=()=>self.postMessage(3)})();
+//# sourceMappingURL=data:application/json;charset=utf-8;base64,eyJ2ZXJzaW9uIjozLCJmaWxlIjoid29ya2VyLUJsTl9zbUZzLmpzIiwibmFtZXMiOltdLCJzb3VyY2VzIjpbIi4uLy4uL3NyYy93b3JrZXIuanMiXSwic291cmNlc0NvbnRlbnQiOlsic2VsZi5vbm1lc3NhZ2UgPSAoKSA9PiBzZWxmLnBvc3RNZXNzYWdlKDMpO1xuIl0sIm1hcHBpbmdzIjoiQyxXQUFBLEtBQUssY0FBa0IsS0FBSyxZQUFZLENBQUMsQyJ9

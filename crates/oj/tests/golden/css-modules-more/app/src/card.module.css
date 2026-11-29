@@ -17,3 +17,11 @@
 .plain-box {
   margin: 0;
 }
+
+.wrap :global .lib-class {
+  padding: 0;
+}
+
+:global .g .h {
+  color: green;
+}

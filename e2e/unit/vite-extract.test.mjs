@@ -6,17 +6,40 @@ import fs from "node:fs";
 import { asset } from "./harness.mjs";
 import {
   detectSsrRunnerBacked,
+  environmentBuildsBeforeCompat,
   extractAlias,
+  extractBuild,
+  extractEnvironmentBuild,
   extractEnvironmentDedupe,
+  extractEnvironments,
   extractOptimizeDeps,
   extractProxy,
   extractResolve,
   extractSsr,
+  extractWorkerRolldownOptions,
   markFunctions,
   mergeConfigLite,
   startRouterOptions,
   warnUnsupported,
 } from "../../crates/oj_server/src/assets/vite-extract.mjs";
+
+// Vite's worker plugin spreads `worker.rolldownOptions` (its older name
+// `rollupOptions`) into a worker's own bundle; the extraction hands it to oj
+// as written, functions marked.
+test("worker.rolldownOptions crosses as written", () => {
+  assert.deepEqual(
+    extractWorkerRolldownOptions({
+      format: "es",
+      rolldownOptions: { output: { entryFileNames: "w/[name].js" }, external: ["fs"] },
+    }),
+    { output: { entryFileNames: "w/[name].js" }, external: ["fs"] },
+  );
+  assert.deepEqual(extractWorkerRolldownOptions({ rollupOptions: { output: { chunkFileNames: () => "x" } } }), {
+    output: { chunkFileNames: "__oj_fn__" },
+  });
+  assert.equal(extractWorkerRolldownOptions({ format: "iife" }), null);
+  assert.equal(extractWorkerRolldownOptions(undefined), null);
+});
 
 // A RegExp in a rollup/rolldown option bag crosses to oj as JSON; its flags
 // must come along or `/^@scope\//i` is rebuilt case-sensitively
@@ -224,16 +247,17 @@ test("warnUnsupported reports only options the user's config sets", () => {
   const userSets = captureStderr(() =>
     warnUnsupported(
       {
-        worker: { format: "es", plugins: () => [] },
+        worker: { format: "es", plugins: () => [], rolldownOptions: { output: {} }, unknownOption: 1 },
         esbuild: { charset: "ascii" },
         build: { terserOptions: { compress: true } },
       },
       true,
     ),
   );
-  // `worker.format` is applied (a build's worker bundles are wrapped and
-  // started as it says); the rest of the block is not.
-  assert.match(userSets, /worker config other than worker\.format is not applied/);
+  // `worker.format`, `worker.plugins` and `worker.rolldownOptions` are
+  // applied (a build's worker bundles are wrapped, run the plugins and take
+  // the output options as they say); a key beyond those is not.
+  assert.match(userSets, /worker config other than worker\.format and worker\.rolldownOptions is not applied/);
   // Dev bundles no worker and the Start build applies `worker`: no warning.
   assert.doesNotMatch(
     captureStderr(() => warnUnsupported({ worker: { format: "es" } })),
@@ -639,4 +663,64 @@ test("a Start router option that is not data is left out, without a throw", () =
 test("a Start footer without a declare-module entry gives the app no footer", () => {
   const out = startRouterOptions({ routeTreeFileFooter: () => ["// a block of another shape", "// app footer"] });
   assert.equal(out.routeTreeFileFooter, undefined);
+});
+
+// `build.target: false` / `build.cssTarget: false` are Vite's "no lowering":
+// they travel as written (oj_config's BuildTarget::Off), never dropped.
+test("extractBuild carries build.target false and cssTarget false", () => {
+  const out = extractBuild({ target: false, cssTarget: false, outDir: "dist" });
+  assert.equal(out.target, false);
+  assert.equal(out.cssTarget, false);
+  assert.equal(extractBuild({ target: ["es2020"], cssTarget: false }).cssTarget, false);
+  assert.deepEqual(extractBuild({ target: ["es2020", 7], cssTarget: "chrome100" }), {
+    target: ["es2020"],
+    cssTarget: "chrome100",
+  });
+  assert.equal(extractBuild({ target: "baseline-widely-available" }).target, "baseline-widely-available");
+});
+
+// config.ts's ssrEmitAssets back-compat overwrites the resolved
+// `environments.ssr.build.emitAssets` with the TOP-LEVEL `ssrEmitAssets ||
+// emitAssets` (false by default), losing a `true` the environment (or a
+// config hook) declared. environmentBuildsBeforeCompat keeps the value as it
+// resolved on the config (vite.resolveConfig's patchConfig runs before that
+// step), and extractEnvironments reads it from there.
+test("an ssr environment's declared emitAssets survives extraction", () => {
+  const resolved = {
+    environments: {
+      client: { consumer: "client", build: { emitAssets: true, minify: "oxc" } },
+      ssr: { consumer: "server", build: { emitAssets: true, minify: false, target: ["es2020"] } },
+    },
+  };
+  environmentBuildsBeforeCompat(resolved);
+  // What Vite does next to the resolved config.
+  resolved.environments.ssr.build.emitAssets = false;
+  const out = extractEnvironments(resolved.environments);
+  assert.equal(out.ssr.build.emitAssets, true, "the environment's own resolved value");
+  assert.equal(out.client.build.emitAssets, true);
+  assert.deepEqual(out.ssr.build.target, ["es2020"], "per-environment target travels");
+  assert.equal(out.ssr.build.minify, false);
+  // Without the snapshot the resolved (overwritten) value is all there is.
+  assert.equal(extractEnvironments({ ...resolved.environments }).ssr.build.emitAssets, false);
+  // The snapshot is not enumerable: a spread or JSON of the config drops it.
+  assert.deepEqual(Object.keys(resolved), ["environments"]);
+});
+
+test("extractEnvironmentBuild carries the per-environment target, cssTarget, cssMinify and assetsInlineLimit", () => {
+  assert.deepEqual(
+    extractEnvironmentBuild({
+      target: ["es2020"],
+      cssTarget: ["es2020"],
+      cssMinify: "lightningcss",
+      assetsInlineLimit: 0,
+      minify: false,
+    }),
+    { minify: false, target: ["es2020"], cssMinify: "lightningcss", assetsInlineLimit: 0 },
+    "a cssTarget equal to the target is Vite's default, not a choice",
+  );
+  assert.deepEqual(extractEnvironmentBuild({ target: false, cssTarget: ["chrome100"] }), {
+    target: false,
+    cssTarget: ["chrome100"],
+  });
+  assert.equal(extractEnvironmentBuild({ assetsInlineLimit: () => 1 }), null, "a function stays in the host");
 });

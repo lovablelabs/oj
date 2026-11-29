@@ -746,7 +746,113 @@ fn a_cloudflare_worker_is_written_to_starts_server_directory() {
         seen, r#"["dist/client","dist/server",null]"#,
         "the resolved config names both directories, and oj's own environment (the Vite warning switch it used to set) stays out of the config's: `loadEnv(mode, root, \"\")` would hand it to the Worker's wrangler.json vars"
     );
+    // The Worker environment's `build.sourcemap`: the plugin's config hook
+    // resolves it to on (its `getWorkerSourcemap`: the user's setting, else
+    // the wrangler config's `upload_source_maps`, else true), so the Worker
+    // writes its maps and `index.js` ends with the sourceMappingURL comment,
+    // while the client (no setting) writes none.
+    assert!(
+        root.join("dist/server/index.js.map").is_file(),
+        "dist/server/index.js.map is written: the Worker environment's build.sourcemap is on by the plugin's rule"
+    );
+    assert!(
+        index
+            .trim_end()
+            .ends_with("//# sourceMappingURL=index.js.map"),
+        "index.js ends with the sourceMappingURL comment:\n{}",
+        &index[index.len().saturating_sub(200)..]
+    );
+    assert!(
+        !root
+            .join("dist/client/assets")
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".js.map")),
+        "the client environment, with no sourcemap setting, writes no maps"
+    );
+    // With no `src/start.*`, the server bundle enters `#tanstack-start-entry`
+    // at the framework's default entry file, as Vite's alias resolves it:
+    // the chunk is `assets/start-<hash>.js`, keyed in the manifest by that
+    // file under node_modules (root-relative, as Vite keys a module outside
+    // the root), not oj's stub of it.
+    let start_chunk = manifest
+        .iter()
+        .find(|(_, row)| row["name"] == "start")
+        .map(|(key, row)| (key.clone(), row["file"].as_str().unwrap_or("").to_string()))
+        .unwrap_or_else(|| panic!("a `start` chunk row in the Worker manifest:\n{raw}"));
+    assert!(
+        start_chunk.1.starts_with("assets/start-") && start_chunk.1.ends_with(".js"),
+        "the start entry's chunk is assets/start-<hash>.js: {start_chunk:?}"
+    );
+    assert!(
+        start_chunk
+            .0
+            .ends_with("node_modules/@tanstack/react-start/dist/plugin/default-entry/start.ts"),
+        "the row is keyed by the framework's default entry file: {start_chunk:?}"
+    );
+    assert!(
+        !manifest.keys().any(|k| k.contains("start-entry.ts")),
+        "oj's stub start entry is not in the Worker:\n{raw}"
+    );
     let _ = std::fs::remove_dir_all(&parent);
+}
+
+/// The Node server bundle resolves packages with Vite's server conditions
+/// (`module`, `node`, `development|production` by NODE_ENV, then `import`
+/// and `default`), so a package's `production` export is the one bundled;
+/// rolldown's own defaults would take `default`. `environments.ssr.resolve
+/// .conditions` replaces the list, as under Vite.
+#[test]
+fn the_server_bundle_resolves_with_vites_server_conditions() {
+    let Some(root) = app("server-conditions") else {
+        return;
+    };
+    // A package in a node_modules of the app's own sources (the resolver
+    // walks up from `src/routes/`), so the fixture's install stays untouched.
+    let pkg = root.join("src/node_modules/by-condition");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{ "name": "by-condition", "type": "module", "exports": { ".": { "production": "./production.js", "development": "./development.js", "default": "./default.js" } } }"#,
+    )
+    .unwrap();
+    for (file, kind) in [
+        ("production.js", "condition-production"),
+        ("development.js", "condition-development"),
+        ("default.js", "condition-default"),
+    ] {
+        std::fs::write(pkg.join(file), format!("export const kind = \"{kind}\";\n")).unwrap();
+    }
+    let route = root.join("src/routes/__root.tsx");
+    let source = std::fs::read_to_string(&route).unwrap();
+    let source = source
+        .replacen(
+            "import \"../../styles/app.css\";",
+            "import \"../../styles/app.css\";\nimport { kind } from \"by-condition\";",
+            1,
+        )
+        .replacen(
+            "    meta: [{ title: \"oj start fixture\" }],",
+            "    meta: [{ title: \"oj start fixture\" }, { name: \"x-kind\", content: kind }],",
+            1,
+        );
+    assert!(
+        source.contains("content: kind"),
+        "the fixture's __root.tsx changed shape; update this test"
+    );
+    std::fs::write(&route, source).unwrap();
+    build(&root);
+    let server = bundle_text(&root);
+    assert!(
+        server.contains("condition-production"),
+        "the server bundle takes the package's `production` export"
+    );
+    assert!(
+        !server.contains("condition-default") && !server.contains("condition-development"),
+        "neither the `default` nor the `development` export is bundled on the server"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The top-level `build.outDir` moves Start's default along.

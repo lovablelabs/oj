@@ -10,6 +10,7 @@ use crate::path::{
 };
 use crate::rebase::rebase_to_dir;
 use crate::resolve::CssResolve;
+use crate::sass::{compile_sass_collecting, is_sass, SassOptions};
 
 const IMPORT: &str = "@import";
 
@@ -47,6 +48,24 @@ pub fn inline_imports_collecting(
     resolve: &CssResolve<'_>,
     deps: &mut Vec<PathBuf>,
 ) -> Result<String, String> {
+    inline_imports_preprocessing(source, file, resolve, None, &[], deps)
+}
+
+/// [`inline_imports_collecting`] with the environment's Sass options for an
+/// imported preprocessor file. Vite's postcss-import `load` compiles an
+/// imported `.scss` / `.sass` (`compileCSSPreprocessors`, with the
+/// environment's `css.preprocessorOptions`: `sass_additional_data` and
+/// `sass_load_paths` here) and inlines its CSS; a plain `.css` is read as
+/// is. An imported Less or Stylus file is not compiled here (no compiler
+/// in this crate) and is inlined as written.
+pub fn inline_imports_preprocessing(
+    source: &str,
+    file: &Path,
+    resolve: &CssResolve<'_>,
+    sass_additional_data: Option<&str>,
+    sass_load_paths: &[PathBuf],
+    deps: &mut Vec<PathBuf>,
+) -> Result<String, String> {
     if !source.contains(IMPORT) {
         return Ok(source.to_string());
     }
@@ -60,6 +79,8 @@ pub fn inline_imports_collecting(
         inline: true,
         imported: HashMap::from([(normalize(file), HashSet::new())]),
         hashed: HashMap::new(),
+        sass_additional_data,
+        sass_load_paths,
     };
     let (statements, after) = parse_statements(source, &[]);
     let bundle = inliner.bundle(statements, file)?;
@@ -86,6 +107,9 @@ struct Inliner<'a, 'r> {
     /// The same for a file's text, for a file with no `@import` of its own:
     /// two files of the same content are one.
     hashed: HashMap<String, HashSet<String>>,
+    /// `css.preprocessorOptions.scss` for an imported Sass file.
+    sass_additional_data: Option<&'a str>,
+    sass_load_paths: &'a [PathBuf],
 }
 
 /// An `@import`'s conditions, as postcss-import parses them: `layer` /
@@ -409,7 +433,7 @@ fn parse_statements(css: &str, chain: &[Cond]) -> (Vec<Stmt>, String) {
 /// The bytes of the node `s` starts with: a comment through its `*/`, a
 /// statement through its `;` (outside strings and parentheses) or its block's
 /// closing `}`; the rest of `s` when neither comes.
-fn node_len(s: &str) -> usize {
+pub(crate) fn node_len(s: &str) -> usize {
     if let Some(body) = s.strip_prefix("/*") {
         return body.find("*/").map_or(s.len(), |end| 2 + end + 2);
     }
@@ -558,7 +582,7 @@ impl Inliner<'_, '_> {
                     {
                         continue;
                     }
-                    let child = std::fs::read_to_string(&target).map_err(|e| {
+                    let mut child = std::fs::read_to_string(&target).map_err(|e| {
                         format!(
                             "cannot read @import {} ({}): {e}",
                             import.spec,
@@ -566,6 +590,21 @@ impl Inliner<'_, '_> {
                         )
                     })?;
                     self.deps.push(target.clone());
+                    // postcss-import's `load` (Vite's) compiles a
+                    // preprocessor file and inlines its CSS.
+                    if is_sass(&target.to_string_lossy()) {
+                        child = compile_sass_collecting(
+                            &child,
+                            &SassOptions {
+                                load_dir: target.parent(),
+                                additional_data: self.sass_additional_data,
+                                load_paths: self.sass_load_paths,
+                                resolve: *self.resolve,
+                            },
+                            self.deps,
+                        )
+                        .map_err(|e| format!("@import {}: {e}", import.spec))?;
+                    }
                     if child.trim().is_empty() {
                         eprintln!(
                             "oj: css warning in {}: {} is empty",
@@ -968,14 +1007,23 @@ fn print_nodes(out: &mut String, nodes: &[Node], depth: usize, d: &Detected) {
                 }
             }
             None => {
-                out.push_str(&node.text);
-                // A blockless at-rule is terminated unless it is the last
-                // node, which keeps the sheet's way (the detected
-                // `semicolon`): the last statement may lack its `;`.
-                if node.is_statement()
-                    && !node.text.trim_end().ends_with(';')
-                    && (i + 1 < nodes.len() || d.semicolon)
-                {
+                // postcss's stringifier terminates a blockless at-rule
+                // itself: always when another node follows, and for the
+                // last node of a body when its `semicolon` raw says so.
+                // The sheet's own statements print as written at the root
+                // (its raw is the parsed one); a wrapper's at-rule, made by
+                // postcss-import with no raws, takes the detected
+                // `semicolon`: `@media screen{\n@layer n1 }` when the
+                // sheet's declarations end without `;`.
+                let terminated = i + 1 < nodes.len() || d.semicolon;
+                let statement = node.is_statement();
+                let text = node.text.trim_end();
+                if statement && depth > 0 && !terminated && text.ends_with(';') {
+                    out.push_str(text.strip_suffix(';').unwrap_or(text));
+                } else {
+                    out.push_str(&node.text);
+                }
+                if statement && !text.ends_with(';') && terminated {
                     out.push(';');
                 }
             }
@@ -1099,6 +1147,8 @@ fn hoist_imports(css: &str) -> String {
         inline: false,
         imported: HashMap::new(),
         hashed: HashMap::new(),
+        sass_additional_data: None,
+        sass_load_paths: &[],
     };
     match inliner.bundle(statements, Path::new("style.css")) {
         Ok(bundle) => print_bundle(bundle, &after),
@@ -1460,6 +1510,7 @@ mod tests {
         std::fs::create_dir_all(base.join("src/base")).unwrap();
         std::fs::create_dir_all(base.join("node_modules/normalize-fake")).unwrap();
         std::fs::write(base.join("src/vars.css"), ":root { --x: 1; }\n").unwrap();
+        std::fs::write(base.join("src/base/dot.png"), b"png").unwrap();
         std::fs::write(
             base.join("src/base/reset.css"),
             "@import \"../vars.css\";\n.reset { background: url(./dot.png); }\n",
@@ -2004,17 +2055,18 @@ mod tests {
         let data = "@import \"data:text/css;base64,LmQge30=\";\n.x{}\n";
         assert_eq!(inline_imports(data, &base.join("index.css")).unwrap(), data);
         std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub/x.png"), b"png").unwrap();
         std::fs::write(
             base.join("sub/c.css"),
             "/* url(./x.png) */\n.c { background: url(./x.png) }\n",
         )
         .unwrap();
         let out = inline_imports("@import \"./sub/c.css\";\n", &base.join("index.css")).unwrap();
-        // The rebase is text-based (shared with the preprocessor path, where
-        // Vite's own rebaseUrls is text-based too), so the comment's url is
-        // rewritten as well; Vite's postcss url rewrite, walking
-        // declarations, would leave the comment alone. A known divergence,
-        // visible only with `cssMinify: false`.
+        // The rebase is text-based (like Vite's own rebaseUrls for a
+        // preprocessor's imports), so the comment's url is rewritten as
+        // well; Vite's postcss url rewrite, walking declarations, would
+        // leave the comment alone. A known divergence, visible only with
+        // `cssMinify: false`.
         assert_eq!(
             out,
             "/* url(./sub/x.png) */\n.c { background: url(./sub/x.png) }\n"
@@ -2170,6 +2222,109 @@ mod tests {
             None,
             "exports encapsulate the package"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Vite's url rewrite resolves each url from the file that wrote it
+    /// and leaves one that resolves nowhere as written (with a warning):
+    /// an inlined file's `url(./nope.png)` is not rebased, and its
+    /// `image-set()` string keeps its text for the build's rewrite to wrap.
+    #[test]
+    fn an_inlined_files_unresolved_urls_stay_as_written() {
+        let base = scratch("unresolved-urls");
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub/ok.png"), b"png").unwrap();
+        std::fs::write(
+            base.join("sub/part.css"),
+            ".p { background: url(./nope.png); }\n.q { background: url(\"./nope2.png?x=1\"); }\n.r { background: url(./ok.png); }\n.s { background-image: image-set(\"./ok.png\" 1x, \"./nope.png\" 2x); }\n",
+        )
+        .unwrap();
+        let out = inline_imports("@import \"./sub/part.css\";\n", &base.join("index.css")).unwrap();
+        assert_eq!(
+            out,
+            ".p { background: url(./nope.png); }\n.q { background: url(\"./nope2.png?x=1\"); }\n.r { background: url(./sub/ok.png); }\n.s { background-image: image-set(\"./sub/ok.png\" 1x, \"./nope.png\" 2x); }\n"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// postcss-import's `load` (Vite's) compiles an imported preprocessor
+    /// file: a `.css` importing `./part.scss` inlines the Sass output,
+    /// compiled from the file's own directory.
+    #[test]
+    fn an_imported_sass_file_is_compiled_before_it_is_inlined() {
+        let base = scratch("import-scss");
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub/_vars.scss"), "$c: red;\n").unwrap();
+        std::fs::write(
+            base.join("sub/part.scss"),
+            "@use \"vars\";\n.deep { color: vars.$c; &:hover { color: blue; } }\n",
+        )
+        .unwrap();
+        let mut deps = Vec::new();
+        let out = inline_imports_collecting(
+            "@import \"./sub/part.scss\";\n.own { color: blue; }\n",
+            &base.join("index.css"),
+            &CssResolve::default(),
+            &mut deps,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            ".deep {\n  color: red;\n}\n.deep:hover {\n  color: blue;\n}\n.own { color: blue; }\n"
+        );
+        assert!(
+            deps.contains(&base.join("sub/part.scss")),
+            "the import is a dependency: {deps:?}"
+        );
+        // `additionalData` reaches the import's compile.
+        let out = inline_imports_preprocessing(
+            "@import \"./sub/part.scss\";\n",
+            &base.join("index.css"),
+            &CssResolve::default(),
+            Some("$extra: 1px;\n"),
+            &[],
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(out.starts_with(".deep {\n  color: red;\n}"), "{out}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// postcss's stringifier prints a blockless at-rule's `;` only when
+    /// another node follows or the body's `semicolon` raw says so: an
+    /// `@layer n1;` first in a conditionally imported file whose rules end
+    /// without `;` becomes `@media screen{\n@layer n1 }` (the wrapper has
+    /// no raws of its own, so the detected `semicolon` decides).
+    #[test]
+    fn a_layer_statement_last_in_a_wrapper_follows_the_detected_semicolon() {
+        let base = scratch("layer-semicolon");
+        std::fs::write(
+            base.join("nested.css"),
+            "@import url(https://x/ext.css) layer(ext);\n@layer n1;\n.nested { color: red }\n",
+        )
+        .unwrap();
+        let out = inline_imports(
+            "@import \"./nested.css\" screen;\n.after { color: red }\n",
+            &base.join("index.css"),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "@import 'data:text/css;base64,QGltcG9ydCB1cmwoaHR0cHM6Ly94L2V4dC5jc3MpIHNjcmVlbg==' layer(ext);\n@media screen{\n@layer n1 }\n@media screen{\n.nested { color: red } }\n.after { color: red }\n"
+        );
+        // With a `;` after the sheet's last declaration, the raw is true
+        // and the statement keeps its `;`.
+        std::fs::write(
+            base.join("nested.css"),
+            "@import url(https://x/ext.css) layer(ext);\n@layer n1;\n.nested { color: red; }\n",
+        )
+        .unwrap();
+        let out = inline_imports(
+            "@import \"./nested.css\" screen;\n.after { color: red; }\n",
+            &base.join("index.css"),
+        )
+        .unwrap();
+        assert!(out.contains("@media screen{\n@layer n1; }\n"), "{out}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

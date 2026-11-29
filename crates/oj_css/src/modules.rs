@@ -7,13 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use lightningcss::css_modules::{self, CssModuleExport, CssModuleExports, CssModuleReference};
+use lightningcss::printer::PrinterOptions;
+use lightningcss::stylesheet::ParserFlags;
 use regex::Regex;
 
-use crate::compile::{compile_css_parts, Mode};
+use crate::compile::{compile_css_parts, modules_config, parse_stylesheet, Mode};
 use crate::generic_names::GenericNames;
 use crate::path::{normalize, strip_query};
 use crate::resolve::CssResolve;
 use crate::sass::{compile_sass, is_sass};
+use crate::scope::{localize_sheet, Walk};
 
 pub fn is_css_module(url: &str) -> bool {
     let path = url.split('?').next().unwrap_or(url);
@@ -197,26 +200,35 @@ impl<'a> ScopedNames<'a> {
         }
     }
 
-    pub(crate) fn name(&self, local: &str) -> String {
+    /// The name a local spelled `raw` in the sheet takes there:
+    /// postcss-modules-scope hands generateScopedName the selector's raw
+    /// text (selector-parser's `raws.value`), escapes included, so the
+    /// default name is `_` + the raw spelling + hash and line, and a
+    /// pattern's `[local]` and `[hash]` take the escaped text (`\31 0`
+    /// becomes `-31-0` once generic-names sanitizes it).
+    pub(crate) fn sheet_name(&self, raw: &str) -> String {
         match self {
             Self::Default { css, hash } => {
                 // `css.substr(0, i).split(/[\r\n]/).length`: a missing name
                 // (i = -1) takes nothing, so line 1; `\r\n` counts twice.
-                // postcss-modules-scope hands generateScopedName the class
-                // as the selector spells it (selector-parser's raw value),
-                // escapes included: `.\31 x` is looked up as written.
-                let escaped = css_escape_ident(local);
-                let line = css.find(&format!(".{escaped}")).map_or(1, |i| {
+                let line = css.find(&format!(".{raw}")).map_or(1, |i| {
                     css[..i]
                         .chars()
                         .filter(|c| matches!(c, '\r' | '\n'))
                         .count()
                         + 1
                 });
-                format!("_{local}_{hash}_{line}")
+                format!("_{raw}_{hash}_{line}")
             }
-            Self::Pattern(names) => names.name(local),
+            Self::Pattern(names) => names.name(raw),
         }
+    }
+
+    /// The class map's value for `local` (the name as lightningcss exports
+    /// it, unescaped): scope's generateExportEntry unescapes the scoped
+    /// name of the raw spelling.
+    pub(crate) fn name(&self, local: &str) -> String {
+        css_unescape(&self.sheet_name(&css_escape_ident(local)))
     }
 
     /// A class map value (scoped names, space-separated) with its marked
@@ -231,115 +243,28 @@ impl<'a> ScopedNames<'a> {
             .collect::<Vec<_>>()
             .join(" ")
     }
-
-    /// Every marked local in the printed sheet renamed. A local stays escaped
-    /// as lightningcss printed it. Only what postcss-modules scopes is
-    /// renamed (a class, an id, a `@keyframes` name and an animation's
-    /// reference to one); another custom ident lightningcss marked
-    /// (`view-transition-name`, `@counter-style`) stays as written, and so
-    /// does a `@keyframes` name in `globals` (declared `:global(name)`).
-    pub(crate) fn rename(&self, text: &str, globals: &HashSet<String>) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut rest = text;
-        let mut before = 0;
-        while let Some(pos) = rest.find(DEFAULT_NAME_MARK) {
-            let head = &rest[..pos];
-            let start = ident_start(head);
-            let token = &head[start..];
-            out.push_str(&head[..start]);
-            let local = css_unescape(token);
-            let context = &text[..before + start];
-            before += pos + DEFAULT_NAME_MARK.len();
-            let scope = scope_of(context);
-            if scope.is_none() || (scope == Some(Scope::Keyframes) && globals.contains(&local)) {
-                out.push_str(token);
-                rest = &rest[pos + DEFAULT_NAME_MARK.len()..];
-                continue;
-            }
-            match self {
-                // The token keeps its escapes; only the parts around it are
-                // new.
-                Self::Default { .. } => {
-                    let named = self.name(&local);
-                    out.push('_');
-                    out.push_str(token);
-                    out.push_str(&named[1 + local.len()..]);
-                }
-                // generic-names leaves only identifier characters.
-                Self::Pattern(names) => out.push_str(&names.name(&local)),
-            }
-            rest = &rest[pos + DEFAULT_NAME_MARK.len()..];
-        }
-        out.push_str(rest);
-        out
-    }
 }
 
-/// The locals postcss-modules exports from the printed (marked) sheet, in
-/// its order. postcss-modules-scope walks the rules first, exporting each
-/// class and id as the selector names it and an animation's `:local(name)`
-/// reference (which local-by-default wraps whether or not the sheet declares
-/// the keyframes) at its declaration; then it walks the `@keyframes` rules,
-/// exporting the names not met yet. So `@keyframes spin {} .a { animation:
-/// spin 1s }` exports `a, spin`, and `.a {} @keyframes spin {} .b {}` exports
-/// `a, b, spin`. Another custom ident lightningcss marked (a `@counter-style`
-/// name) is not exported, nor is a `@keyframes` name in `globals`
-/// (declared `:global(name)`), though a reference to it still is.
-pub(crate) fn export_order(text: &str, globals: &HashSet<String>) -> Vec<String> {
-    let mut rules: Vec<String> = Vec::new();
-    let mut keyframes: Vec<String> = Vec::new();
-    let mut at = 0;
-    while let Some(pos) = text[at..].find(DEFAULT_NAME_MARK) {
-        let end = at + pos;
-        let start = ident_start(&text[..end]);
-        at = end + DEFAULT_NAME_MARK.len();
-        let local = css_unescape(&text[start..end]);
-        let list = match scope_of(&text[..start]) {
-            Some(Scope::Local | Scope::Reference) => &mut rules,
-            Some(Scope::Keyframes) if globals.contains(&local) => continue,
-            Some(Scope::Keyframes) => &mut keyframes,
-            None => continue,
-        };
-        if !list.contains(&local) {
-            list.push(local);
+/// A JS object's key order, which the class map takes at every step Vite
+/// builds it through one (scope's `exports`, postcss-modules' tokens,
+/// `dataToEsm`): the integer-like keys (`"0"`, `"10"`: an array index as
+/// written) first in numeric order, then the rest as inserted.
+pub(crate) fn js_key_order(pairs: Vec<(String, String)>) -> Vec<(String, String)> {
+    fn array_index(key: &str) -> Option<u32> {
+        if key != "0" && (key.starts_with('0') || key.is_empty()) {
+            return None;
         }
-    }
-    for name in keyframes {
-        if !rules.contains(&name) {
-            rules.push(name);
+        if !key.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
+        key.parse::<u32>().ok().filter(|n| *n < u32::MAX)
     }
-    rules
-}
-
-#[derive(Debug, PartialEq)]
-enum Scope {
-    /// A class or an id in a selector.
-    Local,
-    /// A `@keyframes` name.
-    Keyframes,
-    /// An `animation` or `animation-name` reference.
-    Reference,
-}
-
-/// How postcss-modules treats an ident printed after `before`: scoped as a
-/// selector's local, a keyframes name or a reference, or (None) left global.
-fn scope_of(before: &str) -> Option<Scope> {
-    if before.ends_with('.') || before.ends_with('#') {
-        return Some(Scope::Local);
-    }
-    let trimmed = before.trim_end();
-    if trimmed.ends_with("@keyframes") || trimmed.ends_with("-keyframes") {
-        return Some(Scope::Keyframes);
-    }
-    let decl = &before[before.rfind([';', '{']).map_or(0, |i| i + 1)..];
-    let property = decl.split(':').next().unwrap_or("").trim();
-    let unprefixed = ["-webkit-", "-moz-", "-o-", "-ms-"]
-        .iter()
-        .find_map(|p| property.strip_prefix(p))
-        .unwrap_or(property);
-    (decl.contains(':') && matches!(unprefixed, "animation" | "animation-name"))
-        .then_some(Scope::Reference)
+    let (mut indexed, rest): (Vec<_>, Vec<_>) = pairs
+        .into_iter()
+        .partition(|(key, _)| array_index(key).is_some());
+    indexed.sort_by_key(|(key, _)| array_index(key));
+    indexed.extend(rest);
+    indexed
 }
 
 /// string-hash 1.1.3: djb2 over UTF-16 code units from the end, `hash * 33 ^
@@ -368,41 +293,8 @@ fn base36(mut n: u32) -> String {
     String::from_utf8(out).expect("ascii digits")
 }
 
-/// Where the CSS identifier ending `head` starts: name characters, non-ASCII
-/// ones and backslash escapes (`\:`, and hex ones like `\31 ` with the space
-/// that ends them).
-fn ident_start(head: &str) -> usize {
-    let chars: Vec<(usize, char)> = head.char_indices().collect();
-    let mut i = chars.len();
-    while i > 0 {
-        let c = chars[i - 1].1;
-        let name_char = c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii();
-        if name_char {
-            i -= 1;
-            continue;
-        }
-        if i >= 2 && chars[i - 2].1 == '\\' {
-            i -= 2;
-            continue;
-        }
-        if c == ' ' {
-            // `\` + 1-6 hex digits + the space.
-            let mut j = i - 1;
-            while j > 0 && i - 1 - j < 6 && chars[j - 1].1.is_ascii_hexdigit() {
-                j -= 1;
-            }
-            if j < i - 1 && j > 0 && chars[j - 1].1 == '\\' {
-                i = j - 1;
-                continue;
-            }
-        }
-        break;
-    }
-    chars.get(i).map_or(head.len(), |(at, _)| *at)
-}
-
 /// A CSS identifier's escapes undone: `\XX ` hex code points and `\c`.
-fn css_unescape(token: &str) -> String {
+pub(crate) fn css_unescape(token: &str) -> String {
     let mut out = String::with_capacity(token.len());
     let mut chars = token.chars().peekable();
     while let Some(c) = chars.next() {
@@ -433,7 +325,7 @@ fn css_unescape(token: &str) -> String {
 /// (or one after a leading `-`) and a control character as a hex escape
 /// with its closing space, another character outside the name set
 /// backslashed.
-fn css_escape_ident(name: &str) -> String {
+pub(crate) fn css_escape_ident(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut rest = name;
     if let Some(after) = name.strip_prefix("--") {
@@ -802,7 +694,8 @@ pub(crate) fn prepare_module<'a>(
 /// left global; `:local(x)` becomes `x`, scoped as a bare name is.
 fn unwrap_keyframes_scope(css: &str, globals: &mut HashSet<String>) -> String {
     static KEYFRAMES_SCOPE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(@(?:-[a-z]+-)?keyframes)\s+:(global|local)\s*\(([^{)]+)\)\s*\{").unwrap()
+        Regex::new(r"(?i)(@(?:-[a-z]+-)?keyframes)\s+:(global|local)\s*\(([^{)]+)\)(\s*)\{")
+            .unwrap()
     });
     KEYFRAMES_SCOPE
         .replace_all(css, |caps: &regex::Captures<'_>| {
@@ -810,7 +703,8 @@ fn unwrap_keyframes_scope(css: &str, globals: &mut HashSet<String>) -> String {
             if caps[2].eq_ignore_ascii_case("global") {
                 globals.insert(name.to_string());
             }
-            format!("{} {name} {{", &caps[1])
+            // postcss keeps the at-rule's `afterName` and `between` raws.
+            format!("{} {name}{}{{", &caps[1], &caps[4])
         })
         .into_owned()
 }
@@ -956,7 +850,7 @@ fn replace_value_symbols(text: &str, defs: &[(String, String)]) -> String {
 
 /// A stylesheet's statements at every depth, as postcss reads them, for a
 /// text rewrite that leaves comments and property names alone.
-enum Part<'a> {
+pub(crate) enum Part<'a> {
     /// Whitespace and comments between statements.
     Gap(&'a str),
     /// `@name` and its params (the text through the block's `{` or the
@@ -978,7 +872,7 @@ enum Part<'a> {
     Close,
 }
 
-fn parts(css: &str) -> Vec<Part<'_>> {
+pub(crate) fn parts(css: &str) -> Vec<Part<'_>> {
     let bytes = css.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -1143,33 +1037,160 @@ fn write_part(out: &mut String, part: &Part<'_>, map: &dyn Fn(&str) -> String) {
 /// `composes: … from` names, compiled, by its resolved path.
 pub(crate) type ComposedSheet = (PathBuf, String);
 
-/// The composed sheets as one, in order.
-pub(crate) fn composed_sheet(sheets: &[ComposedSheet]) -> String {
-    sheets.iter().map(|(_, css)| css.as_str()).collect()
+/// The module's sheet `css` with the composed `sheets` ahead of it, as
+/// postcss-modules' `root.prepend(loader.finalSource)` lays them out
+/// (postcss's raws dance): the composed text is parsed on its own and its
+/// nodes moved over one by one, each taking the whitespace before the one
+/// moved before it (`Root.removeChild` hands the first node's `before` to
+/// the next), so every composed node gets the first one's, and the text's
+/// trailing whitespace goes; the module's first node takes the whitespace
+/// before its second node (`Root.normalize` on a prepend), or, alone, the
+/// whitespace the stringifier detects: the second composed node's, else a
+/// linebreak.
+pub(crate) fn with_composed(sheets: &[ComposedSheet], css: &str) -> String {
+    if sheets.is_empty() {
+        return css.to_string();
+    }
+    let prefix: String = sheets.iter().map(|(_, css)| css.as_str()).collect();
+    let composed = top_level_nodes(&prefix);
+    let module = top_level_nodes(css);
+    let mut out = String::with_capacity(prefix.len() + css.len() + 2);
+    let first_before = composed.first().map_or("", |(before, _)| before);
+    for (_, text) in &composed {
+        out.push_str(first_before);
+        out.push_str(text);
+    }
+    if module.is_empty() {
+        out.push_str(css);
+        return out;
+    }
+    match module.get(1) {
+        Some((second, _)) => out.push_str(second),
+        None => match composed.get(1) {
+            Some((before, _)) => out.push_str(before),
+            None => out.push('\n'),
+        },
+    }
+    out.push_str(&css[module[0].0.len()..]);
+    out
 }
 
-/// The class map of a module from lightningcss's export `map` and `marked`,
-/// its printed sheet with the locals still marked, as postcss-modules
-/// exports it: the locals in its walk order ([`export_order`], which also
-/// drops what it would not export), each the scoped name then every
-/// composed class (locals transitively, globals as written, `from
-/// "./other.css"` compiled from that file); and the sheets of the `from`
-/// files, which postcss-modules prepends to the module's own, in the order
-/// its loader writes them: each file once, the files a file composes from
-/// before it, the module's imports in extract-imports' order.
+/// A sheet's top-level nodes (comments, statements, blocks) as (the
+/// whitespace before, the text), postcss's `raws.before` and node.
+fn top_level_nodes(css: &str) -> Vec<(&str, &str)> {
+    let mut nodes = Vec::new();
+    let mut rest = css;
+    loop {
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            return nodes;
+        }
+        let before = &rest[..rest.len() - trimmed.len()];
+        let len = crate::imports::node_len(trimmed);
+        nodes.push((before, &trimmed[..len]));
+        rest = &trimmed[len..];
+    }
+}
+
+/// A CSS module scoped as postcss-modules scopes it: the sheet (the
+/// source with the locals renamed, see [`crate::scope`]), the class map,
+/// and the sheets of the files its `composes` name.
+pub(crate) struct ScopedModule {
+    pub css: String,
+    pub exports: Vec<(String, String)>,
+    pub composed: Vec<ComposedSheet>,
+}
+
+/// postcss-modules on a module `source` (which [`module_is_scoped`] said
+/// is scoped): the values pre-pass, the text scoping, and lightningcss's
+/// parse of the sheet for the `composes` references the class map
+/// resolves. `scope_source` is the sheet the default names hash, when it
+/// is not `source` ([`crate::scope_css_module`]).
+pub(crate) fn scope_module(
+    url: &str,
+    source: &str,
+    scope_source: Option<&str>,
+    resolve: &CssResolve<'_>,
+    depth: u8,
+    mode: Mode,
+) -> Result<ScopedModule, String> {
+    let prepared = prepare_module(source, url, resolve, depth, mode);
+    let names = ScopedNames::new(scope_source.unwrap_or(source), url, resolve);
+    let localized = localize_sheet(
+        &prepared.css,
+        &prepared.globals,
+        &names,
+        mode.export_globals,
+    );
+    let stylesheet = parse_stylesheet(
+        &localized.lightning,
+        url,
+        Some(modules_config()),
+        ParserFlags::empty(),
+    )?;
+    let printed = stylesheet
+        .to_css(PrinterOptions::default())
+        .map_err(|err| format!("css print error in {url}: {err}"))?;
+    let (exports, composed) = module_exports(
+        printed.exports.unwrap_or_default(),
+        url,
+        resolve,
+        depth,
+        &localized.order,
+        &prepared,
+        mode,
+        &names,
+    );
+    Ok(ScopedModule {
+        css: localized.css,
+        exports,
+        composed,
+    })
+}
+
+/// The class map of a module, as postcss-modules exports it: the names in
+/// scope's walk `order` (a global one only under `exportGlobals`, a
+/// keyframes name after the rules unless referenced), each local the
+/// scoped name then every composed class from lightningcss's export `map`
+/// (locals transitively, globals as written, `from "./other.css"`
+/// compiled from that file); and the sheets of the `from` files, which
+/// postcss-modules prepends to the module's own, in the order its loader
+/// writes them: each file once, the files a file composes from before it,
+/// the module's imports in extract-imports' order.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn module_exports(
     map: CssModuleExports,
     url: &str,
     resolve: &CssResolve<'_>,
     depth: u8,
-    marked: &str,
+    order: &[Walk],
     prepared: &PreparedModule<'_>,
     mode: Mode,
+    names: &ScopedNames<'_>,
 ) -> (Vec<(String, String)>, Vec<ComposedSheet>) {
-    let order = export_order(marked, &prepared.globals);
-    let exports: Vec<(&str, &CssModuleExport)> = order
+    // The rules' locals first, then the keyframes not met yet, as scope's
+    // two walks export them.
+    let mut walked: Vec<&str> = Vec::new();
+    let mut keyframes: Vec<&str> = Vec::new();
+    for walk in order {
+        match walk {
+            Walk::Local(name) => {
+                if !walked.contains(&name.as_str()) {
+                    walked.push(name);
+                }
+            }
+            Walk::Keyframes(name) => {
+                if !keyframes.contains(&name.as_str()) {
+                    keyframes.push(name);
+                }
+            }
+            Walk::Global(_) => {}
+        }
+    }
+    let exports: Vec<(&str, &CssModuleExport)> = walked
         .iter()
-        .filter_map(|name| map.get_key_value(name.as_str()))
+        .chain(keyframes.iter())
+        .filter_map(|name| map.get_key_value(*name))
         .map(|(name, export)| (name.as_str(), export))
         .collect();
     // extract-imports prepends its `:import`s to the values plugin's, so the
@@ -1190,15 +1211,35 @@ pub(crate) fn module_exports(
         deps: &deps,
         url,
     };
+    // A local's value: its composition from lightningcss's map, or (a rule
+    // lightningcss could not parse) its scoped name alone.
+    let local_value = |name: &str| match map.get(name) {
+        Some(export) => names.rename_value(&composer.value(export, &mut Vec::new())),
+        None => names.name(name),
+    };
     // The values plugin prepends its `:export`, so the parser reads the
     // values before the classes; a class named like a value takes the
     // value's place with the class's name, as a JS object assignment does.
     let mut pairs: Vec<(String, String)> = prepared.values.clone();
-    for (name, export) in &exports {
-        let value = composer.value(export, &mut Vec::new());
-        match pairs.iter_mut().find(|(k, _)| k == name) {
-            Some((_, v)) => *v = value,
-            None => pairs.push((name.to_string(), value)),
+    let assign = |pairs: &mut Vec<(String, String)>, name: &str, value: String| match pairs
+        .iter_mut()
+        .find(|(k, _)| k == name)
+    {
+        Some((_, v)) => *v = value,
+        None => pairs.push((name.to_string(), value)),
+    };
+    for walk in order {
+        match walk {
+            Walk::Local(name) => assign(&mut pairs, name, local_value(name)),
+            Walk::Global(name) if mode.export_globals => {
+                assign(&mut pairs, name, name.clone());
+            }
+            Walk::Global(_) | Walk::Keyframes(_) => {}
+        }
+    }
+    for name in keyframes {
+        if !pairs.iter().any(|(k, _)| k == name) {
+            assign(&mut pairs, name, local_value(name));
         }
     }
     // FileSystemLoader.finalSource: the traced files sorted children first,
@@ -1216,7 +1257,10 @@ pub(crate) fn module_exports(
         write_once(&module.path, &module.css);
     }
     (
-        apply_locals_convention(pairs, resolve.modules.locals_convention.as_deref()),
+        js_key_order(apply_locals_convention(
+            pairs,
+            resolve.modules.locals_convention.as_deref(),
+        )),
         sheets,
     )
 }
@@ -1369,6 +1413,7 @@ fn dependency_exports(
     };
     let dep_mode = Mode {
         rebase: mode.rebase,
+        export_globals: mode.export_globals,
         ..Mode::default()
     };
     let (out, composed) =
@@ -1432,7 +1477,20 @@ mod tests {
                 let two = compile_scoped_css_with(url, &scoped.css, &cfg.as_ref()).unwrap();
                 assert_eq!(two.exports, None, "the scoped compile makes no class map");
                 if src == plain {
-                    assert_eq!(two.css, one.css, "minify {minify}");
+                    if minify {
+                        assert_eq!(two.css, one.css, "minify {minify}");
+                    } else {
+                        // Neither step re-prints an unminified module: the
+                        // sheet is the source with the locals renamed.
+                        assert_eq!(one.css, scoped.css);
+                        assert_eq!(
+                            scoped.css,
+                            plain
+                                .replace(".button", "._button_2ilg5_1")
+                                .replace(".label", "._label_2ilg5_3")
+                                .replace(":global(.app)", ".app")
+                        );
+                    }
                 }
             }
         }
@@ -1830,7 +1888,208 @@ mod tests {
         let cfg = CssResolveConfig::default();
         let scoped = scope_css_module("/a.module.css", src, src, &cfg.as_ref()).unwrap();
         assert_eq!(scoped.exports, Some(exports));
-        assert!(scoped.css.contains("@keyframes spin {"), "{}", scoped.css);
+        // postcss keeps the at-rule's raws: `@keyframes :global(spin){`
+        // prints as `@keyframes spin{`.
+        assert!(scoped.css.contains("@keyframes spin{"), "{}", scoped.css);
+    }
+
+    /// local-by-default's bare `:global` / `:local` (no parentheses)
+    /// switch the mode for the rest of the selector; the token and the
+    /// whitespace after it go. lightningcss rejects the form ("Ambiguous
+    /// CSS module class"), so the rule used to be dropped. Vite 8.4:
+    /// `.g .h`, `._j_ .k`, the map `x, j`.
+    #[test]
+    fn bare_global_and_local_switch_the_rest_of_the_selector() {
+        let src = ".x { color: red; }\n:global .g .h { color: green; }\n.j :global .k { color: olive; }\n:global .m :local .n { color: teal; }\n";
+        let cfg = CssResolveConfig::default();
+        let scoped = scope_css_module("/src/a.module.css", src, src, &cfg.as_ref()).unwrap();
+        let mut h = base36(string_hash(src));
+        h.truncate(5);
+        assert_eq!(
+            scoped.css,
+            format!(
+                "._x_{h}_1 {{ color: red; }}\n.g .h {{ color: green; }}\n._j_{h}_3 .k {{ color: olive; }}\n.m ._n_{h}_4 {{ color: teal; }}\n"
+            )
+        );
+        let keys: Vec<String> = scoped
+            .exports
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys, ["x", "j", "n"]);
+        // Minified, the rules survive too.
+        let min = CssResolveConfig {
+            minify: true,
+            ..Default::default()
+        };
+        let out = compile_css_with("/src/a.module.css", src, &min.as_ref()).unwrap();
+        assert_eq!(
+            out.css,
+            format!("._x_{h}_1{{color:red}}.g .h{{color:green}}._j_{h}_3 .k{{color:olive}}.m ._n_{h}_4{{color:teal}}")
+        );
+    }
+
+    /// `root.prepend(finalSource)` as postcss lays it out (recorded from
+    /// Vite 8.4 under `cssMinify: false`: the composed files run together
+    /// after the first, the module's first rule takes the whitespace before
+    /// its second).
+    #[test]
+    fn composed_sheets_prepend_with_postcss_raws() {
+        let sheets = |texts: &[&str]| -> Vec<ComposedSheet> {
+            texts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (PathBuf::from(format!("/{i}.css")), t.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            with_composed(
+                &sheets(&[".r {\n  a: b;\n}\n", ".b {\n  c: d;\n}\n"]),
+                ".card {\n  e: f;\n}\n\n@keyframes s {\n  to { x: 1 }\n}\n"
+            ),
+            ".r {\n  a: b;\n}.b {\n  c: d;\n}\n\n.card {\n  e: f;\n}\n\n@keyframes s {\n  to { x: 1 }\n}\n"
+        );
+        // A module of one node: the detected `before` (a linebreak with one
+        // composed node, the second composed node's otherwise).
+        assert_eq!(
+            with_composed(&sheets(&[".r {\n  a: b;\n}\n"]), ".card {\n  e: f;\n}\n"),
+            ".r {\n  a: b;\n}\n.card {\n  e: f;\n}\n"
+        );
+        assert_eq!(
+            with_composed(&sheets(&["\n.r {}\n.s {}\n"]), ".card {}\n"),
+            "\n.r {}\n.s {}\n.card {}\n"
+        );
+        assert_eq!(with_composed(&[], ".a {}\n"), ".a {}\n");
+    }
+
+    /// A pattern name of an escaped class takes the selector's raw spelling
+    /// (`\31 0`), as scope hands generic-names, in the sheet and the map
+    /// (Vite 8.4: `.src_a-module__-31-0___Wt6fN_css_src-`, key `10`).
+    #[test]
+    fn pattern_names_take_the_escaped_spelling_of_a_local() {
+        let cfg = CssResolveConfig {
+            root: "/w/app".into(),
+            modules: CssModulesOptions {
+                generate_scoped_name: Some(
+                    "[folder]_[name]__[local]___[hash:base64:5]_[ext]_[path]".into(),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let src = ".\\31 0 { color: red; }\n";
+        let out = compile_css_with("/src/a.module.css", src, &cfg.as_ref()).unwrap();
+        assert_eq!(
+            out.exports,
+            Some(vec![(
+                "10".to_string(),
+                "src_a-module__-31-0___Wt6fN_css_src-".to_string()
+            )])
+        );
+        assert_eq!(
+            out.css,
+            ".src_a-module__-31-0___Wt6fN_css_src- { color: red; }\n"
+        );
+    }
+
+    /// `css.modules.exportGlobals`: scope's `exports[name] = [name]` for
+    /// every class and id met outside `:local`, in walk order (Vite 8.4:
+    /// `x, g, h, gg, i, j, k`).
+    #[test]
+    fn export_globals_exports_the_global_classes_as_themselves() {
+        let src = ".x {}\n:global .g .h {}\n:global(.gg) .i {}\n.j :global .k {}\n";
+        let cfg = CssResolveConfig::default();
+        let out =
+            scope_css_module_opts("/src/a.module.css", src, src, &cfg.as_ref(), true).unwrap();
+        let exports = out.exports.unwrap();
+        assert_eq!(
+            exports.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["x", "g", "h", "gg", "i", "j", "k"]
+        );
+        for name in ["g", "h", "gg", "k"] {
+            assert_eq!(exports.iter().find(|(k, _)| k == name).unwrap().1, name);
+        }
+        assert!(exports
+            .iter()
+            .find(|(k, _)| k == "i")
+            .unwrap()
+            .1
+            .starts_with("_i_"));
+        // Off by default.
+        let plain = scope_css_module("/src/a.module.css", src, src, &cfg.as_ref()).unwrap();
+        assert_eq!(
+            plain
+                .exports
+                .unwrap()
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>(),
+            ["x", "i", "j"]
+        );
+    }
+
+    /// The class map is a JS object: integer-like keys come first, in
+    /// numeric order, the rest as inserted (Vite 8.4: `"10"` leads the
+    /// map of a module whose `.\31 0` is its eleventh rule).
+    #[test]
+    fn integer_like_keys_lead_the_class_map() {
+        let src = ".x {}\n.\\31 0 {}\n.\\32 {}\n.y {}\n.\\30 {}\n.\\30 1 {}\n";
+        let out = compile_css("/src/a.module.css", src, false).unwrap();
+        let keys: Vec<String> = out.exports.unwrap().into_iter().map(|(k, _)| k).collect();
+        // `01` is not an array index: it keeps its place.
+        assert_eq!(keys, ["0", "2", "10", "x", "y", "01"]);
+        let ordered = js_key_order(vec![
+            ("b".to_string(), "1".to_string()),
+            ("4294967295".to_string(), "2".to_string()),
+            ("4294967294".to_string(), "3".to_string()),
+            ("-1".to_string(), "4".to_string()),
+            ("1".to_string(), "5".to_string()),
+        ]);
+        assert_eq!(
+            ordered.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["1", "4294967294", "b", "4294967295", "-1"]
+        );
+    }
+
+    /// Under `build.cssMinify: false` the module's sheet is Vite's: the
+    /// source with the locals renamed and the `composes` gone, a composed
+    /// file's sheet (as written too) ahead of it.
+    #[test]
+    fn an_unminified_module_is_the_source_with_its_locals_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("base.module.css"),
+            ".base {\n  color: blue;\n  padding: 0 }\n\n.base2 { margin: 0 }\n",
+        )
+        .unwrap();
+        let source = ".card {\n  composes: base from \"./base.module.css\";\n  color: blue;\n  .child { margin: 0 }\n}\n\n@media (min-width: 1px) { .card { color: blue } }\n";
+        std::fs::write(src.join("card.module.css"), source).unwrap();
+        let cfg = CssResolveConfig {
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let out = scope_css_module("/src/card.module.css", source, source, &cfg.as_ref()).unwrap();
+        let exports = out.exports.unwrap();
+        let card = &exports[0].1;
+        let (card_name, base_name) = card.split_once(' ').unwrap();
+        let base2 = base_name.replace("_base_", "_base2_").replace("_1", "_5");
+        // postcss's prepend: the composed file's nodes run together (each
+        // takes the first one's `before`, the trailing newline goes), and
+        // the module's first node takes the whitespace before its second.
+        assert_eq!(
+            out.css,
+            format!(
+                ".{base_name} {{\n  color: blue;\n  padding: 0 }}.{base2} {{ margin: 0 }}\n\n.{card_name} {{\n  color: blue;\n  .{child} {{ margin: 0 }}\n}}\n\n@media (min-width: 1px) {{ .{card_name} {{ color: blue }} }}\n",
+                child = exports[1].1
+            )
+        );
+        // The one-step unminified build compile agrees.
+        let one = compile_css_with("/src/card.module.css", source, &cfg.as_ref()).unwrap();
+        assert_eq!(one.css, out.css);
+        assert_eq!(one.exports, Some(exports));
     }
 
     /// postcss-modules-values: `@value name: value;` defines, the names are
@@ -2141,7 +2400,7 @@ mod tests {
             scoped.css
         );
         assert!(
-            scoped.css.contains("animation: 1s _spin_1skpg_1"),
+            scoped.css.contains("animation: _spin_1skpg_1 1s;"),
             "{}",
             scoped.css
         );

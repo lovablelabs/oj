@@ -1891,3 +1891,324 @@ fn a_chunk_sheet_takes_the_chunks_name_with_css_for_its_extension() {
     // A pure CSS entry chunk (its facade a stylesheet) keeps the full name.
     assert_eq!(chunk_sheet_stem("styles/app", true, true), "styles/app");
 }
+
+/// A build under `.env` `NODE_ENV=development` is a development build, as
+/// Vite's: the client resolves the `development` condition and
+/// `process.env.NODE_ENV` is `"development"` whatever Start's config hook
+/// defined (the plugin host resolves the config under production), while a
+/// production build keeps the plugin's value.
+#[test]
+fn a_development_node_env_from_the_env_file_flavors_conditions_and_defines() {
+    let app = App::new(&[(".env", "NODE_ENV=development\n")]);
+    let mut start = app.start();
+    start.command = super::Command::Build;
+    start.mode = "production".into();
+    start.app_env = oj_env::AppEnv::resolve(
+        &oj_env::Env::from_vars::<&str, &str>([]),
+        &app.dir,
+        "production",
+        vec!["VITE_".into()],
+        "production",
+    );
+    assert!(!start.is_production());
+    let conditions = start.client_conditions();
+    assert!(
+        conditions.iter().any(|c| c == "development")
+            && !conditions.iter().any(|c| c == "production"),
+        "{conditions:?}"
+    );
+    let plugin = [(
+        "process.env.NODE_ENV".to_string(),
+        "\"production\"".to_string(),
+    )];
+    let value = |defines: &[(String, String)], key: &str| {
+        defines
+            .iter()
+            .rfind(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    };
+    let client = start.client_defines(&[], &plugin);
+    for key in [
+        "process.env.NODE_ENV",
+        "global.process.env.NODE_ENV",
+        "globalThis.process.env.NODE_ENV",
+    ] {
+        assert_eq!(
+            value(&client, key).as_deref(),
+            Some("\"development\""),
+            "{key} in the client defines"
+        );
+    }
+    let server = start.server_defines("ssr", &[], &plugin);
+    assert_eq!(
+        value(&server, "process.env.NODE_ENV").as_deref(),
+        Some("\"development\"")
+    );
+
+    // A production build: the condition and the define are production's.
+    std::fs::remove_file(app.dir.join(".env")).unwrap();
+    start.app_env = oj_env::AppEnv::resolve(
+        &oj_env::Env::from_vars::<&str, &str>([]),
+        &app.dir,
+        "production",
+        vec!["VITE_".into()],
+        "production",
+    );
+    assert!(start.client_conditions().iter().any(|c| c == "production"));
+    assert_eq!(
+        value(&start.client_defines(&[], &plugin), "process.env.NODE_ENV").as_deref(),
+        Some("\"production\"")
+    );
+}
+
+/// Without an app `src/start.*`, a build enters `#tanstack-start-entry` at
+/// the framework's default entry the extracted alias names, even under
+/// node_modules (Vite bundles that file: the chunk is `start-<hash>.js`,
+/// keyed by the file); the dev bundle keeps oj's stub of it.
+#[test]
+fn a_build_without_a_start_entry_takes_the_frameworks_default_file() {
+    let app = App::new(&[(
+        "node_modules/@tanstack/react-start/dist/plugin/default-entry/start.ts",
+        "export const startInstance = undefined\n",
+    )]);
+    let default_entry = app
+        .dir
+        .join("node_modules/@tanstack/react-start/dist/plugin/default-entry/start.ts");
+    let mut start = app.start();
+    start.config = serde_json::from_value(serde_json::json!({
+        "resolve": { "alias": [
+            { "find": "#tanstack-start-entry", "replacement": default_entry.display().to_string() },
+        ] }
+    }))
+    .unwrap();
+    assert_eq!(
+        start.start_entry(),
+        start.cache.join("start-entry.ts"),
+        "the dev bundle keeps the stub"
+    );
+    start.command = super::Command::Build;
+    assert_eq!(start.start_entry(), default_entry, "a build takes the file");
+    // The app's own entry wins in both.
+    std::fs::create_dir_all(app.dir.join("src")).unwrap();
+    std::fs::write(
+        app.dir.join("src/start.ts"),
+        "export const startInstance = 1\n",
+    )
+    .unwrap();
+    assert_eq!(start.start_entry(), app.dir.join("src/start.ts"));
+}
+
+/// The environment build settings a Start build reads off the config:
+/// `environments.<env>.build.minify` and `.sourcemap` before the top level's.
+#[test]
+fn environment_build_settings_come_before_the_top_levels() {
+    use super::{environment_minify_setting, environment_sourcemap_setting};
+    let cfg =
+        |json: serde_json::Value| -> oj_config::OjConfig { serde_json::from_value(json).unwrap() };
+    let c = cfg(serde_json::json!({
+        "build": { "minify": "esbuild", "sourcemap": "hidden" },
+        "environments": { "client": { "build": { "minify": false, "sourcemap": true } } }
+    }));
+    assert_eq!(
+        environment_minify_setting(&c, "client"),
+        Some((false, oj_config::Minifier::Off))
+    );
+    assert_eq!(
+        environment_minify_setting(&c, "ssr"),
+        Some((true, oj_config::Minifier::Esbuild)),
+        "the top level reaches an environment without its own"
+    );
+    assert_eq!(
+        environment_sourcemap_setting(&c, "client"),
+        Some(oj_config::Sourcemap::File)
+    );
+    assert_eq!(
+        environment_sourcemap_setting(&c, "ssr"),
+        Some(oj_config::Sourcemap::Hidden)
+    );
+    let none = cfg(
+        serde_json::json!({ "environments": { "ssr": { "build": { "sourcemap": "inline" } } } }),
+    );
+    assert_eq!(environment_minify_setting(&none, "client"), None);
+    assert_eq!(environment_sourcemap_setting(&none, "client"), None);
+    assert_eq!(
+        environment_sourcemap_setting(&none, "ssr"),
+        Some(oj_config::Sourcemap::Inline)
+    );
+    // The client's sheets follow the client environment's own minify.
+    let app = App::new(&[]);
+    let mut start = app.start();
+    start.config = c;
+    assert!(!Styles::new(&start).minify_client_for_tests());
+    start.config = cfg(serde_json::json!({ "build": { "minify": false, "cssMinify": true } }));
+    assert!(Styles::new(&start).minify_client_for_tests());
+}
+
+/// `new URL(file, import.meta.url)` in a build: an emitted file's URL keeps
+/// the whole postfix (`?x=1`, `#frag`), an inlined data URL none, and a
+/// file that is not there (a `/` public URL too) is rewritten to Vite's
+/// `new URL("<url>", '' + import.meta.url)` with the URL as written.
+#[tokio::test(flavor = "multi_thread")]
+async fn import_meta_url_assets_keep_their_postfix_and_a_missing_file_is_rewritten() {
+    let big = "b".repeat(5000);
+    let app = App::new(&[
+        (
+            "src/entry.js",
+            r#"export const a = new URL("./big.txt?x=1", import.meta.url);
+export const b = new URL("./big.txt#frag", import.meta.url);
+export const c = new URL("./tiny.txt?q=1#h", import.meta.url);
+export const d = new URL("./missing.txt?v=1#h", import.meta.url);
+export const e = new URL("/missing-public.png", import.meta.url);
+"#,
+        ),
+        ("src/big.txt", big.as_str()),
+        ("src/tiny.txt", "tiny"),
+    ]);
+    let start = app.start();
+    let styles = Arc::new(Styles::new(&start));
+    let emitter = Arc::new(Emitter::new(
+        &app.dir.join("dist/client"),
+        "/",
+        Arc::clone(&styles),
+    ));
+    let code = bundle(
+        &app,
+        "src/entry.js",
+        vec![
+            Pluginable::new_shared(
+                StartCodePlugin::new(&app.dir, CodeTarget::Client)
+                    .with_built_urls(Arc::clone(&emitter), Vec::new()),
+            ),
+            Pluginable::new_shared(StartAssetsPlugin::new(
+                &app.dir,
+                styles,
+                AssetMode::Build {
+                    emitter: Arc::clone(&emitter),
+                    server: false,
+                    worker_chain: Vec::new(),
+                },
+            )),
+        ],
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{}", e.message));
+    let urls: Vec<&str> = code
+        .lines()
+        .filter_map(|l| l.split("new URL(").nth(1))
+        .map(|rest| {
+            rest.split(", \"\" + import.meta.url)")
+                .next()
+                .unwrap_or(rest)
+        })
+        .collect();
+    assert_eq!(urls.len(), 5, "{code}");
+    assert!(
+        urls[0].starts_with("\"/assets/big-") && urls[0].ends_with(".txt?x=1\""),
+        "{}",
+        urls[0]
+    );
+    assert!(
+        urls[1].starts_with("\"/assets/big-") && urls[1].ends_with(".txt#frag\""),
+        "{}",
+        urls[1]
+    );
+    assert!(
+        urls[2].starts_with("\"data:text/plain;base64,")
+            && !urls[2].contains('?')
+            && !urls[2].contains('#'),
+        "an inlined data URL carries no postfix: {}",
+        urls[2]
+    );
+    assert_eq!(urls[3], "\"./missing.txt?v=1#h\"");
+    assert_eq!(urls[4], "\"/missing-public.png\"");
+}
+
+/// A server function in a `.mts` module is split as one in a `.ts` module
+/// (Start's TRANSFORM_ID_REGEX takes `.[cm]?[tj]sx?`): the server's caller
+/// reaches it through `createSsrRpc`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_function_in_an_mts_module_is_split() {
+    let app = App::new(&[
+        (
+            "src/entry.ts",
+            "import { fn } from \"./fns.mts\";\nconsole.log(fn);\n",
+        ),
+        (
+            "src/fns.mts",
+            "import { createServerFn } from \"@tanstack/react-start\";\nexport const fn = createServerFn().handler(async () => \"mts-handler-body\");\n",
+        ),
+        (
+            "node_modules/@tanstack/react-start/package.json",
+            r#"{"name":"@tanstack/react-start","exports":{".":"./index.js","./ssr-rpc":"./ssr-rpc.js"}}"#,
+        ),
+        (
+            "node_modules/@tanstack/react-start/index.js",
+            "export const createServerFn = () => ({ handler: (fn) => fn });",
+        ),
+        (
+            "node_modules/@tanstack/react-start/ssr-rpc.js",
+            "export const createSsrRpc = (id) => ({ rpc: id });",
+        ),
+    ]);
+    let code = bundle(
+        &app,
+        "src/entry.ts",
+        vec![Pluginable::new_shared(StartCodePlugin::new(
+            &app.dir,
+            CodeTarget::Server,
+        ))],
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{}", e.message));
+    let id = oj_compiler::server_fns::server_fn_id("src/fns.mts", "fn");
+    assert!(code.contains(&id), "the ssr caller names the id:\n{code}");
+    assert!(
+        !code.contains("mts-handler-body"),
+        "the handler left the caller for the provider:\n{code}"
+    );
+}
+
+/// A module outside the root is named as Start's compiler names it,
+/// `path.relative(root, file)` (`../shared/fns.ts`), which feeds the
+/// function's id and its meta `filename`; oj named it by its absolute path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_function_outside_the_root_takes_the_relative_path_in_its_id() {
+    let app = App::new(&[
+        (
+            "app/entry.ts",
+            "import { fn } from \"../shared/fns\";\nconsole.log(fn);\n",
+        ),
+        (
+            "shared/fns.ts",
+            "import { createServerFn } from \"@tanstack/react-start\";\nexport const fn = createServerFn().handler(async () => 1);\n",
+        ),
+        (
+            "node_modules/@tanstack/react-start/package.json",
+            r#"{"name":"@tanstack/react-start","exports":{".":"./index.js","./client-rpc":"./client-rpc.js"}}"#,
+        ),
+        (
+            "node_modules/@tanstack/react-start/index.js",
+            "export const createServerFn = () => ({ handler: (fn) => fn });",
+        ),
+        (
+            "node_modules/@tanstack/react-start/client-rpc.js",
+            "export const createClientRpc = (id) => ({ rpc: id });",
+        ),
+    ]);
+    let root = app.dir.join("app");
+    let code = bundle(
+        &app,
+        "app/entry.ts",
+        vec![Pluginable::new_shared(StartCodePlugin::new(
+            &root,
+            CodeTarget::Client,
+        ))],
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{}", e.message));
+    let id = oj_compiler::server_fns::server_fn_id("../shared/fns.ts", "fn");
+    assert!(
+        code.contains(&id),
+        "the id hashes ../shared/fns.ts:\n{code}"
+    );
+}

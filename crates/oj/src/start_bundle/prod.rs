@@ -36,9 +36,19 @@ use crate::build::EmitState;
 pub(crate) struct BuildOutput {
     /// `--out` / `build.outDir`.
     pub out_dir: PathBuf,
+    /// `--emptyOutDir` / `build.emptyOutDir`, when either says (Vite's
+    /// prepareOutDir rule applies otherwise).
+    pub empty_out_dir: Option<bool>,
+    /// The top-level `build.sourcemap` and `build.minify`'s minifier: what
+    /// a `?worker` bundle takes (Vite's worker plugin reads the main
+    /// config's build options). The client and server bundles resolve
+    /// their environment's own (see `client_sourcemap`,
+    /// `environment_minify`).
     pub sourcemap: oj_config::Sourcemap,
-    pub minify: bool,
     pub minifier: oj_config::Minifier,
+    /// The client environment's `build.sourcemap`: its own
+    /// (`environments.client.build.sourcemap`), else the top level's.
+    pub client_sourcemap: oj_config::Sourcemap,
     /// `build.prerender` routes.
     pub prerender: Vec<String>,
 }
@@ -72,14 +82,16 @@ fn minify_options(
     (options, crate::build::vite_output_comments(minify, false))
 }
 
-/// A server environment's `build.minify`, as Vite resolves it per
-/// environment (build.ts: a server consumer's default is `false`, the
-/// client's `'oxc'`, and a top-level `build.minify` the user set reaches
-/// every environment). The extracted config carries each environment's
-/// resolved value (`environments.<name>.build.minify`); without one, the
-/// user's own top-level `build.minify`, else off. oj minified every bundle
-/// off the top-level default, so the Node server bundle and the Cloudflare
-/// Worker lost their lines and comments where `vite build` keeps them.
+/// An environment's `build.minify`, as Vite resolves it per environment
+/// (build.ts: a server consumer's default is `false`, the client's `'oxc'`,
+/// and a top-level `build.minify` the user set reaches every environment).
+/// The extracted config carries each environment's resolved value
+/// (`environments.<name>.build.minify`); without one, the user's own
+/// top-level `build.minify`, else the consumer's default. oj minified every
+/// bundle off the top-level value: the Node server bundle and the
+/// Cloudflare Worker lost their lines and comments where `vite build` keeps
+/// them, and `environments.client.build.minify: false` left the client
+/// minified.
 fn environment_minify(
     start: &StartConfig,
     env_name: &str,
@@ -87,28 +99,36 @@ fn environment_minify(
     rolldown_common::RawMinifyOptions,
     rolldown_common::CommentsOptions,
 ) {
-    let own = start
-        .config
-        .environments
-        .as_ref()
-        .and_then(|e| e.get(env_name))
-        .and_then(|e| e.get("build"))
-        .and_then(|b| b.get("minify"))
-        .and_then(|v| match v {
-            serde_json::Value::Bool(b) => Some(oj_config::BoolOrString::Bool(*b)),
-            serde_json::Value::String(s) => Some(oj_config::BoolOrString::Str(s.clone())),
-            _ => None,
-        });
-    let value = own.or_else(|| start.config.build.as_ref().and_then(|b| b.minify.clone()));
-    let (minify, minifier) = match value {
-        None | Some(oj_config::BoolOrString::Bool(false)) => (false, oj_config::Minifier::Off),
-        Some(oj_config::BoolOrString::Str(s)) if s == "false" => (false, oj_config::Minifier::Off),
-        Some(oj_config::BoolOrString::Str(s)) if s == "esbuild" => {
-            (true, oj_config::Minifier::Esbuild)
-        }
-        Some(_) => (true, oj_config::Minifier::Oxc),
-    };
+    let (minify, minifier) = super::environment_minify_setting(&start.config, env_name).unwrap_or(
+        if env_name == "client" {
+            (true, oj_config::Minifier::Oxc)
+        } else {
+            (false, oj_config::Minifier::Off)
+        },
+    );
     minify_options(minify, minifier)
+}
+
+/// A server environment's `build.sourcemap`, as Vite resolves it per
+/// environment: the environment's own (`environments.<name>.build.sourcemap`)
+/// before the top level's. A Cloudflare Worker environment with neither set
+/// follows @cloudflare/vite-plugin's rule (its `getWorkerSourcemap`: the
+/// wrangler config's `upload_source_maps`, else on, so stack traces read);
+/// the plugin's config hook declares the value it resolved, which the
+/// extraction carries as the environment's own, so the rule stands in only
+/// for a config read without one. A Node server's default is off.
+fn server_sourcemap(
+    start: &StartConfig,
+    env_name: &str,
+    cloudflare: bool,
+) -> Option<SourceMapType> {
+    let setting =
+        super::environment_sourcemap_setting(&start.config, env_name).unwrap_or(if cloudflare {
+            oj_config::Sourcemap::File
+        } else {
+            oj_config::Sourcemap::Off
+        });
+    sourcemap(setting)
 }
 
 fn input(name: &str, path: &Path) -> InputItem {
@@ -246,6 +266,15 @@ fn client_plugins(
     emit: &Arc<EmitState>,
 ) -> Vec<SharedPluginable> {
     let mut plugins: Vec<SharedPluginable> = Vec::new();
+    // First, ahead of every hook that reads the bundle's assets: the `?url`
+    // sheets no chunk of the bundle uses go (see `UrlSheetPruner`). A worker
+    // bundle shares the client's emitter and finishes inside the client's
+    // build, whose pruning reads the workers' code too.
+    if matches!(target, CodeTarget::Client) {
+        plugins.push(Pluginable::new_shared(super::assets::UrlSheetPruner {
+            emitter: Arc::clone(emitter),
+        }));
+    }
     plugins.push(Pluginable::new_shared(super::alias::StartPluginAdapters {
         stub: start.cache.join("empty-plugin-adapters.ts"),
     }));
@@ -426,17 +455,8 @@ pub(crate) async fn build(
     let start = Arc::new(start);
     let dist = out.out_dir.clone();
     // The client environment writes where Start's config hook declared
-    // (`environments.client.build.outDir`, else `<outDir>/client`). The
-    // caller emptied the outDir under Vite's emptyOutDir rule; a client
-    // directory outside it is prepared under the same rule here, as Vite's
-    // prepareOutDir runs per environment.
+    // (`environments.client.build.outDir`, else `<outDir>/client`).
     let client_dir = start.client_out_dir(&dist);
-    if !client_dir.starts_with(&dist) {
-        let empty = oj_config::environment_build_bool(&start.config, "client", "emptyOutDir")
-            .or_else(|| start.config.build.as_ref().and_then(|b| b.empty_out_dir));
-        crate::build::prepare_out_dir(&start.root, &client_dir, empty)?;
-    }
-    std::fs::create_dir_all(&client_dir)?;
 
     // TanStack Start's config hook sets Vite's `builder.sharedPlugins`, so
     // every environment builds on the same plugin instances: one host, moved
@@ -459,6 +479,28 @@ pub(crate) async fn build(
         Some(env) => cloudflare::worker_out_dir(env, &start.root, &dist),
         None => dist.clone(),
     };
+    // Vite's prepareOutDir runs per environment, emptying each one's outDir
+    // under its emptyOutDir rule (the environment's own, else the top
+    // level's or the command line's; a directory outside the root is left
+    // alone unless the rule says otherwise, the root itself never emptied).
+    // Under @cloudflare/vite-plugin the two environments write under
+    // `<outDir>/client` and the Worker's directory, so those two are
+    // emptied and a file beside them in the outDir stays, as under `vite
+    // build`; oj's Node server layout writes into the outDir itself, which
+    // is emptied whole, a client directory outside it on its own.
+    let empty_for = |env: &str| {
+        oj_config::environment_build_bool(&start.config, env, "emptyOutDir").or(out.empty_out_dir)
+    };
+    if cf_env.is_some() {
+        crate::build::prepare_out_dir(&start.root, &client_dir, empty_for("client"))?;
+        crate::build::prepare_out_dir(&start.root, &server_out_dir, empty_for(&server_env_name))?;
+    } else {
+        crate::build::prepare_out_dir(&start.root, &dist, out.empty_out_dir)?;
+        if !client_dir.starts_with(&dist) {
+            crate::build::prepare_out_dir(&start.root, &client_dir, empty_for("client"))?;
+        }
+    }
+    std::fs::create_dir_all(&client_dir)?;
 
     let styles = Arc::new(Styles::new(&start));
     let emitter = Arc::new(
@@ -484,10 +526,11 @@ pub(crate) async fn build(
         start.client_main_fields(),
         Some(start.client_conditions()),
     );
-    // rolldown's minifier for the client bundle, off the top-level
-    // `build.minify` (the client environment's; Vite's default is on). A
-    // server environment resolves its own (see `environment_minify`).
-    let (minify, comments) = minify_options(out.minify, out.minifier);
+    // rolldown's minifier for the client bundle: the client environment's
+    // own `build.minify`, else the top level's (Vite's default is on). A
+    // server environment resolves its own the same way (see
+    // `environment_minify`).
+    let (minify, comments) = environment_minify(&start, "client");
 
     // `?worker` / `?worker&url` in a build: Vite's bundleWorkerEntry bundles
     // the worker entry on its own (the client's transform and define) with
@@ -627,7 +670,7 @@ pub(crate) async fn build(
                 comments: Some(comments),
                 // Vite declares every top-level binding with `var` (topLevelVar).
                 top_level_var: Some(true),
-                sourcemap: sourcemap(out.sourcemap),
+                sourcemap: sourcemap(out.client_sourcemap),
                 // Vite's defaults go under the environment's `build.assetsDir`
                 // (`path.posix.join(assetsDir, "[name]-[hash].js")`); the host
                 // reports the resolved patterns when it ran, these stand in
@@ -866,7 +909,13 @@ pub(crate) async fn build(
         // `conditions`: a Cloudflare worker's, for the `paths` step's package
         // lookups (the environment's own resolve conditions).
         let server_plugins = |conditions: Option<Vec<String>>| -> Vec<SharedPluginable> {
-            let mut plugins: Vec<SharedPluginable> = Vec::new();
+            // First the `?url` sheets no server chunk uses go (see
+            // `UrlSheetPruner`; the client's emitter keeps what the client's
+            // bundle kept).
+            let mut plugins: Vec<SharedPluginable> =
+                vec![Pluginable::new_shared(super::assets::UrlSheetPruner {
+                    emitter: Arc::clone(&server_emitter),
+                })];
             // The resolver's provider imports, ahead of the host's chain (see
             // the module).
             plugins.push(Pluginable::new_shared(
@@ -1034,7 +1083,7 @@ pub(crate) async fn build(
                         // Vite declares every top-level binding with `var` (topLevelVar).
                         top_level_var: Some(true),
                         experimental: Some(crate::build::vite_mode_experimental()),
-                        sourcemap: sourcemap(out.sourcemap),
+                        sourcemap: server_sourcemap(&start, &env.name, true),
                         entry_filenames: Some("[name].js".to_string().into()),
                         chunk_filenames: Some(
                             start.assets_path(&env.name, "[name]-[hash].js").into(),
@@ -1136,10 +1185,20 @@ pub(crate) async fn build(
                         transform: Some(start.transform_options()),
                         define: Some(server_defines.iter().cloned().collect()),
                         tsconfig: oj_server::tsconfig_file(&start.config).map(rolldown_common::TsConfig::Manual),
+                        // Vite's server conditions (`module`, `node`,
+                        // `development|production` by NODE_ENV), or the
+                        // ssr environment's own `resolve.conditions`
+                        // (`environments.ssr.resolve` or the `ssr.resolve`
+                        // sugar); rolldown's defaults are not Vite's.
                         resolve: Some(start.resolve_options(
                             &server_aliases,
                             Some(start.server_main_fields()),
-                            None,
+                            Some(oj_config::environment_resolve_conditions(
+                                &start.config,
+                                "ssr",
+                                true,
+                                !start.is_production(),
+                            )),
                         )),
                         dir: Some(dist.to_string_lossy().into_owned()),
                         format: Some(OutputFormat::Esm),
@@ -1148,7 +1207,7 @@ pub(crate) async fn build(
                         // Vite declares every top-level binding with `var` (topLevelVar).
                         top_level_var: Some(true),
                         experimental: Some(crate::build::vite_mode_experimental()),
-                        sourcemap: sourcemap(out.sourcemap),
+                        sourcemap: server_sourcemap(&start, "ssr", false),
                         entry_filenames: Some("[name].mjs".to_string().into()),
                         chunk_filenames: Some("chunks/[name]-[hash].mjs".to_string().into()),
                         banner: Some(AddonOutputOption::String(Some(

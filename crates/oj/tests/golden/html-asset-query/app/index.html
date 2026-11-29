@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>asset query</title>
+    <script type="module" src="/src/main.js"></script>
+    <script>
+      import("/src/big.png?v=1").then(console.log);
+    </script>
+  </head>
+  <body>
+    <img src="/src/big.png?v=2#frag">
+    <img src="/src/small.png?v=3">
+    <img src="/pub.png?v=1#x">
+    <video poster="./src/big.png?a=1&b=2"></video>
+    <img srcset="/src/bg.png 1x,/src/bg.png?v=2 2x">
+    <img src="/src/big.png?v=2">
+  </body>
+</html>

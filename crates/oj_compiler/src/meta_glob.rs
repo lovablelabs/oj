@@ -47,6 +47,28 @@ pub fn transform_glob(
     alias: GlobAlias,
     scopes: &mut Vec<GlobCall>,
 ) -> Result<String, GlobError> {
+    transform_glob_as(code, file, root, alias, scopes, GlobPlugin::Native)
+}
+
+/// Which of Vite's two import-glob plugins the expansion mirrors: a bundled
+/// environment (a build) runs rolldown's native plugin, an unbundled one
+/// (the dev server) Vite's JS plugin, which still reads the deprecated `as`
+/// option (parseGlobOptions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobPlugin {
+    Native,
+    Dev,
+}
+
+/// [`transform_glob`] for the plugin `plugin` names.
+pub fn transform_glob_as(
+    code: &str,
+    file: &Path,
+    root: &Path,
+    alias: GlobAlias,
+    scopes: &mut Vec<GlobCall>,
+    plugin: GlobPlugin,
+) -> Result<String, GlobError> {
     const HEAD: &str = "import.meta.glob";
     if !code.contains(HEAD) {
         return Ok(code.to_string());
@@ -130,7 +152,7 @@ pub fn transform_glob(
         let only_keys = only_argument && ends_with_call("Object.keys(");
         let only_values = only_argument && !only_keys && ends_with_call("Object.values(");
 
-        let opts = GlobOpts::normalize(&opts)
+        let opts = GlobOpts::normalize(&opts, plugin)
             .map_err(|e| GlobError(format!("{e} (import.meta.glob in {})", file.display())))?;
 
         // The native plugin's `to_absolute_glob`: a pattern that is not
@@ -257,15 +279,15 @@ pub fn transform_glob(
 /// The literal `(key, value)` properties of a call's options object.
 type GlobOptionPairs = Vec<(String, Value)>;
 
-/// A call's options after Vite's normalization: the deprecated `as` is
-/// `query` under another name, and `as: 'raw' | 'url'` forces the default
-/// import.
+/// A call's options as rolldown's native import-glob plugin reads them
+/// (`update_options`: `base`, `import`, `eager`, `exhaustive`,
+/// `caseSensitive`, `query`).
 ///
-/// `as` is Vite's JS plugin's: rolldown's native import-glob plugin (Vite
-/// 8's build) has no `as` arm in its `update_options`, so `{ as: 'raw' }`
-/// is dropped there without a word and the entries import the modules
-/// themselves. oj keeps the JS plugin's reading, which is what the option
-/// ever meant.
+/// The deprecated `as` was Vite's JS plugin's (`query` under another name,
+/// `as: 'raw' | 'url'` forcing the default import): the native plugin,
+/// which Vite 8 runs, has no `as` arm, so `{ as: 'raw' }` is dropped there
+/// without a word and the entries import the modules themselves. oj
+/// follows the plugin a build runs.
 #[derive(Default)]
 struct GlobOpts {
     eager: bool,
@@ -286,15 +308,18 @@ impl GlobOpts {
     /// (`"content"` joins the importer's directory as `./content` would);
     /// Vite's JS plugin, which required a `/`, `./` or `../` start, is not
     /// what a build runs.
-    fn normalize(opts: &[(String, Value)]) -> Result<GlobOpts, String> {
+    fn normalize(opts: &[(String, Value)], plugin: GlobPlugin) -> Result<GlobOpts, String> {
         let mut out = GlobOpts {
             case_sensitive: true,
             ..GlobOpts::default()
         };
-        let mut as_: Option<String> = None;
-        let mut query_set = false;
+        // Vite's JS plugin alone (parseGlobOptions): `as` is the query,
+        // refused beside `query`; `as: "raw"` / `as: "url"` take the
+        // default export unless `import` is `"default"` or `"*"`.
+        let mut as_ = None;
         for (key, value) in opts {
             match (key.as_str(), value) {
+                ("as", Value::Str(s)) if plugin == GlobPlugin::Dev => as_ = Some(s.clone()),
                 ("base", Value::Str(b) | Value::Template(b)) if !b.is_empty() => {
                     out.base = Some(b.clone());
                 }
@@ -302,16 +327,12 @@ impl GlobOpts {
                 ("eager", Value::Bool(b)) => out.eager = *b,
                 ("exhaustive", Value::Bool(b)) => out.exhaustive = *b,
                 ("caseSensitive", Value::Bool(b)) => out.case_sensitive = *b,
-                ("query", Value::Str(s)) => {
-                    out.query = s.clone();
-                    query_set = true;
-                }
+                ("query", Value::Str(s)) => out.query = s.clone(),
                 // The native plugin's query object: `key=value` pairs joined
                 // by `&`, written raw (no URL encoding), a string, boolean,
                 // number or `null` value as its text and any other value
                 // skipped; no query at all when nothing is left.
                 ("query", Value::Object(pairs)) => {
-                    query_set = true;
                     let mut query = String::from("?");
                     for (k, v) in pairs {
                         let Some(v) = v.as_native_query_value() else {
@@ -328,25 +349,23 @@ impl GlobOpts {
                         out.query = query;
                     }
                 }
-                ("as", Value::Str(s)) => as_ = Some(s.clone()),
                 _ => {}
             }
         }
         if let Some(as_) = as_ {
-            if query_set {
+            if !out.query.is_empty() {
                 return Err("Options \"as\" and \"query\" cannot be used together".into());
             }
-            if as_ == "raw" || as_ == "url" {
-                if let Some(i) = out
-                    .import
-                    .as_deref()
-                    .filter(|i| *i != "default" && *i != "*")
-                {
-                    return Err(format!(
-                        "Option \"import\" can only be \"default\" or \"*\" when \"as\" is \"{as_}\", but got \"{i}\""
-                    ));
+            if matches!(as_.as_str(), "raw" | "url") {
+                match out.import.as_deref() {
+                    None => out.import = Some("default".to_string()),
+                    Some("default" | "*") => {}
+                    Some(i) => {
+                        return Err(format!(
+                            "Option \"import\" can only be \"default\" or \"*\" when \"as\" is \"{as_}\", but got \"{i}\""
+                        ));
+                    }
                 }
-                out.import.get_or_insert_with(|| "default".into());
             }
             out.query = as_;
         }
@@ -1011,7 +1030,8 @@ pub enum MetaUrlTarget {
     File(PathBuf),
     /// The file's built URL, known already (a build that bundled the worker
     /// or wrote the asset as it resolved the site): the literal Vite's
-    /// plugins leave once renderChunk fills their placeholder in.
+    /// plugins leave once renderChunk fills their placeholder in, written
+    /// as it is, so it carries the site's `#hash` when the URL keeps one.
     Literal(String),
     /// A worker starting its own entry: `self.location.href`.
     SelfWorker,
@@ -1112,18 +1132,14 @@ pub fn apply_import_meta_urls(code: &str, sites: &[MetaUrl], targets: &[MetaUrlT
                     json(url)
                 ),
             )),
-            (MetaUrlKind::Asset { postfix, .. }, MetaUrlTarget::Literal(url)) => {
-                let href = if postfix.starts_with('#') {
-                    format!("{url}{postfix}")
-                } else {
-                    url.clone()
-                };
-                edits.push((
-                    site.start,
-                    site.end,
-                    format!("new URL({}, '' + import.meta.url)", json(&href)),
-                ));
-            }
+            // The literal is the final URL, the caller's to write with or
+            // without the site's postfix (Vite keeps a `#hash` on a file's
+            // URL and none on a data URL).
+            (MetaUrlKind::Asset { .. }, MetaUrlTarget::Literal(url)) => edits.push((
+                site.start,
+                site.end,
+                format!("new URL({}, '' + import.meta.url)", json(url)),
+            )),
             (MetaUrlKind::Asset { .. }, MetaUrlTarget::SelfWorker) => {}
         }
     }
@@ -1213,52 +1229,75 @@ mod tests;
 
 /// Vite's worker-post plugin for a classic (`iife`) worker bundle, which a
 /// build runs natively (rolldown's `builtin:vite-web-worker-post`, a "post"
-/// transformAst over every module): an `import.meta.url` read as a member
-/// expression is `self.location.href`; the `import.meta` of anything else,
-/// an assignment to `import.meta.url` included (the mozjpeg codec's
-/// `import.meta.url = "https://localhost"` leaves `_vite_importMeta.url =
-/// …`, the target's object visited on its own), is `_vite_importMeta`, a
-/// `var _vite_importMeta = { url: self.location.href }` the plugin puts
-/// first in the module. `None` when the module has no `import.meta`.
+/// transformAst over every module, its `visit_expression`): an
+/// `import.meta.url` read as a member expression is `self.location.href`;
+/// `import.meta`'s other members (`import.meta.env.MODE`,
+/// `import.meta.ROLLUP_FILE_URL_<ref>`, which the bundler fills in later)
+/// are left as written, the member expression not walked into; a bare
+/// `import.meta` anywhere else (`import.meta[k]`, `import.meta?.url`, the
+/// object of an assignment target, as the mozjpeg codec's `import.meta.url
+/// = "https://localhost"` has it, a value) is `_vite_importMeta`, a `var
+/// _vite_importMeta = { url: self.location.href }` the plugin puts first
+/// in the module. `None` when the module has no `import.meta`.
 pub fn rewrite_classic_worker_import_meta(code: &str) -> Option<String> {
     if !code.contains("import.meta") {
         return None;
     }
-    static META: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = META.get_or_init(|| regex::Regex::new(r"\bimport\s*\.\s*meta\b").unwrap());
-    // `import.meta.url` on the left of an assignment (`=`, `+=`, `??=`, …).
-    fn assigned(rest: &str) -> bool {
-        let rest = rest.trim_start();
-        const COMPOUND: [&str; 15] = [
-            "**=", "<<=", ">>>=", ">>=", "&&=", "||=", "??=", "+=", "-=", "*=", "/=", "%=", "&=",
-            "|=", "^=",
-        ];
-        COMPOUND.iter().any(|op| rest.starts_with(op))
-            || (rest.starts_with('=') && !rest.starts_with("=="))
-    }
-    let clean = strip_literals(code);
-    let mut out = String::with_capacity(code.len() + 64);
-    let mut last = 0;
-    let mut injected = false;
-    for m in re.find_iter(&clean) {
-        out.push_str(&code[last..m.start()]);
-        let rest = &clean[m.end()..];
-        if rest.starts_with(".url") && !assigned(&rest[".url".len()..]) {
-            out.push_str("self.location.href");
-            last = m.end() + ".url".len();
-        } else {
-            out.push_str("_vite_importMeta");
-            injected = true;
-            last = m.end();
-        }
-    }
-    if last == 0 {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
+    if parsed.fatal_error {
         return None;
     }
-    out.push_str(&code[last..]);
-    if injected {
-        out.insert_str(0, "var _vite_importMeta = { url: self.location.href };\n");
+    struct Finder {
+        edits: Vec<(usize, usize, &'static str)>,
+        inject: bool,
     }
+    impl<'a> oxc_ast_visit::Visit<'a> for Finder {
+        fn visit_expression(&mut self, it: &Expression<'a>) {
+            match it {
+                Expression::StaticMemberExpression(m)
+                    if matches!(m.object, Expression::ImportMeta(_)) =>
+                {
+                    if m.property.name == "url" {
+                        self.edits.push((
+                            m.span.start as usize,
+                            m.span.end as usize,
+                            "self.location.href",
+                        ));
+                    }
+                }
+                Expression::ImportMeta(meta) => {
+                    self.inject = true;
+                    self.edits.push((
+                        meta.span.start as usize,
+                        meta.span.end as usize,
+                        "_vite_importMeta",
+                    ));
+                }
+                _ => oxc_ast_visit::walk::walk_expression(self, it),
+            }
+        }
+    }
+    let mut finder = Finder {
+        edits: Vec::new(),
+        inject: false,
+    };
+    oxc_ast_visit::Visit::visit_program(&mut finder, &parsed.program);
+    if finder.edits.is_empty() {
+        return None;
+    }
+    finder.edits.sort_by_key(|e| e.0);
+    let mut out = String::with_capacity(code.len() + 64);
+    if finder.inject {
+        out.push_str("var _vite_importMeta = { url: self.location.href };\n");
+    }
+    let mut last = 0;
+    for (start, end, text) in finder.edits {
+        out.push_str(&code[last..start]);
+        out.push_str(text);
+        last = end;
+    }
+    out.push_str(&code[last..]);
     Some(out)
 }
 
@@ -1295,5 +1334,39 @@ mod classic_worker_tests {
             rewrite_classic_worker_import_meta("new URL(\"/a.wasm\", '' + import.meta.url)\n")
                 .unwrap();
         assert_eq!(reads, "new URL(\"/a.wasm\", '' + self.location.href)\n");
+    }
+
+    // rolldown's visitor leaves a member expression on `import.meta` that
+    // is not `.url` alone, so the bundler's own `import.meta.env` and
+    // `import.meta.ROLLUP_FILE_URL_<ref>` placeholders survive the worker
+    // bundle (a text rewrite of every `import.meta` left them `undefined`
+    // at runtime). A bare `import.meta` in any other position is the
+    // object, which the module then declares.
+    #[test]
+    fn only_import_meta_url_and_a_bare_import_meta_are_rewritten() {
+        let code = "const mode = import.meta.env.MODE;\nconst asset = import.meta.ROLLUP_FILE_URL_abc;\nconst dev = import.meta.env?.DEV;\n";
+        assert_eq!(rewrite_classic_worker_import_meta(code), None);
+        assert_eq!(
+            rewrite_classic_worker_import_meta("const u = import.meta.url;\n").unwrap(),
+            "const u = self.location.href;\n"
+        );
+        let bare = rewrite_classic_worker_import_meta(
+            "const m = import.meta;\nconst k = import.meta[\"url\"];\nconst o = import.meta?.url;\nimport.meta.url = \"x\";\nconst e = import.meta.env.MODE;\n",
+        )
+        .unwrap();
+        assert_eq!(
+            bare,
+            "var _vite_importMeta = { url: self.location.href };\nconst m = _vite_importMeta;\nconst k = _vite_importMeta[\"url\"];\nconst o = _vite_importMeta?.url;\n_vite_importMeta.url = \"x\";\nconst e = import.meta.env.MODE;\n"
+        );
+        // Inside functions, calls and templates alike, and nothing in a
+        // string.
+        let nested = rewrite_classic_worker_import_meta(
+            "function f() { return `${import.meta.url}?x` + \"import.meta.url\"; }\nself.onmessage = () => fetch(new URL(\"./a.bin\", import.meta.url));\n",
+        )
+        .unwrap();
+        assert_eq!(
+            nested,
+            "function f() { return `${self.location.href}?x` + \"import.meta.url\"; }\nself.onmessage = () => fetch(new URL(\"./a.bin\", self.location.href));\n"
+        );
     }
 }

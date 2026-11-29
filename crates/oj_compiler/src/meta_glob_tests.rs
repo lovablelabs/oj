@@ -435,10 +435,13 @@ fn root_relative_patterns_resolve_from_the_root_with_slash_keys() {
     assert!(out.contains("\"/pages/about/page.tsx\":"), "{out}");
 }
 
-// The deprecated `as` option is `query` by another name; `as: 'raw' | 'url'`
-// forces the default import, and mixing `as` with `query` is rejected.
+// rolldown's native import-glob plugin, which Vite 8's build runs, has no
+// `as` arm in its `update_options`: the deprecated `as: "raw"` is no query
+// and no default import (Vite's JS plugin read it as `query` with `import:
+// "default"`, and rejected `as` beside `query`), so `vite build` writes a
+// plain import of each module, and the option's checks are gone with it.
 #[test]
-fn the_as_option_maps_to_a_query() {
+fn the_as_option_is_not_the_native_plugins() {
     let dir = fixture();
     let r = root(&dir);
     let file = r.join("index.ts");
@@ -448,7 +451,7 @@ fn the_as_option_maps_to_a_query() {
         &r,
     );
     assert!(
-        raw.starts_with("import { default as __import_glob__0_0_ } from \"./content/a.md?raw\";"),
+        raw.starts_with("import * as __import_glob__0_0_ from \"./content/a.md\";"),
         "{raw}"
     );
     let url = glob(
@@ -457,18 +460,8 @@ fn the_as_option_maps_to_a_query() {
         &r,
     );
     assert!(
-        url.contains("import(\"./content/a.md?url\").then((m) => m[\"default\"])"),
+        url.contains("() => import(\"./content/a.md\")") && !url.contains(".then("),
         "{url}"
-    );
-    // An explicit namespace import beside `as` stays a namespace.
-    let star = glob(
-        "const m = import.meta.glob(\"./content/*.md\", { as: \"raw\", eager: true, import: \"*\" });",
-        &file,
-        &r,
-    );
-    assert!(
-        star.starts_with("import * as __import_glob__0_0_ from \"./content/a.md?raw\";"),
-        "{star}"
     );
     let bare = glob(
         "const m = import.meta.glob(\"./content/*.md\", { query: \"raw\" });",
@@ -476,30 +469,85 @@ fn the_as_option_maps_to_a_query() {
         &r,
     );
     assert!(bare.contains("import(\"./content/a.md?raw\")"), "{bare}");
-    let both = transform_glob(
+    // Beside `query` or `import`, `as` changes nothing.
+    let both = glob(
         "const m = import.meta.glob(\"./content/*.md\", { as: \"raw\", query: \"?x\" });",
         &file,
         &r,
-        &no_alias,
-        &mut Vec::new(),
-    )
-    .unwrap_err();
-    assert!(
-        both.0
-            .contains("\"as\" and \"query\" cannot be used together"),
-        "{both}"
     );
-    let named = transform_glob(
+    assert!(both.contains("import(\"./content/a.md?x\")"), "{both}");
+    let named = glob(
         "const m = import.meta.glob(\"./content/*.md\", { as: \"raw\", import: \"named\" });",
         &file,
         &r,
-        &no_alias,
-        &mut Vec::new(),
-    )
-    .unwrap_err();
+    );
     assert!(
-        named.0.contains("can only be \"default\" or \"*\""),
+        named.contains("import(\"./content/a.md\").then((m) => m[\"named\"])"),
         "{named}"
+    );
+}
+
+// Vite's JS import-glob plugin, which an unbundled environment (the dev
+// server) runs, still reads `as` (parseGlobOptions): the query, with the
+// default export for `raw`/`url`, and its two refusals.
+#[test]
+fn the_dev_plugin_reads_the_deprecated_as_option() {
+    let dir = fixture();
+    let r = root(&dir);
+    let file = r.join("index.ts");
+    let dev = |code: &str| {
+        let mut scopes = Vec::new();
+        transform_glob_as(code, &file, &r, &no_alias, &mut scopes, GlobPlugin::Dev)
+    };
+    let raw = dev("const m = import.meta.glob(\"./content/*.md\", { as: \"raw\", eager: true });")
+        .unwrap();
+    assert!(
+        raw.starts_with("import { default as __import_glob__0_0_ } from \"./content/a.md?raw\";"),
+        "{raw}"
+    );
+    let url = dev("const m = import.meta.glob(\"./content/*.md\", { as: \"url\" });").unwrap();
+    assert!(
+        url.contains("import(\"./content/a.md?url\").then((m) => m[\"default\"])"),
+        "{url}"
+    );
+    let other = dev("const m = import.meta.glob(\"./content/*.md\", { as: \"inline\" });").unwrap();
+    assert!(
+        other.contains("import(\"./content/a.md?inline\")") && !other.contains(".then("),
+        "{other}"
+    );
+    let both =
+        dev("const m = import.meta.glob(\"./content/*.md\", { as: \"raw\", query: \"?x\" });");
+    assert!(both
+        .unwrap_err()
+        .to_string()
+        .contains("cannot be used together"));
+    let named =
+        dev("const m = import.meta.glob(\"./content/*.md\", { as: \"raw\", import: \"named\" });");
+    assert!(named
+        .unwrap_err()
+        .to_string()
+        .contains("can only be \"default\" or \"*\""));
+}
+
+// The literal target is the final URL the caller hands in, written as it
+// is: Vite keeps a site's `#hash` on a file's URL (the caller appends it)
+// and none on a data URL (the caller does not).
+#[test]
+fn a_literal_target_is_written_as_the_caller_hands_it() {
+    let code = "const a = new URL(\"./img/a.png#frag\", import.meta.url);\nconst b = new URL(\"./img/b.png#frag\", import.meta.url);\n";
+    let sites = scan_import_meta_urls(code, "/app/index.ts").unwrap();
+    assert_eq!(sites.len(), 2);
+    let out = apply_import_meta_urls(
+        code,
+        &sites,
+        &[
+            MetaUrlTarget::Literal("data:image/png;base64,AAAA".into()),
+            MetaUrlTarget::Literal("/assets/b-abc123.png#frag".into()),
+        ],
+    );
+    assert_eq!(
+        out,
+        "const a = new URL(\"data:image/png;base64,AAAA\", '' + import.meta.url);\nconst b = new URL(\"/assets/b-abc123.png#frag\", '' + import.meta.url);\n"
     );
 }
 

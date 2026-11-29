@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>inline index</title>
+    <script type="module" src="/src/main.js"></script>
+    <style>
+      body { color: red; }
+    </style>
+    <script type="module">   </script>
+    <script type="module">
+      import { greet } from "./src/greet.js";
+      console.log(greet("inline"));
+    </script>
+  </head>
+  <body><div id="app"></div></body>
+</html>

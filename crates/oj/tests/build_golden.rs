@@ -41,6 +41,7 @@ const CASES: &[&str] = &[
     "asset-html-url",
     "html-vite-ignore-public",
     "worker",
+    "worker-output-names",
     "worker-es",
     "manifest",
     "glob-env",
@@ -119,7 +120,64 @@ const CASES: &[&str] = &[
     "css-modules-values",
     "css-import-conditions",
     "asset-inline-ico",
+    "worker-typescript",
+    "worker-typescript-es",
+    "worker-inline-assets",
+    "worker-inline-exports",
+    "worker-inline-exports-es",
+    "base-relative-unminified",
+    "base-empty",
+    "worker-base-relative",
+    "public-inline-large",
+    "worker-assets",
+    "worker-meta-env",
+    "worker-unused",
+    "inline-limit-fn",
+    "wasm-esm",
+    "css-svg-backslash",
+    "css-inline-url-manifest",
+    "start-dev-env",
+    "start-env-sourcemap",
+    "start-client-minify-off",
+    "start-unused-url-sheet",
+    "ssr-manifest",
+    "ssr-manifest-unminified",
+    "ssr-manifest-no-split",
+    "html-inline-index",
+    "html-module-case",
+    "html-asset-query",
+    "html-inlined-entry-asset",
+    "html-alias-stylesheet",
+    "lib-public",
+    "ssr-public",
+    "ssr-cjs-ext",
+    "ssr-multi-input",
+    "ssr-emit-assets",
+    "css-modules-unminified",
+    "css-import-preprocessor",
+    "css-modules-globals",
 ];
+
+/// Start cases whose source maps are compared by presence alone (their
+/// `.map` files must exist on both sides, with their contents not read):
+/// what they pin is that each environment writes the maps its own
+/// `build.sourcemap` says, while the segments carry the known gaps of
+/// `tanstack_start_client` and `start_client_sourcemaps_name_assets_but_no_raw_file_or_sheet`
+/// (a define's replaced expression, a JSX attribute's value a column apart).
+const MAPS_BY_PRESENCE: &[&str] = &["start-env-sourcemap", "start-client-minify-off"];
+
+/// `tree` with every source map's content replaced by a marker, for the
+/// [`MAPS_BY_PRESENCE`] cases.
+fn maps_by_presence(case: &str, mut tree: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    if MAPS_BY_PRESENCE.contains(&case) {
+        for (path, bytes) in tree.iter_mut() {
+            if path.ends_with(".map") {
+                *bytes = b"<source map: compared by presence>".to_vec();
+            }
+        }
+    }
+    tree
+}
 
 /// The part of a case's output that is compared, when not all of it: oj's
 /// build of a TanStack Start app for a Node server writes a server of its
@@ -401,9 +459,12 @@ fn check(case: &str) {
         expected_dir.is_dir(),
         "no recorded output for `{case}`: OJ_UPDATE_GOLDEN=1 cargo test --test build_golden"
     );
-    let mut expected = scoped(
+    let mut expected = maps_by_presence(
         case,
-        tree(&expected_dir, Path::new("/nonexistent-golden-root")),
+        scoped(
+            case,
+            tree(&expected_dir, Path::new("/nonexistent-golden-root")),
+        ),
     );
     expected.remove("VITE_VERSION");
     let staged = stage(case, &modules);
@@ -412,7 +473,7 @@ fn check(case: &str) {
         .args(["build", "--outDir", "dist"])
         .arg(&root)
         .current_dir(&root));
-    let actual = scoped(case, tree(&root.join("dist"), &root));
+    let actual = maps_by_presence(case, scoped(case, tree(&root.join("dist"), &root)));
 
     let mut report = String::new();
     for name in expected.keys().filter(|k| !actual.contains_key(*k)) {
@@ -505,6 +566,7 @@ golden! {
     css_global_module_and_lazy_sheet => "css",
     assets_inlined_emitted_and_public => "assets",
     workers_module_inline_and_url => "worker",
+    worker_output_names_follow_worker_rolldown_options => "worker-output-names",
     workers_as_modules => "worker-es",
     manifest_with_css_and_lazy_chunk => "manifest",
     import_meta_glob_and_env => "glob-env",
@@ -555,6 +617,10 @@ golden! {
     start_react_lazy_dynamic_sheets_and_variable_imports => "start-lazy",
     start_esbuild_minify_and_an_older_target => "start-esbuild",
     start_every_asset_named_through_asset_file_names => "start-asset-names",
+    start_a_development_build_from_the_env_files_node_env => "start-dev-env",
+    start_sourcemaps_set_per_environment => "start-env-sourcemap",
+    start_the_client_environments_own_minify_off => "start-client-minify-off",
+    start_a_url_sheet_nothing_uses_is_not_emitted => "start-unused-url-sheet",
     one_stylesheet_in_the_order_css_post_collects => "css-no-split-order",
     css_modules_unused_conventions_keyframes_and_a_composes_diamond => "css-modules-more",
     an_entry_with_exports_keeps_no_signature => "entry-exports",
@@ -578,6 +644,45 @@ golden! {
     css_modules_at_value_definitions_and_imports => "css-modules-values",
     postcss_import_conditions_on_kept_imports_layers_and_runs => "css-import-conditions",
     an_inlined_favicon_ico_is_an_x_icon_data_url => "asset-inline-ico",
+    a_typescript_worker_keeps_its_enum => "worker-typescript",
+    a_typescript_module_worker_keeps_its_enum => "worker-typescript-es",
+    an_inline_workers_assets_and_map_are_written => "worker-inline-assets",
+    an_inline_worker_drops_its_exports => "worker-inline-exports",
+    an_inline_module_worker_drops_its_exports => "worker-inline-exports-es",
+    relative_base_unminified => "base-relative-unminified",
+    an_empty_base => "base-empty",
+    a_worker_under_a_relative_base => "worker-base-relative",
+    public_files_inlined_past_the_limit_are_emitted => "public-inline-large",
+    a_workers_assets_url_sheet_and_nested_workers => "worker-assets",
+    a_worker_reads_import_meta_env => "worker-meta-env",
+    an_unused_worker_import_writes_no_bundle => "worker-unused",
+    assets_inline_limit_as_a_function => "inline-limit-fn",
+    webassembly_esm_integration_and_source_phase => "wasm-esm",
+    a_backslash_in_an_inlined_svg_stands => "css-svg-backslash",
+    an_inline_sheets_url_asset_has_a_manifest_row => "css-inline-url-manifest",
+    ssr_manifest_of_a_page_with_an_inline_module_and_a_lazy_sheet => "ssr-manifest",
+    ssr_manifest_of_an_unminified_bundle_maps_its_dynamic_imports => "ssr-manifest-unminified",
+    ssr_manifest_under_one_stylesheet_for_the_build => "ssr-manifest-no-split",
+    inline_module_index_counts_styles_and_a_blank_module_script => "html-inline-index",
+    an_uppercase_module_type_is_a_classic_script => "html-module-case",
+    html_asset_urls_keep_their_query_and_fragment => "html-asset-query",
+    an_inlined_entrys_page_assets_keep_their_manifest_rows => "html-inlined-entry-asset",
+    an_aliased_stylesheet_link_is_bundled => "html-alias-stylesheet",
+    library_build_copies_the_public_dir => "lib-public",
+    ssr_build_copies_the_public_dir => "ssr-public",
+    ssr_cjs_output_takes_the_js_extension => "ssr-cjs-ext",
+    ssr_true_builds_every_input => "ssr-multi-input",
+    ssr_emit_assets_writes_the_chunks_sheets => "ssr-emit-assets",
+    css_modules_unminified_are_the_source_with_the_locals_renamed => "css-modules-unminified",
+    a_css_import_of_a_sass_file_is_compiled_first => "css-import-preprocessor",
+}
+
+/// `css.modules.exportGlobals`: every class and id met in a global
+/// selector is exported as itself (the build hands the option to oj_css's
+/// `scope_css_module_opts`).
+#[test]
+fn css_modules_export_globals() {
+    check("css-modules-globals");
 }
 
 /// A TanStack Start app's client bundle. The HTML, the manifest and every

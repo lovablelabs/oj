@@ -1,0 +1,1 @@
+{"version":3,"file":"heavy-HASH.js","names":[],"sources":["../../../src/lib/heavy.ts"],"sourcesContent":["export function heavy(): string {\n  return Array.from({ length: 3 }, (_, i) => `row ${i}`).join(\", \");\n}\n"],"mappings":";AAAA,SAAgB,QAAgB;CAC9B,OAAO,MAAM,KAAK,EAAE,QAAQ,EAAE,IAAI,GAAG,MAAM,OAAO,GAAG,CAAC,CAAC,KAAK,IAAI;AAClE"}

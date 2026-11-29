@@ -1,0 +1,1 @@
+const e=(e,t)=>e+t;self.onmessage=async t=>{let{double:n}=await import(`./chunks/double-HASH.js`);self.postMessage(n(e(t.data,1)))};

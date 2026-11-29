@@ -2832,28 +2832,19 @@ fn app_entry_file(root: &Path, target: &str) -> Option<PathBuf> {
     Some(real)
 }
 
-/// The Start build's outDir (`--out`, else `build.outDir`, else `dist`),
-/// emptied by Vite's emptyOutDir rule as in `oj build`: one outside the root
-/// is left alone unless `--emptyOutDir`/`build.emptyOutDir` says otherwise,
-/// and the root itself is never emptied.
-fn prepare_start_out_dir(
-    root: &Path,
-    out: Option<PathBuf>,
-    build_cfg: &oj_config::BuildConfig,
-    empty_out_dir: Option<bool>,
-) -> anyhow::Result<PathBuf> {
+/// The Start build's outDir (`--out`, else `build.outDir`, else `dist`).
+/// The build empties it (or, under @cloudflare/vite-plugin, each
+/// environment's directory under it) by Vite's emptyOutDir rule once it
+/// knows the layout (see `start_bundle::prod::build`).
+fn start_out_dir(root: &Path, out: Option<PathBuf>, build_cfg: &oj_config::BuildConfig) -> PathBuf {
     let out = out
         .or_else(|| build_cfg.out_dir.as_ref().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("dist"));
-    let out_dir = if out.is_absolute() {
+    if out.is_absolute() {
         out
     } else {
         root.join(out)
-    };
-    // The command line's `--emptyOutDir [false]` over the config's.
-    let empty = empty_out_dir.or(build_cfg.empty_out_dir);
-    crate::build::prepare_out_dir(root, &out_dir, empty)?;
-    Ok(out_dir)
+    }
 }
 
 pub async fn start_build(
@@ -2907,12 +2898,17 @@ pub async fn start_build(
         .await??;
     }
     let build_cfg = config.build.clone().unwrap_or_default();
-    let out_dir = prepare_start_out_dir(&root, cli.out.clone(), &build_cfg, cli.empty_out_dir)?;
+    let out_dir = start_out_dir(&root, cli.out.clone(), &build_cfg);
     let output = crate::start_bundle::prod::BuildOutput {
         out_dir: out_dir.clone(),
+        // The command line's `--emptyOutDir [false]` over the config's.
+        empty_out_dir: cli.empty_out_dir.or(build_cfg.empty_out_dir),
         sourcemap: oj_config::build_sourcemap(&config),
-        minify: oj_config::build_minify(&config),
         minifier: oj_config::build_minifier(&config),
+        // The client environment's own `build.sourcemap` before the top
+        // level's, as Vite resolves each environment's build options.
+        client_sourcemap: crate::start_bundle::environment_sourcemap_setting(&config, "client")
+            .unwrap_or(oj_config::Sourcemap::Off),
         prerender: build_cfg.prerender.clone().unwrap_or_default(),
     };
     let start = crate::start_bundle::StartConfig {
@@ -6173,6 +6169,18 @@ mod tests {
             std::fs::write(dir.join("keep.txt"), "x").unwrap();
         }
         let cfg = oj_config::BuildConfig::default();
+        // The outDir as `start_build` resolves it, emptied as the build
+        // empties a Node server layout's (the command line's `--emptyOutDir`
+        // over the config's).
+        let prepare_start_out_dir = |root: &Path,
+                                     out: Option<PathBuf>,
+                                     cfg: &oj_config::BuildConfig,
+                                     empty: Option<bool>|
+         -> anyhow::Result<PathBuf> {
+            let dir = start_out_dir(root, out, cfg);
+            crate::build::prepare_out_dir(root, &dir, empty.or(cfg.empty_out_dir))?;
+            Ok(dir)
+        };
 
         // Inside the root: emptied, `.git` kept.
         let dist = prepare_start_out_dir(&root, None, &cfg, None).unwrap();

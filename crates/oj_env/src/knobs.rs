@@ -10,6 +10,11 @@ use std::path::PathBuf;
 pub struct Knobs {
     /// The shell's `NODE_ENV`, when set and non-empty.
     pub node_env: Option<String>,
+    /// The shell's `VITE_USER_NODE_ENV`, as set (an empty value counts as
+    /// set): Vite's loadEnv writes the `.env` files' NODE_ENV into it only
+    /// when the shell left it undefined, so a shell value stands in for
+    /// the files' (config.ts reads it after loadEnv).
+    pub vite_user_node_env: Option<String>,
     /// The shell's `BABEL_ENV`, when set and non-empty (StyleX's `dev` default).
     pub babel_env: Option<String>,
     /// `NODE_OPTIONS`, for its `--max-old-space-size`.
@@ -88,6 +93,7 @@ impl Knobs {
         let debug = var("DEBUG").unwrap_or_default();
         Knobs {
             node_env: var("NODE_ENV").filter(|v| !v.is_empty()),
+            vite_user_node_env: var("VITE_USER_NODE_ENV"),
             babel_env: var("BABEL_ENV").filter(|v| !v.is_empty()),
             node_options: var("NODE_OPTIONS"),
             no_color: get("NO_COLOR").is_some(),

@@ -1,0 +1,37 @@
+._root_1960f_1 {
+  box-sizing: border-box;
+}._base_hkk6x_1 {
+  padding: 4px;
+}._accent_13ne1_1 {
+  color: tomato;
+}
+
+._card-title_1dtpv_1 {
+  font-weight: 700;
+  color: blue;
+}
+
+@keyframes _spin_1dtpv_14 {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+._spinner_1dtpv_14 {
+  animation: _spin_1dtpv_14 1s linear infinite;
+}
+
+._plain-box_1dtpv_18 {
+  margin: 0;
+  ._inner_1dtpv_20 { color: blue; }
+  &:hover { color: green }
+}
+
+@media (min-width: 1px) {
+  ._card-title_1dtpv_1 { color: blue; }
+}
+
+._wrap_1dtpv_28 .lib-class { padding: 0 }
+.g .h { color: blue }
+._only_1dtpv_30 { }
+._\31 0_1dtpv_31 { color: red; }

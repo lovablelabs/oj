@@ -1873,6 +1873,9 @@ fn collect_options(arg: &Argument) -> Option<GlobOptions> {
             ("base", Some(s), _) => opts.base = Some(s.to_string()),
             ("query", Some(q), _) if q.starts_with('?') => opts.query = q.to_string(),
             ("query", Some(q), _) => opts.query = format!("?{q}"),
+            // Vite's JS plugin, which an unbundled environment (the dev
+            // server) runs, reads the deprecated `as` as the query; a build
+            // runs rolldown's native plugin, which knows none (meta_glob).
             ("as", Some(s), _) => {
                 opts.query = format!("?{s}");
                 default_as = matches!(s, "raw" | "url");
@@ -1880,9 +1883,8 @@ fn collect_options(arg: &Argument) -> Option<GlobOptions> {
             _ => {}
         }
     }
-    // Vite's parseGlobOptions (`forceDefaultAs`): `as: "raw"` and `as: "url"`
-    // pick the default export unless `import` says otherwise, so the values
-    // are the strings and not module namespaces.
+    // parseGlobOptions (`forceDefaultAs`): `as: "raw"` and `as: "url"` pick
+    // the default export unless `import` says otherwise.
     if default_as && opts.import.is_none() {
         opts.import = Some("default".to_string());
     }
@@ -2556,11 +2558,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // Vite's parseGlobOptions: `as: "raw"` and `as: "url"` pick the default
-    // export (the string), eager and lazy, unless `import` asks for `"*"`;
-    // any other `as` is only the query.
+    // Vite's JS import-glob plugin, the one an unbundled environment (the
+    // dev server) runs, still reads the deprecated `as` (parseGlobOptions:
+    // `as` is the query, and `as: "raw"` / `as: "url"` pick the default
+    // export unless `import` asks for `"*"`; any other `as` is only the
+    // query). A build runs rolldown's native plugin, which knows no `as`
+    // (see meta_glob).
     #[test]
-    fn as_raw_and_as_url_pick_the_default_export() {
+    fn as_raw_and_as_url_pick_the_default_export_in_dev() {
         let dir = fixture_dir("as-default");
         for kind in ["raw", "url"] {
             let eager = expand_source(

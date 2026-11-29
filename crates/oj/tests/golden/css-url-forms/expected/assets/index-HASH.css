@@ -41,6 +41,15 @@
 .part {
   background: url(/base/assets/big-HASH.png);
 }
+.nope {
+  background: url(./nope.png);
+}
+.nope2 {
+  background: url("./nope2.png?x=1");
+}
+.set {
+  background-image: image-set(url("./nope.png") 2x, url("data:image/png;base64,UE5H") 1x);
+}
 .after {
   color: blue;
 }

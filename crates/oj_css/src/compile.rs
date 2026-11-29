@@ -1,6 +1,7 @@
 //! The lightningcss compile: parse with recovery, lower to targets, print,
 //! then rebase urls, append the source map and build the module exports.
 
+use std::borrow::Cow;
 use std::sync::{Arc, RwLock};
 
 use base64::Engine as _;
@@ -12,8 +13,8 @@ use lightningcss::stylesheet::{MinifyOptions, ParserFlags, ParserOptions, StyleS
 
 use crate::lightning::LightningOptions;
 use crate::modules::{
-    composed_sheet, is_css_module, module_exports, module_is_scoped, prepare_module,
-    scoped_name_pattern, ComposedSheet, PreparedModule, ScopedNames,
+    is_css_module, module_is_scoped, scope_module, scoped_name_pattern, with_composed,
+    ComposedSheet,
 };
 use crate::rebase::{css_base_dir, dev_url_of, rewrite_css_image_set, rewrite_dependencies};
 use crate::resolve::CssResolve;
@@ -42,6 +43,9 @@ pub(crate) struct Mode {
     /// a build compile of a sheet Vite's own compile pass never hands
     /// lightningcss (see [`compile_css_for_build`]).
     pub skip_lowering: bool,
+    /// `css.modules.exportGlobals`: a class or id in a global selector is
+    /// exported as itself.
+    pub export_globals: bool,
 }
 
 pub fn compile_css(url: &str, source: &str, minify: bool) -> Result<CssOutput, String> {
@@ -152,44 +156,52 @@ pub fn compile_scoped_css_with(
 
 /// What Vite's postcss-modules step leaves of a CSS module for the plugins
 /// after vite:css: the classes scoped and the class map built, the sheet
-/// otherwise as written (not lowered or minified). `scope_source` is the
-/// sheet Vite's PostCSS would get, which the default names hash.
+/// otherwise as written (postcss-modules edits the PostCSS tree in place
+/// and the rest prints as written: not lowered, not minified, not
+/// re-printed). `scope_source` is the sheet Vite's PostCSS would get,
+/// which the default names hash.
 pub fn scope_css_module(
     url: &str,
     source: &str,
     scope_source: &str,
     resolve: &CssResolve<'_>,
 ) -> Result<CssOutput, String> {
-    let scoped = module_is_scoped(url, resolve);
-    let modules = scoped.then(modules_config);
-    let mode = Mode::default();
-    let prepared = if scoped {
-        prepare_module(source, url, resolve, 0, mode)
-    } else {
-        PreparedModule::unchanged(source)
+    scope_css_module_opts(url, source, scope_source, resolve, false)
+}
+
+/// [`scope_css_module`] under `css.modules.exportGlobals`
+/// (`export_globals`): every class and id met in a global selector is
+/// exported as itself, in walk order, as postcss-modules-scope does.
+pub fn scope_css_module_opts(
+    url: &str,
+    source: &str,
+    scope_source: &str,
+    resolve: &CssResolve<'_>,
+    export_globals: bool,
+) -> Result<CssOutput, String> {
+    if !module_is_scoped(url, resolve) {
+        // A module in global mode: postcss-modules leaves the sheet alone
+        // and exports nothing.
+        return Ok(CssOutput {
+            css: source.to_string(),
+            exports: Some(Vec::new()),
+        });
+    }
+    let mode = Mode {
+        export_globals,
+        ..Mode::default()
     };
-    let stylesheet = parse_stylesheet(&prepared.css, url, modules, ParserFlags::empty())?;
-    let result = stylesheet
-        .to_css(PrinterOptions::default())
-        .map_err(|err| format!("css print error in {url}: {err}"))?;
-    let (exports, composed) = match result.exports {
-        Some(map) => module_exports(map, url, resolve, 0, &result.code, &prepared, mode),
-        None => (Vec::new(), Vec::new()),
-    };
-    Ok(named_by_default(
-        CssOutput {
-            css: format!("{}{}", composed_sheet(&composed), result.code),
-            exports: Some(exports),
-        },
-        scoped.then(|| ScopedNames::new(scope_source, url, resolve)),
-        &prepared.globals,
-    ))
+    let scoped = scope_module(url, source, Some(scope_source), resolve, 0, mode)?;
+    Ok(CssOutput {
+        css: with_composed(&scoped.composed, &scoped.css),
+        exports: Some(scoped.exports),
+    })
 }
 
 /// What postcss-modules scopes, as Vite runs it: classes, ids and animation
 /// names. Grid lines and container names stay global, and a grid line name
 /// never fails a pattern that does not end in `[local]`.
-fn modules_config() -> css_modules::Config {
+pub(crate) fn modules_config() -> css_modules::Config {
     // lightningcss scopes animation references only with `custom_idents` on;
     // the rename keeps the other custom idents global (see
     // [`ScopedNames::rename`]).
@@ -201,34 +213,11 @@ fn modules_config() -> css_modules::Config {
     }
 }
 
-/// A module's marked locals renamed in its sheet and class map; a
-/// `@keyframes` name in `globals` is left as written.
-fn named_by_default(
-    out: CssOutput,
-    names: Option<ScopedNames<'_>>,
-    globals: &std::collections::HashSet<String>,
-) -> CssOutput {
-    let Some(names) = names else {
-        return out;
-    };
-    CssOutput {
-        css: names.rename(&out.css, globals),
-        exports: out.exports.map(|exports| {
-            exports
-                .into_iter()
-                .map(|(name, value)| (name, names.rename_value(&value)))
-                .collect()
-        }),
-    }
-}
-
 pub fn compile_css_rebased(url: &str, source: &str, minify: bool) -> Result<CssOutput, String> {
     let mode = Mode {
         minify,
         rebase: true,
-        source_map: false,
-        scoped: false,
-        skip_lowering: false,
+        ..Mode::default()
     };
     compile_css_depth(url, source, None, mode, &CssResolve::default(), 0)
 }
@@ -243,8 +232,7 @@ pub fn compile_css_rebased_with_map(
         minify,
         rebase: true,
         source_map: true,
-        scoped: false,
-        skip_lowering: false,
+        ..Mode::default()
     };
     compile_css_depth(url, source, None, mode, &CssResolve::default(), 0)
 }
@@ -258,11 +246,9 @@ pub fn compile_css_dev(
     resolve: &CssResolve<'_>,
 ) -> Result<CssOutput, String> {
     let mode = Mode {
-        minify: false,
         rebase: true,
         source_map,
-        scoped: false,
-        skip_lowering: false,
+        ..Mode::default()
     };
     compile_css_depth(url, source, None, mode, resolve, 0)
 }
@@ -275,11 +261,10 @@ pub fn compile_scoped_css_dev(
     resolve: &CssResolve<'_>,
 ) -> Result<CssOutput, String> {
     let mode = Mode {
-        minify: false,
         rebase: true,
         source_map,
         scoped: true,
-        skip_lowering: false,
+        ..Mode::default()
     };
     compile_css_depth(url, source, None, mode, resolve, 0)
 }
@@ -287,7 +272,7 @@ pub fn compile_scoped_css_dev(
 /// Parse with error recovery: like Vite's postcss pipeline, a legacy hack
 /// (`*zoom: 1`, IE `filter: progid:...`) or a stray invalid rule is dropped
 /// with a warning instead of failing the file.
-fn parse_stylesheet<'i>(
+pub(crate) fn parse_stylesheet<'i>(
     source: &'i str,
     filename: &str,
     css_modules: Option<css_modules::Config>,
@@ -334,7 +319,7 @@ pub(crate) fn compile_css_depth(
 ) -> Result<CssOutput, String> {
     let (mut out, composed) = compile_css_parts(url, source, scope_source, mode, resolve, depth)?;
     if !composed.is_empty() {
-        out.css = format!("{}{}", composed_sheet(&composed), out.css);
+        out.css = with_composed(&composed, &out.css);
     }
     Ok(out)
 }
@@ -352,20 +337,34 @@ pub(crate) fn compile_css_parts(
 ) -> Result<(CssOutput, Vec<ComposedSheet>), String> {
     let is_module_file = is_css_module(url) && !mode.scoped;
     let scoped = is_module_file && module_is_scoped(url, resolve);
-    let modules = scoped.then(modules_config);
-    let names = scoped.then(|| ScopedNames::new(scope_source.unwrap_or(source), url, resolve));
-    // The values and keyframes pre-pass; the default names still hash and
-    // look lines up in the source as written.
-    let prepared = if scoped {
-        prepare_module(source, url, resolve, depth, mode)
+    // A module is scoped first, as postcss-modules scopes it (the sheet's
+    // text with the locals renamed); what follows is the lightningcss pass
+    // Vite runs after: the build minify, or dev's url rebasing. With
+    // neither, the scoped text is the sheet, as it is Vite's.
+    let mut composed = Vec::new();
+    let mut exports = is_module_file.then(Vec::new);
+    let input: Cow<'_, str> = if scoped {
+        let module = scope_module(url, source, scope_source, resolve, depth, mode)?;
+        composed = module.composed;
+        exports = Some(module.exports);
+        if !(mode.minify || mode.rebase || mode.source_map) {
+            return Ok((
+                CssOutput {
+                    css: module.css,
+                    exports,
+                },
+                composed,
+            ));
+        }
+        Cow::Owned(module.css)
     } else {
-        PreparedModule::unchanged(source)
+        Cow::Borrowed(source)
     };
     // `css.lightningcss` belongs to the build minify (Vite's minifyCSS), the
     // only lightningcss pass Vite runs under its default transformer.
     let lightning = mode.minify.then_some(resolve.lightning);
     let flags = lightning.map_or(ParserFlags::empty(), |l| l.parser_flags());
-    let mut stylesheet = parse_stylesheet(&prepared.css, url, modules, flags)?;
+    let mut stylesheet = parse_stylesheet(&input, url, None, flags)?;
 
     // Vite lowers to `build.cssTarget` only in its build minify (minifyCSS),
     // so an unminified build compile keeps the sheet's syntax. No targets (dev)
@@ -416,12 +415,6 @@ pub(crate) fn compile_css_parts(
         }
         _ => result.code,
     };
-    // The marked sheet, which the class map's order and contents follow.
-    let mut marked = None;
-    if let Some(names) = &names {
-        let renamed = names.rename(&css, &prepared.globals);
-        marked = Some(std::mem::replace(&mut css, renamed));
-    }
     if mode.source_map {
         // `sourceRoot: "/"` makes devtools resolve `src/app.css` to the served url.
         let json = sm
@@ -433,33 +426,6 @@ pub(crate) fn compile_css_parts(
         ));
     }
 
-    let mut composed = Vec::new();
-    let exports = match result.exports {
-        Some(map) => {
-            let (pairs, sheets) = module_exports(
-                map,
-                url,
-                resolve,
-                depth,
-                marked.as_deref().unwrap_or(""),
-                &prepared,
-                mode,
-            );
-            composed = sheets;
-            Some(
-                pairs
-                    .into_iter()
-                    .map(|(name, value)| match &names {
-                        Some(names) => (name, names.rename_value(&value)),
-                        None => (name, value),
-                    })
-                    .collect(),
-            )
-        }
-        // A module compiled in global mode still exports an (empty) map.
-        None if is_module_file => Some(Vec::new()),
-        None => None,
-    };
     Ok((CssOutput { css, exports }, composed))
 }
 

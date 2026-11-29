@@ -321,6 +321,18 @@ mod tests {
                 ],
             ),
         ];
+        // postcss-modules-scope hands generic-names the selector's raw
+        // spelling: `.\31 0` interpolates and hashes as `\31 0`, and the
+        // sanitizer turns the backslash and the space into `-` (Vite 8.4,
+        // from `app`).
+        assert_eq!(
+            names(
+                "[folder]_[name]__[local]___[hash:base64:5]_[ext]_[path]",
+                "src/a.module.css",
+                "\\31 0"
+            ),
+            "src_a-module__-31-0___Wt6fN_css_src-"
+        );
         for (pattern, [button, apply, x1]) in cases {
             assert_eq!(
                 names(pattern, "src/mod.module.css", "button"),

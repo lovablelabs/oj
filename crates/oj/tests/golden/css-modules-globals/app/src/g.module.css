@@ -1,0 +1,5 @@
+.x { color: red; }
+:global(.a) .b { color: blue; }
+:global .c { color: green; }
+.d :global .e { color: olive; }
+#x { color: pink; }

@@ -129,8 +129,12 @@ pub fn server_strict_port(config: &OjConfig) -> bool {
 /// `envDir`: the directory Vite's loadEnv reads the mode's `.env` files
 /// from, relative to the root (default the root itself); `None` for
 /// `envDir: false`, which reads no env file at all (env.ts
-/// getEnvFilesForMode).
+/// getEnvFilesForMode). The deprecated `envFile: false` means `envDir:
+/// false` (config.ts: `envDir = config.envFile === false ? false : ...`).
 pub fn env_dir(config: &OjConfig, root: &Path) -> Option<PathBuf> {
+    if config.env_file == Some(false) {
+        return None;
+    }
     match config.env_dir.as_ref() {
         Some(BoolOrString::Bool(false)) => None,
         Some(BoolOrString::Str(dir)) => Some(root.join(dir)),
@@ -330,6 +334,29 @@ mod public_dir_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_file_false_is_env_dir_false() {
+        let root = Path::new("/app");
+        let off: OjConfig = serde_json::from_str(r#"{"envFile":false}"#).unwrap();
+        assert_eq!(
+            env_dir(&off, root),
+            None,
+            "the deprecated alias reads no env file"
+        );
+        let dir: OjConfig = serde_json::from_str(r#"{"envFile":false,"envDir":"env"}"#).unwrap();
+        assert_eq!(
+            env_dir(&dir, root),
+            None,
+            "envFile: false wins over a directory"
+        );
+        let on: OjConfig = serde_json::from_str(r#"{"envDir":"env"}"#).unwrap();
+        assert_eq!(env_dir(&on, root), Some(root.join("env")));
+        assert_eq!(
+            env_dir(&OjConfig::default(), root),
+            Some(root.to_path_buf())
+        );
+    }
 
     #[test]
     fn env_prefix_accepts_string_or_array_and_defaults() {

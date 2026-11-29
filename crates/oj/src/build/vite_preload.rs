@@ -48,7 +48,7 @@ const IS_CSS_PRELOAD_URL: &str = include_str!("vite_preload/is-css-preload-url.j
 const PRELOAD_ONCE: &str = include_str!("vite_preload/preload-once.js");
 
 const PRELOAD_HELPER_ID: &str = "\0vite/preload-helper.js";
-const PRELOAD_METHOD: &str = "__vitePreload";
+pub(crate) const PRELOAD_METHOD: &str = "__vitePreload";
 const PRELOAD_MARKER: &str = "__VITE_PRELOAD__";
 const IS_MODERN_FLAG: &str = "__VITE_IS_MODERN__";
 

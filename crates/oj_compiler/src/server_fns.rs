@@ -37,13 +37,12 @@
 //! (`unwrapExpression`). A module that names the factory alone is read by
 //! its top-level declarations (the compiler's fast scan,
 //! `areAllKindsTopLevelOnly`), so a chain anywhere else is left as written;
-//! one that also names another of Start's factories (`createMiddleware`,
-//! `createIsomorphicFn`, `createServerOnlyFn`, `createClientOnlyFn`) is
-//! walked whole (`babel.traverse`): a declarator at any depth is a server
-//! function, and a rooted `.handler(..)` call that is not a variable's
-//! initializer (a property of an object literal, a `return`, an `export
-//! default`) is the compiler's `createServerFn must be assigned to a
-//! variable!`.
+//! one that also names another of the lookup kinds the environment compiles
+//! (`LookupKindsPerEnv`, see [`walks_whole`]) is walked whole
+//! (`babel.traverse`): a declarator at any depth is a server function, and
+//! a rooted `.handler(..)` call that is not a variable's initializer (a
+//! property of an object literal, a `return`, an `export default`) is the
+//! compiler's `createServerFn must be assigned to a variable!`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -59,19 +58,45 @@ use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
+pub use crate::env_fns::Env;
+
 /// The factory's name as Start exports it.
 const FACTORY: &str = "createServerFn";
 
 /// Start's other factories, as its `detectKindsInCode` finds them in a
-/// module's text (`KindDetectionPatterns`). A module naming none of them is
-/// read by its top-level declarations alone (`areAllKindsTopLevelOnly`);
-/// one naming any is walked whole.
-const OTHER_FACTORIES: [&str; 4] = [
-    "createMiddleware",
-    "createIsomorphicFn",
-    "createServerOnlyFn",
-    "createClientOnlyFn",
+/// module's text (`KindDetectionPatterns`), with the environments whose
+/// lookup kinds they are (`LookupKindsPerEnv`): `createMiddleware` is the
+/// client's alone, the environment-only factories are both sides'. A module
+/// naming none of its environment's is read by its top-level declarations
+/// alone (`areAllKindsTopLevelOnly`); one naming any is walked whole.
+const OTHER_FACTORIES: [(&str, &[Env]); 4] = [
+    ("createMiddleware", &[Env::Client]),
+    ("createIsomorphicFn", &[Env::Client, Env::Server]),
+    ("createServerOnlyFn", &[Env::Client, Env::Server]),
+    ("createClientOnlyFn", &[Env::Client, Env::Server]),
 ];
+
+/// Whether the compiler walks a module whole for the environment, as its
+/// `detectKindsInCode` decides it against `LookupKindsPerEnv`: the client
+/// walks a module naming any of [`OTHER_FACTORIES`]; the server (the ssr
+/// caller and the provider) one naming an environment-only factory, or one
+/// with the `ClientOnlyJSX` kind's pattern (`<ClientOnly`, or an import
+/// list naming `ClientOnly`), which the server alone compiles. A module
+/// naming `createMiddleware` alone, then, is walked whole for the client
+/// and read by its top-level declarations for the server.
+pub fn walks_whole(code: &str, env: Env) -> bool {
+    static CLIENT_ONLY_JSX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    OTHER_FACTORIES
+        .iter()
+        .any(|(name, envs)| envs.contains(&env) && code.contains(name))
+        || (env == Env::Server
+            && CLIENT_ONLY_JSX
+                .get_or_init(|| {
+                    regex::Regex::new(r"<ClientOnly|import\s*\{[^}]*\bClientOnly\b")
+                        .expect("ClientOnlyJSX pattern")
+                })
+                .is_match(code))
+}
 
 /// The name `export default <expression>` is bound under in its module: no
 /// identifier, so no variable of the module can take it.
@@ -394,8 +419,24 @@ fn slash(path: &Path) -> String {
 /// cannot read declares none, and so does one Start's compiler rejects (a
 /// chain assigned to no variable, a destructured one, a spread handler
 /// argument): the rewrites ([`rewrite_client`], [`rewrite_server_provider`],
-/// [`rewrite_ssr_caller`]) fail on it with the compiler's message.
+/// [`rewrite_ssr_caller`]) fail on it with the compiler's message. The
+/// module is read as the client's compiler reads it ([`walks_whole`] for
+/// [`Env::Client`]); [`find_server_fns_for`] reads it for an environment.
 pub fn find_server_fns(code: &str, path: &str, modules: &dyn Modules) -> Vec<ServerFn> {
+    find_server_fns_for(code, path, modules, Env::Client)
+}
+
+/// [`find_server_fns`] as the compiler reads the module for `env`: whether
+/// it is walked whole or by its top-level declarations is the
+/// environment's ([`walks_whole`]), so a declarator inside a function is a
+/// server function to the client of a module naming `createMiddleware`, and
+/// nothing to its server.
+pub fn find_server_fns_for(
+    code: &str,
+    path: &str,
+    modules: &dyn Modules,
+    env: Env,
+) -> Vec<ServerFn> {
     if !may_declare(code) {
         return Vec::new();
     }
@@ -404,7 +445,7 @@ pub fn find_server_fns(code: &str, path: &str, modules: &dyn Modules) -> Vec<Ser
     if parsed.fatal_error {
         return Vec::new();
     }
-    find_in(&parsed.program, code, path, modules).unwrap_or_default()
+    find_in(&parsed.program, code, path, modules, env).unwrap_or_default()
 }
 
 fn source_type(path: &str) -> SourceType {
@@ -418,6 +459,7 @@ fn find_in(
     code: &str,
     path: &str,
     modules: &dyn Modules,
+    env: Env,
 ) -> Result<Vec<ServerFn>, ClientRewriteError> {
     let resolver = Resolver::new(modules);
     let module = resolver.load(path, program);
@@ -433,7 +475,7 @@ fn find_in(
         out: Vec::new(),
         error: None,
     };
-    if OTHER_FACTORIES.iter().any(|name| code.contains(name)) {
+    if walks_whole(code, env) {
         finder.visit_program(program);
     } else {
         // The compiler's fast scan: the module's top-level declarations.
@@ -518,6 +560,17 @@ impl ServerFnFinder<'_, '_> {
         let Some(args_at) = args_start(self.code, call, last.name_end) else {
             return;
         };
+        // `createServerFn().validator() must be called with a validator!`,
+        // thrown on every side before the handler is looked at.
+        if let Some(empty) = before
+            .iter()
+            .find(|l| STRIPPED_LINKS.contains(&l.name) && !l.has_args)
+        {
+            return self.fail(format!(
+                "oj: server function {} in {}: createServerFn().{}() must be called with a validator!",
+                id.name, self.path, empty.name
+            ));
+        }
         let first_arg = match call.arguments.first() {
             // `handler() must be called with an expression, not a
             // SpreadElement`: a spread is no handler to replace or extract.
@@ -694,6 +747,8 @@ struct Link<'a> {
     name_end: usize,
     object_end: usize,
     end: usize,
+    /// Whether the call has an argument.
+    has_args: bool,
 }
 
 /// A call as the chain it ends: the innermost expression the calls are
@@ -723,6 +778,7 @@ fn chain_of<'a>(call: &'a CallExpression<'a>) -> Chain<'a> {
             name_end: m.property.span.end as usize,
             object_end: m.object.span().end as usize,
             end: call.span.end as usize,
+            has_args: !call.arguments.is_empty(),
         });
         match m.object.without_parentheses() {
             Expression::CallExpression(inner) => call = inner,
@@ -1136,14 +1192,36 @@ fn export_name<'a>(name: &'a ModuleExportName) -> &'a str {
 /// other modules for an imported builder. `None` when the module declares no
 /// server function.
 pub fn rewrite_server(code: &str, rel: &str, modules: &dyn Modules) -> Option<String> {
-    let mut edits: Vec<(usize, String)> = Vec::new();
+    if !may_declare(code) {
+        return None;
+    }
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, code, source_type(rel)).parse();
+    if parsed.fatal_error {
+        return None;
+    }
+    let fns = find_in(&parsed.program, code, rel, modules, Env::Server).unwrap_or_default();
+    if fns.is_empty() {
+        return None;
+    }
+    // After the directive prologue (or a hashbang), as the compiler
+    // unshifts its import into the body; first among the edits at its
+    // offset (the sort is stable).
+    let at = prologue_end(&parsed.program, code);
+    let mut edits: Vec<(usize, String)> = vec![(
+        at,
+        format!(
+            "{}import {{ createServerRpc }} from \"@tanstack/react-start/server-rpc\"; ",
+            prologue_sep(&parsed.program, code, at)
+        ),
+    )];
     for ServerFn {
         name,
         handler,
         decl_start,
         args_at,
         ..
-    } in find_server_fns(code, rel, modules)
+    } in fns
     {
         let id = handler_id(rel, &handler);
         let meta = format!("{{ id: {id:?}, name: {name:?}, filename: {rel:?} }}");
@@ -1155,12 +1233,8 @@ pub fn rewrite_server(code: &str, rel: &str, modules: &dyn Modules) -> Option<St
         ));
         edits.push((args_at, format!("{handler}, ")));
     }
-    if edits.is_empty() {
-        return None;
-    }
     edits.sort_by_key(|(at, _)| *at);
-    let mut out =
-        String::from("import { createServerRpc } from \"@tanstack/react-start/server-rpc\"; ");
+    let mut out = String::with_capacity(code.len() + 256);
     let mut last = 0;
     for (at, text) in edits {
         out.push_str(&code[last..at]);
@@ -1195,7 +1269,7 @@ pub fn rewrite_server_provider(
     if parsed.fatal_error {
         return Ok(None);
     }
-    let fns = find_in(&parsed.program, code, rel, modules)?;
+    let fns = find_in(&parsed.program, code, rel, modules, Env::Server)?;
     if fns.is_empty() {
         return Ok(None);
     }
@@ -1328,11 +1402,7 @@ pub fn rewrite_server_provider(
     // stays. The siblings stay, exported.
     let out = crate::dce::drop_dead_bindings(code, out, rel, &map);
     let at = prologue_end(&parsed.program, code);
-    let sep = if at > 0 && !code[..at].ends_with('\n') {
-        " "
-    } else {
-        ""
-    };
+    let sep = prologue_sep(&parsed.program, code, at);
     Ok(Some(format!(
         "{}{sep}import {{ createServerRpc }} from \"@tanstack/react-start/server-rpc\"; {}",
         &out[..at],
@@ -1393,6 +1463,14 @@ enum Caller {
 }
 
 impl Caller {
+    /// The environment whose compiler reads the module ([`walks_whole`]).
+    fn env(self) -> Env {
+        match self {
+            Caller::Client => Env::Client,
+            Caller::Ssr => Env::Server,
+        }
+    }
+
     fn stub(self) -> &'static str {
         match self {
             Caller::Client => "createClientRpc",
@@ -1427,16 +1505,17 @@ fn rewrite_callers(
             "oj: could not parse {rel} to rewrite its server functions for the client"
         )));
     }
-    let fns = find_in(&parsed.program, code, rel, modules)?;
+    let fns = find_in(&parsed.program, code, rel, modules, caller.env())?;
     if fns.is_empty() {
         return Ok(None);
     }
 
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for f in &fns {
+        // Start's message on every side (the provider's too).
         let Some((arg_start, arg_end)) = f.first_arg else {
             return Err(ClientRewriteError(format!(
-                "oj: could not rewrite server function {} in {rel} for the client",
+                "oj: server function {} in {rel}: createServerFn must be called with a \"handler\" property!",
                 f.name
             )));
         };
@@ -1473,11 +1552,7 @@ fn rewrite_callers(
     // After the directive prologue (or a hashbang), on its line: the rewrite
     // must not shift source lines, nor turn `"use client"` into a statement.
     let at = prologue_end(&parsed.program, code);
-    let sep = if at > 0 && !code[..at].ends_with('\n') {
-        " "
-    } else {
-        ""
-    };
+    let sep = prologue_sep(&parsed.program, code, at);
     Ok(Some(format!(
         "{}{sep}import {{ {} }} from \"{}\"; {}",
         &out[..at],
@@ -1495,6 +1570,22 @@ fn prologue_end(program: &Program, code: &str) -> usize {
         return code.find('\n').map_or(code.len(), |i| i + 1);
     }
     0
+}
+
+/// What goes between the prologue ending at `at` and the import written
+/// there: `;` when the last directive has none, as the compiler keeps the
+/// directive a statement of its own (`'use client'` then a newline, with
+/// the import on the directive's line, would read `'use client' import`);
+/// a space after a directive that ends in one; nothing at a line's start.
+fn prologue_sep(program: &Program, code: &str, at: usize) -> &'static str {
+    if !program.directives.is_empty() && !crate::dce::directives_end_safe(code, &program.directives)
+    {
+        "; "
+    } else if at > 0 && !code[..at].ends_with('\n') {
+        " "
+    } else {
+        ""
+    }
 }
 
 fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> Option<usize> {
@@ -2441,29 +2532,25 @@ mod tests {
     }
 
     // Never left in place: an unrewritten server fn would ship its handler.
+    // Start throws `createServerFn must be called with a "handler"
+    // property!` on every side (verified with its compiler on `export const
+    // empty = createServerFn().handler()` as the client, the ssr caller and
+    // the provider).
     #[test]
     fn a_server_fn_the_client_rewrite_cannot_handle_fails_loudly() {
         let code = format!("{IMPORT}export const e = createServerFn().handler();\n");
-        let err = rewrite_client(&code, "src/e.ts").unwrap_err();
-        assert!(
-            err.0.contains("could not rewrite server function e"),
-            "{err}"
-        );
-        // The provider side too: Start throws `createServerFn must be
-        // called with a "handler" property!` on every side (verified with
-        // its compiler on `export const empty = createServerFn().handler()`
-        // as the client, the ssr caller and the provider).
-        let err = super::rewrite_server_provider(&code, "src/e.ts", &()).unwrap_err();
-        assert!(
-            err.0
-                .contains("createServerFn must be called with a \"handler\" property!"),
-            "{err}"
-        );
-        let err = super::rewrite_ssr_caller(&code, "src/e.ts", &()).unwrap_err();
-        assert!(
-            err.0.contains("could not rewrite server function e"),
-            "{err}"
-        );
+        for err in [
+            rewrite_client(&code, "src/e.ts").unwrap_err(),
+            super::rewrite_server_provider(&code, "src/e.ts", &()).unwrap_err(),
+            super::rewrite_ssr_caller(&code, "src/e.ts", &()).unwrap_err(),
+        ] {
+            assert!(
+                err.0.contains(
+                    "server function e in src/e.ts: createServerFn must be called with a \"handler\" property!"
+                ),
+                "{err}"
+            );
+        }
     }
 
     // Byte offsets, not UTF-16: a multi-byte character before the handler
@@ -3430,13 +3517,17 @@ mod tests {
     const TWO_FACTORIES: &str =
         "import { createServerFn, createMiddleware } from \"@tanstack/react-start\";\n";
 
-    // Start's compiler walks a module whole when it names another of its
-    // factories (`areAllKindsTopLevelOnly` is false), so a declarator inside
-    // a function is a server function, and a rooted chain that initializes
-    // no variable throws `createServerFn must be assigned to a variable!`.
-    // A module naming `createServerFn` alone is read by its top-level
-    // declarations, where neither is seen (verified against the installed
-    // compiler on all four forms, with and without `createMiddleware`).
+    // Start's compiler walks a module whole when it names another of the
+    // lookup kinds the environment compiles (`areAllKindsTopLevelOnly` is
+    // false), so a declarator inside a function is a server function, and
+    // a rooted chain that initializes no variable throws `createServerFn
+    // must be assigned to a variable!`. A module naming `createServerFn`
+    // alone is read by its top-level declarations, where neither is seen.
+    // `createMiddleware` is a lookup kind of the client alone
+    // (`LookupKindsPerEnv`): the ssr caller and the provider of a module
+    // naming it and the factory read the top-level declarations (verified
+    // against the installed compiler on all four forms, with and without
+    // `createMiddleware`, in each environment).
     #[test]
     fn a_nested_declarator_compiles_when_another_factory_is_named() {
         let nested = "export function make() { const x = createServerFn().handler(() => \"secret\"); return x }\n";
@@ -3456,20 +3547,35 @@ mod tests {
             "const x",
             "the declaration starts at its own statement"
         );
-        // The provider and the ssr caller see it too.
-        let ssr = super::rewrite_ssr_caller(&code, "src/n.ts", &())
+        // The provider and the ssr caller read the module's top level: the
+        // middleware factory is not one of the server's lookup kinds.
+        assert_eq!(super::rewrite_ssr_caller(&code, "src/n.ts", &()), Ok(None));
+        assert_eq!(
+            super::rewrite_server_provider(&code, "src/n.ts", &()),
+            Ok(None)
+        );
+        assert_eq!(rewrite_server(&code, "src/n.ts"), None);
+        assert!(super::find_server_fns_for(&code, "src/n.ts", &(), Env::Server).is_empty());
+        // An environment-only factory is a lookup kind of both sides: the
+        // server walks the module whole and sees it too.
+        let both = format!("import {{ createServerFn, createIsomorphicFn }} from \"@tanstack/react-start\";\n{nested}");
+        let ssr = super::rewrite_ssr_caller(&both, "src/n.ts", &())
             .unwrap()
             .unwrap();
         assert!(ssr.contains("createSsrRpc("), "{ssr}");
         // The provider exports the sibling (its dead-code pass then drops
         // the function nothing reads once its export is made local, as the
         // compiler's does).
-        let provider = super::rewrite_server_provider(&code, "src/n.ts", &())
+        let provider = super::rewrite_server_provider(&both, "src/n.ts", &())
             .unwrap()
             .unwrap();
         assert!(
             provider.contains("export { x_createServerFn_handler };"),
             "{provider}"
+        );
+        assert_eq!(
+            super::find_server_fns_for(&both, "src/n.ts", &(), Env::Server).len(),
+            1
         );
 
         for loose in [
@@ -3478,6 +3584,23 @@ mod tests {
             "export function make() { return createServerFn().handler(() => 1); }\n",
         ] {
             let code = format!("{TWO_FACTORIES}{loose}");
+            let err = rewrite_client(&code, "src/l.ts").unwrap_err();
+            assert!(
+                err.0.contains("must be assigned to a variable"),
+                "{loose}: {err}"
+            );
+            // The server's fast scan sees no chain to reject.
+            assert_eq!(
+                super::rewrite_server_provider(&code, "src/l.ts", &()),
+                Ok(None),
+                "{loose}"
+            );
+            assert_eq!(
+                super::rewrite_ssr_caller(&code, "src/l.ts", &()),
+                Ok(None),
+                "{loose}"
+            );
+            let code = format!("import {{ createServerFn, createServerOnlyFn }} from \"@tanstack/react-start\";\n{loose}");
             for err in [
                 rewrite_client(&code, "src/l.ts").unwrap_err(),
                 super::rewrite_server_provider(&code, "src/l.ts", &()).unwrap_err(),
@@ -3643,5 +3766,193 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("\"secret\""), "{out}");
+    }
+
+    // The reviewer's g.ts against the installed compiler: with
+    // `createMiddleware` named, the client walks the module whole and
+    // compiles the nested `inner`; the ssr caller and the provider read the
+    // top level, the provider exporting the two top-level handlers alone.
+    #[test]
+    fn the_whole_walk_is_the_environments() {
+        let code = "import { createServerFn, createMiddleware } from '@tanstack/react-start'\nvar fn = createServerFn().handler(() => 1)\nvar fn = createServerFn().handler(() => 2)\nexport { fn }\nexport function make() { const inner = createServerFn().handler(() => 1); return inner }\n";
+        let out = client(code, "src/g.ts");
+        assert!(
+            out.contains(&format!("handler({})", rpc("src/g.ts", "inner"))),
+            "{out}"
+        );
+        let names = |env: Env| -> Vec<String> {
+            super::find_server_fns_for(code, "src/g.ts", &(), env)
+                .into_iter()
+                .map(|f| f.handler)
+                .collect()
+        };
+        assert_eq!(
+            names(Env::Client),
+            [
+                "fn_createServerFn_handler",
+                "fn_createServerFn_handler_1",
+                "inner_createServerFn_handler"
+            ]
+        );
+        assert_eq!(
+            names(Env::Server),
+            ["fn_createServerFn_handler", "fn_createServerFn_handler_1"]
+        );
+        let ssr = ssr(code, "src/g.ts");
+        assert!(
+            ssr.contains("const inner = createServerFn().handler(() => 1)"),
+            "{ssr}"
+        );
+        let provider = provider(code, "src/g.ts");
+        assert!(
+            provider.contains("export { fn_createServerFn_handler, fn_createServerFn_handler_1 };"),
+            "{provider}"
+        );
+        assert!(
+            !provider.contains("inner_createServerFn_handler"),
+            "{provider}"
+        );
+        let dev = rewrite_server(code, "src/g.ts").unwrap();
+        assert!(!dev.contains("inner_createServerFn_handler"), "{dev}");
+
+        // l.ts: an `export default` chain is the client's error alone.
+        let code = "import { createServerFn, createMiddleware } from '@tanstack/react-start'\nexport default createServerFn().handler(() => 1)\n";
+        let err = rewrite_client(code, "src/l.ts").unwrap_err();
+        assert!(err.0.contains("must be assigned to a variable!"), "{err}");
+        assert_eq!(super::rewrite_ssr_caller(code, "src/l.ts", &()), Ok(None));
+        assert_eq!(
+            super::rewrite_server_provider(code, "src/l.ts", &()),
+            Ok(None)
+        );
+
+        // m.tsx: the `ClientOnlyJSX` kind is the server's alone, and its
+        // text pattern (`<ClientOnly`, or an import list naming
+        // `ClientOnly`) sends the server through the whole walk, where the
+        // object property is the error; the client reads the top level and
+        // leaves the module.
+        let code = "import { ClientOnly } from '@tanstack/react-router'\nimport { createServerFn } from '@tanstack/react-start'\nexport function make() { const inner = createServerFn().handler(() => 1); return inner }\nexport const obj = { fn: createServerFn().handler(() => 2) }\n";
+        assert_eq!(rewrite_client(code, "src/m.tsx"), Ok(None));
+        for err in [
+            super::rewrite_ssr_caller(code, "src/m.tsx", &()).unwrap_err(),
+            super::rewrite_server_provider(code, "src/m.tsx", &()).unwrap_err(),
+        ] {
+            assert!(err.0.contains("must be assigned to a variable!"), "{err}");
+        }
+        assert!(super::walks_whole(
+            "<ClientOnly fallback={null}>",
+            Env::Server
+        ));
+        assert!(super::walks_whole(
+            "import {\n  Link,\n  ClientOnly as CO,\n} from 'x'",
+            Env::Server
+        ));
+        assert!(!super::walks_whole(
+            "import { ClientOnlyThing } from 'x'",
+            Env::Server
+        ));
+        assert!(!super::walks_whole("<ClientOnly />", Env::Client));
+        assert!(super::walks_whole("createMiddleware", Env::Client));
+        assert!(!super::walks_whole("createMiddleware", Env::Server));
+        assert!(super::walks_whole("createClientOnlyFn", Env::Server));
+    }
+
+    // A directive without its `;` (`'use client'` then a newline): the
+    // import lands on the directive's line as the others do, but a `;`
+    // keeps the directive a statement of its own, as the compiler does
+    // when it unshifts the import into the body.
+    #[test]
+    fn the_import_after_an_unterminated_directive_is_a_statement_of_its_own() {
+        let code = format!(
+            "'use client'\n{IMPORT}export const d = createServerFn().validator((x: number) => x).handler(async () => 1);\n"
+        );
+        let out = client(&code, "src/d.ts");
+        assert!(
+            out.starts_with(&format!("'use client'; {CLIENT_IMPORT}\n")),
+            "{out}"
+        );
+        parses(&out, "src/d.ts");
+        assert_eq!(lines(&out), lines(&code));
+        let out = ssr(&code, "src/d.ts");
+        assert!(
+            out.starts_with(
+                "'use client'; import { createSsrRpc } from \"@tanstack/react-start/ssr-rpc\"; \n"
+            ),
+            "{out}"
+        );
+        parses(&out, "src/d.ts");
+        assert_eq!(lines(&out), lines(&code));
+        let out = provider(&code, "src/d.ts");
+        assert!(
+            out.starts_with(
+                "'use client'; import { createServerRpc } from \"@tanstack/react-start/server-rpc\"; \n"
+            ),
+            "{out}"
+        );
+        parses(&out, "src/d.ts");
+        // The provider's export list is appended on lines of its own.
+        assert_eq!(lines(&out), lines(&code) + 2);
+        // The dev host's rewrite keeps the prologue first too, instead of
+        // writing its import ahead of the directive.
+        let out = rewrite_server(&code, "src/d.ts").unwrap();
+        assert!(
+            out.starts_with(
+                "'use client'; import { createServerRpc } from \"@tanstack/react-start/server-rpc\"; \n"
+            ),
+            "{out}"
+        );
+        parses(&out, "src/d.ts");
+        assert_eq!(lines(&out), lines(&code));
+        let terminated = format!(
+            "\"use client\";\n{IMPORT}export const d = createServerFn().handler(async () => 1);\n"
+        );
+        let out = rewrite_server(&terminated, "src/d.ts").unwrap();
+        assert!(
+            out.starts_with(
+                "\"use client\"; import { createServerRpc } from \"@tanstack/react-start/server-rpc\"; \n"
+            ),
+            "{out}"
+        );
+        let hashbang = format!(
+            "#!/usr/bin/env node\n{IMPORT}export const h = createServerFn().handler(async () => 1);\n"
+        );
+        let out = rewrite_server(&hashbang, "src/h.ts").unwrap();
+        assert!(
+            out.starts_with(
+                "#!/usr/bin/env node\nimport { createServerRpc } from \"@tanstack/react-start/server-rpc\"; "
+            ),
+            "{out}"
+        );
+    }
+
+    // `createServerFn().validator() must be called with a validator!`, on
+    // every side (handleCreateServerFn checks the validator links before
+    // the handler).
+    #[test]
+    fn a_validator_without_an_argument_is_an_error() {
+        for link in ["validator", "inputValidator"] {
+            let code = format!(
+                "{IMPORT}export const v = createServerFn().{link}().handler(async () => 1);\n"
+            );
+            for err in [
+                rewrite_client(&code, "src/v.ts").unwrap_err(),
+                super::rewrite_ssr_caller(&code, "src/v.ts", &()).unwrap_err(),
+                super::rewrite_server_provider(&code, "src/v.ts", &()).unwrap_err(),
+            ] {
+                assert!(
+                    err.0.contains(&format!(
+                        "createServerFn().{link}() must be called with a validator!"
+                    )),
+                    "{err}"
+                );
+            }
+            assert!(find_server_fns(&code, "src/v.ts").is_empty());
+            assert_eq!(rewrite_server(&code, "src/v.ts"), None);
+        }
+        // One with an argument is stripped for the client as before.
+        let code = format!(
+            "{IMPORT}export const v = createServerFn().validator(Number).handler(async () => 1);\n"
+        );
+        let out = client(&code, "src/v.ts");
+        assert!(!out.contains("validator"), "{out}");
     }
 }
