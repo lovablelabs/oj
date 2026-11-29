@@ -755,19 +755,28 @@ async fn serve_compiled_from(
     if let Some(prelude) = prelude {
         body.insert_str(0, &prelude);
     }
-    // The validator is the served body's, before its map, as Vite's is: its
-    // transform result's `etag` hashes the code it serves, the import
-    // analysis's HMR glue in it, and `send` appends the map after the
-    // comparison. Not the compile key's: the key is of the compile's inputs
-    // (the source, the url, the stamps of the imports and the settings),
-    // and the output can change with none of them: an import that resolves
-    // elsewhere once a package's `exports` moved a target (a dependency of
-    // the workspace, after the restart its package.json makes), or a glob
-    // whose matches changed. A browser holding the old copy sent the key
-    // back, was answered 304, and ran code that imported a path the server
-    // no longer had. The body rather than the compiled code alone: the glue
-    // and the env values a classic script gets inline are in it, so the tag
-    // follows them with no stamp of its own.
+    if let Some(map) = &map_json {
+        // Vite builds the data URL per send (genSourceMapUrl); caches retain
+        // the raw JSON, 25% smaller than base64.
+        body.push_str("\n//# sourceMappingURL=");
+        body.push_str(&oj_compiler::map_json_to_data_url(map));
+        body.push('\n');
+    }
+    // The validator is the served body's, as Vite's is of its transformed
+    // code (the transform result's `etag` hashes the code it serves, the
+    // import analysis's HMR glue in it). Not the compile key's: the key is
+    // of the compile's inputs (the source, the url, the stamps of the
+    // imports and the settings), and the output can change with none of
+    // them: an import that resolves elsewhere once a package's `exports`
+    // moved a target (a dependency of the workspace, after the restart its
+    // package.json makes), or a glob whose matches changed. A browser
+    // holding the old copy sent the key back, was answered 304, and ran
+    // code that imported a path the server no longer had. The whole body
+    // rather than the compiled code alone: the glue, the env values a
+    // classic script gets inline and the map are in it, so the tag follows
+    // each with no stamp of its own, and an edit that moves only the map (a
+    // comment above the code) reaches the browser, where Vite, whose `send`
+    // appends the map after its comparison, answers 304.
     let etag = crate::etag::weak_etag(&blake3::hash(body.as_bytes()).to_hex()[..16]);
     if query.is_none() && crate::etag::not_modified(headers, &etag) {
         return (
@@ -778,13 +787,6 @@ async fn serve_compiled_from(
             ],
         )
             .into_response();
-    }
-    if let Some(map) = &map_json {
-        // Vite builds the data URL per send (genSourceMapUrl); caches retain
-        // the raw JSON, 25% smaller than base64.
-        body.push_str("\n//# sourceMappingURL=");
-        body.push_str(&oj_compiler::map_json_to_data_url(map));
-        body.push('\n');
     }
 
     (

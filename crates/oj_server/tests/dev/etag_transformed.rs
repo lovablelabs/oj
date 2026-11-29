@@ -213,4 +213,12 @@ async fn an_edit_within_one_server_gets_a_new_etag() {
     app.write(&[("src/main.js", "export const n = 1;\n")]);
     let back = served_anew(&server, &edited_etag, |body| body == first.body).await;
     assert_eq!(etag_of(&back), etag);
+
+    // An edit above the code moves the map and nothing else the browser
+    // sees. The tag is of the whole body, map included, so the browser gets
+    // the new map (Vite's tag is of the code, and it answers 304 here).
+    app.write(&[("src/main.js", "// a note\n\nexport const n = 1;\n")]);
+    let noted = served_anew(&server, &etag, |body| body != first.body).await;
+    assert!(noted.body.contains("sourceMappingURL="), "{}", noted.body);
+    assert_ne!(etag_of(&noted), etag, "the tag follows the map");
 }
