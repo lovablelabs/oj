@@ -64,7 +64,16 @@
         "manifest": false,
         "minify": "oxc",
         "outDir": "dist",
-        "sourcemap": false
+        "sourcemap": false,
+        "target": [
+          "chrome111",
+          "edge111",
+          "firefox114",
+          "safari16.4",
+          "ios16.4"
+        ],
+        "cssMinify": true,
+        "assetsInlineLimit": 4096
       }
     },
     "ssr": {
@@ -76,7 +85,16 @@
         "manifest": false,
         "minify": false,
         "outDir": "dist",
-        "sourcemap": false
+        "sourcemap": false,
+        "target": [
+          "chrome111",
+          "edge111",
+          "firefox114",
+          "safari16.4",
+          "ios16.4"
+        ],
+        "cssMinify": "lightningcss",
+        "assetsInlineLimit": 4096
       }
     }
   },
@@ -123,6 +141,7 @@
   },
   "origin": null,
   "workerFormat": "iife",
+  "workerRolldownOptions": {},
   "oxc": {
     "jsx": {
       "runtime": "automatic"

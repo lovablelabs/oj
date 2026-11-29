@@ -303,7 +303,7 @@ fn tree(dir: &Path, root: &Path) -> BTreeMap<String, Vec<u8>> {
     for (rel, bytes) in files {
         let bytes = match std::str::from_utf8(&bytes) {
             Ok(text) => normalize_hashes(&renumber(&normalize_module_paths(
-                &text.replace(&root_text, "/ROOT"),
+                &normalize_root_climbs(&text.replace(&root_text, "/ROOT")),
             )))
             .into_bytes(),
             Err(_) => bytes,
@@ -325,6 +325,31 @@ fn hash_in(name: &str) -> Option<&str> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
     .then_some(hash)
+}
+
+/// An unminified chunk's module comment for an id at the filesystem root
+/// (a public file's `/pub.png`, which rolldown writes relative to the
+/// root: `// ../../../pub.png`) climbs as many levels as the staged app is
+/// deep, on both sides; one level stands for them all.
+fn normalize_root_climbs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        match line.strip_prefix("// ../") {
+            Some(rest) => {
+                let mut rest = rest;
+                while let Some(r) = rest.strip_prefix("../") {
+                    rest = r;
+                }
+                out.push_str("// ../");
+                out.push_str(rest);
+            }
+            None => out.push_str(line),
+        }
+    }
+    out
 }
 
 /// A path into the fixture's install, however it was reached (an absolute
