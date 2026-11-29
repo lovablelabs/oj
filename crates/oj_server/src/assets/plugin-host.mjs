@@ -2220,26 +2220,32 @@ function hostedPlugins(list, userConfig, c = main) {
 // and its builder resolves each environment's plugins on that environment's
 // `build` (patchConfig), so an environment whose own `build.minify` is
 // esbuild gets the plugin too. A `?worker` bundle's plugins are resolved on
-// the main config (config.ts: `workerResolved` spreads the resolved config,
-// whose `build.minify` is the top level's), so the worker takes it from
-// there, where its chunks' esbuild options then read the worker
-// environment's (the client's). One instance each: the loaded esbuild is
-// shared.
+// the config of the vite:worker instance that bundles it (config.ts:
+// `workerResolved` spreads that `resolved`): under `builder.sharedPlugins`
+// (TanStack Start's) that is the builder's first config, whose `build` no
+// per-environment patch touched (build.ts patchPlugins swaps every
+// environment's instances for the first config's), so the worker takes the
+// top level's; otherwise the environment's own instance, whose `build` is
+// the environment's. The worker's chunks' esbuild options then read the
+// worker environment's (the client's) either way. One instance each: the
+// loaded esbuild is shared.
 let esbuildPlugin = null;
 let modernFlagPlugin = null;
 function withBuildPostPlugins(environment, candidates, c = main) {
   if (command !== "build") return candidates;
   const out = [...candidates];
-  // The worker's is the top level's as the user's config (after the config
-  // hooks) declares it, with Vite's default: Vite's worker plugin keeps the
-  // builder's first config, whose `build` the per-environment patch never
-  // touched, while `main.resolvedConfig.build` here is the built
-  // environment's.
+  // The top level's as the user's config (after the config hooks) declares
+  // it, with Vite's default; `main.resolvedConfig.build` here is the built
+  // environment's, as Vite's patch leaves it.
+  const userConfig = hookedUserConfig ?? userViteConfig;
   const topLevelMinify = () => {
-    const minify = (hookedUserConfig ?? userViteConfig)?.build?.minify;
+    const minify = userConfig?.build?.minify;
     return minify === true ? "oxc" : minify === "false" ? false : (minify ?? "oxc");
   };
-  const minify = c.resolvedConfig?.isWorker ? topLevelMinify() : environment.config?.build?.minify;
+  // A Start bundle's host runs Start's framework plugins natively, their
+  // config hook's `builder: { sharedPlugins: true }` with them.
+  const sharedWorkerPlugin = c.resolvedConfig?.isWorker && (ojStartMode || !!userConfig?.builder?.sharedPlugins);
+  const minify = sharedWorkerPlugin ? topLevelMinify() : environment.config?.build?.minify;
   const esbuild = minify === "esbuild" && !out.some((p) => p && p.name === "vite:esbuild-transpile");
   // The modern flag's plugin joins where a renderChunk is hosted anyway (a
   // plugin's own, esbuild's): with none, oj's bundler sets the flag itself,
