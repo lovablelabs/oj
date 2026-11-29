@@ -515,6 +515,23 @@ mod tests {
     }
 
     #[test]
+    fn the_debug_ids_fact_is_the_outputs_flag_or_none() {
+        assert_eq!(
+            Facts::from_json(&json!({ "sourcemapDebugIds": true })).sourcemap_debug_ids,
+            Some(true)
+        );
+        assert_eq!(
+            Facts::from_json(&json!({ "sourcemapDebugIds": false })).sourcemap_debug_ids,
+            Some(false)
+        );
+        assert_eq!(
+            Facts::from_json(&json!({ "sourcemapDebugIds": null })).sourcemap_debug_ids,
+            None
+        );
+        assert_eq!(Facts::from_json(&json!({})).sourcemap_debug_ids, None);
+    }
+
+    #[test]
     fn facts_default_watching_on_and_honor_null() {
         let on = Facts::from_json(&json!({ "serverWatch": { "usePolling": true } }));
         assert!(on.server_watch.is_some());

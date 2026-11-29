@@ -16073,6 +16073,110 @@ mod tests {
         assert_eq!(m["_gen-1.css"]["file"], "assets/gen-1.css");
     }
 
+    /// Vite's bundleWorkerEntry hands rolldown `true` under oxc, `'dce-only'`
+    /// under `false`, and nothing under esbuild (rolldown's default, dead
+    /// code elimination alone; esbuild's own renderChunk minifies the chunk
+    /// when the worker's plugins carry it).
+    #[test]
+    fn a_worker_bundles_minify_follows_vites_worker_entry() {
+        assert!(matches!(
+            worker_minify(oj_config::Minifier::Oxc),
+            RawMinifyOptions::Bool(true)
+        ));
+        assert!(matches!(
+            worker_minify(oj_config::Minifier::Esbuild),
+            RawMinifyOptions::DeadCodeEliminationOnly
+        ));
+        assert!(matches!(
+            worker_minify(oj_config::Minifier::Off),
+            RawMinifyOptions::DeadCodeEliminationOnly
+        ));
+    }
+
+    /// A hook that emits an asset's bytes again under another original file
+    /// name (a Worker plugin's module file beside the `?url` import of it):
+    /// rolldown dedupes the two into one asset carrying both names, the
+    /// original ones sorted; and a binary source a hook hands back in the
+    /// lookup's marker form is the bytes, not the marker's text.
+    #[test]
+    fn a_hooks_asset_entry_merges_its_names_and_decodes_its_bytes() {
+        use rolldown_common::{Output, OutputAsset, StrOrBytes};
+        let bytes = vec![0u8, 0x9f, 1, 0x80];
+        let mut bundle = vec![Output::Asset(Arc::new(OutputAsset {
+            names: vec!["mul.wasm".into()],
+            original_file_names: vec!["src/mul.wasm".into()],
+            filename: "assets/mul-abc12345.wasm".into(),
+            source: StrOrBytes::Bytes(bytes.clone()),
+        }))];
+        let json = serde_json::json!({
+            "assets/mul-abc12345.wasm": {
+                "type": "asset",
+                "fileName": "assets/mul-abc12345.wasm",
+                "names": ["mul.wasm"],
+                "originalFileNames": ["/abs/src/mul.wasm", "src/mul.wasm"],
+                "source": format!("\u{0}base64:{}", b64(&bytes)),
+            },
+            "assets/raw-ffffffff.bin": {
+                "type": "asset",
+                "fileName": "assets/raw-ffffffff.bin",
+                "names": ["raw.bin"],
+                "originalFileNames": [],
+                "source": format!("\u{0}base64:{}", b64(&[0xff, 0, 7])),
+            },
+        })
+        .to_string();
+        apply_bundle_mutations_except(&mut bundle, &json, |_| false).unwrap();
+        let assets: Vec<&OutputAsset> = bundle
+            .iter()
+            .filter_map(|out| match out {
+                Output::Asset(a) => Some(a.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assets.len(), 2);
+        let merged = assets
+            .iter()
+            .find(|a| a.filename.as_str() == "assets/mul-abc12345.wasm")
+            .unwrap();
+        assert_eq!(merged.names, ["mul.wasm"]);
+        assert_eq!(
+            merged.original_file_names,
+            ["/abs/src/mul.wasm", "src/mul.wasm"]
+        );
+        assert_eq!(merged.source.as_bytes(), bytes.as_slice());
+        let added = assets
+            .iter()
+            .find(|a| a.filename.as_str() == "assets/raw-ffffffff.bin")
+            .unwrap();
+        assert_eq!(added.source.as_bytes(), &[0xff, 0, 7]);
+    }
+
+    /// The manifest keeps a row under every original file name of an
+    /// emitted asset, each naming the first (sorted) as its `src`, as
+    /// rolldown's manifest lists a deduped asset: the emitter's own
+    /// root-relative name beside the absolute one a Worker plugin gave it.
+    #[test]
+    fn a_deduped_assets_manifest_rows_name_the_first_original_as_src() {
+        let root = scratch("manifest-asset-origins");
+        let source = root.join("src/wasm/mul.wasm");
+        let abs = source.to_string_lossy().replace('\\', "/");
+        let file = "assets/mul-abc12345.wasm".to_string();
+        let sheets = ChunkSheets::new(Vec::new())
+            .with_assets(Default::default(), vec![(source.clone(), file.clone())])
+            .with_asset_origins([(file.clone(), vec![abs.clone()])].into_iter().collect());
+        let m = vite_manifest(&[], &root, &sheets);
+        assert_eq!(m[&abs]["file"], file);
+        assert_eq!(m[&abs]["src"], abs);
+        assert_eq!(m["src/wasm/mul.wasm"]["file"], file);
+        assert_eq!(m["src/wasm/mul.wasm"]["src"], abs);
+        // Without another name, the row's `src` is its own key.
+        let own = ChunkSheets::new(Vec::new())
+            .with_assets(Default::default(), vec![(source, file.clone())]);
+        let m = vite_manifest(&[], &root, &own);
+        assert_eq!(m["src/wasm/mul.wasm"]["src"], "src/wasm/mul.wasm");
+        assert!(m.get(&abs).is_none());
+    }
+
     /// Vite's loadEnv refuses `--mode local`: the mode names the
     /// `.env.local` files. The build fails before the config loads.
     #[test]

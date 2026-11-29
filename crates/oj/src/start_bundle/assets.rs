@@ -3225,6 +3225,11 @@ mod tests {
             ("/a/x.webmanifest", false, Some(Url)),
             ("/a/x.txt", false, Some(Url)),
             ("/a/x.wasm", false, Some(Url)),
+            // Vite's wasm plugin takes `.wasm?init` alone; `?init` on another
+            // asset means nothing to it, and the asset plugin serves the URL.
+            ("/a/x.wasm?init", false, Some(WasmInit)),
+            ("/a/x.WASM?init", true, Some(WasmInit)),
+            ("/a/x.png?init", false, Some(Url)),
             ("/a/x.txt?raw", false, Some(Raw)),
             ("/a/x.svg", false, None),
             ("/a/x.svg?react", false, None),
