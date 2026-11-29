@@ -119,9 +119,12 @@ try {
   // Reporter: every output file with a gzip column; a low chunkSizeWarningLimit
   // triggers Vite's code-splitting hint, reportCompressedSize: false drops the column.
   const rep = ok([], { build: { chunkSizeWarningLimit: 0.1 } });
-  assert.match(rep.stdout, /assets\/index-[^ ]+\.js\s+│ gzip: /, `gzip column: ${rep.stdout}`);
+  // Vite 8 reporter: `dist/assets/index-HASH.js   1.23 kB │ gzip: 0.45 kB`.
+  assert.match(rep.stdout, /dist\/assets\/index-[^ ]+\.js\s+[\d.]+ kB │ gzip: [\d.]+ kB/, `gzip column: ${rep.stdout}`);
   assert.match(rep.stdout, /index\.html/, "html pages are listed too");
-  assert.match(rep.stderr, /Some chunks are larger than 0.1 kB after minification/, "chunkSizeWarningLimit warning");
+  // rolldown's reporter takes the limit as an integer (Vite hands it the
+  // number as is), so a 0.1 kB limit is printed as `0 kB`.
+  assert.match(rep.stderr, /Some chunks are larger than 0 kB after minification/, "chunkSizeWarningLimit warning");
   const quiet = ok([], { build: { chunkSizeWarningLimit: 0.1, minify: false, reportCompressedSize: false } });
   assert.ok(!quiet.stdout.includes("gzip:"), "reportCompressedSize: false drops the gzip column");
   assert.ok(!quiet.stderr.includes("Some chunks are larger"), "no chunk warning without minification (Vite)");
