@@ -260,3 +260,29 @@ async fn an_edit_that_moves_only_the_map_gets_a_new_etag() {
         .await;
     assert_eq!(current.status, 304, "{}", current.body);
 }
+
+/// A url with a query is validated like a bare one: Vite's `send` compares
+/// `If-None-Match` for every transform request, `?import` ones included.
+/// oj answered every queried url in full.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_url_with_a_query_is_validated_too() {
+    let app = App::new(&[
+        ("package.json", r#"{"name":"etag-query","version":"1.0.0"}"#),
+        ("src/main.js", "export const n = 1;\n"),
+        ("index.html", INDEX_HTML),
+    ]);
+    let server = app.serve().await;
+    let first = server.get("/src/main.js?import").await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let etag = etag_of(&first);
+    let again = server
+        .request(with_etag("/src/main.js?import", &etag))
+        .await;
+    assert_eq!(again.status, 304, "{}", again.body);
+    assert_eq!(again.body, "");
+    assert_eq!(etag_of(&again), etag);
+    let other = server
+        .request(with_etag("/src/main.js?import", "W/\"0000000000000000\""))
+        .await;
+    assert_eq!(other.status, 200, "{}", other.body);
+}

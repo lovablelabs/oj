@@ -777,8 +777,12 @@ async fn serve_compiled_from(
     // each with no stamp of its own, and an edit that moves only the map (a
     // type annotation, which the compile drops) reaches the browser, where
     // Vite's `send`, appending the map after its comparison, answers 304.
+    //
+    // A url with a query is validated too (`?import`, `?react`,
+    // `?worker_file`), as Vite's `send` validates every transform request.
+    // The HMR `t=` buster is a url the browser has no copy of.
     let etag = crate::etag::weak_etag(&blake3::hash(body.as_bytes()).to_hex()[..16]);
-    if query.is_none() && crate::etag::not_modified(headers, &etag) {
+    if crate::etag::not_modified(headers, &etag) {
         return (
             StatusCode::NOT_MODIFIED,
             [
