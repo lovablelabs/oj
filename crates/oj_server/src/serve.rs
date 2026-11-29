@@ -692,7 +692,7 @@ async fn serve_compiled_from(
         None => url.to_string(),
     };
     let url = url_with_query.as_str();
-    let (key, module) = match ensure_module_from(state, file, url, preloaded).await {
+    let (_key, module) = match ensure_module_from(state, file, url, preloaded).await {
         Ok(pair) => pair,
         Err(err) => {
             send_error(state, &err);
@@ -701,25 +701,10 @@ async fn serve_compiled_from(
     };
 
     // A classic script cannot hold the runtime env module's static import:
-    // it gets the values inline, so its tag names them too: the generation
-    // of this server, which counts from zero again in the next one.
+    // it gets the values inline.
     let inline_env = state.runtime_env.as_ref().filter(|env| {
         crate::runtime_env::classic_script_request(headers) && env.imported_by(&module.code)
     });
-    let etag = match inline_env {
-        Some(env) => format!("\"{key}-env{}\"", env.inlined_stamp()),
-        None => format!("\"{key}\""),
-    };
-    if query.is_none() && crate::etag::not_modified(headers, &etag) {
-        return (
-            StatusCode::NOT_MODIFIED,
-            [
-                (header::ETAG, etag),
-                (header::CACHE_CONTROL, "no-cache".to_string()),
-            ],
-        )
-            .into_response();
-    }
 
     let mut body = if module.kind == "svelte" {
         format!("{}{}", svelte_hot_glue(url, &state.oj_paths), module.code)
@@ -776,6 +761,36 @@ async fn serve_compiled_from(
         body.push_str("\n//# sourceMappingURL=");
         body.push_str(&oj_compiler::map_json_to_data_url(map));
         body.push('\n');
+    }
+    // The validator is the served body's, as Vite's is of its transformed
+    // code (the transform result's `etag` hashes the code it serves, the
+    // import analysis's HMR glue in it). Not the compile key's: the key is
+    // of the compile's inputs (the source, the url, the stamps of the
+    // imports and the settings), and the output can change with none of
+    // them: an import that resolves elsewhere once a package's `exports`
+    // moved a target (a dependency of the workspace, after the restart its
+    // package.json makes), or a glob whose matches changed. A browser
+    // holding the old copy sent the key back, was answered 304, and ran
+    // code that imported a path the server no longer had. The whole body
+    // rather than the compiled code alone: the glue, the env values a
+    // classic script gets inline and the map are in it, so the tag follows
+    // each with no stamp of its own, and an edit that moves only the map (a
+    // type annotation, which the compile drops) reaches the browser, where
+    // Vite's `send`, appending the map after its comparison, answers 304.
+    //
+    // A url with a query is validated too (`?import`, `?react`,
+    // `?worker_file`), as Vite's `send` validates every transform request.
+    // The HMR `t=` buster is a url the browser has no copy of.
+    let etag = crate::etag::weak_etag(&blake3::hash(body.as_bytes()).to_hex()[..16]);
+    if crate::etag::not_modified(headers, &etag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "no-cache".to_string()),
+            ],
+        )
+            .into_response();
     }
 
     (
