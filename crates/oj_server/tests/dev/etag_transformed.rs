@@ -103,19 +103,26 @@ fn etag_of(res: &crate::Response) -> String {
     res.headers["etag"].to_str().unwrap().to_string()
 }
 
-/// Polls `/src/main.js` with `etag` until the watcher's work shows: a 304
-/// is the old output still standing, a 200 the new one.
-async fn served_anew(server: &crate::Server, etag: &str) -> crate::Response {
+/// Polls `/src/main.js` with `etag` until the watcher's work shows: a 200
+/// whose body `is_new` accepts. A 304 is the old output still standing; a
+/// 200 of another body, or a 500, is a compile that raced the write and
+/// read it half done.
+async fn served_anew(
+    server: &crate::Server,
+    etag: &str,
+    is_new: impl Fn(&str) -> bool,
+) -> crate::Response {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         let res = server.request(with_etag("/src/main.js", etag)).await;
-        if res.status == 200 {
+        if res.status == 200 && is_new(&res.body) {
             return res;
         }
-        assert_eq!(res.status, 304, "{}", res.body);
         assert!(
             std::time::Instant::now() < deadline,
-            "the old output was taken for current for 20s"
+            "the new output never came; the last answer was {}:\n{}",
+            res.status,
+            res.body
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
@@ -156,10 +163,10 @@ async fn a_glob_whose_matches_changed_gets_a_new_etag_with_its_file_unchanged() 
 
     // A page joins the glob. The importer's file is as it was.
     app.write(&[("src/pages/b.js", "export default \"b\";\n")]);
-    let joined = served_anew(&server, &etag).await;
+    let joined = served_anew(&server, &etag, |body| body.contains("/src/pages/b.js")).await;
     assert!(
-        joined.body.contains("/src/pages/a.js") && joined.body.contains("/src/pages/b.js"),
-        "the importer does not list the new page:\n{}",
+        joined.body.contains("/src/pages/a.js"),
+        "the importer lost the first page:\n{}",
         joined.body
     );
     let joined_etag = etag_of(&joined);
@@ -173,8 +180,7 @@ async fn a_glob_whose_matches_changed_gets_a_new_etag_with_its_file_unchanged() 
     // tag (Vite's is of the code alone, so a browser holding the first
     // copy has the current one).
     std::fs::remove_file(app.root.join("src/pages/b.js")).unwrap();
-    let left = served_anew(&server, &joined_etag).await;
-    assert_eq!(left.body, first.body);
+    let left = served_anew(&server, &joined_etag, |body| body == first.body).await;
     assert_eq!(etag_of(&left), etag);
 }
 
@@ -195,8 +201,7 @@ async fn an_edit_within_one_server_gets_a_new_etag() {
     assert_eq!(again.status, 304, "{}", again.body);
 
     app.write(&[("src/main.js", "export const n = 1234;\n")]);
-    let edited = served_anew(&server, &etag).await;
-    assert!(edited.body.contains("1234"), "{}", edited.body);
+    let edited = served_anew(&server, &etag, |body| body.contains("1234")).await;
     let edited_etag = etag_of(&edited);
     assert_ne!(edited_etag, etag);
     let current = server
@@ -206,7 +211,6 @@ async fn an_edit_within_one_server_gets_a_new_etag() {
 
     // Back to the first source: the first output, and the first tag.
     app.write(&[("src/main.js", "export const n = 1;\n")]);
-    let back = served_anew(&server, &edited_etag).await;
-    assert_eq!(back.body, first.body);
+    let back = served_anew(&server, &edited_etag, |body| body == first.body).await;
     assert_eq!(etag_of(&back), etag);
 }
