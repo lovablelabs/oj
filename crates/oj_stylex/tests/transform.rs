@@ -144,6 +144,29 @@ fn props_bail_keeps_call_and_null_prop_retention() {
     assert!(!code.contains("kogj98: null"), "code: {code}");
 }
 
+/// The create below the component that reads it: babel's evaluate refuses
+/// a binding read before its declaration ends, so the bail collector sees a
+/// non-static member and the namespace keeps its null properties (0.5.1
+/// pruned them, reading the style map directly: a `gap` lost its longhand
+/// resets in every component declared above its styles).
+#[test]
+fn props_bail_before_the_create_keeps_null_props() {
+    let out = compile(&format!(
+        "{IMP}export const f = (ext) => stylex.props(styles.a, ext);\n\
+         const styles = stylex.create({{ a: {{ color: 'blue', margin: null }} }});\n"
+    ));
+    let code = &out.code;
+    assert!(code.contains("stylex.props(styles.a, ext)"), "code: {code}");
+    assert!(code.contains("kogj98: null"), "code: {code}");
+    // Declared above the component, the same member is static: the null
+    // prop is pruned as before.
+    let out = compile(&format!(
+        "{IMP}const styles = stylex.create({{ a: {{ color: 'blue', margin: null }} }});\n\
+         export const f = (ext) => stylex.props(styles.a, ext);\n"
+    ));
+    assert!(!out.code.contains("kogj98: null"), "code: {}", out.code);
+}
+
 #[test]
 fn props_bail_after_unknown_arg_keeps_null_props() {
     let out = compile(&format!(
