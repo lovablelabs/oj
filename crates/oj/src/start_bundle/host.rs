@@ -879,14 +879,13 @@ impl Plugin for StartHostPlugin {
                                 HostTransform::unchanged(code)
                             };
                             if let Some(out) = compile.compile(&ctx, &t.code, id).await? {
-                                if out.matches('\n').count() == t.code.matches('\n').count() {
-                                    t.maps.push(oj_compiler::line_map_json(id, &t.code, &out));
-                                    t.map_plugins
-                                        .push("tanstack-start-core::server-fn".to_string());
-                                } else if t.map_broken.is_none() {
-                                    t.map_broken =
-                                        Some("tanstack-start-core::server-fn".to_string());
-                                }
+                                // A line map, as Start's compiler returns one: the
+                                // rewrites keep the lines, and the map aligns the
+                                // few a provider module appends (its handlers'
+                                // export) to the last of the source's.
+                                t.maps.push(oj_compiler::line_map_json(id, &t.code, &out));
+                                t.map_plugins
+                                    .push("tanstack-start-core::server-fn".to_string());
                                 t.code = out;
                             }
                             if pass || host.hook_wants_transform(id, &t.code) {
@@ -960,13 +959,10 @@ impl Plugin for StartHostPlugin {
                         // oj's edits keep every line, so a line map stands in.
                         // Should one ever move lines, the chain breaks instead
                         // of pointing at lines that are not there.
-                        if out.matches('\n').count() == t.code.matches('\n').count() {
-                            t.maps.push(oj_compiler::line_map_json(id, &t.code, &out));
-                            t.map_plugins
-                                .push("tanstack-start-core::server-fn".to_string());
-                        } else if t.map_broken.is_none() {
-                            t.map_broken = Some("tanstack-start-core::server-fn".to_string());
-                        }
+                        // A line map, as above.
+                        t.maps.push(oj_compiler::line_map_json(id, &t.code, &out));
+                        t.map_plugins
+                            .push("tanstack-start-core::server-fn".to_string());
                         t.code = out;
                     }
                     // Once the first phase ran, the rest of the chain runs too:

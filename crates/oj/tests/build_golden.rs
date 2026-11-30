@@ -791,16 +791,11 @@ fn check(case: &str) {
         expected_dir.is_dir(),
         "no recorded output for `{case}`: OJ_UPDATE_GOLDEN=1 cargo test --test build_golden"
     );
-    let mut expected = server_known_gaps(
+    let expected_full = scoped(
         case,
-        maps_by_presence(
-            case,
-            scoped(
-                case,
-                tree(&expected_dir, Path::new("/nonexistent-golden-root")),
-            ),
-        ),
+        tree(&expected_dir, Path::new("/nonexistent-golden-root")),
     );
+    let mut expected = server_known_gaps(case, maps_by_presence(case, expected_full.clone()));
     expected.remove("VITE_VERSION");
     check_prerendered_pages(case, "the recording", &expected);
     let overlay = tempfile::tempdir().unwrap();
@@ -814,10 +809,8 @@ fn check(case: &str) {
         oj.args(["--mode", mode]);
     }
     run(&mut oj);
-    let actual = server_known_gaps(
-        case,
-        maps_by_presence(case, scoped(case, tree(&root.join("dist"), &root))),
-    );
+    let actual_full = scoped(case, tree(&root.join("dist"), &root));
+    let actual = server_known_gaps(case, maps_by_presence(case, actual_full.clone()));
     check_prerendered_pages(case, "oj's build", &actual);
 
     let mut report = String::new();
@@ -841,6 +834,157 @@ fn check(case: &str) {
     assert!(
         report.is_empty(),
         "`oj build` of golden/{case} differs from the recorded `vite build`:\n{report}"
+    );
+    check_map_fidelity(case, &expected_full, &actual_full);
+}
+
+/// The least share of a recorded map's mappings that oj's map must resolve
+/// to the same source file and line ([`MAP_SAME_LINE_MIN`]) and to the same
+/// column too ([`MAP_SAME_COLUMN_MIN`]), for the [`MAPS_BY_PRESENCE`] cases:
+/// what a stack trace symbolicated through the map lands on. The known
+/// segment gaps (a define's replaced expression, a JSX attribute's value a
+/// column apart) cost a few columns in a route's small chunk, never a line.
+const MAP_SAME_LINE_MIN: f64 = 0.999;
+const MAP_SAME_COLUMN_MIN: f64 = 0.9;
+
+/// Maps held to bounds of their own (the file, the line and column shares,
+/// the reason): a Cloudflare case's server-function provider chunk
+/// (`routes-HASH1` there, the first of its two route chunks by content),
+/// where Start's compiler leaves the handler declaration it synthesizes
+/// unmapped, so a lookup on it falls on the mapping before it (a comment
+/// line of the route file), while oj maps it to the `createServerFn` call
+/// it stands for.
+const MAP_FIDELITY_GAPS: &[(&str, f64, f64, &str)] = &[(
+    "server/assets/routes-HASH1.js.map",
+    0.65,
+    0.45,
+    "the synthesized handler declaration, unmapped by Start's compiler",
+)];
+
+/// How closely one source map follows another: for every mapping of the
+/// recorded map, what oj's map resolves at the same generated position,
+/// by source file and line, and by column; and the sources the two name,
+/// with the contents they carry for the app's own files.
+#[derive(Default, Debug)]
+struct MapFidelity {
+    tokens: usize,
+    same_line: usize,
+    same_column: usize,
+    missing_sources: Vec<String>,
+    extra_sources: Vec<String>,
+    content_differs: Vec<String>,
+}
+
+fn map_fidelity(want: &str, got: &str) -> Result<MapFidelity, String> {
+    let want = oxc_sourcemap::SourceMap::from_json_string(want).map_err(|e| e.to_string())?;
+    let got = oxc_sourcemap::SourceMap::from_json_string(got).map_err(|e| e.to_string())?;
+    let table = got.generate_lookup_table();
+    let mut fidelity = MapFidelity::default();
+    for token in want.get_tokens() {
+        fidelity.tokens += 1;
+        // The greatest mapping at or before the position, as a symbolicator
+        // resolves a frame.
+        let Some(resolved) = got.lookup_token(&table, token.get_dst_line(), token.get_dst_col())
+        else {
+            continue;
+        };
+        let source = |map: &oxc_sourcemap::SourceMap, id: Option<u32>| {
+            id.and_then(|id| map.get_source(id)).map(str::to_string)
+        };
+        if source(&want, token.get_source_id()) == source(&got, resolved.get_source_id())
+            && token.get_src_line() == resolved.get_src_line()
+        {
+            fidelity.same_line += 1;
+            if token.get_src_col() == resolved.get_src_col() {
+                fidelity.same_column += 1;
+            }
+        }
+    }
+    let want_sources: BTreeMap<&str, Option<&str>> =
+        want.get_sources().zip(want.get_source_contents()).collect();
+    let got_sources: BTreeMap<&str, Option<&str>> =
+        got.get_sources().zip(got.get_source_contents()).collect();
+    for (source, content) in &want_sources {
+        match got_sources.get(source) {
+            None => fidelity.missing_sources.push(source.to_string()),
+            // A file's text travels as it is; a module a plugin made up
+            // (a query, a virtual id) reads as each bundler's own.
+            Some(other)
+                if other != content && !source.contains('?') && !source.starts_with('\0') =>
+            {
+                fidelity.content_differs.push(source.to_string());
+            }
+            Some(_) => {}
+        }
+    }
+    for source in got_sources.keys() {
+        if !want_sources.contains_key(source) {
+            fidelity.extra_sources.push(source.to_string());
+        }
+    }
+    Ok(fidelity)
+}
+
+/// The [`MAPS_BY_PRESENCE`] cases' maps, resolved against the recording's:
+/// every map on both sides names the same sources with the same contents,
+/// and resolves the recorded mappings within [`MAP_SAME_LINE_MIN`] and
+/// [`MAP_SAME_COLUMN_MIN`].
+fn check_map_fidelity(
+    case: &str,
+    expected: &BTreeMap<String, Vec<u8>>,
+    actual: &BTreeMap<String, Vec<u8>>,
+) {
+    if !MAPS_BY_PRESENCE.contains(&case) {
+        return;
+    }
+    let mut report = String::new();
+    let mut maps = 0;
+    for (path, want) in expected.iter().filter(|(p, _)| p.ends_with(".map")) {
+        let Some(got) = actual.get(path) else {
+            continue;
+        };
+        let (Ok(want), Ok(got)) = (std::str::from_utf8(want), std::str::from_utf8(got)) else {
+            continue;
+        };
+        maps += 1;
+        let fidelity = match map_fidelity(want, got) {
+            Ok(fidelity) => fidelity,
+            Err(err) => {
+                report.push_str(&format!("  {path}: unreadable: {err}\n"));
+                continue;
+            }
+        };
+        let share = |n: usize| n as f64 / fidelity.tokens.max(1) as f64;
+        let line = share(fidelity.same_line);
+        let column = share(fidelity.same_column);
+        let (line_min, column_min) = MAP_FIDELITY_GAPS
+            .iter()
+            .find(|(file, ..)| *file == path)
+            .map_or((MAP_SAME_LINE_MIN, MAP_SAME_COLUMN_MIN), |(_, l, c, _)| {
+                (*l, *c)
+            });
+        if line < line_min
+            || column < column_min
+            || !fidelity.missing_sources.is_empty()
+            || !fidelity.extra_sources.is_empty()
+            || !fidelity.content_differs.is_empty()
+        {
+            report.push_str(&format!(
+                "  {path}: {} mappings, {:.2}% on the same source line (at least {:.1}%), {:.2}% on the same column (at least {:.1}%); missing sources {:?}; extra sources {:?}; contents differ {:?}\n",
+                fidelity.tokens,
+                line * 100.0,
+                line_min * 100.0,
+                column * 100.0,
+                column_min * 100.0,
+                fidelity.missing_sources,
+                fidelity.extra_sources,
+                fidelity.content_differs,
+            ));
+        }
+    }
+    assert!(
+        report.is_empty(),
+        "golden/{case}: oj's source maps resolve apart from the recorded `vite build`'s ({maps} compared):\n{report}"
     );
 }
 
@@ -1197,6 +1341,31 @@ fn a_vite_patch_whose_text_is_not_found_once_fails_the_case() {
     )
     .unwrap();
     patched_modules(&patch, &modules, dir.path());
+}
+
+#[test]
+fn map_fidelity_counts_mappings_resolving_to_the_same_place_and_the_sources() {
+    // `a` maps three generated columns of line 0 to a.ts:0:0, 0:4, 1:0.
+    let a = r#"{"version":3,"sources":["a.ts"],"sourcesContent":["const a = 1;\nb();"],"names":[],"mappings":"AAAA,IAAI,KACJ"}"#;
+    let same = map_fidelity(a, a).unwrap();
+    assert_eq!((same.tokens, same.same_line, same.same_column), (3, 3, 3));
+    assert!(
+        same.missing_sources.is_empty()
+            && same.extra_sources.is_empty()
+            && same.content_differs.is_empty()
+    );
+    // The second mapping a column apart in the source (0:5), the third on
+    // another line (2:0); the file's text differs; a source of its own.
+    let b = r#"{"version":3,"sources":["a.ts","b.ts"],"sourcesContent":["const a = 2;\nb();",""],"names":[],"mappings":"AAAA,IAAK,KAEJ,CCAA"}"#;
+    let apart = map_fidelity(a, b).unwrap();
+    assert_eq!(
+        (apart.tokens, apart.same_line, apart.same_column),
+        (3, 2, 1)
+    );
+    assert_eq!(apart.extra_sources, ["b.ts"]);
+    assert_eq!(apart.content_differs, ["a.ts"]);
+    let back = map_fidelity(b, a).unwrap();
+    assert_eq!(back.missing_sources, ["b.ts"]);
 }
 
 #[test]

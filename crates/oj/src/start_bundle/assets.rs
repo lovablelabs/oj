@@ -2792,7 +2792,9 @@ impl StartAssetsPlugin {
                 // renderChunk adds it to `importedAssets` of the chunk that
                 // holds the `?url` module), listed on its manifest row.
                 emitter.note_module_asset(id, &url);
-                format!("import {};\nexport default {}", json(&only), json(&url))
+                // One line, as vite:css writes the module (its map then
+                // places the export where Vite's does).
+                format!("import {};export default {}", json(&only), json(&url))
             }
             AssetTag::Url => format!(
                 "export default {}",
@@ -3156,12 +3158,13 @@ impl Plugin for StartAssetsPlugin {
         // A sheet's module, a worker's and a `?raw` file's come with Vite's
         // empty map (its css, worker and asset plugins return one for those),
         // so they name no source in the chunk's sourcemap; any other asset's
-        // (`?url`, `?inline`, a bare svg) comes with none, as vite:asset
-        // returns none for it, so the chunk's map lists the asset's source.
+        // (`?url`, a sheet's `?url` included, `?inline`, a bare svg) comes
+        // with none, as vite:asset and vite:css return none for it, so the
+        // chunk's map lists the asset's source.
         let path_str = path.to_string_lossy();
         let dev = matches!(self.mode, AssetMode::Dev { .. });
         let tag = asset_tag(&self.root, id.trim_start_matches('\0'), dev);
-        let empty_map = is_style_path(&path_str)
+        let empty_map = (is_style_path(&path_str) && !matches!(tag, Some(AssetTag::Url)))
             || matches!(tag, Some(AssetTag::Raw | AssetTag::Worker { .. }));
         Ok(code.map(|code| HookLoadOutput {
             code: arcstr::ArcStr::from(code),
