@@ -131,7 +131,13 @@ test("plugin-host still supports asset emits and rejects unknown emit types", as
     const bad = await host.send({ id: 1, hook: "transform", args: ["", path.join(fx.root, "bad.js")] });
     assert.match(JSON.parse(bad.result).code, /ok = true/, "unknown emit type throws");
     const asset = await host.send({ id: 2, hook: "transform", args: ["", path.join(fx.root, "asset.js")] });
-    assert.match(JSON.parse(asset.result).code, /note\.txt/, "asset emit + getFileName still works");
+    // Named under `assetFileNames` with a hash of its bytes, as rolldown names
+    // an asset emitted by name from any hook.
+    assert.match(
+      JSON.parse(asset.result).code,
+      /"assets\/note-[\w-]{8}\.txt"/,
+      "asset emit + getFileName still works, the file named as rolldown names it",
+    );
   } finally {
     host.close();
     fx.cleanup();

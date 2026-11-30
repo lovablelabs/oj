@@ -1,0 +1,2 @@
+try{(function(){var e=typeof window<`u`?window:typeof global<`u`?global:typeof globalThis<`u`?globalThis:typeof self<`u`?self:{},t=new e.Error().stack;t&&(e._sentryDebugIds=e._sentryDebugIds||{},e._sentryDebugIds[t]=`UUID`,e._sentryDebugIdIdentifier=`sentry-dbid-UUID`)})()}catch{}function e(){return Array.from({length:3},(e,t)=>`row ${t}`).join(`, `)}export{e as heavy};
+//# debugId=UUID

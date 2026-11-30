@@ -879,14 +879,13 @@ impl Plugin for StartHostPlugin {
                                 HostTransform::unchanged(code)
                             };
                             if let Some(out) = compile.compile(&ctx, &t.code, id).await? {
-                                if out.matches('\n').count() == t.code.matches('\n').count() {
-                                    t.maps.push(oj_compiler::line_map_json(id, &t.code, &out));
-                                    t.map_plugins
-                                        .push("tanstack-start-core::server-fn".to_string());
-                                } else if t.map_broken.is_none() {
-                                    t.map_broken =
-                                        Some("tanstack-start-core::server-fn".to_string());
-                                }
+                                // A line map, as Start's compiler returns one: the
+                                // rewrites keep the lines, and the map aligns the
+                                // few a provider module appends (its handlers'
+                                // export) to the last of the source's.
+                                t.maps.push(oj_compiler::line_map_json(id, &t.code, &out));
+                                t.map_plugins
+                                    .push("tanstack-start-core::server-fn".to_string());
                                 t.code = out;
                             }
                             if pass || host.hook_wants_transform(id, &t.code) {
@@ -960,13 +959,10 @@ impl Plugin for StartHostPlugin {
                         // oj's edits keep every line, so a line map stands in.
                         // Should one ever move lines, the chain breaks instead
                         // of pointing at lines that are not there.
-                        if out.matches('\n').count() == t.code.matches('\n').count() {
-                            t.maps.push(oj_compiler::line_map_json(id, &t.code, &out));
-                            t.map_plugins
-                                .push("tanstack-start-core::server-fn".to_string());
-                        } else if t.map_broken.is_none() {
-                            t.map_broken = Some("tanstack-start-core::server-fn".to_string());
-                        }
+                        // A line map, as above.
+                        t.maps.push(oj_compiler::line_map_json(id, &t.code, &out));
+                        t.map_plugins
+                            .push("tanstack-start-core::server-fn".to_string());
                         t.code = out;
                     }
                     // Once the first phase ran, the rest of the chain runs too:
@@ -1111,10 +1107,13 @@ impl Plugin for StartHostPlugin {
         if !self.host.has_generate_bundle().await {
             return Ok(());
         }
-        // The client's sheets ride along as the assets Vite's css-post
-        // emitted (oj wrote the files itself, so rolldown's bundle has none).
+        // The client's sheets and the other files oj wrote ride along as the
+        // assets Vite's css-post and asset plugins emitted (oj wrote the
+        // files itself, so rolldown's bundle has none).
         let sheets = self.chunk_sheets().map(|sheets| match &self.sheets {
-            Some(emitter) => sheets.with_sheet_assets(emitter.sheet_assets()),
+            Some(emitter) => sheets
+                .with_sheet_assets(emitter.sheet_assets())
+                .with_emitted_assets(emitter.emitted_assets()),
             None => sheets,
         });
         let graph = self.graph.lock().unwrap().clone();
@@ -1145,7 +1144,16 @@ impl Plugin for StartHostPlugin {
         };
         let synthesized: HashSet<String> = sheets
             .as_ref()
-            .map(|s| s.sheet_asset_files().map(str::to_string).collect())
+            .map(|s| {
+                s.sheet_asset_files()
+                    .chain(s.emitted_asset_files())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let emitted_files: HashSet<String> = sheets
+            .as_ref()
+            .map(|s| s.emitted_asset_files().map(str::to_string).collect())
             .unwrap_or_default();
         let before: HashSet<String> = args
             .bundle
@@ -1164,6 +1172,21 @@ impl Plugin for StartHostPlugin {
         // appends its rules and re-emits the sheet under a new hash): the
         // emitter's records follow the new name, which rolldown writes.
         if let Some(emitter) = &self.sheets {
+            // An emitted asset whose bytes a hook emitted again under another
+            // original file name (rolldown dedupes the two into one asset):
+            // the names reach the emitter's records, for the manifest's rows.
+            for file in emitted_files
+                .iter()
+                .filter(|file| after.contains_key(*file))
+            {
+                let names = after
+                    .get(file)
+                    .and_then(|entry| entry.get("originalFileNames"))
+                    .and_then(|names| names.as_array());
+                for name in names.into_iter().flatten().filter_map(|n| n.as_str()) {
+                    emitter.add_asset_origin(file, name);
+                }
+            }
             // A sheet a hook edited in place keeps its name and takes the
             // text, the hash marker gone as css-post's generateBundle
             // leaves it.
@@ -1196,6 +1219,28 @@ impl Plugin for StartHostPlugin {
                     // server bundle's `?url` import writes carries none either.
                     let source = crate::build::strip_vite_hash_marker(new, source);
                     emitter.rename_sheet(old, new, &source);
+                }
+            }
+            // A file a hook deleted from the bundle: gone, with its records
+            // (a post plugin moving an image under another directory deletes
+            // it and emits the bytes again under the new name, which rolldown
+            // writes from the bundle; the chunks' metadata the hook edited
+            // reach the manifest through the emitter's records).
+            for old in emitted_files
+                .iter()
+                .filter(|file| !after.contains_key(*file))
+            {
+                let replacement = after.iter().find(|(file, entry)| {
+                    !before.contains(*file)
+                        && entry.get("type").and_then(|t| t.as_str()) == Some("asset")
+                        && entry
+                            .get("source")
+                            .and_then(|s| s.as_str())
+                            .is_some_and(|source| emitter.asset_has_source(old, source))
+                });
+                match replacement {
+                    Some((new, _)) => emitter.rename_asset(old, new),
+                    None => emitter.remove_asset(old),
                 }
             }
         }

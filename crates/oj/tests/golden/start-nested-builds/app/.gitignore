@@ -1,0 +1,4 @@
+# the vendored packages under vendor/ are part of the case: their nested
+# node_modules and dist directories, which the repository ignores elsewhere
+!node_modules
+!vendor/**/dist

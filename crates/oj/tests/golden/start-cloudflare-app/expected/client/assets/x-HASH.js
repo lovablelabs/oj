@@ -1,0 +1,1 @@
+import{a as e}from"./index-HASH.js";function t(e){return`tracked:${e}`}var n=e();function r(){return(0,n.jsx)(`p`,{children:t(`view`)})}export{r as component};

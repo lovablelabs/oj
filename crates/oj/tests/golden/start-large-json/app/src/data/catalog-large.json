@@ -1,0 +1,1027 @@
+{
+  "title": "Large catalog",
+  "currency": "EUR",
+  "generated": "seeded, not dated",
+  "items": [
+    {
+      "id": 1,
+      "sku": "SKU-0001",
+      "name": "juniper dune 1",
+      "price": 90.09,
+      "tags": [
+        "lumen",
+        "stock"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 590,
+        "h": 945,
+        "d": 199
+      },
+      "description": "A tundra piece of juniper finish, numbered 1, shipped from the pebble warehouse."
+    },
+    {
+      "id": 2,
+      "sku": "SKU-0002",
+      "name": "fjord slate 2",
+      "price": 179.83,
+      "tags": [
+        "lumen",
+        "sale"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 544,
+        "h": 740,
+        "d": 163
+      },
+      "description": "A juniper piece of granite finish, numbered 2, shipped from the lumen warehouse."
+    },
+    {
+      "id": 3,
+      "sku": "SKU-0003",
+      "name": "harbor amber 3",
+      "price": 115.51,
+      "tags": [
+        "basalt",
+        "sale"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 349,
+        "h": 928,
+        "d": 815
+      },
+      "description": "A amber piece of indigo finish, numbered 3, shipped from the slate warehouse."
+    },
+    {
+      "id": 4,
+      "sku": "SKU-0004",
+      "name": "pebble amber 4",
+      "price": 55.96,
+      "tags": [
+        "reed",
+        "stock"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 273,
+        "h": 606,
+        "d": 139
+      },
+      "description": "A ember piece of marble finish, numbered 4, shipped from the fjord warehouse."
+    },
+    {
+      "id": 5,
+      "sku": "SKU-0005",
+      "name": "fjord slate 5",
+      "price": 67.3,
+      "tags": [
+        "granite",
+        "stock"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 610,
+        "h": 17,
+        "d": 257
+      },
+      "description": "A harbor piece of dune finish, numbered 5, shipped from the amber warehouse."
+    },
+    {
+      "id": 6,
+      "sku": "SKU-0006",
+      "name": "ochre marble 6",
+      "price": 193.56,
+      "tags": [
+        "nectar",
+        "new"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 197,
+        "h": 908,
+        "d": 914
+      },
+      "description": "A indigo piece of fjord finish, numbered 6, shipped from the basalt warehouse."
+    },
+    {
+      "id": 7,
+      "sku": "SKU-0007",
+      "name": "harbor cobalt 7",
+      "price": 84.54,
+      "tags": [
+        "ochre",
+        "sale"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 654,
+        "h": 47,
+        "d": 163
+      },
+      "description": "A fjord piece of amber finish, numbered 7, shipped from the reed warehouse."
+    },
+    {
+      "id": 8,
+      "sku": "SKU-0008",
+      "name": "juniper reed 8",
+      "price": 114.35,
+      "tags": [
+        "nectar",
+        "sale"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 39,
+        "h": 910,
+        "d": 14
+      },
+      "description": "A kelp piece of basalt finish, numbered 8, shipped from the ember warehouse."
+    },
+    {
+      "id": 9,
+      "sku": "SKU-0009",
+      "name": "cobalt nectar 9",
+      "price": 184.49,
+      "tags": [
+        "indigo",
+        "sale"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 622,
+        "h": 751,
+        "d": 635
+      },
+      "description": "A kelp piece of quartz finish, numbered 9, shipped from the basalt warehouse."
+    },
+    {
+      "id": 10,
+      "sku": "SKU-0010",
+      "name": "basalt quartz 10",
+      "price": 45.73,
+      "tags": [
+        "ochre",
+        "stock"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 122,
+        "h": 340,
+        "d": 820
+      },
+      "description": "A pebble piece of indigo finish, numbered 10, shipped from the ochre warehouse."
+    },
+    {
+      "id": 11,
+      "sku": "SKU-0011",
+      "name": "granite granite 11",
+      "price": 25.95,
+      "tags": [
+        "juniper",
+        "new"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 254,
+        "h": 644,
+        "d": 223
+      },
+      "description": "A basalt piece of harbor finish, numbered 11, shipped from the kelp warehouse."
+    },
+    {
+      "id": 12,
+      "sku": "SKU-0012",
+      "name": "ember basalt 12",
+      "price": 63.05,
+      "tags": [
+        "nectar",
+        "new"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 811,
+        "h": 850,
+        "d": 356
+      },
+      "description": "A nectar piece of basalt finish, numbered 12, shipped from the granite warehouse."
+    },
+    {
+      "id": 13,
+      "sku": "SKU-0013",
+      "name": "nectar tundra 13",
+      "price": 66.72,
+      "tags": [
+        "kelp",
+        "stock"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 457,
+        "h": 960,
+        "d": 7
+      },
+      "description": "A dune piece of harbor finish, numbered 13, shipped from the kelp warehouse."
+    },
+    {
+      "id": 14,
+      "sku": "SKU-0014",
+      "name": "indigo ember 14",
+      "price": 140.08,
+      "tags": [
+        "marble",
+        "new"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 939,
+        "h": 341,
+        "d": 970
+      },
+      "description": "A amber piece of reed finish, numbered 14, shipped from the indigo warehouse."
+    },
+    {
+      "id": 15,
+      "sku": "SKU-0015",
+      "name": "fjord quartz 15",
+      "price": 55.76,
+      "tags": [
+        "juniper",
+        "sale"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 961,
+        "h": 289,
+        "d": 723
+      },
+      "description": "A dune piece of ember finish, numbered 15, shipped from the granite warehouse."
+    },
+    {
+      "id": 16,
+      "sku": "SKU-0016",
+      "name": "ochre slate 16",
+      "price": 144.25,
+      "tags": [
+        "lumen",
+        "sale"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 38,
+        "h": 217,
+        "d": 994
+      },
+      "description": "A granite piece of fjord finish, numbered 16, shipped from the quartz warehouse."
+    },
+    {
+      "id": 17,
+      "sku": "SKU-0017",
+      "name": "harbor quartz 17",
+      "price": 188.94,
+      "tags": [
+        "cobalt",
+        "new"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 339,
+        "h": 560,
+        "d": 656
+      },
+      "description": "A ochre piece of quartz finish, numbered 17, shipped from the dune warehouse."
+    },
+    {
+      "id": 18,
+      "sku": "SKU-0018",
+      "name": "kelp ember 18",
+      "price": 175.93,
+      "tags": [
+        "granite",
+        "sale"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 628,
+        "h": 413,
+        "d": 923
+      },
+      "description": "A marble piece of dune finish, numbered 18, shipped from the reed warehouse."
+    },
+    {
+      "id": 19,
+      "sku": "SKU-0019",
+      "name": "ember tundra 19",
+      "price": 162.46,
+      "tags": [
+        "quartz",
+        "sale"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 713,
+        "h": 306,
+        "d": 353
+      },
+      "description": "A harbor piece of reed finish, numbered 19, shipped from the reed warehouse."
+    },
+    {
+      "id": 20,
+      "sku": "SKU-0020",
+      "name": "ember granite 20",
+      "price": 152.29,
+      "tags": [
+        "dune",
+        "stock"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 568,
+        "h": 927,
+        "d": 178
+      },
+      "description": "A harbor piece of ochre finish, numbered 20, shipped from the kelp warehouse."
+    },
+    {
+      "id": 21,
+      "sku": "SKU-0021",
+      "name": "basalt basalt 21",
+      "price": 81.19,
+      "tags": [
+        "basalt",
+        "sale"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 492,
+        "h": 624,
+        "d": 325
+      },
+      "description": "A slate piece of reed finish, numbered 21, shipped from the slate warehouse."
+    },
+    {
+      "id": 22,
+      "sku": "SKU-0022",
+      "name": "amber ochre 22",
+      "price": 95.55,
+      "tags": [
+        "ember",
+        "stock"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 54,
+        "h": 878,
+        "d": 566
+      },
+      "description": "A nectar piece of lumen finish, numbered 22, shipped from the fjord warehouse."
+    },
+    {
+      "id": 23,
+      "sku": "SKU-0023",
+      "name": "granite nectar 23",
+      "price": 39.27,
+      "tags": [
+        "granite",
+        "stock"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 209,
+        "h": 266,
+        "d": 150
+      },
+      "description": "A quartz piece of quartz finish, numbered 23, shipped from the juniper warehouse."
+    },
+    {
+      "id": 24,
+      "sku": "SKU-0024",
+      "name": "reed indigo 24",
+      "price": 79.5,
+      "tags": [
+        "kelp",
+        "stock"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 103,
+        "h": 854,
+        "d": 698
+      },
+      "description": "A marble piece of marble finish, numbered 24, shipped from the slate warehouse."
+    },
+    {
+      "id": 25,
+      "sku": "SKU-0025",
+      "name": "juniper fjord 25",
+      "price": 35.08,
+      "tags": [
+        "ember",
+        "new"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 808,
+        "h": 862,
+        "d": 507
+      },
+      "description": "A quartz piece of amber finish, numbered 25, shipped from the pebble warehouse."
+    },
+    {
+      "id": 26,
+      "sku": "SKU-0026",
+      "name": "marble indigo 26",
+      "price": 146.59,
+      "tags": [
+        "fjord",
+        "sale"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 995,
+        "h": 950,
+        "d": 739
+      },
+      "description": "A marble piece of dune finish, numbered 26, shipped from the pebble warehouse."
+    },
+    {
+      "id": 27,
+      "sku": "SKU-0027",
+      "name": "amber dune 27",
+      "price": 90.7,
+      "tags": [
+        "harbor",
+        "new"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 216,
+        "h": 689,
+        "d": 765
+      },
+      "description": "A ochre piece of marble finish, numbered 27, shipped from the amber warehouse."
+    },
+    {
+      "id": 28,
+      "sku": "SKU-0028",
+      "name": "fjord slate 28",
+      "price": 142,
+      "tags": [
+        "quartz",
+        "sale"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 577,
+        "h": 188,
+        "d": 334
+      },
+      "description": "A indigo piece of slate finish, numbered 28, shipped from the marble warehouse."
+    },
+    {
+      "id": 29,
+      "sku": "SKU-0029",
+      "name": "marble lumen 29",
+      "price": 153.81,
+      "tags": [
+        "tundra",
+        "stock"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 180,
+        "h": 569,
+        "d": 533
+      },
+      "description": "A slate piece of slate finish, numbered 29, shipped from the ochre warehouse."
+    },
+    {
+      "id": 30,
+      "sku": "SKU-0030",
+      "name": "marble dune 30",
+      "price": 48.65,
+      "tags": [
+        "harbor",
+        "new"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 502,
+        "h": 750,
+        "d": 672
+      },
+      "description": "A nectar piece of cobalt finish, numbered 30, shipped from the granite warehouse."
+    },
+    {
+      "id": 31,
+      "sku": "SKU-0031",
+      "name": "tundra kelp 31",
+      "price": 56.59,
+      "tags": [
+        "marble",
+        "stock"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 783,
+        "h": 360,
+        "d": 426
+      },
+      "description": "A kelp piece of kelp finish, numbered 31, shipped from the kelp warehouse."
+    },
+    {
+      "id": 32,
+      "sku": "SKU-0032",
+      "name": "nectar basalt 32",
+      "price": 168.97,
+      "tags": [
+        "pebble",
+        "new"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 606,
+        "h": 304,
+        "d": 354
+      },
+      "description": "A dune piece of nectar finish, numbered 32, shipped from the ochre warehouse."
+    },
+    {
+      "id": 33,
+      "sku": "SKU-0033",
+      "name": "granite cobalt 33",
+      "price": 166.57,
+      "tags": [
+        "kelp",
+        "stock"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 393,
+        "h": 894,
+        "d": 790
+      },
+      "description": "A kelp piece of pebble finish, numbered 33, shipped from the dune warehouse."
+    },
+    {
+      "id": 34,
+      "sku": "SKU-0034",
+      "name": "quartz dune 34",
+      "price": 4.17,
+      "tags": [
+        "quartz",
+        "sale"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 707,
+        "h": 415,
+        "d": 658
+      },
+      "description": "A fjord piece of nectar finish, numbered 34, shipped from the pebble warehouse."
+    },
+    {
+      "id": 35,
+      "sku": "SKU-0035",
+      "name": "basalt kelp 35",
+      "price": 145.74,
+      "tags": [
+        "kelp",
+        "sale"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 208,
+        "h": 661,
+        "d": 971
+      },
+      "description": "A harbor piece of juniper finish, numbered 35, shipped from the juniper warehouse."
+    },
+    {
+      "id": 36,
+      "sku": "SKU-0036",
+      "name": "quartz fjord 36",
+      "price": 183.79,
+      "tags": [
+        "ember",
+        "stock"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 637,
+        "h": 478,
+        "d": 757
+      },
+      "description": "A marble piece of quartz finish, numbered 36, shipped from the indigo warehouse."
+    },
+    {
+      "id": 37,
+      "sku": "SKU-0037",
+      "name": "harbor basalt 37",
+      "price": 58.85,
+      "tags": [
+        "ochre",
+        "stock"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 361,
+        "h": 456,
+        "d": 367
+      },
+      "description": "A harbor piece of reed finish, numbered 37, shipped from the nectar warehouse."
+    },
+    {
+      "id": 38,
+      "sku": "SKU-0038",
+      "name": "marble cobalt 38",
+      "price": 30.49,
+      "tags": [
+        "granite",
+        "stock"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 909,
+        "h": 992,
+        "d": 212
+      },
+      "description": "A reed piece of fjord finish, numbered 38, shipped from the slate warehouse."
+    },
+    {
+      "id": 39,
+      "sku": "SKU-0039",
+      "name": "ember cobalt 39",
+      "price": 93.07,
+      "tags": [
+        "granite",
+        "sale"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 604,
+        "h": 33,
+        "d": 148
+      },
+      "description": "A pebble piece of ember finish, numbered 39, shipped from the harbor warehouse."
+    },
+    {
+      "id": 40,
+      "sku": "SKU-0040",
+      "name": "granite slate 40",
+      "price": 107.04,
+      "tags": [
+        "granite",
+        "new"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 326,
+        "h": 124,
+        "d": 700
+      },
+      "description": "A marble piece of lumen finish, numbered 40, shipped from the tundra warehouse."
+    },
+    {
+      "id": 41,
+      "sku": "SKU-0041",
+      "name": "fjord ochre 41",
+      "price": 41.46,
+      "tags": [
+        "ochre",
+        "new"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 950,
+        "h": 245,
+        "d": 803
+      },
+      "description": "A amber piece of amber finish, numbered 41, shipped from the ochre warehouse."
+    },
+    {
+      "id": 42,
+      "sku": "SKU-0042",
+      "name": "indigo indigo 42",
+      "price": 119.2,
+      "tags": [
+        "amber",
+        "stock"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 946,
+        "h": 584,
+        "d": 286
+      },
+      "description": "A cobalt piece of quartz finish, numbered 42, shipped from the quartz warehouse."
+    },
+    {
+      "id": 43,
+      "sku": "SKU-0043",
+      "name": "tundra nectar 43",
+      "price": 23.53,
+      "tags": [
+        "basalt",
+        "stock"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 347,
+        "h": 52,
+        "d": 255
+      },
+      "description": "A ochre piece of tundra finish, numbered 43, shipped from the ember warehouse."
+    },
+    {
+      "id": 44,
+      "sku": "SKU-0044",
+      "name": "nectar harbor 44",
+      "price": 32.1,
+      "tags": [
+        "nectar",
+        "new"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 907,
+        "h": 180,
+        "d": 443
+      },
+      "description": "A dune piece of pebble finish, numbered 44, shipped from the harbor warehouse."
+    },
+    {
+      "id": 45,
+      "sku": "SKU-0045",
+      "name": "ember marble 45",
+      "price": 183.59,
+      "tags": [
+        "ember",
+        "new"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 462,
+        "h": 232,
+        "d": 312
+      },
+      "description": "A reed piece of slate finish, numbered 45, shipped from the kelp warehouse."
+    },
+    {
+      "id": 46,
+      "sku": "SKU-0046",
+      "name": "juniper juniper 46",
+      "price": 38.65,
+      "tags": [
+        "granite",
+        "stock"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 318,
+        "h": 331,
+        "d": 444
+      },
+      "description": "A juniper piece of amber finish, numbered 46, shipped from the pebble warehouse."
+    },
+    {
+      "id": 47,
+      "sku": "SKU-0047",
+      "name": "lumen granite 47",
+      "price": 123.01,
+      "tags": [
+        "pebble",
+        "sale"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 1,
+        "h": 511,
+        "d": 471
+      },
+      "description": "A quartz piece of ember finish, numbered 47, shipped from the basalt warehouse."
+    },
+    {
+      "id": 48,
+      "sku": "SKU-0048",
+      "name": "basalt reed 48",
+      "price": 28.1,
+      "tags": [
+        "harbor",
+        "sale"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 256,
+        "h": 478,
+        "d": 955
+      },
+      "description": "A quartz piece of marble finish, numbered 48, shipped from the nectar warehouse."
+    },
+    {
+      "id": 49,
+      "sku": "SKU-0049",
+      "name": "slate indigo 49",
+      "price": 194.32,
+      "tags": [
+        "juniper",
+        "new"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 92,
+        "h": 955,
+        "d": 933
+      },
+      "description": "A pebble piece of dune finish, numbered 49, shipped from the fjord warehouse."
+    },
+    {
+      "id": 50,
+      "sku": "SKU-0050",
+      "name": "ember lumen 50",
+      "price": 172.55,
+      "tags": [
+        "pebble",
+        "sale"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 715,
+        "h": 221,
+        "d": 275
+      },
+      "description": "A pebble piece of tundra finish, numbered 50, shipped from the granite warehouse."
+    },
+    {
+      "id": 51,
+      "sku": "SKU-0051",
+      "name": "dune tundra 51",
+      "price": 199.64,
+      "tags": [
+        "juniper",
+        "new"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 220,
+        "h": 596,
+        "d": 474
+      },
+      "description": "A nectar piece of nectar finish, numbered 51, shipped from the nectar warehouse."
+    },
+    {
+      "id": 52,
+      "sku": "SKU-0052",
+      "name": "lumen amber 52",
+      "price": 33,
+      "tags": [
+        "juniper",
+        "stock"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 26,
+        "h": 888,
+        "d": 458
+      },
+      "description": "A quartz piece of ember finish, numbered 52, shipped from the slate warehouse."
+    },
+    {
+      "id": 53,
+      "sku": "SKU-0053",
+      "name": "ochre amber 53",
+      "price": 59.84,
+      "tags": [
+        "quartz",
+        "stock"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 44,
+        "h": 924,
+        "d": 177
+      },
+      "description": "A reed piece of fjord finish, numbered 53, shipped from the ochre warehouse."
+    },
+    {
+      "id": 54,
+      "sku": "SKU-0054",
+      "name": "juniper pebble 54",
+      "price": 67.64,
+      "tags": [
+        "fjord",
+        "new"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 53,
+        "h": 127,
+        "d": 981
+      },
+      "description": "A granite piece of amber finish, numbered 54, shipped from the cobalt warehouse."
+    },
+    {
+      "id": 55,
+      "sku": "SKU-0055",
+      "name": "basalt ember 55",
+      "price": 12.66,
+      "tags": [
+        "ember",
+        "new"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 806,
+        "h": 822,
+        "d": 955
+      },
+      "description": "A granite piece of amber finish, numbered 55, shipped from the basalt warehouse."
+    },
+    {
+      "id": 56,
+      "sku": "SKU-0056",
+      "name": "ember quartz 56",
+      "price": 183.76,
+      "tags": [
+        "amber",
+        "new"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 809,
+        "h": 346,
+        "d": 610
+      },
+      "description": "A granite piece of reed finish, numbered 56, shipped from the granite warehouse."
+    },
+    {
+      "id": 57,
+      "sku": "SKU-0057",
+      "name": "nectar lumen 57",
+      "price": 144.89,
+      "tags": [
+        "amber",
+        "sale"
+      ],
+      "inStock": true,
+      "dimensions": {
+        "w": 567,
+        "h": 600,
+        "d": 181
+      },
+      "description": "A amber piece of tundra finish, numbered 57, shipped from the indigo warehouse."
+    },
+    {
+      "id": 58,
+      "sku": "SKU-0058",
+      "name": "marble amber 58",
+      "price": 147.42,
+      "tags": [
+        "reed",
+        "sale"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 747,
+        "h": 303,
+        "d": 263
+      },
+      "description": "A ochre piece of reed finish, numbered 58, shipped from the fjord warehouse."
+    },
+    {
+      "id": 59,
+      "sku": "SKU-0059",
+      "name": "tundra indigo 59",
+      "price": 91.51,
+      "tags": [
+        "nectar",
+        "sale"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 424,
+        "h": 935,
+        "d": 181
+      },
+      "description": "A slate piece of kelp finish, numbered 59, shipped from the lumen warehouse."
+    },
+    {
+      "id": 60,
+      "sku": "SKU-0060",
+      "name": "nectar granite 60",
+      "price": 164.01,
+      "tags": [
+        "kelp",
+        "new"
+      ],
+      "inStock": false,
+      "dimensions": {
+        "w": 199,
+        "h": 384,
+        "d": 873
+      },
+      "description": "A granite piece of marble finish, numbered 60, shipped from the nectar warehouse."
+    }
+  ]
+}

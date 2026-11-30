@@ -1,0 +1,1 @@
+import{r as e}from"./vendor-HASH.js";var t=e();function n({title:e,children:n}){return(0,t.jsxs)(`section`,{className:`card`,children:[(0,t.jsx)(`h1`,{children:e}),n]})}export{n as t};

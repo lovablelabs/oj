@@ -1,0 +1,1 @@
+import{t as e}from"./format-HASH.js";import{n as t}from"./index-HASH.js";var n=t(),r=()=>(0,n.jsx)(`section`,{className:`about`,children:e(`about`)});export{r as component};

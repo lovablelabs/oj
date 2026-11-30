@@ -111,6 +111,9 @@ enum Tick {
 /// its number, and the outcome when it comes.
 type ParkedCall = Pin<Box<dyn Future<Output = (u64, ParkedOutcome)>>>;
 
+/// See [`Scheduler::run_prelude`].
+const NODE_REQUIRE_ESM_PRELUDE: &str = include_str!("node_require_esm.mjs");
+
 struct Scheduler {
     isolate: Isolate,
     config: EngineConfig,
@@ -150,6 +153,9 @@ impl Scheduler {
     }
 
     async fn run(&mut self, mut rx: mpsc::UnboundedReceiver<Job>) {
+        if let Err(e) = self.run_prelude().await {
+            eprintln!("oj_js: the engine's node prelude failed; require() of an ES module under a module hook stays broken: {e}");
+        }
         loop {
             let tick = self.next_tick(&mut rx).await;
             if matches!(tick, Tick::Job(_)) {
@@ -387,6 +393,27 @@ impl Scheduler {
         if let Some(guard) = guard {
             let _ = guard.disarm();
         }
+    }
+
+    /// The engine's own prelude, evaluated once before any job: a module
+    /// that imports node:module and mends its require() of ES modules under a
+    /// module customization hook (see node_require_esm.mjs). It loads
+    /// node:module up front, which every oj engine loads on its first job
+    /// anyway (they all run npm code); a worker thread an engine spawns is
+    /// not covered.
+    async fn run_prelude(&mut self) -> Result<(), EngineError> {
+        let worker = &mut self.isolate.worker;
+        let url = self
+            .root_url
+            .join("__oj_node_require_esm__.mjs")
+            .map_err(js_err)?;
+        let id = worker
+            .js_runtime
+            .load_side_es_module_from_code(&url, NODE_REQUIRE_ESM_PRELUDE)
+            .await
+            .map_err(js_err)?;
+        worker.evaluate_module(id).await.map_err(js_err)?;
+        Ok(())
     }
 
     async fn run_eval(

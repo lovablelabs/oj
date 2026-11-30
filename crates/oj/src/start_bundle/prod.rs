@@ -39,15 +39,12 @@ pub(crate) struct BuildOutput {
     /// `--emptyOutDir` / `build.emptyOutDir`, when either says (Vite's
     /// prepareOutDir rule applies otherwise).
     pub empty_out_dir: Option<bool>,
-    /// The top-level `build.sourcemap` and `build.minify`'s minifier: what
-    /// a `?worker` bundle takes (Vite's worker plugin reads the main
-    /// config's build options). The client and server bundles resolve
-    /// their environment's own (see `client_sourcemap`,
-    /// `environment_minify`).
-    pub sourcemap: oj_config::Sourcemap,
-    pub minifier: oj_config::Minifier,
     /// The client environment's `build.sourcemap`: its own
-    /// (`environments.client.build.sourcemap`), else the top level's.
+    /// (`environments.client.build.sourcemap`), else the top level's. The
+    /// client and server bundles resolve their environment's own (see
+    /// `environment_minify` for the minifier), and a `?worker` bundle takes
+    /// the client's, as Vite's worker plugin reads the worker environment's
+    /// config, which is the client's.
     pub client_sourcemap: oj_config::Sourcemap,
     /// `build.prerender` routes.
     pub prerender: Vec<String>,
@@ -266,6 +263,12 @@ fn client_plugins(
     emit: &Arc<EmitState>,
 ) -> Vec<SharedPluginable> {
     let mut plugins: Vec<SharedPluginable> = Vec::new();
+    // The client's `build.manifest`, emitted with the bundle as Vite's is
+    // (a worker's bundle has none; the server's rows need the client's
+    // worker records, and are written once its bundle is done).
+    let manifest = (worker_chain.is_empty() && matches!(target, CodeTarget::Client))
+        .then(|| host.and_then(|h| h.facts.manifest.clone()))
+        .flatten();
     // First, ahead of every hook that reads the bundle's assets: the `?url`
     // sheets no chunk of the bundle uses go (see `UrlSheetPruner`). A worker
     // bundle shares the client's emitter and finishes inside the client's
@@ -273,6 +276,7 @@ fn client_plugins(
     if matches!(target, CodeTarget::Client) {
         plugins.push(Pluginable::new_shared(super::assets::UrlSheetPruner {
             emitter: Arc::clone(emitter),
+            workers_from: None,
         }));
     }
     plugins.push(Pluginable::new_shared(super::alias::StartPluginAdapters {
@@ -293,8 +297,9 @@ fn client_plugins(
     if matches!(target, CodeTarget::Client) {
         // Vite's build import analysis (vite:build-import-analysis): every
         // `import()` wrapped in `__vitePreload` for its preload list, the
-        // helper module imported where one is. Ahead of the host's plugins,
-        // whose renderChunk (esbuild's minify) then sees the modern flag set.
+        // helper module imported where one is. The host sets the modern flag
+        // at Vite's point in its renderChunk (after the app's plugins, before
+        // esbuild's minify); without a host, this plugin does.
         let relative = crate::build::is_relative_base(&start.base);
         // The helper module as the app's own Vite composes it (a patched
         // Vite's included), where the host read it; oj's copy otherwise.
@@ -311,6 +316,8 @@ fn client_plugins(
             crate::build::vite_preload::BuildImportAnalysisPlugin {
                 preload_code: arcstr::ArcStr::from(preload_code),
                 is_relative_base: relative,
+                host: host.map(|h| Arc::clone(&h.host)),
+                host_renders: Default::default(),
             },
         ));
     }
@@ -391,11 +398,10 @@ fn client_plugins(
             },
         )
         .with_public_dir(oj_config::public_dir(&start.config, &start.root))
-        .with_plugins(host.map(|h| Arc::clone(&h.host))),
+        .with_plugins(host.map(|h| Arc::clone(&h.host)))
+        .emitting_manifest(manifest),
     ));
-    plugins.push(Pluginable::new_shared(NodeBuiltinShims {
-        production: true,
-    }));
+    plugins.push(Pluginable::new_shared(NodeBuiltinShims::new(true)));
     // Last: Vite's side-effects verdict on what rolldown's resolver answers.
     plugins.push(Pluginable::new_shared(
         super::side_effects::ViteSideEffects {
@@ -442,7 +448,7 @@ async fn write_emitted(host: &oj_server::plugins::PluginHost, dir: &Path) -> any
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&dest, file.source.as_bytes())?;
+        std::fs::write(&dest, &file.source)?;
     }
     Ok(())
 }
@@ -546,7 +552,14 @@ pub(crate) async fn build(
     // `out_dir` (the client's; a server environment that emits its assets
     // bundles its `?worker` imports beside its own output, as Vite's worker
     // plugin does there).
-    let minifier = out.minifier;
+    // Vite's bundleWorkerEntry reads the worker environment's resolved
+    // `build.minify` and `build.sourcemap`, which are the client
+    // environment's own (the worker config is the client's under
+    // `isWorker`), not the top level's: rolldown's full minify under oxc,
+    // dead code elimination alone under esbuild and off (its default), and
+    // the client's maps.
+    let worker_minifier = super::environment_minify_setting(&start.config, "client")
+        .map_or(oj_config::Minifier::Oxc, |(_, minifier)| minifier);
     let worker_bundler_for = |for_emitter: &Arc<Emitter>, out_dir: PathBuf| -> WorkerBundler {
         let start = Arc::clone(&start);
         let styles = Arc::clone(&styles);
@@ -559,7 +572,7 @@ pub(crate) async fn build(
         // worker plugin's `self.location.href` (MetaUrlTarget::SelfWorker).
         let defines = client_defines.clone();
         let resolve = resolve_client.clone();
-        let sourcemap_kind = out.sourcemap;
+        let sourcemap_kind = out.client_sourcemap;
         let worker = worker_options.clone();
         Arc::new(move |file: PathBuf, chain: Vec<PathBuf>| {
             let start = Arc::clone(&start);
@@ -595,7 +608,7 @@ pub(crate) async fn build(
                         // esbuild's chunk again, lines and all) under
                         // esbuild, and rolldown's default comments. The page
                         // bundles' settings are not the worker's.
-                        minify: crate::build::worker_minify(minifier),
+                        minify: crate::build::worker_minify(worker_minifier),
                         comments: rolldown_common::CommentsOptions::default(),
                         sourcemap: sourcemap_kind,
                     },
@@ -671,6 +684,7 @@ pub(crate) async fn build(
                 // Vite declares every top-level binding with `var` (topLevelVar).
                 top_level_var: Some(true),
                 sourcemap: sourcemap(out.client_sourcemap),
+                sourcemap_debug_ids: client_facts.sourcemap_debug_ids,
                 // Vite's defaults go under the environment's `build.assetsDir`
                 // (`path.posix.join(assetsDir, "[name]-[hash].js")`); the host
                 // reports the resolved patterns when it ran, these stand in
@@ -823,10 +837,11 @@ pub(crate) async fn build(
         }
         // Vite's `build.manifest` for the client environment: its chunks and
         // stylesheets by source, for what reads a route's chunk closure off
-        // `.vite/manifest.json`.
-        // The plugin host has the resolved value; with no host the config's own.
+        // `.vite/manifest.json`. With a plugin host the bundle emitted it
+        // (StartHostPlugin::emitting_manifest); with none the config's own
+        // is written here.
         let manifest_name = match &client_host {
-            Some(h) => h.facts.manifest.clone(),
+            Some(_) => None,
             None => oj_config::environment_manifest_name(&start.config, "client"),
         };
         if let Some(name) = manifest_name {
@@ -911,10 +926,12 @@ pub(crate) async fn build(
         let server_plugins = |conditions: Option<Vec<String>>| -> Vec<SharedPluginable> {
             // First the `?url` sheets no server chunk uses go (see
             // `UrlSheetPruner`; the client's emitter keeps what the client's
-            // bundle kept).
+            // bundle kept), and a server output of its own takes the
+            // client's worker bundles its modules reference.
             let mut plugins: Vec<SharedPluginable> =
                 vec![Pluginable::new_shared(super::assets::UrlSheetPruner {
                     emitter: Arc::clone(&server_emitter),
+                    workers_from: server_emits_assets.then(|| Arc::clone(&emitter)),
                 })];
             // The resolver's provider imports, ahead of the host's chain (see
             // the module).
@@ -956,6 +973,13 @@ pub(crate) async fn build(
                         start.jsx_config(),
                     )
                     .with_module_parsed()
+                    // An environment that emits assets carries its sheets
+                    // and the worker files it took over in the bundle its
+                    // generateBundle hooks read, as Vite's does; the Node
+                    // server's bundle has none (Vite's asset plugin drops
+                    // them where `build.emitAssets` is off, before the
+                    // app's plugins see the bundle).
+                    .with_sheets(server_emits_assets.then(|| Arc::clone(&server_emitter)))
                     .compiling(
                         StartCodePlugin::new(&start.root, CodeTarget::Server)
                             .with_route_tree(start.route_tree())
@@ -1024,16 +1048,18 @@ pub(crate) async fn build(
         let worker_dir = match &cf_env {
             Some(env) => {
                 let dir = server_out_dir.clone();
-                server_aliases.push((
-                    "@cloudflare/vite-plugin/server".into(),
-                    start.cache.join("cf-server-worker.mjs"),
-                ));
+                // The Worker is Start's as Vite builds it: the package's own
+                // `@tanstack/react-start/server-entry` (oj's Node entry, which
+                // stashes the bindings for its `getCloudflareContext()` shim,
+                // serves the Node server alone), and no module the plugin
+                // does not have (`@cloudflare/vite-plugin/server`: on workerd
+                // an app reads its bindings from `cloudflare:workers`).
+                server_aliases.retain(|(spec, _)| spec != "@tanstack/react-start/server-entry");
                 let mut plugins: Vec<SharedPluginable> = Vec::new();
                 if let Some(h) = &server_host {
                     plugins.push(Pluginable::new_shared(CloudflareWorkerPlugin::new(
                         Arc::clone(&h.host),
                         env.clone(),
-                        server_entry.clone(),
                     )));
                 }
                 let mut conditions = env.conditions.clone();
@@ -1084,14 +1110,36 @@ pub(crate) async fn build(
                         top_level_var: Some(true),
                         experimental: Some(crate::build::vite_mode_experimental()),
                         sourcemap: server_sourcemap(&start, &env.name, true),
-                        entry_filenames: Some("[name].js".to_string().into()),
-                        chunk_filenames: Some(
-                            start.assets_path(&env.name, "[name]-[hash].js").into(),
-                        ),
+                        // The Worker's names as the plugin's outputOptions
+                        // leave them (`[name].js` for the entry, the
+                        // environment's assetsDir for the rest), through
+                        // the app's own outputOptions hooks: a function
+                        // pattern is called per chunk, as the client's is.
+                        entry_filenames: Some(super::chunks::file_names(
+                            "entryFileNames",
+                            server_host
+                                .as_ref()
+                                .and_then(|h| h.facts.entry_file_names.as_ref()),
+                            server_host.as_ref().map(|h| &h.host),
+                            "[name].js",
+                        )),
+                        chunk_filenames: Some(super::chunks::file_names(
+                            "chunkFileNames",
+                            server_host
+                                .as_ref()
+                                .and_then(|h| h.facts.chunk_file_names.as_ref()),
+                            server_host.as_ref().map(|h| &h.host),
+                            &start.assets_path(&env.name, "[name]-[hash].js"),
+                        )),
                         asset_filenames: Some(
-                            start
-                                .assets_path(&env.name, "[name]-[hash][extname]")
-                                .into(),
+                            match server_host
+                                .as_ref()
+                                .and_then(|h| h.facts.asset_file_names.as_ref())
+                            {
+                                Some(serde_json::Value::String(pattern)) => pattern.clone(),
+                                _ => start.assets_path(&env.name, "[name]-[hash][extname]"),
+                            }
+                            .into(),
                         ),
                         // The plugin declares `preserveEntrySignatures: "strict"`. The
                         // rolldown oj bundles with (1.3, Vite 8.4's) enforces it with a
@@ -1136,8 +1184,9 @@ pub(crate) async fn build(
                         .flatten()
                         .collect();
                     let live: std::collections::HashSet<String> = emitter
-                        .assets_of_modules(server_modules.iter().copied())
+                        .live_worker_bundles(&server_modules)
                         .into_iter()
+                        .map(|b| b.file_name)
                         .collect();
                     let worker_rows: Vec<(String, serde_json::Value)> = emitter
                         .worker_manifest_rows()
@@ -1233,6 +1282,16 @@ pub(crate) async fn build(
                     dist.join("cf-server.mjs"),
                 )?;
                 std::fs::write(dist.join("cf-loader.mjs"), CF_LOADER_MJS)?;
+                // Start's `vite preview` (its post-build prerender fetches
+                // the pages through it) imports the handler as Vite's layout
+                // names it, `<server outDir>/server.js`: a re-export of the
+                // bundle under the directory Start's config declares.
+                let preview_dir = dist.join("server");
+                std::fs::create_dir_all(&preview_dir)?;
+                std::fs::write(
+                    preview_dir.join("server.js"),
+                    "export { default } from \"../server-bundle.mjs\";\n",
+                )?;
                 None
             }
         };
@@ -1474,15 +1533,18 @@ async fn bundle_worker(
         std::fs::write(&dest, bytes).map_err(|e| e.to_string())
     };
     let mut entry = None;
+    // What the bundle writes beside its entry (the entry itself is written
+    // by the emitter, with its URL): a server output that takes the bundle
+    // over copies these with it.
+    let mut files: Vec<String> = Vec::new();
     for o in &output.assets {
         match o {
             rolldown_common::Output::Chunk(c) => {
                 if let Some(map) = &c.map {
                     if !matches!(options.sourcemap, oj_config::Sourcemap::Inline) {
-                        write(
-                            &format!("{}.map", c.filename),
-                            map.to_json_string().as_bytes(),
-                        )?;
+                        let map_file = format!("{}.map", c.filename);
+                        write(&map_file, map.to_json_string().as_bytes())?;
+                        files.push(map_file);
                     }
                 }
                 if c.is_entry {
@@ -1494,15 +1556,23 @@ async fn bundle_worker(
                         assets: emitter
                             .assets_of_modules(c.module_ids.iter().map(|id| id.as_ref())),
                         css: worker_css.clone(),
+                        files: Vec::new(),
                     });
                 } else {
                     write(&c.filename, c.code.as_bytes())?;
+                    files.push(c.filename.to_string());
                 }
             }
-            rolldown_common::Output::Asset(a) => write(&a.filename, a.source.as_bytes())?,
+            rolldown_common::Output::Asset(a) => {
+                write(&a.filename, a.source.as_bytes())?;
+                files.push(a.filename.to_string());
+            }
         }
     }
-    entry.ok_or_else(|| format!("the worker bundle of {} has no entry chunk", file.display()))
+    let mut entry = entry
+        .ok_or_else(|| format!("the worker bundle of {} has no entry chunk", file.display()))?;
+    entry.files = files;
+    Ok(entry)
 }
 
 /// `public/` copied into the client output before the bundle writes, as

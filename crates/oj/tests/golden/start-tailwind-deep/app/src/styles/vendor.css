@@ -1,0 +1,8 @@
+/* A plain sheet beside the Tailwind one: a package font sheet imported
+   through the app's `#ui` mapping, and a rule of its own. */
+@import "#ui/fonts.css";
+
+.vendor-note {
+  font-family: "Kit Mono", monospace;
+  font-size: 0.875rem;
+}

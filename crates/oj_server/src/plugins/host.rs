@@ -821,9 +821,22 @@ pub(crate) fn ctx_rpc(
         }),
         // rolldown's hash of an asset's bytes, for the name the host gives an
         // asset a plugin emits while the bundle is generated.
-        "contentHash" => Ok(serde_json::Value::String(
-            rolldown_utils::xxhash::xxhash_with_base(arg(0).as_bytes(), 64),
-        )),
+        "contentHash" => {
+            let text = arg(0);
+            // A binary asset's bytes come base64 behind the lookup's marker.
+            let bytes = match text.strip_prefix("\0base64:") {
+                Some(encoded) => {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .map_err(|e| format!("contentHash: {e}"))?
+                }
+                None => text.as_bytes().to_vec(),
+            };
+            Ok(serde_json::Value::String(
+                rolldown_utils::xxhash::xxhash_with_base(&bytes, 64),
+            ))
+        }
         other => Err(format!("unknown ctx method: {other}")),
     }
 }
@@ -2096,9 +2109,21 @@ impl PluginHost {
         Ok(arr
             .into_iter()
             .filter_map(|v| {
+                let source = v.get("source")?.as_str()?;
+                // A binary file's bytes come base64 behind the marker the
+                // host puts on them (plugin-host.mjs emitFile).
+                let source = match source.strip_prefix("\0base64:") {
+                    Some(encoded) => {
+                        use base64::Engine as _;
+                        base64::engine::general_purpose::STANDARD
+                            .decode(encoded)
+                            .ok()?
+                    }
+                    None => source.as_bytes().to_vec(),
+                };
                 Some(EmittedFile {
                     file_name: v.get("fileName")?.as_str()?.to_string(),
-                    source: v.get("source")?.as_str()?.to_string(),
+                    source,
                 })
             })
             .collect())

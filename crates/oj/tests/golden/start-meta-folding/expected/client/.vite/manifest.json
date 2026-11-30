@@ -1,0 +1,67 @@
+{
+  "_preload-helper-HASH.js": {
+    "file": "assets/preload-helper-HASH.js",
+    "name": "preload-helper",
+    "imports": [
+      "_rolldown-runtime-HASH.js"
+    ]
+  },
+  "_rolldown-runtime-HASH.js": {
+    "file": "assets/rolldown-runtime-HASH.js",
+    "name": "rolldown-runtime"
+  },
+  "src/client.tsx": {
+    "file": "assets/index-HASH.js",
+    "name": "index",
+    "src": "src/client.tsx",
+    "isEntry": true,
+    "imports": [
+      "_rolldown-runtime-HASH.js",
+      "_preload-helper-HASH.js"
+    ],
+    "dynamicImports": [
+      "src/routes/index.tsx?tsr-split=component",
+      "src/routes/about.lazy.tsx"
+    ],
+    "css": [
+      "assets/index-HASH.css"
+    ]
+  },
+  "src/lib/guide.txt": {
+    "file": "assets/guide-HASH.txt",
+    "src": "src/lib/guide.txt"
+  },
+  "src/lib/heavy.ts": {
+    "file": "assets/heavy-HASH.js",
+    "name": "heavy",
+    "src": "src/lib/heavy.ts",
+    "isDynamicEntry": true
+  },
+  "src/routes/about.lazy.tsx": {
+    "file": "assets/about.lazy-HASH.js",
+    "name": "about.lazy",
+    "src": "src/routes/about.lazy.tsx",
+    "isDynamicEntry": true,
+    "imports": [
+      "_rolldown-runtime-HASH.js",
+      "_preload-helper-HASH.js"
+    ],
+    "dynamicImports": [
+      "src/lib/heavy.ts"
+    ]
+  },
+  "src/routes/index.tsx?tsr-split=component": {
+    "file": "assets/routes-HASH.js",
+    "name": "routes",
+    "src": "src/routes/index.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_rolldown-runtime-HASH.js",
+      "_preload-helper-HASH.js",
+      "src/client.tsx"
+    ],
+    "assets": [
+      "assets/guide-HASH.txt"
+    ]
+  }
+}

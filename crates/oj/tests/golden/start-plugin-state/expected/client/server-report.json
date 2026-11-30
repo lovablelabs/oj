@@ -1,0 +1,19 @@
+{
+  "environment": "ssr",
+  "dir": "dist/server",
+  "resolvedInBuildStart": {
+    "react": "resolved",
+    "marks": "src/lib/marks.ts"
+  },
+  "manifestSeen": true,
+  "manifestRoutes": 3,
+  "preloadsAdded": [
+    "/assets/about-HASH.js",
+    "/assets/routes-HASH.js"
+  ],
+  "preloadManifest": [
+    "/assets/about-HASH.js",
+    "/assets/index-HASH.js",
+    "/assets/routes-HASH.js"
+  ]
+}

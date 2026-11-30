@@ -1,0 +1,1 @@
+This notice is served from public/ and also read as text at build time.

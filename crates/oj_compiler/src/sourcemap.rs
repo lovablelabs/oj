@@ -13,9 +13,13 @@ pub fn map_json_to_data_url(json: &str) -> String {
 /// source line, a segment at every token, so a token keeps its exact column
 /// wherever its line's text before or after the edit is unchanged, and one
 /// inside the edit maps to where the edit began. Columns count UTF-16 code
-/// units. When lines were added (a hoisted import) or removed, the lines are
-/// aligned: a generated line identical to a source line ahead maps to it,
-/// an edited or new one to the source line the alignment stands at.
+/// units. When lines were added (a hoisted import, a provider's export) or
+/// removed, the lines are aligned: a generated line equal to the source
+/// line at its position maps to it; one equal to a source line further on
+/// maps to that line, the ones between it skipped; an edited or new line
+/// (a blank one left by a deletion among them) keeps its position after
+/// the last line aligned, so a rewrite that keeps its lines in place maps
+/// each to its own even where their text changed.
 pub fn line_map_json(source: &str, original: &str, generated: &str) -> String {
     let olines: Vec<&str> = original.split('\n').collect();
     let glines: Vec<&str> = generated.split('\n').collect();
@@ -23,19 +27,39 @@ pub fn line_map_json(source: &str, original: &str, generated: &str) -> String {
     let aligned: Vec<usize> = if same_count {
         (0..glines.len()).collect()
     } else {
-        let mut at = 0usize;
+        let last = olines.len().saturating_sub(1);
+        // `at`: the source line after the last one aligned; `run`: the
+        // generated lines since, each taking the next source position.
+        let (mut at, mut run) = (0usize, 0usize);
         glines
             .iter()
-            .map(
-                |g| match olines[at.min(olines.len())..].iter().position(|o| o == g) {
+            .map(|g| {
+                let positional = at + run;
+                if olines.get(positional) == Some(g) {
+                    at = positional + 1;
+                    run = 0;
+                    return positional;
+                }
+                let ahead = (!g.trim().is_empty())
+                    .then(|| {
+                        olines
+                            .get(at..)
+                            .and_then(|rest| rest.iter().position(|o| o == g))
+                    })
+                    .flatten();
+                match ahead {
                     Some(k) => {
                         let found = at + k;
                         at = found + 1;
+                        run = 0;
                         found
                     }
-                    None => at.min(olines.len().saturating_sub(1)),
-                },
-            )
+                    None => {
+                        run += 1;
+                        positional.min(last)
+                    }
+                }
+            })
             .collect()
     };
     let mut mappings = String::new();
@@ -233,6 +257,31 @@ mod tests {
             )
         );
         assert_eq!(map.get_source(0), Some("src/x.ts"));
+    }
+
+    /// A provider rewrite: statements deleted into blank lines, the
+    /// declaration's text changed in place, two lines appended. Each line
+    /// keeps its own source line; a blank left by a deletion anchors
+    /// nothing, so the lines after it do not drift to a blank further on.
+    #[test]
+    fn a_line_map_aligns_a_rewrite_that_adds_lines_by_position() {
+        let original = "import a from \"a\";\nimport b from \"b\";\n\nconst x = b();\n\nconst fn = create().handler(async () => ({\n  text: 1,\n}));\n\nexport const Route = 1;\n";
+        let generated = "import rpc from \"rpc\";\nimport b from \"b\";\n\n\n\nconst h = rpc(1); const fn = create().handler(h, async () => ({\n  text: 1,\n}));\n\n\nexport { h };\n";
+        let json = line_map_json("src/x.ts", original, generated);
+        let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
+        let lookup = map.generate_lookup_table();
+        let line = |line: u32| {
+            map.lookup_token(&lookup, line, 0)
+                .expect("a token")
+                .get_src_line()
+        };
+        assert_eq!(line(1), 1, "an unchanged line");
+        assert_eq!(line(3), 3, "a deleted statement's blank keeps its place");
+        assert_eq!(line(5), 5, "the declaration edited in place");
+        assert_eq!(line(6), 6, "the handler's body after it");
+        assert_eq!(line(7), 7);
+        assert_eq!(line(9), 9, "the export deleted into a blank");
+        assert!(line(10) >= 9, "the appended export maps to the end");
     }
 
     #[test]

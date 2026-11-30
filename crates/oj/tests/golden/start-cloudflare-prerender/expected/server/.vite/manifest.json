@@ -1,0 +1,128 @@
+{
+  "/node_modules/@tanstack/react-start/dist/plugin/default-entry/start.ts": {
+    "file": "assets/start-HASH.js",
+    "name": "start",
+    "src": "/node_modules/@tanstack/react-start/dist/plugin/default-entry/start.ts",
+    "isDynamicEntry": true
+  },
+  "/node_modules/@tanstack/start-server-core/dist/esm/empty-plugin-HASH.js": {
+    "file": "assets/empty-plugin-adapters-HASH.js",
+    "name": "empty-plugin-adapters",
+    "src": "/node_modules/@tanstack/start-server-core/dist/esm/empty-plugin-HASH.js",
+    "isDynamicEntry": true
+  },
+  "_Match-HASH.js": {
+    "file": "assets/Match-HASH.js",
+    "name": "Match",
+    "imports": [
+      "_jsx-runtime-HASH.js",
+      "___23tanstack-start-server-fn-resolver-HASH.js",
+      "_createServerFn-HASH.js"
+    ]
+  },
+  "___23tanstack-start-server-fn-resolver-HASH.js": {
+    "file": "assets/__23tanstack-start-server-fn-resolver-HASH.js",
+    "name": "__23tanstack-start-server-fn-resolver",
+    "imports": [
+      "_jsx-runtime-HASH.js"
+    ],
+    "dynamicImports": [
+      "src/routes/index.tsx?tss-serverfn-split"
+    ]
+  },
+  "_createServerFn-HASH.js": {
+    "file": "assets/createServerFn-HASH.js",
+    "name": "createServerFn"
+  },
+  "_format-HASH.js": {
+    "file": "assets/format-HASH.js",
+    "name": "format"
+  },
+  "_jsx-runtime-HASH.js": {
+    "file": "assets/jsx-runtime-HASH.js",
+    "name": "jsx-runtime"
+  },
+  "src/lib/heavy.ts": {
+    "file": "assets/heavy-HASH.js",
+    "name": "heavy",
+    "src": "src/lib/heavy.ts",
+    "isDynamicEntry": true
+  },
+  "src/router.tsx": {
+    "file": "assets/router-HASH.js",
+    "name": "router",
+    "src": "src/router.tsx",
+    "isDynamicEntry": true,
+    "imports": [
+      "_Match-HASH.js",
+      "___23tanstack-start-server-fn-resolver-HASH.js",
+      "_jsx-runtime-HASH.js",
+      "_createServerFn-HASH.js"
+    ],
+    "dynamicImports": [
+      "src/routes/index.tsx?tsr-split=component",
+      "src/routes/about.tsx?tsr-split=component"
+    ],
+    "css": [
+      "assets/router-HASH.css"
+    ]
+  },
+  "src/routes/about.tsx?tsr-split=component": {
+    "file": "assets/about-HASH.js",
+    "name": "about",
+    "src": "src/routes/about.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_jsx-runtime-HASH.js",
+      "_format-HASH.js",
+      "src/router.tsx"
+    ],
+    "dynamicImports": [
+      "src/lib/heavy.ts"
+    ]
+  },
+  "src/routes/index.tsx?tsr-split=component": {
+    "file": "assets/routes-HASH2.js",
+    "name": "routes",
+    "src": "src/routes/index.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/router.tsx",
+      "_jsx-runtime-HASH.js"
+    ]
+  },
+  "src/routes/index.tsx?tss-serverfn-split": {
+    "file": "assets/routes-HASH1.js",
+    "name": "routes",
+    "src": "src/routes/index.tsx?tss-serverfn-split",
+    "isDynamicEntry": true,
+    "imports": [
+      "_createServerFn-HASH.js",
+      "_format-HASH.js"
+    ]
+  },
+  "tanstack-start-manifest:v": {
+    "file": "assets/_tanstack-start-manifest_v-HASH.js",
+    "name": "_tanstack-start-manifest_v",
+    "src": "tanstack-start-manifest:v",
+    "isDynamicEntry": true
+  },
+  "virtual:cloudflare/worker-entry": {
+    "file": "index.js",
+    "name": "index",
+    "src": "virtual:cloudflare/worker-entry",
+    "isEntry": true,
+    "imports": [
+      "___23tanstack-start-server-fn-resolver-HASH.js",
+      "_createServerFn-HASH.js",
+      "_Match-HASH.js",
+      "_jsx-runtime-HASH.js"
+    ],
+    "dynamicImports": [
+      "tanstack-start-manifest:v",
+      "src/router.tsx",
+      "/node_modules/@tanstack/react-start/dist/plugin/default-entry/start.ts",
+      "/node_modules/@tanstack/start-server-core/dist/esm/empty-plugin-HASH.js"
+    ]
+  }
+}

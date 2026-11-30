@@ -1,0 +1,1 @@
+var Card=(function(e){Object.defineProperty(e,Symbol.toStringTag,{value:`Module`});function t(e){return`${e.toUpperCase()}!`}function n(e,n){let r=document.createElement(`div`);r.className=`card`,r.textContent=t(n),e.appendChild(r)}var r=document.currentScript?.getAttribute(`data-host`);return r&&n(document.body,r),e.mount=n,e})({});

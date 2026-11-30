@@ -1,0 +1,9 @@
+{
+  "content-type": "application/json",
+  "x-request-id": "golden",
+  "1st": "first",
+  "default": "a key named default gets no named export",
+  "class": "a reserved word, exported under its own name",
+  "_private": "leading underscore",
+  "plain": "an identifier"
+}

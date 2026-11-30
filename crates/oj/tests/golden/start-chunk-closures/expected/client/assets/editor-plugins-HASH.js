@@ -1,0 +1,1 @@
+import{r as e}from"./lib-HASH.js";var t={name:`bold`,run:e=>e.map(e=>e.kind===`word`?{...e,text:`**${e.text}**`}:e)},n={name:`link`,run:t=>t.map(t=>t.kind===`word`&&t.text.startsWith(`http`)?{...t,text:`[${e(t.text,24)}](${t.text})`}:t)};export{t as n,n as t};

@@ -21,7 +21,9 @@ function ctxPlugin() {
   return {
     name: "oj-ctx",
     buildStart() {
-      this.emitFile({ type: "asset", name: "oj-plugin-emitted.txt", source: "emitted-by-plugin" });
+      // Under a fixed `fileName`: an asset emitted by `name` alone gets a hash
+      // of its bytes in its name, as rolldown names one.
+      this.emitFile({ type: "asset", fileName: "assets/oj-plugin-emitted.txt", source: "emitted-by-plugin" });
     },
     async transform(code, id) {
       if (!id.endsWith("App.tsx")) return null;

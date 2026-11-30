@@ -1,0 +1,1 @@
+(function(){let e=new URL(`data:application/wasm;base64,AGFzbQEAAAA=`,``+self.location.href);self.onmessage=async()=>{let t=await(await fetch(e)).arrayBuffer();self.postMessage(t.byteLength)}})();

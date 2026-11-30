@@ -1,0 +1,31 @@
+{
+  "index.html": {
+    "file": "assets/index-HASH.js",
+    "name": "index",
+    "src": "index.html",
+    "isEntry": true,
+    "dynamicImports": [
+      "vendor/consumer/node_modules/dual-format/plugins/markdown.mjs"
+    ],
+    "assets": [
+      "assets/worker-HASH.js"
+    ]
+  },
+  "vendor/consumer/node_modules/dual-format/plugins/markdown.mjs": {
+    "file": "assets/markdown-HASH.js",
+    "name": "markdown",
+    "src": "vendor/consumer/node_modules/dual-format/plugins/markdown.mjs",
+    "isDynamicEntry": true,
+    "imports": [
+      "index.html"
+    ]
+  },
+  "_worker_assets/worker-HASH.js": {
+    "src": "src/worker.ts",
+    "file": "assets/worker-HASH.js",
+    "isWorkerEntry": true,
+    "name": "worker",
+    "isDynamicEntry": false,
+    "isWorker": true
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "theme": "light",
+  "pageSize": 20,
+  "features": { "search": true, "export": false }
+}

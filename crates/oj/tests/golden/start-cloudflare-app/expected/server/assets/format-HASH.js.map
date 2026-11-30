@@ -1,0 +1,1 @@
+{"version":3,"file":"format-HASH.js","names":[],"sources":["../../../src/lib/format.ts"],"sourcesContent":["export function shout(s: string): string {\n  return `${s.toUpperCase()}!`;\n}\n"],"mappings":";AAAA,SAAgB,MAAM,GAAmB;CACvC,OAAO,GAAG,EAAE,YAAY,EAAE;AAC5B"}

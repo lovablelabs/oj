@@ -573,9 +573,7 @@ console.log(typeof createHmac, new AsyncLocalStorage(), EventEmitter);
     let code = bundle(
         &app,
         "src/entry.js",
-        vec![Pluginable::new_shared(NodeBuiltinShims {
-            production: false,
-        })],
+        vec![Pluginable::new_shared(NodeBuiltinShims::new(false))],
     )
     .await
     .unwrap();
@@ -1155,6 +1153,110 @@ async fn a_cycle_between_two_client_workers_fails_both() {
         rb.unwrap_err(),
         format!("{cycle}src/b.js -> src/a.js -> src/b.js")
     );
+}
+
+/// A server output of its own (a Worker environment that emits assets)
+/// takes over the client's worker bundles its modules reference, files and
+/// all, as Vite's worker plugin emits them in every environment whose bundle
+/// keeps the referencing module live; a worker no server module references
+/// stays the client's alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_output_takes_over_the_clients_live_worker_bundles() {
+    let app = App::new(&[("src/w.js", ""), ("src/x.js", ""), ("src/n.js", "")]);
+    let start = app.start();
+    let styles = Arc::new(Styles::new(&start));
+    let client_dir = app.dir.join("dist/client");
+    let client = Arc::new(Emitter::new(&client_dir, "/", Arc::clone(&styles)));
+    let (w, x, n) = (
+        app.dir.join("src/w.js"),
+        app.dir.join("src/x.js"),
+        app.dir.join("src/n.js"),
+    );
+    let names = [(w.clone(), "w"), (x.clone(), "x"), (n.clone(), "n")];
+    client.set_worker_bundler(
+        Arc::new(move |file: PathBuf, _chain: Vec<PathBuf>| {
+            let name = names
+                .iter()
+                .find(|(p, _)| *p == file)
+                .map_or("?", |(_, n)| n);
+            Box::pin(async move {
+                Ok(super::assets::WorkerBundle {
+                    code: format!("// {name}"),
+                    file_name: format!("assets/{name}-HASH.js"),
+                    files: vec![format!("assets/{name}-HASH.js.map")],
+                    // w spawns n: n's URL is among w's module assets.
+                    assets: if name == "w" {
+                        vec!["assets/n-HASH.js".into()]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                })
+            })
+        }),
+        true,
+    );
+    // The bundler writes a worker's other files itself; its map here.
+    std::fs::create_dir_all(client_dir.join("assets")).unwrap();
+    for name in ["w", "x", "n"] {
+        std::fs::write(client_dir.join(format!("assets/{name}-HASH.js.map")), "{}").unwrap();
+    }
+    let w_url = client.worker(&w, &[]).await.unwrap();
+    let x_url = client.worker(&x, &[]).await.unwrap();
+    client.worker(&n, std::slice::from_ref(&w)).await.unwrap();
+    let spawn = app.dir.join("src/spawn.js").display().to_string();
+    let other = app.dir.join("src/other.js").display().to_string();
+    client.note_module_asset(&spawn, &w_url);
+    client.note_module_asset(&other, &x_url);
+
+    let server_dir = app.dir.join("dist/server");
+    let server = Emitter::for_server(&server_dir, "/", Arc::clone(&styles));
+    let entry = app.dir.join("src/entry.js").display().to_string();
+    let written = server
+        .adopt_live_workers(&client, &[entry.as_str(), spawn.as_str()])
+        .unwrap();
+    let w_files = [
+        "assets/n-HASH.js".to_string(),
+        "assets/n-HASH.js.map".to_string(),
+        "assets/w-HASH.js".to_string(),
+        "assets/w-HASH.js.map".to_string(),
+    ];
+    assert_eq!(
+        written, w_files,
+        "the worker spawn.js references, with its map and the worker it spawns; not other.js's"
+    );
+    assert_eq!(
+        std::fs::read_to_string(server_dir.join("assets/w-HASH.js")).unwrap(),
+        "// w"
+    );
+    assert!(!server_dir.join("assets/x-HASH.js").exists());
+    let listed: Vec<String> = server
+        .emitted_assets()
+        .into_iter()
+        .map(|a| a.file)
+        .collect();
+    assert_eq!(
+        listed, w_files,
+        "the server bundle's hooks see the files as its assets"
+    );
+    let live: Vec<String> = client
+        .live_worker_bundles(&[spawn.as_str()])
+        .into_iter()
+        .map(|b| b.file_name)
+        .collect();
+    assert_eq!(
+        live,
+        vec![
+            "assets/w-HASH.js".to_string(),
+            "assets/n-HASH.js".to_string()
+        ],
+        "the manifest's rows follow the same set, in the order the bundles finished"
+    );
+    // A second bundle over the same modules copies nothing again.
+    assert!(server
+        .adopt_live_workers(&client, &[spawn.as_str()])
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,0 +1,6 @@
+{
+  "name": "golden-large-json",
+  "version": "1.2.3",
+  "channel": "stable",
+  "features": { "search": true, "export": false }
+}

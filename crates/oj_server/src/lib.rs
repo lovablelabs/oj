@@ -234,10 +234,6 @@ const START_ASSETS: &[(&str, &str)] = &[
         "cf-workers.mjs",
         include_str!("assets/start/cf-workers.mjs"),
     ),
-    (
-        "cf-server-worker.mjs",
-        include_str!("assets/start/cf-server-worker.mjs"),
-    ),
     ("generate.mjs", include_str!("assets/start/generate.mjs")),
     ("fn-stubs.mjs", include_str!("assets/start/fn-stubs.mjs")),
     ("prerender.mjs", include_str!("assets/start/prerender.mjs")),

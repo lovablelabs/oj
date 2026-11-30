@@ -1,0 +1,15 @@
+@reference "../styles/globals.css";
+
+/* A CSS module referencing the global sheet for `@apply` of theme-bound
+   utilities, with nesting. */
+.card {
+  @apply rounded-lg bg-brand p-4 text-white;
+
+  &:hover {
+    @apply bg-accent;
+  }
+}
+
+.title {
+  @apply text-lg font-semibold tab-4;
+}

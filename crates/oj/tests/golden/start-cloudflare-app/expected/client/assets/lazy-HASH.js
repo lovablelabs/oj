@@ -1,0 +1,1 @@
+function e(){return`${window.innerWidth}x${window.innerHeight} ${document.title}`}function t(){return`viewport ${e()}`}export{t as describe};

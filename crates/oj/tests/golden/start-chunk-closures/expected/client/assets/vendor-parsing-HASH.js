@@ -1,0 +1,2 @@
+var e=/^[\p{L}\p{N}_#*]+/u,t=/^\s+/;function n(n){let r=[],i=0,a=n;for(;a.length>0;){let n=e.exec(a),o=t.exec(a),s=n??o;s?(r.push({kind:n?`word`:`space`,text:s[0],offset:i}),i+=s[0].length,a=a.slice(s[0].length)):(r.push({kind:`punct`,text:a[0],offset:i}),i+=1,a=a.slice(1))}return r}function r(e){return n(e).filter(e=>e.kind!==`space`||e.text.includes(`
+`))}export{r as t};

@@ -1,0 +1,3 @@
+# the vendored package under vendor/ is part of the case: its nested
+# node_modules, which the repository ignores elsewhere
+!node_modules

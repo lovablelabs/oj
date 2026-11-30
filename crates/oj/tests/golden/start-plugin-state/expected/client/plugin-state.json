@@ -1,0 +1,60 @@
+{
+  "base": "/",
+  "chunks": [
+    {
+      "file": "assets/about-HASH.js",
+      "name": "about",
+      "isEntry": false,
+      "isDynamicEntry": true,
+      "facadeModuleId": "src/routes/about.tsx?tsr-split=component",
+      "imports": [
+        "assets/format-HASH.js",
+        "assets/index-HASH.js"
+      ],
+      "dynamicImports": [],
+      "importedCss": [],
+      "codeLength": 181
+    },
+    {
+      "file": "assets/format-HASH.js",
+      "name": "format",
+      "isEntry": false,
+      "isDynamicEntry": false,
+      "facadeModuleId": null,
+      "imports": [],
+      "dynamicImports": [],
+      "importedCss": [],
+      "codeLength": 57
+    },
+    {
+      "file": "assets/index-HASH.js",
+      "name": "index",
+      "isEntry": true,
+      "isDynamicEntry": false,
+      "facadeModuleId": "src/client.tsx",
+      "imports": [],
+      "dynamicImports": [
+        "assets/about-HASH.js",
+        "assets/routes-HASH.js"
+      ],
+      "importedCss": [
+        "assets/index-HASH.css"
+      ],
+      "codeLength": 316990
+    },
+    {
+      "file": "assets/routes-HASH.js",
+      "name": "routes",
+      "isEntry": false,
+      "isDynamicEntry": true,
+      "facadeModuleId": "src/routes/index.tsx?tsr-split=component",
+      "imports": [
+        "assets/format-HASH.js",
+        "assets/index-HASH.js"
+      ],
+      "dynamicImports": [],
+      "importedCss": [],
+      "codeLength": 499
+    }
+  ]
+}

@@ -421,6 +421,62 @@ test("generateBundle's options are Vite's normalized output options", async () =
   }
 });
 
+// Vite's manifest plugin is a build post plugin, after the app's: its
+// unordered generateBundle emits `.vite/manifest.json` once every unordered
+// hook of the app's plugins has run, so an app's `order: "post"` hook alone
+// finds the manifest in the bundle (manifest.ts, build.ts resolveBuildPlugins).
+test("only an order-post generateBundle hook sees the manifest in the bundle", async () => {
+  const fx = tmpProject({ prefix: "oj-host-gb-manifest-" });
+  fx.write("package.json", '{"name":"a","type":"module"}');
+  fx.write(
+    "vite.config.mjs",
+    `${RECORDER}
+     export default {
+       build: { manifest: true },
+       plugins: [
+         { name: "late-plugin", enforce: "post", generateBundle(_o, bundle) { record("late-plugin.json", Object.keys(bundle).sort()); } },
+         { name: "ordered", generateBundle: { order: "post", handler(_o, bundle) { record("ordered.json", Object.keys(bundle).sort()); } } },
+         { name: "plain", generateBundle(_o, bundle) { record("plain.json", Object.keys(bundle).sort()); } },
+       ],
+     };\n`,
+  );
+  const host = buildHost(fx);
+  try {
+    await host.initSignal();
+    const bundle = {
+      "assets/a-x.js": { type: "chunk", fileName: "assets/a-x.js", code: "x", isEntry: true, imports: [] },
+      ".vite/manifest.json": {
+        type: "asset",
+        fileName: ".vite/manifest.json",
+        name: "manifest.json",
+        names: ["manifest.json"],
+        source: "{}",
+      },
+    };
+    const g = await host.send({ id: 2, hook: "generateBundle", args: [JSON.stringify(bundle), "true"] }, 20000);
+    assert.equal(g.error, undefined, host.stderr());
+    assert.deepEqual(
+      readJson(fx, "plain.json"),
+      ["assets/a-x.js"],
+      "an unordered hook runs before the manifest plugin's",
+    );
+    assert.deepEqual(readJson(fx, "late-plugin.json"), ["assets/a-x.js"], "a post plugin's unordered hook too");
+    assert.deepEqual(
+      readJson(fx, "ordered.json"),
+      [".vite/manifest.json", "assets/a-x.js"],
+      "an order-post hook finds it",
+    );
+    // The texts travel inline here, so every entry goes back whole: the
+    // manifest among them, as it came.
+    const changed = JSON.parse(g.result);
+    assert.deepEqual(Object.keys(changed).sort(), [".vite/manifest.json", "assets/a-x.js"]);
+    assert.equal(changed[".vite/manifest.json"].source, "{}", "the manifest goes back as it came");
+  } finally {
+    host.close();
+    fx.cleanup();
+  }
+});
+
 // Vite's builder resolves the config per environment with process.env.NODE_ENV
 // already set from the mode's `.env` files (`NODE_ENV=development` ->
 // VITE_USER_NODE_ENV -> process.env.NODE_ENV, config.ts 1855-1874), so the

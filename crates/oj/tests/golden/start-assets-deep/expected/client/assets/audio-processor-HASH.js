@@ -1,0 +1,1 @@
+(function(){var e=class extends AudioWorkletProcessor{process(e,t){let n=e[0],r=t[0];for(let e=0;e<r.length;e++){let t=n[e],i=r[e];for(let e=0;e<i.length;e++)i[e]=(t?.[e]??0)*.5}return!0}};registerProcessor(`gain-processor`,e)})();

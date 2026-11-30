@@ -1290,9 +1290,7 @@ impl DevBundler {
             )
             .with_plugins(host.map(|h| Arc::clone(&h.host))),
         ));
-        plugins.push(Pluginable::new_shared(NodeBuiltinShims {
-            production: false,
-        }));
+        plugins.push(Pluginable::new_shared(NodeBuiltinShims::new(false)));
         plugins.push(Pluginable::new_shared(ResendModules(Arc::clone(&self.hot))));
         if refresh {
             let jsx = oj_config::jsx_settings(&start.config);

@@ -33,7 +33,13 @@ pub(crate) enum AssetTag {
     Url,
     Inline,
     Css,
-    Worker { shared: bool, form: WorkerForm },
+    Worker {
+        shared: bool,
+        form: WorkerForm,
+    },
+    /// `.wasm?init`: Vite's wasm plugin's module, an `initWasm` over the
+    /// file's URL.
+    WasmInit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +143,11 @@ pub(crate) fn asset_tag(root: &Path, source: &str, dev: bool) -> Option<AssetTag
     }
     if has_flag(query, "raw") {
         return Some(AssetTag::Raw);
+    }
+    // Vite's wasm plugin (vite:wasm-helper) takes `.wasm?init` before the
+    // asset plugin sees the file.
+    if has_flag(query, "init") && ext_of(path).eq_ignore_ascii_case("wasm") {
+        return Some(AssetTag::WasmInit);
     }
     // Vite's shouldInline: `no-inline` wins, then `inline` (even with `url`).
     if has_no_inline(query) {
@@ -448,14 +459,24 @@ pub(crate) struct WorkerBundle {
     /// a `fileName` alone).
     pub assets: Vec<String>,
     pub css: Vec<String>,
+    /// The bundle's other output files, written beside the entry: the
+    /// chunks it loads, every chunk's map, the files rolldown emitted for
+    /// it (Vite's `referencedAssets` of a worker bundle, less the module
+    /// assets above).
+    pub files: Vec<String>,
 }
 
 /// The first plugin of a client or server bundle: once the chunks are
 /// rendered, its generateBundle drops the `?url` sheets no chunk's code
 /// uses (see [`Emitter::prune_unused_url_sheets`]), ahead of the hooks that
-/// read the bundle's assets (the host's generateBundle, the manifest).
+/// read the bundle's assets (the host's generateBundle, the manifest). A
+/// server bundle that emits assets first takes over the client's worker
+/// bundles its modules reference (see [`Emitter::adopt_live_workers`]).
 pub(crate) struct UrlSheetPruner {
     pub emitter: Arc<Emitter>,
+    /// The client's emitter, for a server emitter of its own (a Worker
+    /// environment with `build.emitAssets`): the worker bundles come from it.
+    pub workers_from: Option<Arc<Emitter>>,
 }
 
 impl std::fmt::Debug for UrlSheetPruner {
@@ -478,6 +499,22 @@ impl Plugin for UrlSheetPruner {
         _ctx: &PluginContext,
         args: &mut rolldown_plugin::HookGenerateBundleArgs<'_>,
     ) -> rolldown_plugin::HookNoopReturn {
+        if let Some(client) = &self.workers_from {
+            let modules: Vec<&str> = args
+                .bundle
+                .iter()
+                .filter_map(|o| match o {
+                    rolldown_common::Output::Chunk(c) => {
+                        Some(c.module_ids.iter().map(|id| id.as_ref()))
+                    }
+                    rolldown_common::Output::Asset(_) => None,
+                })
+                .flatten()
+                .collect();
+            self.emitter
+                .adopt_live_workers(client, &modules)
+                .map_err(|e| anyhow::anyhow!("the worker bundles of the server output: {e}"))?;
+        }
         let workers = self.emitter.worker_bundle_codes();
         let codes: Vec<&str> = args
             .bundle
@@ -595,6 +632,10 @@ pub(crate) struct Emitter {
     /// The sheets a chunk took over from the pure CSS chunks it imported
     /// (generateBundle dropped them), by the chunk's preliminary file name.
     inherited: Mutex<HashMap<String, Vec<String>>>,
+    /// The original file names generateBundle hooks gave an emitted asset
+    /// by emitting its bytes again (rolldown dedupes the two into one asset
+    /// under every name), by file: the manifest keeps a row under each.
+    asset_origins: Mutex<HashMap<String, Vec<String>>>,
     /// The pure CSS chunks generateBundle dropped, by final file name, each
     /// with its sheets (its own and the ones it had taken over): a chunk
     /// that imported one with `import()` still names the file, and the
@@ -655,7 +696,9 @@ pub(crate) struct Emitter {
     /// unfinished bundle is never shared with another chain, which could be
     /// the one it waits on (a cycle between two workers the client imports).
     worker_bundling: Mutex<WorkerBundling>,
-    /// Worker entries written to the output.
+    /// Worker files written to the output: the entries this emitter's
+    /// bundles wrote, and the client's worker files a server emitter took
+    /// over (`adopt_live_workers`).
     worker_files: Mutex<std::collections::HashSet<String>>,
     /// The first worker bundle that failed: the parent bundle reports it as a
     /// failed load of the worker, and the worker's own error is what Vite shows.
@@ -685,6 +728,7 @@ impl Emitter {
             module_css: Mutex::new(HashMap::new()),
             chunk_sheets: Mutex::new(Vec::new()),
             inherited: Mutex::new(HashMap::new()),
+            asset_origins: Mutex::new(HashMap::new()),
             removed_pure: Mutex::new(HashMap::new()),
             pure_unfacaded_sheets: Mutex::new(Vec::new()),
             standalone: Mutex::new(HashMap::new()),
@@ -882,6 +926,17 @@ impl Emitter {
             )
             .with_workers(self.worker_manifest_rows(), self.worker_asset_files())
             .with_pure_sheets(self.pure_unfacaded_sheets.lock().unwrap().clone())
+            .with_asset_origins(self.asset_origins.lock().unwrap().clone())
+    }
+
+    /// An original file name a hook gave the emitted asset `file` (see
+    /// `asset_origins`).
+    pub fn add_asset_origin(&self, file: &str, original: &str) {
+        let mut origins = self.asset_origins.lock().unwrap();
+        let names = origins.entry(file.to_string()).or_default();
+        if !names.iter().any(|n| n == original) {
+            names.push(original.to_string());
+        }
     }
 
     /// The manifest rows of the worker bundles, as Vite's worker cache adds
@@ -1029,6 +1084,122 @@ impl Emitter {
                 Some((file, text))
             })
             .collect()
+    }
+
+    /// Every other file written so far (a `?url` import's, a sheet's
+    /// `url()`'s, a worker entry), each once, sorted by file, with its bytes:
+    /// the assets the generateBundle hooks' bundle carries for them, named
+    /// after their sources as Vite's asset plugin emits them (a file written
+    /// under a name alone, a worker entry or a hook's own re-emit, has no
+    /// name). The sheets are [`Emitter::sheet_assets`]'s.
+    pub fn emitted_assets(&self) -> Vec<crate::build::EmittedAssetEntry> {
+        let out_dir = self.out_dir.as_path();
+        let root = self.styles.root();
+        let sheets: std::collections::HashSet<String> = self.css_file_names().into_iter().collect();
+        let mut entries: std::collections::BTreeMap<String, crate::build::EmittedAssetEntry> =
+            Default::default();
+        let mut record = |file: &str, source: Option<&Path>| {
+            if sheets.contains(file) || entries.contains_key(file) {
+                return;
+            }
+            let Ok(bytes) = std::fs::read(out_dir.join(file)) else {
+                return;
+            };
+            // A re-emitted sheet's row source is `_<file>`, no file of the
+            // app's (see `write_as`): no name.
+            let named = source.filter(|s| !s.to_string_lossy().starts_with('_'));
+            entries.insert(
+                file.to_string(),
+                crate::build::EmittedAssetEntry {
+                    file: file.to_string(),
+                    names: named
+                        .and_then(|s| s.file_name())
+                        .map(|n| vec![n.to_string_lossy().into_owned()])
+                        .unwrap_or_default(),
+                    original_file_names: named
+                        .map(|s| {
+                            vec![s
+                                .strip_prefix(root)
+                                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                                .unwrap_or_else(|_| s.to_string_lossy().into_owned())]
+                        })
+                        .unwrap_or_default(),
+                    source: bytes,
+                },
+            );
+        };
+        for (source, file) in self.asset_rows.lock().unwrap().iter() {
+            record(file, Some(source));
+        }
+        let mut workers: Vec<String> = self.worker_files.lock().unwrap().iter().cloned().collect();
+        workers.sort();
+        for file in &workers {
+            record(file, None);
+        }
+        entries.into_values().collect()
+    }
+
+    /// Whether `source`, an asset's source as a hook handed it back, is the
+    /// bytes of the file `old` this emitter wrote (the text itself, or the
+    /// lookup's base64 marker form for a binary file).
+    pub fn asset_has_source(&self, old: &str, source: &str) -> bool {
+        let Ok(bytes) = std::fs::read(self.out_dir.join(old)) else {
+            return false;
+        };
+        match source.strip_prefix("\0base64:") {
+            Some(encoded) => {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .is_ok_and(|decoded| decoded == bytes)
+            }
+            None => source.as_bytes() == bytes,
+        }
+    }
+
+    /// A written asset a generateBundle hook deleted from the bundle and
+    /// emitted again under `new` (rolldown writes it from the bundle): the
+    /// modules' asset records name `new`, as the hook's edits to the
+    /// chunks' `importedAssets` would under Vite, the file's own manifest
+    /// row goes (the hook's emit has no original file name, as Vite's
+    /// manifest then has no row for it), and the old file goes.
+    pub fn rename_asset(&self, old: &str, new: &str) {
+        for files in self.module_assets.lock().unwrap().values_mut() {
+            for file in files.iter_mut() {
+                if file == old {
+                    *file = new.to_string();
+                }
+            }
+        }
+        self.asset_rows
+            .lock()
+            .unwrap()
+            .retain(|(_, file)| file != old);
+        for file in self.by_source.lock().unwrap().values_mut() {
+            if file == old {
+                *file = new.to_string();
+            }
+        }
+        let mut written = self.written.lock().unwrap();
+        written.remove(old);
+        written.insert(new.to_string());
+        drop(written);
+        let _ = std::fs::remove_file(self.out_dir.join(old));
+    }
+
+    /// A written asset a generateBundle hook deleted from the bundle: the
+    /// file and every record of it go.
+    pub fn remove_asset(&self, old: &str) {
+        for files in self.module_assets.lock().unwrap().values_mut() {
+            files.retain(|file| file != old);
+        }
+        self.asset_rows
+            .lock()
+            .unwrap()
+            .retain(|(_, file)| file != old);
+        self.by_source.lock().unwrap().retain(|_, file| file != old);
+        self.written.lock().unwrap().remove(old);
+        let _ = std::fs::remove_file(self.out_dir.join(old));
     }
 
     /// A written stylesheet a generateBundle hook replaced with an emit of
@@ -2138,6 +2309,87 @@ impl Emitter {
         }
         Ok(format!("{}{}", self.base, bundle.file_name))
     }
+
+    /// The client's worker bundles the modules `module_ids` reference,
+    /// written under this emitter's output too, as Vite's worker plugin
+    /// emits them in every environment whose bundle keeps a referencing
+    /// module live (the worker output cache is the config's, shared by the
+    /// environments; the asset plugin then drops them where
+    /// `build.emitAssets` is off). A worker a live worker references comes
+    /// along. Each bundle's entry, the files beside it, its module assets
+    /// and its sheets are copied once and listed among this emitter's worker
+    /// files, so the bundle's hooks and its manifest see them. The files
+    /// written, sorted.
+    pub fn adopt_live_workers(
+        &self,
+        client: &Emitter,
+        module_ids: &[&str],
+    ) -> std::io::Result<Vec<String>> {
+        let mut written = Vec::new();
+        for bundle in client.live_worker_bundles(module_ids) {
+            let files = std::iter::once(&bundle.file_name)
+                .chain(&bundle.files)
+                .chain(&bundle.assets)
+                .chain(&bundle.css);
+            for file in files {
+                let from = client.out_dir.join(file);
+                let to = self.out_dir.join(file);
+                if from == to || !from.is_file() {
+                    continue;
+                }
+                if !self.worker_files.lock().unwrap().insert(file.clone()) {
+                    continue;
+                }
+                if let Some(parent) = to.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(&from, &to)?;
+                written.push(file.clone());
+            }
+        }
+        written.sort();
+        Ok(written)
+    }
+
+    /// The finished worker bundles a bundle over the modules `module_ids`
+    /// keeps live, in the order they finished: those a module's URL names
+    /// (Vite's worker cache: a reference is kept by the module that holds
+    /// it), and the workers those reference in turn (a nested worker's URL
+    /// is among its parent's module assets), each once. What a bundle's
+    /// output carries of the cache and what its manifest's `_worker_` rows
+    /// list (`getLiveAssetFileNames`, `getChunkManifest`).
+    pub fn live_worker_bundles(&self, module_ids: &[&str]) -> Vec<WorkerBundle> {
+        let referenced: std::collections::HashSet<String> = self
+            .assets_of_modules(module_ids.iter().copied())
+            .into_iter()
+            .collect();
+        let bundles: Vec<WorkerBundle> = {
+            let codes = self.worker_codes.lock().unwrap();
+            self.worker_order
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|entry| codes.get(entry).cloned())
+                .collect()
+        };
+        let mut live: std::collections::HashSet<String> = referenced;
+        loop {
+            let more: Vec<String> = bundles
+                .iter()
+                .filter(|b| live.contains(&b.file_name))
+                .flat_map(|b| b.assets.iter().cloned())
+                .filter(|file| !live.contains(file))
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            live.extend(more);
+        }
+        bundles
+            .into_iter()
+            .filter(|b| live.contains(&b.file_name))
+            .collect()
+    }
 }
 
 /// A `url(...)` in a stylesheet: the whole span and the URL inside (quotes
@@ -2464,6 +2716,8 @@ pub(crate) struct StartAssetsPlugin {
     /// stylesheet runs through as it compiles ("post" ones run on the module
     /// this loads, as rolldown transforms it).
     plugins: Option<Arc<oj_server::plugins::PluginHost>>,
+    /// The client's `build.manifest` file (see [`Self::emitting_manifest`]).
+    manifest: Option<String>,
 }
 
 impl std::fmt::Debug for StartAssetsPlugin {
@@ -2480,7 +2734,20 @@ impl StartAssetsPlugin {
             mode,
             public_dir: None,
             plugins: None,
+            manifest: None,
         }
+    }
+
+    /// The bundle writes its `build.manifest` file (`.vite/manifest.json`)
+    /// as Vite's vite:manifest plugin emits it: an asset added to the bundle
+    /// in generateBundle, after the app's hooks (a post plugin renaming an
+    /// asset is in it) and after the pure CSS chunks went (their sheets are
+    /// its asset rows, as css-post leaves them), so rolldown writes it with
+    /// the bundle and a writeBundle hook listing the output directory finds
+    /// it there.
+    pub fn emitting_manifest(mut self, name: Option<String>) -> Self {
+        self.manifest = name;
+        self
     }
 
     pub fn with_plugins(mut self, host: Option<Arc<oj_server::plugins::PluginHost>>) -> Self {
@@ -2634,10 +2901,20 @@ impl StartAssetsPlugin {
                 // renderChunk adds it to `importedAssets` of the chunk that
                 // holds the `?url` module), listed on its manifest row.
                 emitter.note_module_asset(id, &url);
-                format!("import {};\nexport default {}", json(&only), json(&url))
+                // One line, as vite:css writes the module (its map then
+                // places the export where Vite's does).
+                format!("import {};export default {}", json(&only), json(&url))
             }
             AssetTag::Url => format!(
                 "export default {}",
+                json(&self.asset_url_for(path, id).await?)
+            ),
+            // Vite's wasm plugin's `?init` module, text for text: `initWasm`
+            // from the helper over the file's URL (a data URL under the
+            // limit, else the emitted file's).
+            AssetTag::WasmInit => format!(
+                "\n  import {{ initWasm }} from \"{}\"\n  export default opts => initWasm({}, opts)\n  ",
+                crate::build::WASM_HELPER_ID,
                 json(&self.asset_url_for(path, id).await?)
             ),
             AssetTag::Inline if is_style_path(&path_str) => match &self.mode {
@@ -2863,6 +3140,11 @@ impl Plugin for StartAssetsPlugin {
                 oj_compiler::glob::DYNAMIC_IMPORT_HELPER_ID,
             )));
         }
+        if args.specifier == crate::build::WASM_HELPER_ID {
+            return Ok(Some(HookResolveIdOutput::from_id(
+                crate::build::WASM_HELPER_ID,
+            )));
+        }
         Ok(self
             .public_asset_id(args.specifier)
             .map(HookResolveIdOutput::from_id))
@@ -2906,6 +3188,21 @@ impl Plugin for StartAssetsPlugin {
     ) -> rolldown_plugin::HookNoopReturn {
         if let Some(emitter) = self.client_emitter() {
             emitter.drop_pure_chunks(args.bundle);
+            if let Some(name) = &self.manifest {
+                let manifest =
+                    crate::build::vite_manifest(args.bundle, &self.root, &emitter.chunk_sheets());
+                let source = serde_json::to_string_pretty(&manifest)
+                    .map_err(|e| anyhow::anyhow!("the manifest: {e}"))?;
+                args.bundle.retain(|out| out.filename() != name.as_str());
+                args.bundle.push(rolldown_common::Output::Asset(Arc::new(
+                    rolldown_common::OutputAsset {
+                        names: vec![],
+                        original_file_names: vec![],
+                        filename: name.as_str().into(),
+                        source: rolldown_common::StrOrBytes::Str(source),
+                    },
+                )));
+            }
         }
         Ok(())
     }
@@ -2915,6 +3212,16 @@ impl Plugin for StartAssetsPlugin {
         if id == oj_compiler::glob::DYNAMIC_IMPORT_HELPER_ID {
             return Ok(Some(HookLoadOutput {
                 code: arcstr::ArcStr::from(oj_compiler::glob::DYNAMIC_IMPORT_HELPER_JS),
+                module_type: Some(ModuleType::Js),
+                ..Default::default()
+            }));
+        }
+        // Vite's wasm helper, as a `.wasm?init` module imports it: a server
+        // bundle's reads the file beside the chunk, a browser's fetches it.
+        if id == crate::build::WASM_HELPER_ID {
+            let server = matches!(&self.mode, AssetMode::Build { server: true, .. });
+            return Ok(Some(HookLoadOutput {
+                code: arcstr::ArcStr::from(crate::build::wasm_helper_js(server)),
                 module_type: Some(ModuleType::Js),
                 ..Default::default()
             }));
@@ -2960,12 +3267,13 @@ impl Plugin for StartAssetsPlugin {
         // A sheet's module, a worker's and a `?raw` file's come with Vite's
         // empty map (its css, worker and asset plugins return one for those),
         // so they name no source in the chunk's sourcemap; any other asset's
-        // (`?url`, `?inline`, a bare svg) comes with none, as vite:asset
-        // returns none for it, so the chunk's map lists the asset's source.
+        // (`?url`, a sheet's `?url` included, `?inline`, a bare svg) comes
+        // with none, as vite:asset and vite:css return none for it, so the
+        // chunk's map lists the asset's source.
         let path_str = path.to_string_lossy();
         let dev = matches!(self.mode, AssetMode::Dev { .. });
         let tag = asset_tag(&self.root, id.trim_start_matches('\0'), dev);
-        let empty_map = is_style_path(&path_str)
+        let empty_map = (is_style_path(&path_str) && !matches!(tag, Some(AssetTag::Url)))
             || matches!(tag, Some(AssetTag::Raw | AssetTag::Worker { .. }));
         Ok(code.map(|code| HookLoadOutput {
             code: arcstr::ArcStr::from(code),
@@ -3029,6 +3337,11 @@ mod tests {
             ("/a/x.webmanifest", false, Some(Url)),
             ("/a/x.txt", false, Some(Url)),
             ("/a/x.wasm", false, Some(Url)),
+            // Vite's wasm plugin takes `.wasm?init` alone; `?init` on another
+            // asset means nothing to it, and the asset plugin serves the URL.
+            ("/a/x.wasm?init", false, Some(WasmInit)),
+            ("/a/x.WASM?init", true, Some(WasmInit)),
+            ("/a/x.png?init", false, Some(Url)),
             ("/a/x.txt?raw", false, Some(Raw)),
             ("/a/x.svg", false, None),
             ("/a/x.svg?react", false, None),

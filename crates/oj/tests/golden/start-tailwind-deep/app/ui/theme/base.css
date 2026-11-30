@@ -1,0 +1,8 @@
+.ui-surface {
+  background: color-mix(in oklch, var(--color-brand, #123) 8%, white);
+}
+
+.ui-surface:focus-within {
+  outline: 2px solid var(--color-brand, #123);
+  outline-offset: 2px;
+}
