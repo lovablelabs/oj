@@ -20,6 +20,7 @@
 //! - The on-disk transform cache keyed on the Node version is gone: the
 //!   pipeline's own caches and the isolate's module map cover it.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -76,17 +77,29 @@ fn probe(base: &Path) -> Option<PathBuf> {
 /// `true`), applied to package names; `external` names always win.
 pub(crate) struct NoExternal {
     rules: oj_config::SsrExternals,
+    /// The `noExternal` names with a `*` in them, compiled once; a plain
+    /// name is compared as it is.
+    globs: Vec<regex::Regex>,
     regexes: Vec<regex::Regex>,
 }
 
 impl NoExternal {
     fn new(rules: oj_config::SsrExternals) -> NoExternal {
+        let globs = rules
+            .no_external
+            .iter()
+            .filter_map(|p| glob_regex(p))
+            .collect();
         let regexes = rules
             .no_external_regex
             .iter()
             .filter_map(|src| regex::Regex::new(src).ok())
             .collect();
-        NoExternal { rules, regexes }
+        NoExternal {
+            rules,
+            globs,
+            regexes,
+        }
     }
 
     fn matches_pkg(&self, pkg: &str) -> bool {
@@ -96,23 +109,33 @@ impl NoExternal {
         if self.rules.no_external_all {
             return true;
         }
-        if self.rules.no_external.iter().any(|p| glob_match(p, pkg)) {
+        if self
+            .rules
+            .no_external
+            .iter()
+            .any(|p| !p.contains('*') && p == pkg)
+        {
             return true;
         }
-        self.regexes.iter().any(|re| re.is_match(pkg))
+        self.globs
+            .iter()
+            .chain(self.regexes.iter())
+            .any(|re| re.is_match(pkg))
     }
 
     pub(crate) fn matches_path(&self, path: &str) -> bool {
         match pkg_name_of_path(path) {
-            Some(pkg) => self.matches_pkg(&pkg),
+            Some(pkg) => self.matches_pkg(pkg),
             None => false,
         }
     }
 }
 
-fn glob_match(pattern: &str, value: &str) -> bool {
+/// A `noExternal` glob (`@scope/*`) as the anchored regex it matches by; None
+/// for a plain name.
+fn glob_regex(pattern: &str) -> Option<regex::Regex> {
     if !pattern.contains('*') {
-        return pattern == value;
+        return None;
     }
     let re = format!(
         "^{}$",
@@ -122,23 +145,21 @@ fn glob_match(pattern: &str, value: &str) -> bool {
             .collect::<Vec<_>>()
             .join(".*")
     );
-    regex::Regex::new(&re)
-        .map(|r| r.is_match(value))
-        .unwrap_or(false)
+    regex::Regex::new(&re).ok()
 }
 
 /// Package name of a node_modules path (`.../node_modules/@scope/pkg/x` ->
 /// `@scope/pkg`).
-fn pkg_name_of_path(path: &str) -> Option<String> {
+fn pkg_name_of_path(path: &str) -> Option<&str> {
     let i = path.rfind("/node_modules/")?;
     let rest = &path[i + "/node_modules/".len()..];
     let mut parts = rest.split('/');
     let first = parts.next().filter(|p| !p.is_empty())?;
-    if let Some(scope) = first.strip_prefix('@').map(|_| first) {
+    if first.starts_with('@') {
         let second = parts.next().filter(|p| !p.is_empty())?;
-        return Some(format!("{scope}/{second}"));
+        return Some(&rest[..first.len() + 1 + second.len()]);
     }
-    Some(first.to_string())
+    Some(first)
 }
 
 /// Decodes the bootstrap's standard base64 (Node `Buffer.toString("base64")`,
@@ -405,17 +426,23 @@ fn json_str(s: &str) -> String {
 /// Classify a resolved filesystem path into the module id the host serves: a
 /// plain path (source modules, svg, json, mdx), or a path with an `?ojasset` /
 /// `?react` tag for asset intents, styles and importable assets (resolve
-/// first, classify second — Vite's ordering).
-fn classify_id(root: &Path, abs: &str, intent: Option<&'static str>, svg_react: bool) -> String {
+/// first, classify second — Vite's ordering). A source module's id is the
+/// path as given.
+fn classify_id<'a>(
+    root: &Path,
+    abs: &'a str,
+    intent: Option<&'static str>,
+    svg_react: bool,
+) -> Cow<'a, str> {
     if svg_react {
-        return format!("{abs}?react");
+        return Cow::Owned(format!("{abs}?react"));
     }
     if let Some(kind) = intent {
-        return format!("{abs}?ojasset={kind}");
+        return Cow::Owned(format!("{abs}?ojasset={kind}"));
     }
     let ext = ext_of(abs).to_ascii_lowercase();
     if oj_server::is_style_ext(&ext) {
-        return format!("{abs}?ojasset=css");
+        return Cow::Owned(format!("{abs}?ojasset=css"));
     }
     // wasm is asset-classified like the loader (URL export only). A plain
     // import is `asset`: served like `?url`, but its id has no query. An
@@ -424,19 +451,20 @@ fn classify_id(root: &Path, abs: &str, intent: Option<&'static str>, svg_react: 
     // runs before Vite's asset plugin): tagged, the plugin would read its
     // query with the tag appended, or never see the id.
     if !abs.contains('?') && (oj_server::is_importable_asset(root, abs) || ext == "wasm") {
-        return format!("{abs}?ojasset=asset");
+        return Cow::Owned(format!("{abs}?ojasset=asset"));
     }
-    abs.to_string()
+    Cow::Borrowed(abs)
 }
 
 /// The intent query the loader recognized on a specifier, parsed like the
-/// build (Vite's query grammar: `?worker&url`, `?url&no-inline`, ...).
-fn split_intent(spec: &str) -> (String, Option<&'static str>, bool) {
+/// build (Vite's query grammar: `?worker&url`, `?url&no-inline`, ...). A
+/// specifier with no intent comes back as it is.
+fn split_intent(spec: &str) -> (Cow<'_, str>, Option<&'static str>, bool) {
     let Some((clean, query)) = crate::build::split_asset_query(spec) else {
-        return (spec.to_string(), None, false);
+        return (Cow::Borrowed(spec), None, false);
     };
     let tag: &'static str = match query.as_str() {
-        "react" if clean.ends_with(".svg") => return (clean, None, true),
+        "react" if clean.ends_with(".svg") => return (Cow::Owned(clean), None, true),
         "raw" => "raw",
         "url" => "url",
         // `?no-inline`: the url, never a data URL (Vite's shouldInline).
@@ -457,9 +485,9 @@ fn split_intent(spec: &str) -> (String, Option<&'static str>, bool) {
             "ignore" => "sharedworker-url:ignore",
             _ => "sharedworker-url",
         },
-        _ => return (spec.to_string(), None, false),
+        _ => return (Cow::Borrowed(spec), None, false),
     };
-    (clean, Some(tag), false)
+    (Cow::Owned(clean), Some(tag), false)
 }
 
 /// The worker type oj's rewrite of `new Worker(new URL(...), opts)` carries
@@ -702,10 +730,10 @@ impl StartHost {
         importer: &str,
         spec: &str,
     ) -> Result<Option<HostResolved>, String> {
-        let Some(ip) = self.import_protection().await else {
-            return self.resolve_unchecked(importer, spec).await;
-        };
         let from = importer_id(importer);
+        let Some(ip) = self.import_protection().await else {
+            return self.resolve_unchecked(from, spec).await;
+        };
         let own = |id: String| {
             let id = id.trim_start_matches('\0').to_string();
             Ok(Some(self.module_url(&id, from.clone())))
@@ -723,9 +751,9 @@ impl StartHost {
         match ip.before_resolve(Side::Server, &from, spec) {
             Before::Virtual(id) => own(id),
             Before::Denied(message) if enforced => Err(denied(message)),
-            Before::Pass | Before::Denied(_) => self.resolve_unchecked(importer, spec).await,
+            Before::Pass | Before::Denied(_) => self.resolve_unchecked(from, spec).await,
             Before::Check => {
-                let resolved = self.resolve_unchecked(importer, spec).await?;
+                let resolved = self.resolve_unchecked(from.clone(), spec).await?;
                 if let Some(file) = resolved.as_ref().and_then(resolved_file) {
                     let checked = ip.after_resolve(Side::Server, &from, spec, &file);
                     if enforced {
@@ -737,13 +765,13 @@ impl StartHost {
         }
     }
 
+    /// `importer_id` is the importer's module id (see [`importer_id`]), which
+    /// the caller has already.
     async fn resolve_unchecked(
         &self,
-        importer: &str,
+        importer_id: String,
         spec: &str,
     ) -> Result<Option<HostResolved>, String> {
-        let importer_id = importer_id(importer);
-
         // The framework-seam aliases first, from every importer (tanstack's
         // own dist imports `tanstack-start-manifest:v` and friends). For
         // `#`-prefixed keys the app's own package.json `imports` wins over the
@@ -860,7 +888,8 @@ impl StartHost {
                     .and_then(|public| probe(&public.join(rel)))
             };
             if let Some(hit) = probe(&self.root.join(rel)).or_else(public_hit) {
-                let id = classify_id(&self.root, &hit.to_string_lossy(), intent, svg_react);
+                let hit = hit.to_string_lossy();
+                let id = classify_id(&self.root, &hit, intent, svg_react);
                 return Ok(Some(self.module_url(&id, importer_id)));
             }
         }
@@ -888,7 +917,7 @@ impl StartHost {
         file: &str,
     ) -> Option<HostResolved> {
         let package = bare_package(spec)?;
-        if pkg_name_of_path(file).as_deref() != Some(package) || !self.cjs.esm_calls_require(file) {
+        if pkg_name_of_path(file) != Some(package) || !self.cjs.esm_calls_require(file) {
             return None;
         }
         let vite = self.bridge.resolve_external(importer, spec)?;
@@ -915,7 +944,7 @@ impl StartHost {
                 // semantics and lexed named exports, like the node
                 // loader's fall-through did.
                 if tagged == file && file == id && self.cjs.is_cjs_file(&file) {
-                    if let Ok(u) = url::Url::from_file_path(&file) {
+                    if let Ok(u) = url::Url::from_file_path(&*file) {
                         return Ok(Some(HostResolved::External(u.to_string())));
                     }
                 }
@@ -924,7 +953,8 @@ impl StartHost {
             // A plugin's module id, used as is.
             StartResolution::Module(id) => Ok(Some(self.module_url(&id, importer_id))),
             StartResolution::Dependency(p) => {
-                let (abs, intent, svg_react) = split_intent(&p.to_string_lossy());
+                let p = p.to_string_lossy();
+                let (abs, intent, svg_react) = split_intent(&p);
                 let ext = ext_of(&abs).to_ascii_lowercase();
                 // A dependency file that is no JavaScript is the host's,
                 // never the runtime's: Vite externalizes a resolved file
@@ -960,16 +990,16 @@ impl StartHost {
                 // picked (mainFields, extension probing, exports conditions,
                 // legacy directory entries); byonm loads it with Node
                 // semantics (CJS translation included).
-                match url::Url::from_file_path(&abs) {
+                match url::Url::from_file_path(&*abs) {
                     Ok(u) => Ok(Some(HostResolved::External(u.to_string()))),
-                    Err(_) => Ok(Some(HostResolved::External(abs))),
+                    Err(_) => Ok(Some(HostResolved::External(abs.into_owned()))),
                 }
             }
             StartResolution::Bare(bare) => {
                 // Unresolved, the name is Node's without the intent query;
                 // a plugin's own answer (a remote URL) stands as it is.
                 let bare = if bare == spec {
-                    split_intent(spec).0
+                    split_intent(spec).0.into_owned()
                 } else {
                     bare
                 };
@@ -2073,12 +2103,25 @@ mod tests {
             ..Default::default()
         };
         let m = NoExternal::new(rules);
+        // The glob is compiled once, with the plain name left to a comparison.
+        assert_eq!(m.globs.len(), 1);
         assert!(m.matches_path("/x/node_modules/left-pad/index.js"));
         assert!(m.matches_path("/x/node_modules/@acme/ui/dist/i.js"));
         assert!(m.matches_path("/x/node_modules/weird-lib/i.js"));
         assert!(!m.matches_path("/x/node_modules/@acme/keep-out/i.js"));
         assert!(!m.matches_path("/x/node_modules/react/index.js"));
         assert!(!m.matches_path("/x/src/app.tsx"));
+        // A glob is anchored at both ends and its `*` spans slashes as the
+        // regex did: `@acme/*` is no match for `@acme-x/ui`, and `left*` none
+        // for `left-pad`'s neighbours' names alone.
+        assert!(!m.matches_pkg("@acme-x/ui"));
+        assert!(!m.matches_pkg("xleft-pad"));
+        let m = NoExternal::new(oj_config::SsrExternals {
+            no_external: vec!["left*".into(), "*.css".into()],
+            ..Default::default()
+        });
+        assert!(m.matches_pkg("left-pad") && m.matches_pkg("left"));
+        assert!(m.matches_pkg("x.css") && !m.matches_pkg("x.cssx"));
     }
 
     #[test]
@@ -2497,13 +2540,18 @@ mod tests {
     #[test]
     fn pkg_names_parse_scoped_and_plain() {
         assert_eq!(
-            pkg_name_of_path("/a/node_modules/react/index.js").as_deref(),
+            pkg_name_of_path("/a/node_modules/react/index.js"),
             Some("react")
         );
         assert_eq!(
-            pkg_name_of_path("/a/node_modules/@acme/ui/dist/x.js").as_deref(),
+            pkg_name_of_path("/a/node_modules/@acme/ui/dist/x.js"),
             Some("@acme/ui")
         );
+        assert_eq!(
+            pkg_name_of_path("/a/node_modules/@acme/ui"),
+            Some("@acme/ui")
+        );
+        assert_eq!(pkg_name_of_path("/a/node_modules/@acme"), None);
         assert_eq!(pkg_name_of_path("/a/src/x.ts"), None);
     }
 }

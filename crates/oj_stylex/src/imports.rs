@@ -136,6 +136,14 @@ impl ImportTable {
         }
     }
 
+    /// A source imported more than once (every specifier records it) is
+    /// listed once.
+    fn record_import_path(&mut self, source: &str) {
+        if !self.import_paths.contains(source) {
+            self.import_paths.insert(source.to_string());
+        }
+    }
+
     pub fn is_stylex_namespace(&self, name: &str) -> bool {
         self.stylex_namespaces.contains(name)
     }
@@ -202,7 +210,7 @@ fn scan_import_declaration(
             ImportDeclarationSpecifier::ImportDefaultSpecifier(spec) => {
                 let local = spec.local.name.to_string();
                 if is_stylex_source && alias.is_none() {
-                    table.import_paths.insert(source.to_string());
+                    table.record_import_path(source);
                     table.add_stylex_namespace(&local);
                 }
                 table.all_imports.insert(
@@ -219,7 +227,7 @@ fn scan_import_declaration(
             ImportDeclarationSpecifier::ImportNamespaceSpecifier(spec) => {
                 let local = spec.local.name.to_string();
                 if is_stylex_source && alias.is_none() {
-                    table.import_paths.insert(source.to_string());
+                    table.record_import_path(source);
                     table.add_stylex_namespace(&local);
                 }
                 table.all_imports.insert(
@@ -248,12 +256,12 @@ fn scan_import_declaration(
                 if is_stylex_source {
                     match alias {
                         Some(alias) if alias == imported => {
-                            table.import_paths.insert(source.to_string());
+                            table.record_import_path(source);
                             table.add_stylex_namespace(&local);
                         }
                         Some(_) => {}
                         None => {
-                            table.import_paths.insert(source.to_string());
+                            table.record_import_path(source);
                             if let Some(binding) = StylexNamedImport::from_imported_name(&imported)
                             {
                                 table.named.insert(local.clone(), binding);
@@ -341,7 +349,7 @@ fn scan_requires(
         if !options.is_import_source(source) {
             continue;
         }
-        table.import_paths.insert(source.to_string());
+        table.record_import_path(source);
         match &declarator.id {
             BindingPattern::BindingIdentifier(id) => {
                 table.add_stylex_namespace(&id.name);

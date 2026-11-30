@@ -3057,10 +3057,10 @@ impl HostCore {
         }
         self.wait_for_init().await?;
         if !shares_a_run(hook) {
-            return self.run_hook(container, hook, args).await;
+            return self.run_hook(container, hook, shared_args(args)).await;
         }
         let Some(core) = self.self_ref.get().and_then(std::sync::Weak::upgrade) else {
-            return self.run_hook(container, hook, args).await;
+            return self.run_hook(container, hook, shared_args(args)).await;
         };
         let subject = InFlightSubject::of(container, hook, args);
         let changes = self.changes.load(std::sync::atomic::Ordering::Acquire);
@@ -3075,9 +3075,12 @@ impl HostCore {
             match same {
                 Some(run) => run.call.clone(),
                 None => {
+                    // The arguments are copied once, for the key and the
+                    // engine call both: a module's code is not written
+                    // out again for either.
                     let key = std::sync::Arc::new(InFlightKey {
                         subject: std::sync::Arc::new(subject),
-                        args: args.iter().map(|a| (*a).to_string()).collect(),
+                        args: shared_args(args),
                         changes,
                     });
                     let run = tokio::spawn({
@@ -3087,10 +3090,9 @@ impl HostCore {
                             // included: a key left behind would hand every
                             // later identical call this run's failure.
                             let done = InFlightDone { core, key };
-                            let refs: Vec<&str> =
-                                done.key.args.iter().map(String::as_str).collect();
+                            let args = std::sync::Arc::clone(&done.key.args);
                             done.core
-                                .run_hook(container, done.key.subject.hook, &refs)
+                                .run_hook(container, done.key.subject.hook, args)
                                 .await
                         }
                     });
@@ -3180,7 +3182,7 @@ impl HostCore {
         &self,
         container: u32,
         hook: &str,
-        args: &[&str],
+        args: HookArgs,
     ) -> Result<Option<String>, String> {
         // Generation read before the engine: a racing revive makes the pair stale
         // (probe verdict ignored), never a stale generation blaming a fresh engine.
@@ -3191,17 +3193,13 @@ impl HostCore {
             .unwrap()
             .clone()
             .ok_or_else(|| "plugin host exited".to_string())?;
-        let call = engine.call(
+        let call = engine.call_with(
             self.host_module.clone(),
             "ojRun",
             vec![
-                serde_json::Value::String(hook.to_string()),
-                serde_json::Value::Array(
-                    args.iter()
-                        .map(|a| serde_json::Value::String((*a).to_string()))
-                        .collect(),
-                ),
-                serde_json::Value::from(container),
+                oj_js::CallArg::Str(hook.into()),
+                oj_js::CallArg::Strs(std::sync::Arc::clone(&args)),
+                oj_js::CallArg::Json(serde_json::Value::from(container)),
             ],
             None,
         );
@@ -3222,10 +3220,9 @@ impl HostCore {
                             // One line per probe, from the call that made it;
                             // the calls that took its answer say nothing.
                             if fresh {
-                                eprintln!(
-                                    "{}",
-                                    long_hooks_notice(hook, args, started.elapsed().as_secs(), &answer)
-                                );
+                                let args: Vec<&str> = args.iter().map(|a| &**a).collect();
+                                let elapsed = started.elapsed().as_secs();
+                                eprintln!("{}", long_hooks_notice(hook, &args, elapsed, &answer));
                             }
                         }
                         ProbeVerdict::Silent => {
@@ -3609,7 +3606,8 @@ fn known_phase(phase: &str) -> std::borrow::Cow<'static, str> {
 struct InFlightKey {
     /// Shared with the map entry the run sits under.
     subject: std::sync::Arc<InFlightSubject>,
-    args: Vec<String>,
+    /// Shared with the engine call the run makes.
+    args: HookArgs,
     /// `HostCore::changes` when the run began.
     changes: u64,
 }
@@ -3620,8 +3618,16 @@ impl InFlightKey {
     fn is_call(&self, changes: u64, args: &[&str]) -> bool {
         self.changes == changes
             && self.args.len() == args.len()
-            && self.args.iter().zip(args).all(|(a, b)| a == b)
+            && self.args.iter().zip(args).all(|(a, b)| &**a == *b)
     }
+}
+
+/// A hook call's arguments as the engine reads them and a shared run's key
+/// holds them: one copy of each, however many hands it passes through.
+type HookArgs = std::sync::Arc<[std::sync::Arc<str>]>;
+
+fn shared_args(args: &[&str]) -> HookArgs {
+    args.iter().map(|a| std::sync::Arc::from(*a)).collect()
 }
 
 /// One run under a subject: its key and the future its callers share.

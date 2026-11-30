@@ -33,7 +33,7 @@ pub(crate) use env::defines_for;
 pub use env::{ImportMetaEnv, RuntimeDefines};
 pub(crate) use rewrite::rewrite_module_specifiers_pub;
 pub use scan::{exports, imports, rewrite_specifiers, specifier_edits, SpecifierEdits};
-pub(crate) use scan::{scan, F_IMPORT_META_GLOB, F_IMPORT_PAREN};
+pub(crate) use scan::{json_string, scan, F_EXPORT, F_IMPORT, F_IMPORT_META_GLOB, F_IMPORT_PAREN};
 pub use sourcemap::{line_map, line_map_json, map_json_to_data_url};
 
 /// A string literal's value as text for analysis (specifiers, export names,

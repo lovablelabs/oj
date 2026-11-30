@@ -523,6 +523,9 @@ fn on_hmr_updates(
         .any(|u| matches!(u.update, HmrUpdate::Patch(_)))
         .then(|| hot.begin_change());
     let mut covered = Vec::with_capacity(updates.len());
+    // The pages holding the same modules get the same patch text: it is
+    // parsed for unresolved imports once, not once per page.
+    let mut checked: HashMap<(blake3::Hash, PathBuf), Option<BundleError>> = HashMap::new();
     for u in updates {
         let HmrUpdate::Patch(patch) = u.update else {
             // Nothing to patch (or a reload, which the reload count carries).
@@ -534,8 +537,13 @@ fn on_hmr_updates(
         // covered: the overlay is what it gets for this change, not a reload.
         covered.push(u.client_id.clone());
         let importer = root.join(patch.changed_ids.first().map(String::as_str).unwrap_or(""));
-        if let Some(err) = unresolved_in_patch(&patch.code, &importer.to_string_lossy(), declared) {
-            *events.error.lock().unwrap() = Some(err);
+        let unresolved = checked
+            .entry((blake3::hash(patch.code.as_bytes()), importer))
+            .or_insert_with_key(|(_, importer)| {
+                unresolved_in_patch(&patch.code, &importer.to_string_lossy(), declared)
+            });
+        if let Some(err) = unresolved {
+            *events.error.lock().unwrap() = Some(err.clone());
             continue;
         }
         hot.accept(&Patch {

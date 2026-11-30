@@ -1,14 +1,48 @@
 use super::*;
+use axum::http::HeaderValue;
 
 // Rough fixed cost of one cache entry beyond its module payload: the MemoryEntry
-// struct, the HashMap bucket, and the String headers for the url + key.
+// struct, the HashMap bucket, and the String header for the url.
 pub(crate) const MEMORY_ENTRY_OVERHEAD: usize = 160;
 
 pub(crate) struct MemoryEntry {
-    key: String,
+    key: oj_cache::ModuleKey,
     module: Arc<CachedModule>,
+    /// The validator of what the module was last served as, when a request
+    /// has asked since it was stored.
+    served: Option<ServedBody>,
     bytes: usize,
     seq: u64,
+}
+
+/// The validator of the response a request for a compiled module got, kept
+/// so the next request for the same body (a reload's revalidation of every
+/// module of the page, answered 304) neither assembles nor hashes it again.
+/// The body is not kept (see `serve_compiled_from`), so an entry's weight
+/// does not move.
+pub(crate) struct ServedBody {
+    pub(crate) fingerprint: ServedFingerprint,
+    pub(crate) etag: HeaderValue,
+}
+
+/// What a served body follows besides the module itself (see
+/// `serve_compiled_from`): the request's query as it came (the HMR glue
+/// names the url with its `t=`), whether a classic script asked (the runtime
+/// env is then inline) and the generation of the runtime env's values, which
+/// an inline copy carries.
+#[derive(PartialEq, Eq)]
+pub(crate) struct ServedFingerprint {
+    pub(crate) query: Option<String>,
+    pub(crate) classic: bool,
+    pub(crate) env_generation: u64,
+}
+
+impl ServedFingerprint {
+    fn matches(&self, query: Option<&str>, classic: bool, env_generation: u64) -> bool {
+        self.query.as_deref() == query
+            && self.classic == classic
+            && self.env_generation == env_generation
+    }
 }
 
 pub(crate) struct MemoryCache {
@@ -28,15 +62,48 @@ impl MemoryCache {
         }
     }
 
-    fn get(&mut self, url: &str, key: &str) -> Option<Arc<CachedModule>> {
+    fn get(&mut self, url: &str, key: &oj_cache::ModuleKey) -> Option<Arc<CachedModule>> {
         self.seq += 1;
         let seq = self.seq;
         let entry = self.map.get_mut(url)?;
-        if entry.key != key {
+        if entry.key != *key {
             return None;
         }
         entry.seq = seq;
         Some(Arc::clone(&entry.module))
+    }
+
+    /// The validator of the body `url` was last served as, when it was built
+    /// from `module` (the entry's, not one it has replaced since) under the
+    /// same inputs.
+    pub(crate) fn served(
+        &self,
+        url: &str,
+        module: &Arc<CachedModule>,
+        query: Option<&str>,
+        classic: bool,
+        env_generation: u64,
+    ) -> Option<HeaderValue> {
+        let entry = self.map.get(url)?;
+        if !Arc::ptr_eq(&entry.module, module) {
+            return None;
+        }
+        let served = entry.served.as_ref()?;
+        served
+            .fingerprint
+            .matches(query, classic, env_generation)
+            .then(|| served.etag.clone())
+    }
+
+    /// Keeps the validator of the body `url` was just served as, built from
+    /// `module`; a module the entry no longer holds keeps nothing.
+    pub(crate) fn set_served(&mut self, url: &str, module: &Arc<CachedModule>, served: ServedBody) {
+        let Some(entry) = self.map.get_mut(url) else {
+            return;
+        };
+        if Arc::ptr_eq(&entry.module, module) {
+            entry.served = Some(served);
+        }
     }
 
     /// The cached module whatever its validator, without an LRU bump: the
@@ -69,13 +136,14 @@ impl MemoryCache {
         (self.map.len(), self.total, code, map)
     }
 
-    fn put(&mut self, url: &str, key: &str, module: &Arc<CachedModule>) {
+    fn put(&mut self, url: &str, key: &oj_cache::ModuleKey, module: &Arc<CachedModule>) {
         let bytes = module_weight(module) + url.len() + key.len() + MEMORY_ENTRY_OVERHEAD;
         self.seq += 1;
         let seq = self.seq;
         let entry = MemoryEntry {
-            key: key.to_string(),
+            key: *key,
             module: Arc::clone(module),
+            served: None,
             bytes,
             seq,
         };
@@ -177,10 +245,19 @@ pub(crate) fn detect_memory_limit() -> Option<usize> {
     None
 }
 
-pub(crate) fn memory_get(state: &ServerState, url: &str, key: &str) -> Option<Arc<CachedModule>> {
+pub(crate) fn memory_get(
+    state: &ServerState,
+    url: &str,
+    key: &oj_cache::ModuleKey,
+) -> Option<Arc<CachedModule>> {
     state.memory.lock().unwrap().get(url, key)
 }
 
-pub(crate) fn memory_put(state: &ServerState, url: &str, key: &str, module: &Arc<CachedModule>) {
+pub(crate) fn memory_put(
+    state: &ServerState,
+    url: &str,
+    key: &oj_cache::ModuleKey,
+    module: &Arc<CachedModule>,
+) {
     state.memory.lock().unwrap().put(url, key, module);
 }

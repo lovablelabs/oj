@@ -210,8 +210,20 @@ impl FsCodeCache {
     }
 
     fn entry_path(&self, specifier: &Url, suffix: &str) -> PathBuf {
-        self.dir
-            .join(format!("{:016x}-{suffix}.bin", Self::entry_key(specifier)))
+        use std::fmt::Write as _;
+        // The name is written onto the directory's copy, not joined to it
+        // from a string of its own.
+        let mut path = self.dir.clone();
+        let needs_separator = !path
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(&[std::path::MAIN_SEPARATOR as u8]);
+        let name = path.as_mut_os_string();
+        if needs_separator {
+            name.push(std::path::MAIN_SEPARATOR_STR);
+        }
+        let _ = write!(name, "{:016x}-{suffix}.bin", Self::entry_key(specifier));
+        path
     }
 
     fn kind_suffix(kind: CodeCacheType) -> &'static str {
@@ -224,19 +236,24 @@ impl FsCodeCache {
     fn get_entry(&self, specifier: &Url, suffix: &str, source_hash: u64) -> Option<Vec<u8>> {
         let path = self.entry_path(specifier, suffix);
         let held = held().entries.get(&path).cloned();
-        let read;
-        let bytes: &[u8] = match &held {
-            Some(bytes) => bytes,
-            None => {
-                read = std::fs::read(&path).ok()?;
-                &read
+        let source_hash = source_hash.to_le_bytes();
+        match held {
+            // The held bytes are shared; the data is copied out of them.
+            Some(bytes) => {
+                let (head, data) = bytes.split_at_checked(8)?;
+                (head == source_hash).then(|| data.to_vec())
             }
-        };
-        let (head, data) = bytes.split_at_checked(8)?;
-        if head != source_hash.to_le_bytes() {
-            return None;
+            // The read is this caller's: the data is what is left of it
+            // once the head is taken off the front.
+            None => {
+                let mut read = std::fs::read(&path).ok()?;
+                if read.get(..8)? != source_hash {
+                    return None;
+                }
+                read.drain(..8);
+                Some(read)
+            }
         }
-        Some(data.to_vec())
     }
 
     fn put_entry(&self, specifier: &Url, suffix: &str, source_hash: u64, data: &[u8]) {

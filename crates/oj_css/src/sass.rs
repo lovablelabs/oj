@@ -88,7 +88,12 @@ pub fn compile_sass_collecting(
     // newline. What Sass returns is what Vite hands PostCSS, whose CSS-module
     // names hash it.
     let out = grass::from_string(source, &options)
-        .map(|css| css.strip_suffix('\n').map(str::to_string).unwrap_or(css))
+        .map(|mut css| {
+            if css.ends_with('\n') {
+                css.pop();
+            }
+            css
+        })
         .map_err(|e| format!("sass error: {e}"));
     deps.append(&mut fs.seen.borrow_mut());
     match fs.failed.take() {

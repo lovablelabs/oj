@@ -8,7 +8,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{Program, Statement};
 use oxc_codegen::{Codegen, CodegenOptions, CodegenReturn};
 use oxc_parser::Parser;
-use oxc_semantic::SemanticBuilder;
+use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::SourceType;
 use oxc_transformer::{JsxRuntime, ReactRefreshOptions, TransformOptions, Transformer};
 use oxc_transformer_plugins::ReplaceGlobalDefines;
@@ -249,7 +249,7 @@ pub fn compile_module_with_maps(
             })?,
         _ => Vec::new(),
     };
-    transform(&allocator, path, source_text, opts, &mut program)?;
+    let check_emitted = transform(&allocator, path, source_text, opts, &mut program)?;
     let runtime_import = apply_defines(&allocator, source_text, opts, &mut program);
     let synthesized = expand_synthesized(&allocator, path, opts, source_text, &mut program);
 
@@ -270,7 +270,7 @@ pub fn compile_module_with_maps(
     }
 
     let (code, map_json) = codegen(&program, path, opts, synthesized, input_maps);
-    validate_emitted(path, &code, source_type)?;
+    validate_emitted(path, &code, source_type, check_emitted)?;
     Ok(CompileOutput {
         code,
         map_json,
@@ -317,12 +317,18 @@ fn parse<'a>(
 /// to tsc (`++eval` in a module, `import` as a JSX tag object), and lowering
 /// those produces output no JavaScript parser accepts. Serving it would trade
 /// a compile error with a span for a bare browser SyntaxError, so the error
-/// happens here, like under Vite.
-fn validate_emitted(path: &Path, code: &str, source_type: SourceType) -> Result<(), CompileError> {
+/// happens here, like under Vite. `needed` is [`emitted_check_needed`]'s
+/// word on whether the input's own check left anything for this one.
+fn validate_emitted(
+    path: &Path,
+    code: &str,
+    source_type: SourceType,
+    needed: bool,
+) -> Result<(), CompileError> {
     // A plain JavaScript input was already parsed and checked under the same
     // grammar the output runs as; only the TypeScript/JSX lowering crosses
     // grammars, so only it can turn an accepted input into invalid output.
-    if !source_type.is_typescript() && !source_type.is_jsx() {
+    if !source_type.is_typescript() && !source_type.is_jsx() || !needed {
         return Ok(());
     }
     // Everything oj serves runs as `type="module"`, so the bar is module
@@ -399,25 +405,26 @@ pub fn transform_for_bundle_map(
     };
     let allocator = Allocator::default();
     let mut program = parse(&allocator, path, source_text, source_type)?;
-    transform(&allocator, path, source_text, &opts, &mut program)?;
+    let check_emitted = transform(&allocator, path, source_text, &opts, &mut program)?;
     let codegen_options = CodegenOptions {
         source_map_path: Some(path.to_path_buf()),
         ..CodegenOptions::default()
     };
     let CodegenReturn { code, map, .. } =
         Codegen::new().with_options(codegen_options).build(&program);
-    validate_emitted(path, &code, source_type)?;
+    validate_emitted(path, &code, source_type, check_emitted)?;
     Ok((code, map.map(oxc_sourcemap::SourceMap::into_owned)))
 }
 
-/// TypeScript strip, JSX and (dev) React Refresh instrumentation.
+/// TypeScript strip, JSX and (dev) React Refresh instrumentation. Returns
+/// whether the emitted code must be checked again ([`emitted_check_needed`]).
 fn transform<'a>(
     allocator: &'a Allocator,
     path: &Path,
     source_text: &str,
     opts: &CompileOptions,
     program: &mut Program<'a>,
-) -> Result<(), CompileError> {
+) -> Result<bool, CompileError> {
     // oxc's TS enum transform panics without enum evaluation. Syntax checking
     // catches the early errors the grammar alone does not (a private field
     // outside a class, a duplicate binding): esbuild rejects these, and
@@ -433,6 +440,7 @@ fn transform<'a>(
             message: diagnostics_message!(semantic.diagnostics, source_text),
         });
     }
+    let check_emitted = emitted_check_needed(source_text, program, semantic.semantic.scoping());
     let scoping = semantic.semantic.into_scoping();
     let transform_ret =
         Transformer::new(allocator, path, &transform_options(path, source_text, opts))
@@ -443,25 +451,169 @@ fn transform<'a>(
             message: diagnostics_message!(transform_ret.diagnostics, source_text),
         });
     }
-    Ok(())
+    Ok(check_emitted)
+}
+
+/// Whether the JavaScript lowered from `program` has to be parsed and checked
+/// again (`validate_emitted`): the input was just checked by the same
+/// checker, so only what that check could not see is left for the output's.
+///
+/// A TypeScript file with no import or export is read as a script, and the
+/// output runs as a module: every strict-mode rule (`++eval`, `var let`, a
+/// legacy octal) is still to be applied, so such a file is always checked.
+/// A module (and a `.cts`, sloppy on both sides) was checked under the
+/// output's grammar already, and three things remain. The checker leaves a
+/// name declared twice (an overload, a merged namespace) and an export of a
+/// name nothing declares to tsc, so a file with either gets the check back.
+/// JSX accepts a reserved word as a tag's object, which lowers to a member
+/// expression no parser accepts (`<import.x />`), and an attribute string
+/// is exempt from the octal-escape rule the lowered object literal is not.
+fn emitted_check_needed(source_text: &str, program: &Program<'_>, scoping: &Scoping) -> bool {
+    use oxc_ast::ast::ModuleExportName;
+    use oxc_semantic::SymbolFlags;
+
+    let source_type = program.source_type;
+    if !source_type.is_typescript() && !source_type.is_jsx() {
+        return false;
+    }
+    if source_type.is_script() {
+        return true;
+    }
+    let declares = SymbolFlags::Value | SymbolFlags::Import;
+    let redeclared = scoping.symbol_ids().any(|id| {
+        scoping
+            .symbol_redeclarations(id)
+            .iter()
+            .filter(|r| r.flags.intersects(declares))
+            .nth(1)
+            .is_some()
+    });
+    if redeclared {
+        return true;
+    }
+    let unresolved_export = program.body.iter().any(|stmt| match stmt {
+        Statement::ExportNamedDeclaration(decl) => {
+            decl.specifiers.iter().any(|spec| match &spec.local {
+                // A specifier that refers to a type is dropped with it by
+                // the lowering; one that refers to nothing stays, and names
+                // nothing in the output.
+                ModuleExportName::IdentifierReference(ident) => {
+                    let reference = scoping.get_reference(ident.reference_id());
+                    reference.symbol_id().is_none_or(|symbol| {
+                        !reference.is_type() && !scoping.symbol_flags(symbol).intersects(declares)
+                    })
+                }
+                _ => false,
+            })
+        }
+        _ => false,
+    });
+    if unresolved_export {
+        return true;
+    }
+    source_type.is_jsx()
+        && (jsx_reserved_tag_object(source_text) || has_backslash_digit(source_text))
+}
+
+/// A tag written `<word.` where `word` is a reserved word; `this`, `null`,
+/// `true` and `false` read as expressions and are left out.
+fn jsx_reserved_tag_object(source: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "await",
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "debugger",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "enum",
+        "export",
+        "extends",
+        "finally",
+        "for",
+        "function",
+        "if",
+        "implements",
+        "import",
+        "in",
+        "instanceof",
+        "interface",
+        "let",
+        "new",
+        "package",
+        "private",
+        "protected",
+        "public",
+        "return",
+        "static",
+        "super",
+        "switch",
+        "throw",
+        "try",
+        "typeof",
+        "var",
+        "void",
+        "while",
+        "with",
+        "yield",
+    ];
+    let bytes = source.as_bytes();
+    let is_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    memchr::memchr_iter(b'<', bytes).any(|at| {
+        let mut i = at + 1;
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        let start = i;
+        while bytes.get(i).is_some_and(|b| is_name(*b)) {
+            i += 1;
+        }
+        if i == start || !RESERVED.contains(&&source[start..i]) {
+            return false;
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        bytes.get(i) == Some(&b'.')
+    })
+}
+
+/// A `\` followed by a digit: a legacy octal escape, or a `\8`/`\9`.
+fn has_backslash_digit(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    memchr::memchr_iter(b'\\', bytes).any(|i| bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
 }
 
 fn transform_options(path: &Path, source_text: &str, opts: &CompileOptions) -> TransformOptions {
     let mut options = TransformOptions::default();
+    // The dev server folds both tsconfig settings into its key; a compile
+    // that fixes neither (a bundle's) reads the nearest tsconfig once for
+    // the two.
+    let (set_semantics, verbatim) =
+        match (opts.class_field_set_semantics, opts.verbatim_module_syntax) {
+            (Some(set_semantics), Some(verbatim)) => (set_semantics, verbatim),
+            (set_semantics, verbatim) => {
+                let (found_set, found_verbatim) = tsconfig::transform_settings(path);
+                (
+                    set_semantics.unwrap_or(found_set),
+                    verbatim.unwrap_or(found_verbatim),
+                )
+            }
+        };
     // Vite honors the nearest tsconfig's class-field semantics; oxc's recipe for
     // `useDefineForClassFields: false` is exactly these two flags.
-    if opts
-        .class_field_set_semantics
-        .unwrap_or_else(|| tsconfig::class_field_set_semantics(path))
-    {
+    if set_semantics {
         options.assumptions.set_public_class_fields = true;
         options.typescript.remove_class_fields_without_initializer = true;
     }
     // Vite maps the tsconfig's `verbatimModuleSyntax` onto the transform's
     // `onlyRemoveTypeImports`.
-    options.typescript.only_remove_type_imports = opts
-        .verbatim_module_syntax
-        .unwrap_or_else(|| tsconfig::verbatim_module_syntax(path));
+    options.typescript.only_remove_type_imports = verbatim;
     let jsx = &mut options.jsx;
     jsx.jsx_plugin = true;
     if opts.jsx.is_classic() {
@@ -558,10 +710,7 @@ fn names_global(program: &Program, global: &str) -> bool {
 /// statement has no origin in the source, and a span past the source's end
 /// would fail the sourcemap builder.
 fn prepend_side_effect_import<'a>(allocator: &'a Allocator, program: &mut Program<'a>, url: &str) {
-    let src: &'a str = allocator.alloc_str(&format!(
-        "import {};",
-        serde_json::Value::String(url.into())
-    ));
+    let src: &'a str = allocator.alloc_str(&format!("import {};", crate::json_string(url)));
     let parsed = Parser::new(allocator, src, SourceType::mjs()).parse();
     for mut stmt in parsed.program.body.into_iter().rev() {
         if let Statement::ImportDeclaration(decl) = &mut stmt {
@@ -652,6 +801,138 @@ fn codegen(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    fn dev(path: &str, source: &str) -> Result<CompileOutput, CompileError> {
+        compile_module(Path::new(path), source, &CompileOptions::dev(), None)
+    }
+
+    /// `emitted_check_needed` for `source` at `path`, off the parse and the
+    /// semantic build the compile makes; the input must pass its own check.
+    fn needs_check(path: &str, source: &str) -> bool {
+        let allocator = Allocator::default();
+        let source_type = SourceType::from_path(path).unwrap();
+        let program = parse(&allocator, Path::new(path), source, source_type).unwrap();
+        let semantic = SemanticBuilder::new()
+            .with_check_syntax_error(true)
+            .build(&program);
+        assert!(semantic.diagnostics.is_empty(), "{source}");
+        emitted_check_needed(source, &program, semantic.semantic.scoping())
+    }
+
+    // The constructs the input's own check lets through and the emitted
+    // code's check is there for: each still reaches it.
+    #[test]
+    fn a_typescript_script_is_checked_as_the_module_it_runs_as() {
+        // No import or export: the input was read as a sloppy script, and
+        // every strict-mode rule is still to be applied.
+        let rejected = [
+            "++eval",
+            "arguments = 1",
+            "var let = 1",
+            "var static = 1",
+            "var yield = 1",
+            "var implements = 1",
+            "var interface = 1",
+            "var package = 1",
+            "var private = 1",
+            "var protected = 1",
+            "var public = 1",
+            "var await = 1",
+            "delete x",
+        ];
+        let strict_only = ["var a = 010", "var a = \"\\01\"", "if (a) function f() {}"];
+        for source in rejected.iter().chain(&strict_only) {
+            assert!(needs_check("/src/a.ts", source), "{source}");
+            assert!(needs_check("/src/a.tsx", source), "{source}");
+        }
+        for source in rejected {
+            assert!(dev("/src/a.ts", source).is_err(), "{source}");
+            assert!(dev("/src/a.tsx", source).is_err(), "{source}");
+        }
+        assert!(dev("/src/a.ts", "with (a) {}").is_err());
+        // A module was checked as one already.
+        assert!(!needs_check("/src/a.ts", "export const a: number = 1;\n"));
+        assert!(!needs_check(
+            "/src/a.tsx",
+            "export const x = <div.foo className=\"a\" />;\n"
+        ));
+        assert!(!needs_check(
+            "/src/a.jsx",
+            "export const x = <div className=\"a\" />;\n"
+        ));
+    }
+
+    #[test]
+    fn a_typescript_module_is_checked_for_what_the_checker_leaves_to_tsc() {
+        // A name declared twice as a value, and an export of a name nothing
+        // declares, are tsc's to reject in TypeScript; the lowered module
+        // fails the browser's parser.
+        for source in [
+            "export {};\nfunction a() {}\nfunction a() {}\n",
+            "export { nothing };\n",
+        ] {
+            assert!(needs_check("/src/a.ts", source), "{source}");
+            assert!(dev("/src/a.ts", source).is_err(), "{source}");
+        }
+        // Overloads and a type beside a value are the declarations
+        // TypeScript merges: still a compile, and only the overloads (two
+        // value declarations) send it to the check.
+        let overloads = "export function f(a: number): void;\nexport function f(a: unknown) {}\n";
+        let type_and_value = "export type P = { n: number };\nexport const P = 1;\n";
+        let interfaces = "interface I { a: 1 }\ninterface I { b: 2 }\nexport { I };\n";
+        assert!(needs_check("/src/a.ts", overloads));
+        assert!(!needs_check("/src/a.ts", type_and_value));
+        assert!(!needs_check("/src/a.ts", interfaces));
+        assert!(!needs_check(
+            "/src/a.ts",
+            "import { a } from \"./a\";\nexport { a };\n"
+        ));
+        let out = dev(
+            "/src/a.ts",
+            &format!("{overloads}{type_and_value}{interfaces}"),
+        )
+        .unwrap();
+        assert!(out.code.contains("function f"), "{}", out.code);
+    }
+
+    #[test]
+    fn a_jsx_tag_object_that_is_a_reserved_word_is_rejected() {
+        for source in [
+            "export const x = <import.met.url/>;",
+            "export const x = <for.x />;",
+            "export const x = < new.x />;",
+            "export const x = <typeof .x></typeof .x>;",
+        ] {
+            assert!(needs_check("/src/a.tsx", source), "{source}");
+            assert!(needs_check("/src/a.jsx", source), "{source}");
+            assert!(dev("/src/a.tsx", source).is_err(), "{source}");
+            assert!(dev("/src/a.jsx", source).is_err(), "{source}");
+        }
+        assert!(!needs_check("/src/a.tsx", "export const x = <this.Foo />;"));
+        assert!(dev("/src/a.tsx", "export const x = <this.Foo />;").is_ok());
+        assert!(!needs_check(
+            "/src/a.tsx",
+            "export const x = (a: number) => a < Foo.x;"
+        ));
+        assert!(!needs_check(
+            "/src/a.tsx",
+            "export type T = Array<import(\"./a\").A>;"
+        ));
+    }
+
+    #[test]
+    fn a_jsx_attribute_octal_escape_goes_to_the_emitted_check() {
+        // The checker exempts a JSX attribute's string from the strict-mode
+        // octal rule; the lowered property is held to it like any literal.
+        assert!(needs_check(
+            "/src/a.tsx",
+            "export const x = <a b=\"\\01\" />;"
+        ));
+        assert!(!needs_check(
+            "/src/a.tsx",
+            "export const x = <a b=\"\\x01\" />;"
+        ));
+    }
 
     #[test]
     fn stylex_compiles_before_typescript_and_reports_rules() {

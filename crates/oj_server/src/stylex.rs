@@ -239,6 +239,11 @@ pub(crate) fn pre_transform(
 
 /// Stores a served module's rules under its id (see [`module_id`]).
 pub(crate) fn record(state: &ServerState, url: &str, rules: &[oj_stylex::rules::StylexRule]) {
+    // Every served module passes here; without the plugin there is no store
+    // to key, so the id is not built.
+    if state.stylex.is_none() {
+        return;
+    }
     record_id(state, &module_id(&state.root, url), rules);
 }
 
@@ -255,29 +260,20 @@ pub(crate) fn record_id(state: &ServerState, id: &str, rules: &[oj_stylex::rules
 /// minus the HMR timestamp and a dependency's `v=` version (which the SSR id
 /// of the same file never carries); oj's own `/@` urls stay as they are.
 fn module_id(root: &Path, url: &str) -> String {
-    let url = strip_hmr_timestamp(url);
-    let url = match url.split_once('?') {
-        Some((path, query)) => {
-            // Only the dependency version Vite and oj add (`v=` and 8 hex
-            // digits): a user's own `v=` query is part of the id.
-            let dep_version = |kv: &&str| {
-                kv.strip_prefix("v=")
-                    .is_some_and(|v| v.len() == 8 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-            };
-            let kept: Vec<&str> = query.split('&').filter(|kv| !dep_version(kv)).collect();
-            if kept.is_empty() {
-                path.to_string()
-            } else {
-                format!("{path}?{}", kept.join("&"))
-            }
-        }
-        None => url,
+    // Only the dependency version Vite and oj add (`v=` and 8 hex digits):
+    // a user's own `v=` query is part of the id.
+    let dep_version = |kv: &str| {
+        kv.strip_prefix("v=")
+            .is_some_and(|v| v.len() == 8 && v.bytes().all(|b| b.is_ascii_hexdigit()))
     };
+    let url = crate::hmr::without_query_params(url, |kv| {
+        crate::hmr::is_hmr_timestamp(kv) || dep_version(kv)
+    });
     if let Some(path) = url.strip_prefix("/@fs/") {
         return format!("/{path}");
     }
     if crate::is_dev_server_path(url.split('?').next().unwrap_or(&url)) {
-        return url;
+        return url.into_owned();
     }
     format!("{}{url}", root.display())
 }

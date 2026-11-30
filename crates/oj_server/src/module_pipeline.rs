@@ -1,5 +1,6 @@
 use super::*;
 use oj_compiler::interop::{InteropKind, InteropTarget};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::SystemTime;
@@ -7,13 +8,14 @@ use std::time::SystemTime;
 /// A file's mtime and size: the warm-path key into `mtime_keys`.
 type FileStamp = (SystemTime, u64);
 
-type Compiled = (String, Arc<CachedModule>);
+/// A module with its memory cache key (all zero for one served uncached).
+pub(crate) type Compiled = (oj_cache::ModuleKey, Arc<CachedModule>);
 
 pub(crate) async fn ensure_module(
     state: &Arc<ServerState>,
     file: &Path,
     url: &str,
-) -> Result<(String, Arc<CachedModule>), String> {
+) -> Result<Compiled, String> {
     ensure_module_from(state, file, url, None).await
 }
 
@@ -25,7 +27,7 @@ pub(crate) async fn ensure_module_from(
     file: &Path,
     url: &str,
     preloaded: Option<String>,
-) -> Result<(String, Arc<CachedModule>), String> {
+) -> Result<Compiled, String> {
     ensure_module_as(state, file, url, preloaded, None).await
 }
 
@@ -38,7 +40,7 @@ pub(crate) async fn ensure_module_as(
     url: &str,
     preloaded: Option<String>,
     transform_id: Option<&str>,
-) -> Result<(String, Arc<CachedModule>), String> {
+) -> Result<Compiled, String> {
     let ext = file.extension().and_then(|e| e.to_str());
     let react_svg = ext == Some("svg")
         && url
@@ -59,8 +61,10 @@ pub(crate) async fn ensure_module_as(
     // container asks every `load` before vite:asset's answers with the url,
     // so the plugin's module wins when it returns one. The read below is
     // the plugin's alone: an asset's bytes are no source.
+    // The id the plugin hooks see, once for every hook of this request.
+    let hook = hook_id(file, url);
     let asset = !react_svg && !svgr_candidate && is_asset_path(&state.root, file);
-    if asset && !plugin_claims_asset(state, file, url) {
+    if asset && !plugin_claims_asset(state, &hook, url) {
         return Ok(register_uncached(
             state,
             url,
@@ -73,7 +77,7 @@ pub(crate) async fn ensure_module_as(
         None => file_stamp(file).await,
     };
     let track = serves_tracked(state, file, preloaded.is_some());
-    if let Some(hit) = warm_hit(state, file, url, stamp) {
+    if let Some(hit) = warm_hit(state, &hook, url, stamp) {
         // The cache serves the bytes its last load read (same stat).
         if track && !state.content.served_again(file) {
             if let Some(hash) = crate::file_content_hash(file) {
@@ -86,7 +90,7 @@ pub(crate) async fn ensure_module_as(
     let is_dep = is_dep_module(url, file);
     let (source, from_disk) = match preloaded {
         Some(source) => (source, false),
-        None if asset => match plugin_load(state, file, url, is_dep).await? {
+        None if asset => match plugin_load(state, file, &hook, url, is_dep).await? {
             Some(source) => (source, false),
             None => {
                 return Ok(register_uncached(
@@ -96,7 +100,7 @@ pub(crate) async fn ensure_module_as(
                 ))
             }
         },
-        None => load_source(state, file, url, is_dep).await?,
+        None => load_source(state, file, &hook, url, is_dep).await?,
     };
     // The svg's own bytes, for the URL module a declined candidate falls
     // back to (its inlining reads nothing then); a plugin's `load` output
@@ -108,10 +112,10 @@ pub(crate) async fn ensure_module_as(
             .served(file, crate::bytes_hash(source.as_bytes()));
     }
     record_glob_importer(state, file, url, &source);
-    let transform_id = transform_id.map_or_else(|| hook_id(file, url), str::to_string);
+    let transform_id = transform_id.unwrap_or(&hook);
     if ext == Some("css") && is_tailwind_css(&source) {
         let pre =
-            plugin_transform_phase(state, file, &transform_id, source, is_dep, Some("pre")).await?;
+            plugin_transform_phase(state, file, transform_id, source, is_dep, Some("pre")).await?;
         let (css, imported) = compile_tailwind(state, file, url, &pre.code).await?;
         // Vite's dev css rewrites a sheet's urls to served paths, so the
         // `<style>` the JS wrapper injects resolves them from any page.
@@ -119,7 +123,7 @@ pub(crate) async fn ensure_module_as(
         let css = crate::style_file::rewrite_relative_urls(&css, dir, |f| url_of(&state.root, f));
         let (css, assets) = rewrite_sheet_urls(state, file, "client", &css)?;
         let normal =
-            plugin_transform_phase(state, file, &transform_id, css, is_dep, Some("normal")).await?;
+            plugin_transform_phase(state, file, transform_id, css, is_dep, Some("normal")).await?;
         let module = CachedModule {
             is_boundary: true,
             kind: "css".into(),
@@ -144,6 +148,7 @@ pub(crate) async fn ensure_module_as(
         state,
         file,
         url,
+        &hook,
         &source_hash,
         is_server,
         stamp,
@@ -171,7 +176,7 @@ pub(crate) async fn ensure_module_as(
         // Vite's StyleX pass (`enforce: 'pre'`) runs before the server-fn
         // rewrite, so the stub keeps the module's rules, which its SSR compile
         // records under the same id.
-        if let Some(pre) = crate::stylex::pre_transform(state, &hook_id(file, url), &source)? {
+        if let Some(pre) = crate::stylex::pre_transform(state, &hook, &source)? {
             module.stylex_rules = pre.rules;
         }
         let module = Arc::new(module);
@@ -183,8 +188,8 @@ pub(crate) async fn ensure_module_as(
     // source, ahead of the app's transforms and oj's CJS-interop rewrite (off
     // the async workers: a large module's compile is real work).
     let (source, stylex_map, stylex_rules) = match &state.stylex {
-        Some(plugin) if plugin.handles(&transform_id, &source) => {
-            let (st, id) = (Arc::clone(state), transform_id.clone());
+        Some(plugin) if plugin.handles(transform_id, &source) => {
+            let (st, id) = (Arc::clone(state), transform_id.to_string());
             let pre = tokio::task::spawn_blocking(move || {
                 crate::stylex::pre_transform(&st, &id, &source).map(|pre| {
                     pre.unwrap_or_else(|| crate::stylex::PreTransformed::unchanged(source))
@@ -201,7 +206,7 @@ pub(crate) async fn ensure_module_as(
     // (css_serve). Any other module goes through the whole chain.
     let phase = |slot| is_stylesheet.then_some(slot);
     let mut transformed =
-        plugin_transform_phase(state, file, &transform_id, source, is_dep, phase("pre")).await?;
+        plugin_transform_phase(state, file, transform_id, source, is_dep, phase("pre")).await?;
     if let Some(map) = stylex_map {
         transformed.maps.insert(0, map);
     }
@@ -220,15 +225,9 @@ pub(crate) async fn ensure_module_as(
         // Vite's url replacer runs in vite:css, before the "normal" slot.
         let (compiled, assets) = rewrite_sheet_urls(state, file, "client", &compiled)?;
         css.deps.extend(assets);
-        let normal = plugin_transform_phase(
-            state,
-            file,
-            &transform_id,
-            compiled,
-            is_dep,
-            phase("normal"),
-        )
-        .await?;
+        let normal =
+            plugin_transform_phase(state, file, transform_id, compiled, is_dep, phase("normal"))
+                .await?;
         transformed.watch_files.extend(normal.watch_files);
         normal.code
     } else {
@@ -358,12 +357,13 @@ pub(crate) async fn ensure_module_as(
             state,
             file,
             url,
+            &hook,
             &source_hash,
             is_server,
             stamp,
             baked,
             Some(&CompileKey {
-                key: key.clone(),
+                key,
                 class_field_semantics,
                 verbatim_module_syntax,
                 importer_format,
@@ -401,19 +401,18 @@ fn kind_of_ext(ext: Option<&str>) -> CompileKind {
 /// to every `load`: a function-form `load` that answers `null` for every
 /// image would otherwise cost an RPC per image on every page load, since a
 /// url module is not cached.
-fn plugin_claims_asset(state: &ServerState, file: &Path, url: &str) -> bool {
+fn plugin_claims_asset(state: &ServerState, hook: &str, url: &str) -> bool {
     if !state.plugins_have_load {
         return false;
     }
     let Some(host) = state.plugins.as_ref() else {
         return false;
     };
-    let id = hook_id(file, url);
     let queried = url.split_once('?').is_some_and(|(_, q)| !q.is_empty());
     if queried {
-        host.hook_wants_load(&id)
+        host.hook_wants_load(hook)
     } else {
-        host.hook_names_module(&id)
+        host.hook_names_module(hook)
     }
 }
 
@@ -460,16 +459,25 @@ fn url_asset_module_with(
 fn register_uncached(state: &ServerState, url: &str, module: CachedModule) -> Compiled {
     let module = Arc::new(module);
     register_in_graph(state, url, &module);
-    (String::new(), module)
+    ([0; 32], module)
 }
 
-fn memory_hit(state: &ServerState, url: &str, key: &str) -> Option<Arc<CachedModule>> {
+fn memory_hit(
+    state: &ServerState,
+    url: &str,
+    key: &oj_cache::ModuleKey,
+) -> Option<Arc<CachedModule>> {
     let module = memory_get(state, url, key)?;
     register_in_graph(state, url, &module);
     Some(module)
 }
 
-fn store_module(state: &ServerState, url: &str, key: &str, module: &Arc<CachedModule>) {
+fn store_module(
+    state: &ServerState,
+    url: &str,
+    key: &oj_cache::ModuleKey,
+    module: &Arc<CachedModule>,
+) {
     memory_put(state, url, key, module);
     register_in_graph(state, url, module);
 }
@@ -490,16 +498,17 @@ fn serves_tracked(state: &ServerState, file: &Path, preloaded: bool) -> bool {
 }
 
 /// The memory-cached module for an unchanged file, found without reading it.
+/// `hook` is the file's hook id, the importer id its package type is read for.
 fn warm_hit(
     state: &ServerState,
-    file: &Path,
+    hook: &str,
     url: &str,
     stamp: Option<FileStamp>,
 ) -> Option<Compiled> {
     let (mtime, size) = stamp?;
     // A package.json that changed how Node reads the file changes the
     // compile's key, though the file itself is as it was.
-    if !state.importer_formats.current(url, file) {
+    if !state.importer_formats.current(url, hook) {
         return None;
     }
     let key = state
@@ -508,13 +517,14 @@ fn warm_hit(
         .unwrap()
         .get(url)
         .filter(|(t, s, _)| *t == mtime && *s == size)
-        .map(|(_, _, k)| k.clone())?;
+        .map(|(_, _, k)| *k)?;
     let module = memory_hit(state, url, &key)?;
     Some((key, module))
 }
 
 /// The plugin hook id: the file path WITH the url's query, like Vite (the router
-/// code-splitter emits a different variant per query, keyed off the id).
+/// code-splitter emits a different variant per query, keyed off the id). Also
+/// the id Vite's import analysis reads a module's package type for.
 fn hook_id(file: &Path, url: &str) -> String {
     match url.split_once('?') {
         Some((_, q)) => format!("{}?{}", file.display(), q),
@@ -527,10 +537,11 @@ fn hook_id(file: &Path, url: &str) -> String {
 async fn load_source(
     state: &ServerState,
     file: &Path,
+    hook: &str,
     url: &str,
     is_dep: bool,
 ) -> Result<(String, bool), String> {
-    if let Some(code) = plugin_load(state, file, url, is_dep).await? {
+    if let Some(code) = plugin_load(state, file, hook, url, is_dep).await? {
         return Ok((code, false));
     }
     let source = bytes_to_string(
@@ -581,6 +592,7 @@ pub(crate) fn plugin_claims_url(state: &ServerState, url: &str) -> bool {
 async fn plugin_load(
     state: &ServerState,
     file: &Path,
+    load_id: &str,
     url: &str,
     is_dep: bool,
 ) -> Result<Option<String>, String> {
@@ -595,8 +607,7 @@ async fn plugin_load(
     let Some(host) = &state.plugins else {
         return Ok(None);
     };
-    let load_id = hook_id(file, url);
-    if !host.hook_wants_load(&load_id) {
+    if !host.hook_wants_load(load_id) {
         if plugins::hook_gate_debug() {
             eprintln!("oj: hook gate skipped load for {load_id}");
         }
@@ -604,7 +615,7 @@ async fn plugin_load(
     }
     // A throwing `load` fails the module like Vite (500 + overlay),
     // rather than silently reading the disk file it meant to replace.
-    host.load(&load_id)
+    host.load(load_id)
         .await
         .map_err(|e| format!("plugin load error for {url}:\n{e}"))
 }
@@ -631,7 +642,7 @@ fn record_glob_importer(state: &ServerState, file: &Path, url: &str, source: &st
 }
 
 struct CompileKey {
-    key: String,
+    key: oj_cache::ModuleKey,
     /// tsconfig class-field semantics, decided ONCE from the real path: the
     /// compile may run on a synthetic one (`x.svg` -> `x.svg.tsx`).
     class_field_semantics: bool,
@@ -672,12 +683,14 @@ fn imports_stamp_known(state: &ServerState, url: &str) -> u64 {
 /// `imports_stamp` is the newest HMR stamp among the module's imports (see
 /// [`imports_stamp_of`]), folded in so an unchanged importer recompiles after
 /// a dep update and its import carries the new `?t=`, and so a cached compile
-/// is found only under the stamps it bakes in.
+/// is found only under the stamps it bakes in. `importer` is the id Vite's
+/// import analysis has for the module, its hook id.
 #[allow(clippy::too_many_arguments)]
 fn compile_key(
     state: &ServerState,
     file: &Path,
     url: &str,
+    importer: &str,
     source: &oj_cache::SourceHash,
     is_server: bool,
     stamp: Option<FileStamp>,
@@ -720,10 +733,7 @@ fn compile_key(
     let importer_format = pinned
         .map(|pinned| pinned.importer_format)
         .unwrap_or_else(|| {
-            crate::plugin_routes::importer_format(
-                &state.importer_formats,
-                &crate::plugin_routes::importer_id(file, url),
-            )
+            crate::plugin_routes::importer_format(&state.importer_formats, importer)
         });
     state.importer_formats.compiled(url, importer_format);
     if importer_format.esm {
@@ -752,7 +762,7 @@ fn compile_key(
             .mtime_keys
             .lock()
             .unwrap()
-            .insert(url.to_string(), (mtime, size, key.clone()));
+            .insert(url.to_string(), (mtime, size, key));
     }
     CompileKey {
         key,
@@ -938,11 +948,11 @@ async fn css_prepass(
             }
             Err(e) => {
                 eprintln!("oj: postcss failed for {url}: {e}");
-                source
+                source.into_owned()
             }
         }
     } else {
-        source
+        source.into_owned()
     };
     if !oj_css::is_css_module(url) {
         return Ok(source);
@@ -1189,7 +1199,7 @@ fn is_own_bundle(state: &ServerState, dep_map: &optimize::DepMap, spec: &str, id
 
 fn is_resolver_answer(state: &ServerState, spec: &str, id: &str) -> bool {
     let answers = state.resolver_answers.lock().unwrap();
-    answers.contains(&(spec.to_string(), id.to_string()))
+    answers.get(spec).is_some_and(|files| files.contains(id))
 }
 
 fn is_native_resolution(state: &ServerState, file: &Path, spec: &str, id: &str) -> bool {
@@ -1722,10 +1732,11 @@ impl ImportRewrite<'_> {
         }
         // A CJS dep missing from the pre-bundle registers here too (Vite's
         // registerMissingImport): the destructure reads off the FUTURE bundle.
-        if let Some(m) = self.register_missing_dep(spec, &job.state.resolver) {
+        // One resolution serves it and the served-dep check below.
+        let resolved = job.state.resolver.resolve_from(&job.file, spec).ok()?;
+        if let Some(m) = self.register_missing_dep_at(spec, &resolved) {
             return m.needs_interop.then(|| dep_target(m));
         }
-        let resolved = job.state.resolver.resolve_from(&job.file, spec).ok()?;
         let in_node_modules = resolved
             .components()
             .any(|c| c.as_os_str() == "node_modules");
@@ -1758,6 +1769,15 @@ impl ImportRewrite<'_> {
         }
         let resolved = resolver.resolve_from(&job.file, spec).ok()?;
         register_missing_import(&job.state, spec, &resolved)
+    }
+
+    /// [`Self::register_missing_dep`] for a specifier the caller resolved.
+    fn register_missing_dep_at(&self, spec: &str, resolved: &Path) -> Option<optimize::DepMeta> {
+        let job = self.job;
+        if job.is_server || !may_register_import(&job.state, &job.dir, spec) {
+            return None;
+        }
+        register_missing_import(&job.state, spec, resolved)
     }
 }
 
@@ -1936,27 +1956,31 @@ pub(crate) fn sheet_url(url: &str) -> &str {
 
 /// The graph node an import names: its file, or a stylesheet's `?inline`
 /// module.
-fn import_node(spec: &str) -> PathBuf {
+fn import_node(spec: &str) -> Cow<'_, Path> {
     let (path, query) = spec.split_once('?').unwrap_or((spec, ""));
     let style = Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(is_style_ext);
     if style && query.split('&').any(|kv| kv == "inline") {
-        PathBuf::from(format!("{path}?inline"))
+        Cow::Owned(PathBuf::from(format!("{path}?inline")))
     } else {
-        PathBuf::from(path)
+        Cow::Borrowed(Path::new(path))
     }
 }
 
-/// A sheet's url and its `?direct` and `?inline` requests: what an
-/// invalidation of its file forgets.
-pub(crate) fn url_variants(url: &str) -> [String; 3] {
-    [
-        url.to_string(),
-        format!("{url}?direct"),
-        format!("{url}?inline"),
-    ]
+/// Calls `each` with a sheet's url and its `?direct` and `?inline` requests:
+/// what an invalidation of its file forgets. One buffer serves both
+/// variants, as an update's chain can run to hundreds of modules.
+pub(crate) fn for_url_variants(url: &str, mut each: impl FnMut(&str)) {
+    each(url);
+    let mut variant = String::with_capacity(url.len() + "?direct".len());
+    variant.push_str(url);
+    variant.push_str("?direct");
+    each(&variant);
+    variant.truncate(url.len());
+    variant.push_str("?inline");
+    each(&variant);
 }
 
 pub(crate) fn register_in_graph(state: &ServerState, url: &str, module: &CachedModule) {
@@ -1978,7 +2002,9 @@ pub(crate) fn register_in_graph(state: &ServerState, url: &str, module: &CachedM
     }
     let mut graph = state.graph.lock().unwrap();
     let local = |s: &&String| s.starts_with('/') && !state.oj_paths.owns(s) && !is_worker_query(s);
-    let mut local_imports: Vec<PathBuf> = module
+    // Borrowed from the module's own import list: a warm re-register of an
+    // unchanged module allocates nothing for them.
+    let mut local_imports: Vec<Cow<'_, Path>> = module
         .imports
         .iter()
         .filter(local)
@@ -1992,29 +2018,27 @@ pub(crate) fn register_in_graph(state: &ServerState, url: &str, module: &CachedM
     // node of that url, the file's own module when it is one. After the real
     // imports: `named` below pairs those by position.
     let sheet = crate::css_serve::is_style_url(url);
-    let post_watch = state
-        .post_watch
-        .lock()
-        .unwrap()
-        .get(url)
-        .cloned()
-        .unwrap_or_default();
+    // Read under its lock, which nothing below takes: css_post, the writer,
+    // holds it alone.
+    let post_watched = state.post_watch.lock().unwrap();
+    let post_watch: &[String] = post_watched.get(url).map_or(&[], Vec::as_slice);
     if !module.watch_files.is_empty() || !post_watch.is_empty() {
         // One pass, whatever the list's length: Tailwind's sheet watches
         // every source of the app, and is registered each time it is served.
-        let mut have: std::collections::HashSet<PathBuf> = local_imports.iter().cloned().collect();
+        let mut have: HashSet<Cow<'_, Path>> = local_imports.iter().cloned().collect();
         let mut watch_only = Vec::new();
-        for file in module.watch_files.iter().chain(&post_watch) {
+        for file in module.watch_files.iter().chain(post_watch) {
             let node = if sheet {
                 crate::hmr::watch_node(state, Path::new(file))
             } else {
                 crate::hmr::watch_url_node(state, Path::new(file))
             };
-            if node != Path::new(url) && have.insert(node.clone()) {
-                local_imports.push(node.clone());
+            if node != Path::new(url) && !have.contains(node.as_path()) {
                 if !sheet {
-                    watch_only.push(node);
+                    watch_only.push(node.clone());
                 }
+                local_imports.push(Cow::Owned(node.clone()));
+                have.insert(Cow::Owned(node));
             }
         }
         if !sheet {
@@ -2038,7 +2062,7 @@ pub(crate) fn register_in_graph(state: &ServerState, url: &str, module: &CachedM
         .filter(local)
         .zip(&local_imports)
         .filter(|(s, _)| !s.starts_with("/@oj-deps/"))
-        .map(|(s, node)| (node.as_path(), s.as_str()));
+        .map(|(s, node)| (&**node, s.as_str()));
     graph.set_import_urls(Path::new(url), named);
     // Not a sheet's watch files: no page holds one (Vite's css-analysis
     // ignores what `updateModuleInfo` returns for its file-only entries).
@@ -2338,7 +2362,7 @@ pub(crate) fn interop_node_builtins(source: &str, file: &Path) -> Option<String>
 
 #[cfg(test)]
 mod tests {
-    use super::{graph_url, import_node, sheet_url, url_variants};
+    use super::{for_url_variants, graph_url, import_node, sheet_url};
     use std::path::PathBuf;
 
     #[test]
@@ -2370,9 +2394,15 @@ mod tests {
             "/index.html?html-proxy&direct&index=0.css"
         );
         assert_eq!(graph_url("/src/a.ts?tsr-split=x"), "/src/a.ts?tsr-split=x");
-        for url in url_variants("/src/a.scss") {
-            assert_eq!(sheet_url(&url), "/src/a.scss", "{url}");
-        }
+        let mut variants = Vec::new();
+        for_url_variants("/src/a.scss", |url| {
+            assert_eq!(sheet_url(url), "/src/a.scss", "{url}");
+            variants.push(url.to_string());
+        });
+        assert_eq!(
+            variants,
+            ["/src/a.scss", "/src/a.scss?direct", "/src/a.scss?inline"]
+        );
     }
 
     #[test]

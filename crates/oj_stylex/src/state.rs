@@ -2,6 +2,7 @@
 // parity: babel-plugin src/utils/state-manager.js (traversal-state subset)
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::fxhash::FxHashMap;
 
@@ -138,8 +139,9 @@ pub struct CompileState<'a> {
     /// fixed per compile): otherwise every evaluated reference re-walks the fs.
     import_resolutions: FxHashMap<String, Option<String>>,
     /// Theme-file proxies by import symbol: the `seen` cache is per entry, so
-    /// every evaluated reference would otherwise re-hash the var group.
-    theme_proxies: Vec<(SymbolId, VarGroupProxy)>,
+    /// every evaluated reference would otherwise re-hash the var group. Shared
+    /// as the value every reference evaluates to.
+    theme_proxies: Vec<(SymbolId, Rc<VarGroupProxy>)>,
 }
 
 impl<'a> CompileState<'a> {
@@ -214,14 +216,14 @@ impl<'a> CompileState<'a> {
         }
     }
 
-    pub fn theme_proxy(&self, symbol: SymbolId) -> Option<&VarGroupProxy> {
+    pub fn theme_proxy(&self, symbol: SymbolId) -> Option<&Rc<VarGroupProxy>> {
         self.theme_proxies
             .iter()
             .find(|(s, _)| *s == symbol)
             .map(|(_, proxy)| proxy)
     }
 
-    pub fn record_theme_proxy(&mut self, symbol: SymbolId, proxy: VarGroupProxy) {
+    pub fn record_theme_proxy(&mut self, symbol: SymbolId, proxy: Rc<VarGroupProxy>) {
         self.theme_proxies.push((symbol, proxy));
     }
 

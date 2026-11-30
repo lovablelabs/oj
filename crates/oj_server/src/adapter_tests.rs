@@ -194,6 +194,13 @@ fn urldecode_handles_every_malformed_escape() {
     assert_eq!(urldecode("a%2520b"), "a%20b");
     // Invalid UTF-8 becomes replacement characters instead of panicking.
     assert!(!urldecode("%ff%fe").is_empty());
+    // A path with no escape is handed back as it came; one with an escape
+    // is decoded into a string of its own.
+    assert!(matches!(
+        urldecode("src/App.tsx"),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    assert!(matches!(urldecode("a%20b"), std::borrow::Cow::Owned(_)));
 }
 
 #[test]

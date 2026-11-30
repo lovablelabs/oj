@@ -118,6 +118,12 @@ fn dedup_in_order(items: Vec<String>) -> Vec<String> {
 }
 
 fn has_module_syntax(_path: &Path, source_text: &str) -> bool {
+    // An import or export declaration spells its keyword out, so a source
+    // with neither word (most CommonJS) is spared the parse; one with the
+    // word in a comment or a string still goes to the parse, which decides.
+    if !crate::scan(&crate::F_IMPORT, source_text) && !crate::scan(&crate::F_EXPORT, source_text) {
+        return false;
+    }
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source_text, SourceType::mjs()).parse();
     !parsed.fatal_error && parsed.program.body.iter().any(is_module_statement)
@@ -871,6 +877,22 @@ impl<'a> Visit<'a> for ExportNameReader<'_> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn module_syntax_is_decided_by_the_parse_once_a_keyword_appears() {
+        let path = Path::new("/node_modules/dep/index.js");
+        assert!(!has_module_syntax(
+            path,
+            "const a = require(\"b\");\nmodule.exports = a;\n"
+        ));
+        assert!(!has_module_syntax(
+            path,
+            "// import nothing\nexports.a = 1;\n"
+        ));
+        assert!(!has_module_syntax(path, "const s = \"export default\";\n"));
+        assert!(has_module_syntax(path, "export const a = 1;\n"));
+        assert!(has_module_syntax(path, "import a from \"b\";\n"));
+    }
 
     #[test]
     fn ts_compiled_export_star_helper_becomes_a_reexport() {

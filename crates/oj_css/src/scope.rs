@@ -195,14 +195,21 @@ fn is_composes(prop: &str) -> bool {
     prop.eq_ignore_ascii_case("composes") || prop.eq_ignore_ascii_case("compose-with")
 }
 
+/// Whether `s` ends in `suffix`, in any letter case.
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 fn is_keyframes(name: &str) -> bool {
-    name.to_ascii_lowercase().ends_with("keyframes")
+    ends_with_ignore_ascii_case(name, "keyframes")
 }
 
 /// local-by-default's `/animation(-name)?$/i`.
 fn is_animation(prop: &str) -> bool {
-    let lower = prop.trim().to_ascii_lowercase();
-    lower.ends_with("animation") || lower.ends_with("animation-name")
+    let prop = prop.trim();
+    ends_with_ignore_ascii_case(prop, "animation")
+        || ends_with_ignore_ascii_case(prop, "animation-name")
 }
 
 impl Scoper<'_> {
@@ -220,7 +227,11 @@ impl Scoper<'_> {
         // rule's `raws.semicolon` (whether its last declaration ended in
         // `;`) stays, so a last declaration without one takes the `;`
         // from the one now last.
-        let mut removed: Vec<bool> = vec![false; items.len()];
+        let mut removed: Vec<bool> = if in_rule {
+            vec![false; items.len()]
+        } else {
+            Vec::new()
+        };
         if in_rule {
             for (i, item) in items.iter().enumerate() {
                 if let Item::Decl { prop, .. } = item {
@@ -249,12 +260,12 @@ impl Scoper<'_> {
                 }
             }
         }
+        // Outside a rule nothing is removed, and `removed` is empty.
+        let is_removed = |i: usize| removed.get(i).copied().unwrap_or(false);
         for (i, item) in items.iter().enumerate() {
             match item {
                 Item::Gap(s) => {
-                    if removed.get(i + 1).copied().unwrap_or(false)
-                        && matches!(items.get(i + 1), Some(Item::Decl { .. }))
-                    {
+                    if is_removed(i + 1) && matches!(items.get(i + 1), Some(Item::Decl { .. })) {
                         // The declaration's `raws.before`: the whitespace
                         // after the last comment of the gap.
                         let kept = &s[..s.trim_end().len()];
@@ -265,7 +276,7 @@ impl Scoper<'_> {
                     self.light.push_str(s);
                 }
                 Item::Semi => {
-                    if !removed[i] {
+                    if !is_removed(i) {
                         self.out.push(';');
                     }
                     self.light.push(';');
@@ -277,7 +288,7 @@ impl Scoper<'_> {
                         self.light.push(':');
                         self.light.push_str(value);
                     }
-                    if removed[i] {
+                    if is_removed(i) {
                         // A removed last declaration ends at the block's
                         // `}`: the whitespace before it is the block's
                         // `raws.after`, which stays.
@@ -307,9 +318,7 @@ impl Scoper<'_> {
                         self.both(selector);
                     } else {
                         let trimmed = selector.trim_end();
-                        let (scoped, light) = self.localize_selector(trimmed);
-                        self.out.push_str(&scoped);
-                        self.light.push_str(&light);
+                        self.localize_selector(trimmed);
                         self.both(&selector[trimmed.len()..]);
                         // scope exports a rule's animation references right
                         // after its selector, nested rules' included.
@@ -374,17 +383,21 @@ impl Scoper<'_> {
         }
         let lead = &params[..params.len() - params.trim_start().len()];
         let trail = &params[params.trim_end().len()..];
-        self.order.push(Walk::Keyframes(css_unescape(name)));
+        self.order
+            .push(Walk::Keyframes(css_unescape(name).into_owned()));
         format!("{lead}{}{trail}", self.names.sheet_name(name))
     }
 
-    /// A selector's locals scoped: (the selector, the one for lightningcss).
-    fn localize_selector(&mut self, selector: &str) -> (String, String) {
-        let mut out = String::with_capacity(selector.len() + 16);
-        let mut light = String::with_capacity(selector.len() + 16);
+    /// A selector's locals scoped, written to the sheet and to the one for
+    /// lightningcss (the buffers are lent to `scan`, which borrows `self`
+    /// for the names and the walk order).
+    fn localize_selector(&mut self, selector: &str) {
+        let mut out = std::mem::take(&mut self.out);
+        let mut light = std::mem::take(&mut self.light);
         let mut ctx = Ctx::fresh(false, false);
         self.scan(selector, &mut ctx, &mut out, &mut light, Some(false));
-        (out, light)
+        self.out = out;
+        self.light = light;
     }
 
     /// local-by-default's `transform` over a selector list; `top`:
@@ -475,14 +488,14 @@ impl Scoper<'_> {
                             light.push_str(&format!(":global({}{raw})", c as char));
                         }
                         if self.export_globals {
-                            self.order.push(Walk::Global(local));
+                            self.order.push(Walk::Global(local.into_owned()));
                         }
                     } else {
                         out.push(c as char);
                         out.push_str(&self.names.sheet_name(raw));
                         light.push(c as char);
                         light.push_str(raw);
-                        self.order.push(Walk::Local(local));
+                        self.order.push(Walk::Local(local.into_owned()));
                     }
                     i = end;
                     ctx.last_was_spacing = false;
@@ -593,7 +606,8 @@ impl Scoper<'_> {
                                 out.push_str(&self.names.sheet_name(name));
                                 out.push_str(&rest[open + 1 + close + 1..]);
                                 if export {
-                                    self.order.push(Walk::Local(css_unescape(name)));
+                                    self.order
+                                        .push(Walk::Local(css_unescape(name).into_owned()));
                                 }
                                 after_comma = false;
                                 continue;

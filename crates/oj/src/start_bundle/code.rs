@@ -453,16 +453,10 @@ impl Plugin for StartCodePlugin {
             Cow::Owned(out) => {
                 // The rewrites keep every line: a line map, as Vite's own
                 // (and Start's compiler) return one.
-                let map = Some(oj_compiler::line_map_json(id, original, &out))
-                    .and_then(|json| {
-                        oxc_sourcemap::SourceMap::from_json_string(&json)
-                            .ok()
-                            .map(|m| m.into_owned())
-                    })
-                    .map_or(rolldown_plugin::HookTransformOutputMap::Omitted, Into::into);
+                let map = oj_compiler::line_map(id, original, &out);
                 Some(HookTransformOutput {
                     code: Some(out),
-                    map,
+                    map: rolldown_plugin::HookTransformOutputMap::Sourcemap(Box::new(map)),
                     ..Default::default()
                 })
             }

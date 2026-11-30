@@ -99,13 +99,13 @@ pub fn compile_css_with_scope_source(
 /// lightningcss pass touches it; a lowered one is printed by lightningcss.
 pub fn compile_css_for_build(
     url: &str,
-    source: &str,
+    source: String,
     resolve: &CssResolve<'_>,
     lowered: bool,
 ) -> Result<CssOutput, String> {
     if !resolve.minify && !lowered {
         return Ok(CssOutput {
-            css: source.to_string(),
+            css: source,
             exports: None,
         });
     }
@@ -114,20 +114,21 @@ pub fn compile_css_for_build(
         skip_lowering: resolve.minify && !lowered,
         ..Mode::default()
     };
-    compile_css_depth(url, source, None, mode, resolve, 0)
+    compile_css_depth(url, &source, None, mode, resolve, 0)
 }
 
 /// [`compile_scoped_css_with`] for a build; `lowered` as in
-/// [`compile_css_for_build`].
+/// [`compile_css_for_build`]. The sheet is taken by value: the one that
+/// skips lightningcss is the output.
 pub fn compile_scoped_css_for_build(
     url: &str,
-    source: &str,
+    source: String,
     resolve: &CssResolve<'_>,
     lowered: bool,
 ) -> Result<CssOutput, String> {
     if !resolve.minify && !lowered {
         return Ok(CssOutput {
-            css: source.to_string(),
+            css: source,
             exports: None,
         });
     }
@@ -137,7 +138,7 @@ pub fn compile_scoped_css_for_build(
         skip_lowering: resolve.minify && !lowered,
         ..Mode::default()
     };
-    compile_css_depth(url, source, None, mode, resolve, 0)
+    compile_css_depth(url, &source, None, mode, resolve, 0)
 }
 
 /// A build compile of a CSS module [`scope_css_module`] already scoped.

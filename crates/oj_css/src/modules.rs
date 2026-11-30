@@ -162,6 +162,9 @@ pub(crate) enum ScopedNames<'a> {
     Default {
         css: &'a str,
         hash: String,
+        /// The byte offset of every `\r` and `\n` in `css`, ascending: a
+        /// name's line is the count before its first occurrence.
+        breaks: Vec<usize>,
     },
     Pattern(GenericNames),
 }
@@ -192,10 +195,15 @@ impl<'a> ScopedNames<'a> {
                 Self::Pattern(GenericNames::new(pattern, &file, context, hash_prefix))
             }
             None => {
-                let digest = string_hash(&format!("{}{css}", hash_prefix.unwrap_or("")));
+                let digest = string_hash(hash_prefix.unwrap_or(""), css);
                 let mut hash = base36(digest);
                 hash.truncate(5);
-                Self::Default { css, hash }
+                let breaks = css
+                    .bytes()
+                    .enumerate()
+                    .filter_map(|(i, b)| matches!(b, b'\r' | b'\n').then_some(i))
+                    .collect();
+                Self::Default { css, hash, breaks }
             }
         }
     }
@@ -208,16 +216,15 @@ impl<'a> ScopedNames<'a> {
     /// becomes `-31-0` once generic-names sanitizes it).
     pub(crate) fn sheet_name(&self, raw: &str) -> String {
         match self {
-            Self::Default { css, hash } => {
-                // `css.substr(0, i).split(/[\r\n]/).length`: a missing name
-                // (i = -1) takes nothing, so line 1; `\r\n` counts twice.
-                let line = css.find(&format!(".{raw}")).map_or(1, |i| {
-                    css[..i]
-                        .chars()
-                        .filter(|c| matches!(c, '\r' | '\n'))
-                        .count()
-                        + 1
-                });
+            Self::Default { css, hash, breaks } => {
+                // `css.substr(0, i).split(/[\r\n]/).length` for the first
+                // `.${raw}` (`indexOf`): a missing name (i = -1) takes
+                // nothing, so line 1; `\r\n` counts twice.
+                let found = css
+                    .match_indices('.')
+                    .find(|(i, _)| css[i + 1..].starts_with(raw))
+                    .map(|(i, _)| i);
+                let line = found.map_or(1, |i| breaks.partition_point(|&at| at < i) + 1);
                 format!("_{raw}_{hash}_{line}")
             }
             Self::Pattern(names) => names.name(raw),
@@ -228,7 +235,7 @@ impl<'a> ScopedNames<'a> {
     /// it, unescaped): scope's generateExportEntry unescapes the scoped
     /// name of the raw spelling.
     pub(crate) fn name(&self, local: &str) -> String {
-        css_unescape(&self.sheet_name(&css_escape_ident(local)))
+        css_unescape(&self.sheet_name(&css_escape_ident(local))).into_owned()
     }
 
     /// A class map value (scoped names, space-separated) with its marked
@@ -267,13 +274,16 @@ pub(crate) fn js_key_order(pairs: Vec<(String, String)>) -> Vec<(String, String)
     indexed
 }
 
-/// string-hash 1.1.3: djb2 over UTF-16 code units from the end, `hash * 33 ^
-/// c` wrapping to 32 bits as JS's `^` does, read as unsigned.
-pub(crate) fn string_hash(s: &str) -> u32 {
-    let units: Vec<u16> = s.encode_utf16().collect();
+/// string-hash 1.1.3 of `prefix + s`: djb2 over UTF-16 code units from the
+/// end, `hash * 33 ^ c` wrapping to 32 bits as JS's `^` does, read as
+/// unsigned.
+pub(crate) fn string_hash(prefix: &str, s: &str) -> u32 {
     let mut hash: i32 = 5381;
-    for &unit in units.iter().rev() {
-        hash = hash.wrapping_mul(33) ^ i32::from(unit);
+    let mut units = [0u16; 2];
+    for c in s.chars().rev().chain(prefix.chars().rev()) {
+        for &unit in c.encode_utf16(&mut units).iter().rev() {
+            hash = hash.wrapping_mul(33) ^ i32::from(unit);
+        }
     }
     hash as u32
 }
@@ -294,7 +304,10 @@ fn base36(mut n: u32) -> String {
 }
 
 /// A CSS identifier's escapes undone: `\XX ` hex code points and `\c`.
-pub(crate) fn css_unescape(token: &str) -> String {
+pub(crate) fn css_unescape(token: &str) -> Cow<'_, str> {
+    if !token.contains('\\') {
+        return Cow::Borrowed(token);
+    }
     let mut out = String::with_capacity(token.len());
     let mut chars = token.chars().peekable();
     while let Some(c) = chars.next() {
@@ -317,7 +330,7 @@ pub(crate) fn css_unescape(token: &str) -> String {
         }
         out.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
     }
-    out
+    Cow::Owned(out)
 }
 
 /// `name` as cssparser serializes an identifier, which is how lightningcss
@@ -325,14 +338,25 @@ pub(crate) fn css_unescape(token: &str) -> String {
 /// (or one after a leading `-`) and a control character as a hex escape
 /// with its closing space, another character outside the name set
 /// backslashed.
-pub(crate) fn css_escape_ident(name: &str) -> String {
+pub(crate) fn css_escape_ident(name: &str) -> Cow<'_, str> {
+    let in_name_set = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii();
+    let body = match name.strip_prefix("--") {
+        Some(_) => "",
+        None => name.strip_prefix('-').unwrap_or(name),
+    };
+    if name != "-"
+        && !body.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(in_name_set)
+    {
+        return Cow::Borrowed(name);
+    }
     let mut out = String::with_capacity(name.len());
     let mut rest = name;
     if let Some(after) = name.strip_prefix("--") {
         out.push_str("--");
         rest = after;
     } else if name == "-" {
-        return "\\-".to_string();
+        return Cow::Borrowed("\\-");
     } else {
         if let Some(after) = rest.strip_prefix('-') {
             out.push('-');
@@ -355,7 +379,7 @@ pub(crate) fn css_escape_ident(name: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// The file a compile `url` names on disk: an absolute path as-is, else
@@ -1122,17 +1146,16 @@ pub(crate) fn scope_module(
         &names,
         mode.export_globals,
     );
-    let stylesheet = parse_stylesheet(
-        &localized.lightning,
-        url,
-        Some(modules_config()),
-        ParserFlags::empty(),
-    )?;
-    let printed = stylesheet
-        .to_css(PrinterOptions::default())
-        .map_err(|err| format!("css print error in {url}: {err}"))?;
+    // lightningcss's parse serves the class map's `composes` alone (every
+    // other value is the local's scoped name, which `module_exports` falls
+    // back to), so a sheet without a `composes` / `compose-with` skips it.
+    let map = if contains_ignore_ascii_case(&prepared.css, "compose") {
+        lightning_exports(&localized.lightning, url)?
+    } else {
+        CssModuleExports::default()
+    };
     let (exports, composed) = module_exports(
-        printed.exports.unwrap_or_default(),
+        map,
         url,
         resolve,
         depth,
@@ -1146,6 +1169,24 @@ pub(crate) fn scope_module(
         exports,
         composed,
     })
+}
+
+/// lightningcss's export map of a module's `lightning` sheet
+/// ([`crate::scope::Localized`]): each local's composition.
+fn lightning_exports(lightning: &str, url: &str) -> Result<CssModuleExports, String> {
+    let stylesheet =
+        parse_stylesheet(lightning, url, Some(modules_config()), ParserFlags::empty())?;
+    let printed = stylesheet
+        .to_css(PrinterOptions::default())
+        .map_err(|err| format!("css print error in {url}: {err}"))?;
+    Ok(printed.exports.unwrap_or_default())
+}
+
+/// Whether `hay` holds `needle` (ASCII) in any letter case.
+fn contains_ignore_ascii_case(hay: &str, needle: &str) -> bool {
+    hay.as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 /// The class map of a module, as postcss-modules exports it: the names in
@@ -1903,7 +1944,7 @@ mod tests {
         let src = ".x { color: red; }\n:global .g .h { color: green; }\n.j :global .k { color: olive; }\n:global .m :local .n { color: teal; }\n";
         let cfg = CssResolveConfig::default();
         let scoped = scope_css_module("/src/a.module.css", src, src, &cfg.as_ref()).unwrap();
-        let mut h = base36(string_hash(src));
+        let mut h = base36(string_hash("", src));
         h.truncate(5);
         assert_eq!(
             scoped.css,
@@ -1926,7 +1967,9 @@ mod tests {
         let out = compile_css_with("/src/a.module.css", src, &min.as_ref()).unwrap();
         assert_eq!(
             out.css,
-            format!("._x_{h}_1{{color:red}}.g .h{{color:green}}._j_{h}_3 .k{{color:olive}}.m ._n_{h}_4{{color:teal}}")
+            format!(
+                "._x_{h}_1{{color:red}}.g .h{{color:green}}._j_{h}_3 .k{{color:olive}}.m ._n_{h}_4{{color:teal}}"
+            )
         );
     }
 
@@ -2410,11 +2453,105 @@ mod tests {
     // 5381, `>>> 0`.
     #[test]
     fn string_hash_matches_the_js_package() {
-        assert_eq!(string_hash(""), 5381);
-        assert_eq!(string_hash("a"), 177604);
+        assert_eq!(string_hash("", ""), 5381);
+        assert_eq!(string_hash("", "a"), 177604);
         // Wraps past 32 bits and reads UTF-16 code units.
-        assert_eq!(string_hash("hello world"), 2616892229);
-        assert_eq!(string_hash("\u{1F600}"), 5191800);
+        assert_eq!(string_hash("", "hello world"), 2616892229);
+        assert_eq!(string_hash("", "\u{1F600}"), 5191800);
+        // The prefix hashes as the head of one string, astral pairs included.
+        assert_eq!(string_hash("hello ", "world"), 2616892229);
+        assert_eq!(string_hash("\u{1F600}", "a"), js_string_hash("\u{1F600}a"));
+    }
+
+    /// string-hash as the npm package reads it: the UTF-16 units collected.
+    fn js_string_hash(s: &str) -> u32 {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let mut hash: i32 = 5381;
+        for &unit in units.iter().rev() {
+            hash = hash.wrapping_mul(33) ^ i32::from(unit);
+        }
+        hash as u32
+    }
+
+    /// The default names' hash and lines, from a fold over the sheet's
+    /// characters and its linebreak offsets, agree with the JS's reading
+    /// (`split(/[\r\n]/)` over the prefix of the first `.${name}`) for a
+    /// `\r\n` sheet, a non-ASCII class and an escaped one.
+    #[test]
+    fn default_names_lines_and_hash_match_the_js_reading() {
+        let css = ".a\u{e9} { color: red; }\r\n.b { color: blue; }\r\n\n.\\31 0 { color: green; }\n.a\u{e9}.c { x: y }";
+        let resolve = CssResolve::default();
+        let names = ScopedNames::new(css, "/src/a.module.css", &resolve);
+        let ScopedNames::Default { hash, .. } = &names else {
+            unreachable!()
+        };
+        let mut expected = base36(js_string_hash(css));
+        expected.truncate(5);
+        assert_eq!(*hash, expected);
+        let line = |raw: &str| {
+            css.find(&format!(".{raw}")).map_or(1, |i| {
+                css[..i]
+                    .chars()
+                    .filter(|c| matches!(c, '\r' | '\n'))
+                    .count()
+                    + 1
+            })
+        };
+        for raw in ["a\u{e9}", "b", "\\31 0", "c", "missing"] {
+            assert_eq!(
+                names.sheet_name(raw),
+                format!("_{raw}_{hash}_{}", line(raw)),
+                "{raw:?}"
+            );
+        }
+        assert_eq!(names.name("10"), format!("_10_{hash}_6"));
+        assert_eq!(names.name("a\u{e9}"), format!("_a\u{e9}_{hash}_1"));
+        assert_eq!(css_escape_ident("10"), "\\31 0");
+        assert!(matches!(css_escape_ident("a-b_c\u{e9}"), Cow::Borrowed(_)));
+        assert_eq!(css_escape_ident("-"), "\\-");
+        assert_eq!(css_escape_ident("-1x"), "-\\31 x");
+        assert_eq!(css_escape_ident("--1"), "--1");
+        assert_eq!(css_escape_ident("a:b"), "a\\:b");
+        assert!(matches!(css_unescape("plain"), Cow::Borrowed(_)));
+        assert_eq!(css_unescape("\\31 0\\:x"), "10:x");
+    }
+
+    /// A module without `composes` takes its class map from the scoped
+    /// names alone; lightningcss's export map, when parsed all the same,
+    /// gives the same map.
+    #[test]
+    fn a_module_without_composes_skips_lightningcss_for_the_same_map() {
+        let src = ".a { color: red; }\n@keyframes spin { to { x: y } }\n.b\\:c { animation: spin 1s; }\n:global(.g) .d, #e { color: blue; }\n";
+        let cfg = CssResolveConfig::default();
+        let resolve = cfg.as_ref();
+        let url = "/src/a.module.css";
+        let mode = Mode::default();
+        let prepared = prepare_module(src, url, &resolve, 0, mode);
+        let names = ScopedNames::new(src, url, &resolve);
+        let localized = localize_sheet(&prepared.css, &prepared.globals, &names, false);
+        let map = lightning_exports(&localized.lightning, url).unwrap();
+        assert!(!map.is_empty());
+        let (with_map, _) = module_exports(
+            map,
+            url,
+            &resolve,
+            0,
+            &localized.order,
+            &prepared,
+            mode,
+            &names,
+        );
+        let scoped = scope_module(url, src, None, &resolve, 0, mode).unwrap();
+        assert_eq!(scoped.exports, with_map);
+        assert_eq!(scoped.css, localized.css);
+        assert_eq!(
+            scoped
+                .exports
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b:c", "spin", "d", "e"]
+        );
     }
 
     #[test]
@@ -2537,11 +2674,15 @@ mod tests {
             "unreferenced keyframes come after every rule"
         );
         assert_eq!(
-            keys(".a { color: red } .b { animation-name: spin } .c { color: red } @keyframes spin { to { opacity: 1 } }"),
+            keys(
+                ".a { color: red } .b { animation-name: spin } .c { color: red } @keyframes spin { to { opacity: 1 } }"
+            ),
             ["a", "b", "spin", "c"],
         );
         assert_eq!(
-            keys(".a { color: red } #m { color: red } .b .c { color: red } @media (width > 1px) { .d { color: red } } .e { color: red }"),
+            keys(
+                ".a { color: red } #m { color: red } .b .c { color: red } @media (width > 1px) { .d { color: red } } .e { color: red }"
+            ),
             ["a", "m", "b", "c", "d", "e"],
             "ids and classes interleave in document order, nested rules too"
         );

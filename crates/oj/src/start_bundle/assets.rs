@@ -627,8 +627,9 @@ pub(crate) struct Emitter {
     /// Vite's css-post keeps a module's CSS in `styles` until renderChunk
     /// emits the chunk's one sheet, so a sheet is named after its chunk.
     module_css: Mutex<HashMap<PathBuf, String>>,
-    /// The chunks' stylesheets, as renderChunk wrote them.
-    chunk_sheets: Mutex<Vec<ChunkSheet>>,
+    /// The chunks' stylesheets, as renderChunk wrote them, by the chunk's
+    /// preliminary file name. The readers that list them sort what they take.
+    chunk_sheets: Mutex<HashMap<String, ChunkSheet>>,
     /// The sheets a chunk took over from the pure CSS chunks it imported
     /// (generateBundle dropped them), by the chunk's preliminary file name.
     inherited: Mutex<HashMap<String, Vec<String>>>,
@@ -667,9 +668,9 @@ pub(crate) struct Emitter {
     /// (Vite emits them through rolldown; oj writes them itself).
     asset_rows: Mutex<Vec<(PathBuf, String)>>,
     /// Each client chunk renderChunk saw, by preliminary file name, with
-    /// its module ids in order: how the manifest orders a chunk's assets
-    /// (see `manifest_module_assets`).
-    chunk_modules: Mutex<Vec<(String, Vec<String>)>>,
+    /// its module ids in order (the chunk's own handles on them): how the
+    /// manifest orders a chunk's assets (see `manifest_module_assets`).
+    chunk_modules: Mutex<HashMap<String, Vec<rolldown_common::ModuleId>>>,
     /// The sheets a generateBundle hook replaced (see `rename_sheet`): by
     /// the file oj wrote, the file that took its place and its text. Shared
     /// with the server's emitter, whose `?url` import of the same sheet
@@ -726,7 +727,7 @@ impl Emitter {
             emitting: Mutex::new(Default::default()),
             css_urls: Mutex::new(Vec::new()),
             module_css: Mutex::new(HashMap::new()),
-            chunk_sheets: Mutex::new(Vec::new()),
+            chunk_sheets: Mutex::new(HashMap::new()),
             inherited: Mutex::new(HashMap::new()),
             asset_origins: Mutex::new(HashMap::new()),
             removed_pure: Mutex::new(HashMap::new()),
@@ -738,7 +739,7 @@ impl Emitter {
             emitted_css: Mutex::new(Vec::new()),
             module_assets: Mutex::new(HashMap::new()),
             asset_rows: Mutex::new(Vec::new()),
-            chunk_modules: Mutex::new(Vec::new()),
+            chunk_modules: Mutex::new(HashMap::new()),
             renamed: Arc::default(),
             by_source: Mutex::new(HashMap::new()),
             worker_bundler: Mutex::new(None),
@@ -799,7 +800,7 @@ impl Emitter {
                 .chunk_sheets
                 .lock()
                 .unwrap()
-                .iter()
+                .values()
                 .any(|s| s.file == file);
             if chunk_sheet {
                 continue;
@@ -902,7 +903,7 @@ impl Emitter {
     /// sheet by its module), relative to the client's output directory.
     pub fn sheet_files(&self) -> Vec<(PathBuf, String)> {
         let mut files: Vec<(PathBuf, String)> = Vec::new();
-        for sheet in self.chunk_sheets.lock().unwrap().iter() {
+        for sheet in self.chunk_sheets.lock().unwrap().values() {
             for module in &sheet.modules {
                 files.push((module.clone(), sheet.file.clone()));
             }
@@ -1016,13 +1017,14 @@ impl Emitter {
         let mut assets = self.module_assets.lock().unwrap().clone();
         let chunks = self.chunk_modules.lock().unwrap().clone();
         let sheets = self.chunk_sheets.lock().unwrap();
+        // The chunks hold disjoint modules, so their order here is moot.
         for (chunk, modules) in &chunks {
             let Some(first) = modules.first() else {
                 continue;
             };
+            let modules: Vec<&str> = modules.iter().map(|m| m.as_str()).collect();
             let sheet_modules: Vec<String> = sheets
-                .iter()
-                .find(|s| s.chunk == *chunk)
+                .get(chunk)
                 .map(|s| {
                     s.modules
                         .iter()
@@ -1042,12 +1044,12 @@ impl Emitter {
                     }
                 }
             };
-            for id in modules {
-                if !url_sheet(id) && !sheet_modules.contains(id) {
+            for &id in &modules {
+                if !url_sheet(id) && !sheet_modules.iter().any(|m| m == id) {
                     push(assets.get(id));
                 }
             }
-            for id in modules {
+            for &id in &modules {
                 if url_sheet(id) {
                     push(assets.get(id));
                 }
@@ -1055,11 +1057,11 @@ impl Emitter {
             for id in &sheet_modules {
                 push(assets.get(id));
             }
-            for id in modules {
+            for &id in &modules {
                 assets.remove(id);
             }
             if !ordered.is_empty() {
-                assets.insert(first.clone(), ordered);
+                assets.insert(first.as_str().to_string(), ordered);
             }
         }
         assets
@@ -1226,7 +1228,7 @@ impl Emitter {
                 *file = new.to_string();
             }
         };
-        for sheet in self.chunk_sheets.lock().unwrap().iter_mut() {
+        for sheet in self.chunk_sheets.lock().unwrap().values_mut() {
             rename_file(&mut sheet.file);
             rename_url(&mut sheet.url);
         }
@@ -1319,7 +1321,7 @@ impl Emitter {
             for file in inherited.get(prelim).into_iter().flatten() {
                 push(format!("{}{file}", self.base));
             }
-            if let Some(sheet) = sheets.iter().find(|s| s.chunk == prelim) {
+            if let Some(sheet) = sheets.get(prelim) {
                 push(sheet.url.clone());
             }
         }
@@ -1344,7 +1346,7 @@ impl Emitter {
                 continue;
             };
             let prelim = chunk.preliminary_filename.as_str();
-            if let Some(sheet) = sheets.iter().find(|s| s.chunk == prelim) {
+            if let Some(sheet) = sheets.get(prelim) {
                 out.push((chunk.filename.to_string(), sheet.file.clone()));
             }
             for file in inherited.get(prelim).into_iter().flatten() {
@@ -1414,11 +1416,8 @@ impl Emitter {
     ) -> Result<Option<String>, String> {
         {
             let mut chunks = self.chunk_modules.lock().unwrap();
-            if !chunks.iter().any(|(c, _)| c == chunk.filename.as_str()) {
-                chunks.push((
-                    chunk.filename.to_string(),
-                    chunk.module_ids.iter().map(|id| id.to_string()).collect(),
-                ));
+            if !chunks.contains_key(chunk.filename.as_str()) {
+                chunks.insert(chunk.filename.to_string(), chunk.module_ids.clone());
             }
         }
         if let Some(file) = self.chunk_sheet_name(chunk.filename.as_str()) {
@@ -1523,18 +1522,19 @@ impl Emitter {
                 kept
             }
         };
+        // Another renderChunk of the same chunk got there first: its sheet
+        // stands.
         let mut sheets = self.chunk_sheets.lock().unwrap();
-        if let Some(sheet) = sheets.iter().find(|s| s.chunk == chunk.filename.as_str()) {
-            return Ok(Some(sheet.file.clone()));
-        }
-        sheets.push(ChunkSheet {
-            chunk: chunk.filename.to_string(),
-            url: format!("{}{file}", self.base),
-            file: file.clone(),
-            modules,
-            pure,
-        });
-        Ok(Some(file))
+        let sheet = sheets
+            .entry(chunk.filename.to_string())
+            .or_insert_with(|| ChunkSheet {
+                chunk: chunk.filename.to_string(),
+                url: format!("{}{file}", self.base),
+                file,
+                modules,
+                pure,
+            });
+        Ok(Some(sheet.file.clone()))
     }
 
     /// Vite's finalizeCss for a chunk's concatenated sheet: `@import` and
@@ -1563,8 +1563,7 @@ impl Emitter {
         self.chunk_sheets
             .lock()
             .unwrap()
-            .iter()
-            .find(|s| s.chunk == chunk)
+            .get(chunk)
             .map(|s| s.file.clone())
     }
 
@@ -1578,7 +1577,7 @@ impl Emitter {
         let pure_prelims: std::collections::HashSet<String> = {
             let sheets = self.chunk_sheets.lock().unwrap();
             sheets
-                .iter()
+                .values()
                 .filter(|s| s.pure)
                 .map(|s| s.chunk.clone())
                 .collect()
@@ -1629,7 +1628,7 @@ impl Emitter {
                     continue;
                 };
                 let mut css: Vec<String> = Vec::new();
-                if let Some(sheet) = sheets.iter().find(|s| &s.chunk == prelim) {
+                if let Some(sheet) = sheets.get(prelim) {
                     css.push(sheet.file.clone());
                 }
                 for inherited_file in inherited.get(prelim).cloned().unwrap_or_default() {
@@ -1663,7 +1662,7 @@ impl Emitter {
                     return true;
                 }
                 if let Some(prelim) = prelim_of.get(&import) {
-                    if let Some(sheet) = sheets.iter().find(|s| &s.chunk == prelim) {
+                    if let Some(sheet) = sheets.get(prelim) {
                         took.push(sheet.file.clone());
                     }
                     for file in inherited.get(prelim).cloned().unwrap_or_default() {
@@ -1967,7 +1966,7 @@ impl Emitter {
             let css = if needs_css_compile(&css) {
                 css
             } else {
-                oj_css::inline_imports_with(&css, path, &self.styles.inputs().resolve)?
+                oj_css::inline_imports_with(&css, path, &self.styles.inputs().resolve)?.into_owned()
             };
             let css = self.styles.tailwind(path, css).await?;
             let css = oj_server::style_slot(slots, css, "normal").await?;
@@ -2044,7 +2043,7 @@ impl Emitter {
         let holder = {
             let sheets = self.chunk_sheets.lock().unwrap();
             sheets
-                .iter()
+                .values()
                 .find(|s| s.modules.contains(&path))
                 .map(|s| (s.chunk.clone(), s.file.clone(), s.modules.clone()))
         };
@@ -2111,7 +2110,7 @@ impl Emitter {
             .chunk_sheets
             .lock()
             .unwrap()
-            .iter()
+            .values()
             .map(|s| s.file.clone())
             .collect();
         for url in self.emitted_css.lock().unwrap().iter() {
@@ -2773,25 +2772,23 @@ impl StartAssetsPlugin {
             Some((p, q)) => (p, Some(q)),
             None => (rest, None),
         };
-        if path.is_empty() || self.root.join(path).exists() {
+        if path.is_empty() {
             return None;
         }
-        let params: Vec<&str> = query.map_or(vec![], |q| q.split('&').collect());
-        if params
-            .iter()
-            .any(|p| *p == "worker" || *p == "sharedworker")
-        {
+        let under_root = self.root.join(path);
+        if under_root.exists() {
             return None;
         }
-        let asset = params.contains(&"url")
+        let params = || query.unwrap_or("").split('&');
+        if params().any(|p| p == "worker" || p == "sharedworker") {
+            return None;
+        }
+        let asset = params().any(|p| p == "url")
             || Path::new(path)
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(oj_compiler::assets::is_asset_ext)
-            || oj_compiler::assets::is_included_asset(
-                &self.root,
-                &self.root.join(path).to_string_lossy(),
-            );
+            || oj_compiler::assets::is_included_asset(&self.root, &under_root.to_string_lossy());
         if !asset || crate::build::public_file(public_dir, path).is_none() {
             return None;
         }

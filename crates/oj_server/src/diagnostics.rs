@@ -180,7 +180,7 @@ fn remap_stack(stack: &str, map_for: impl Fn(&str) -> Option<String>) -> (String
         else {
             return full.to_string();
         };
-        let url = strip_hmr_timestamp(&c[1][path_start..]);
+        let url = strip_hmr_timestamp(&c[1][path_start..]).into_owned();
         let map_json = maps
             .entry(url.clone())
             .or_insert_with(|| map_for(&url))

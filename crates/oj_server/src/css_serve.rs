@@ -1,5 +1,6 @@
 use super::*;
 use crate::css_engine::CssDeps;
+use std::borrow::Cow;
 
 /// The compiled stylesheet as `text/css` (Vite's `?direct` / raw `<link>` request).
 pub(crate) async fn serve_css_direct(state: &Arc<ServerState>, file: &Path, url: &str) -> Response {
@@ -7,7 +8,7 @@ pub(crate) async fn serve_css_direct(state: &Arc<ServerState>, file: &Path, url:
     let css = match ensure_module(state, file, &url).await {
         Ok((_, module)) => {
             let id = format!("{}?direct", file.display());
-            css_post(state, file, &url, &id, module.code.clone()).await
+            css_post(state, file, &url, &id, Cow::Borrowed(&module.code)).await
         }
         Err(err) => Err(err),
     };
@@ -78,19 +79,29 @@ pub(crate) async fn compile_html_style(
     }
     let file = PathBuf::from(format!("{}.css", page_file.display()));
     let (_, module) = ensure_module_as(state, &file, &url, Some(code), Some(&transform_id)).await?;
-    css_post(state, &page_file, &url, &transform_id, module.code.clone()).await
+    let css = css_post(
+        state,
+        &page_file,
+        &url,
+        &transform_id,
+        Cow::Borrowed(&module.code),
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&css).into_owned())
 }
 
 /// A stylesheet's "post" plugins (enforce or order "post"), on what Vite's
 /// vite:css-post serves in dev: the CSS itself for a `?direct` request, the
-/// JS module for an import. The sheet's other slots ran in its compile.
+/// JS module for an import. The sheet's other slots ran in its compile. The
+/// output is the cache's own bytes: a hit copies nothing, and `code` is
+/// copied only when the plugins run.
 pub(crate) async fn css_post(
     state: &ServerState,
     file: &Path,
     url: &str,
     id: &str,
-    code: String,
-) -> Result<String, String> {
+    code: Cow<'_, str>,
+) -> Result<Bytes, String> {
     let input = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -107,7 +118,8 @@ pub(crate) async fn css_post(
         return Ok(out.clone());
     }
     let is_dep = is_dep_module(url, file);
-    let t = plugin_transform_phase(state, file, id, code, is_dep, Some("post")).await?;
+    let t =
+        plugin_transform_phase(state, file, id, code.into_owned(), is_dep, Some("post")).await?;
     // The sheet's imports, as its compile's watch files are: kept for
     // `register_in_graph`, which sets the sheet's imports each time it is
     // served, a cached post output included.
@@ -134,12 +146,13 @@ pub(crate) async fn css_post(
                 .add_import(Path::new(sheet), &node);
         }
     }
+    let out = Bytes::from(t.code);
     state
         .css_post
         .lock()
         .unwrap()
-        .insert(id.to_string(), (input, t.code.clone()));
-    Ok(t.code)
+        .insert(id.to_string(), (input, out.clone()));
+    Ok(out)
 }
 
 pub(crate) async fn serve_css_wrapper(
@@ -147,11 +160,8 @@ pub(crate) async fn serve_css_wrapper(
     file: &Path,
     url: &str,
 ) -> Response {
-    let (module, sheet) = match ensure_module(state, file, url).await.map(|(_, module)| {
-        let sheet = module.code.clone();
-        (module, sheet)
-    }) {
-        Ok(pair) => pair,
+    let module = match ensure_module(state, file, url).await {
+        Ok((_, module)) => module,
         Err(err) => {
             send_error(state, &err);
             return (StatusCode::INTERNAL_SERVER_ERROR, format!("oj: {err}")).into_response();
@@ -178,10 +188,10 @@ pub(crate) async fn serve_css_wrapper(
          {exports}\
          {accept}\
          import.meta.hot.prune(() => __oj_removeStyle({url:?}));\n",
-        css = serde_json::to_string(&sheet).unwrap(),
+        css = serde_json::to_string(&module.code).unwrap(),
         client = state.oj_paths.client,
     );
-    let body = match css_post(state, file, url, &file.to_string_lossy(), body).await {
+    let body = match css_post(state, file, url, &file.to_string_lossy(), Cow::Owned(body)).await {
         Ok(body) => body,
         Err(err) => {
             send_error(state, &err);
@@ -394,7 +404,7 @@ pub(crate) async fn compile_tailwind(
             &state.css_resolve.as_ref(),
             &mut imported,
         )?;
-        inlined.as_str()
+        &*inlined
     } else {
         source
     };

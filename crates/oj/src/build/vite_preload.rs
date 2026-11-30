@@ -139,7 +139,7 @@ impl Plugin for BuildImportAnalysisPlugin {
                 need_prepend_helper: false,
                 is_relative_base: self.is_relative_base,
                 is_modern,
-                marker_module_id: args.stable_id.to_string(),
+                marker_module_id: args.stable_id,
                 marker_index: 0,
             };
             visitor.visit_program(fields.program);
@@ -184,7 +184,7 @@ impl Plugin for BuildImportAnalysisPlugin {
     }
 }
 
-struct ImportAnalysisVisitor<'a> {
+struct ImportAnalysisVisitor<'a, 's> {
     ast_builder: AstBuilder<'a>,
     scope_stack: Vec<ScopeFlags>,
     has_inserted_helper: bool,
@@ -196,11 +196,11 @@ struct ImportAnalysisVisitor<'a> {
     /// hex digits), as rolldown's vite-build-import-analysis writes it, so
     /// the markers stay distinct through esbuild's minify, whose name
     /// alphabet reads the chunk's character frequencies (the digits included).
-    marker_module_id: String,
+    marker_module_id: &'s str,
     marker_index: usize,
 }
 
-impl<'a> GetAstBuilder<'a> for ImportAnalysisVisitor<'a> {
+impl<'a, 's> GetAstBuilder<'a> for ImportAnalysisVisitor<'a, 's> {
     type Builder = AstBuilder<'a>;
 
     fn builder(&self) -> &AstBuilder<'a> {
@@ -208,13 +208,13 @@ impl<'a> GetAstBuilder<'a> for ImportAnalysisVisitor<'a> {
     }
 }
 
-impl<'a> GetAllocator<'a> for ImportAnalysisVisitor<'a> {
+impl<'a, 's> GetAllocator<'a> for ImportAnalysisVisitor<'a, 's> {
     fn allocator(&self) -> &'a Allocator {
         self.ast_builder.allocator()
     }
 }
 
-impl<'a> VisitJsMut<'a> for ImportAnalysisVisitor<'a> {
+impl<'a, 's> VisitJsMut<'a> for ImportAnalysisVisitor<'a, 's> {
     fn visit_program(&mut self, it: &mut Program<'a>) {
         walk_js_mut::walk_program(self, it);
         if self.need_prepend_helper && !self.has_inserted_helper {
@@ -306,7 +306,7 @@ fn is_static_import(expr: &Expression<'_>) -> bool {
     )
 }
 
-impl<'a> ImportAnalysisVisitor<'a> {
+impl<'a, 's> ImportAnalysisVisitor<'a, 's> {
     fn is_top_level(&self) -> bool {
         self.scope_stack
             .last()
@@ -498,32 +498,35 @@ pub(crate) struct Dependency<'d> {
 
 /// Vite's collectPreloadDependencies: the chunk, then what it imports
 /// (depth-first), then its stylesheet, each once, never the importer.
-fn collect_preload_dependencies<'d>(
-    file: &str,
-    owner: &str,
+fn collect_preload_dependencies<'d, 'v>(
+    file: &'v str,
+    owner: &'v str,
     dependency: &dyn Fn(&str) -> Option<Dependency<'d>>,
-) -> Vec<String> {
-    fn visit<'d>(
-        file: &str,
+) -> Vec<&'d str>
+where
+    'd: 'v,
+{
+    fn visit<'d: 'v, 'v>(
+        file: &'v str,
         dependency: &dyn Fn(&str) -> Option<Dependency<'d>>,
-        visited: &mut std::collections::HashSet<String>,
-        out: &mut Vec<String>,
+        visited: &mut std::collections::HashSet<&'v str>,
+        out: &mut Vec<&'d str>,
     ) {
         let Some(dep) = dependency(file) else { return };
-        if !visited.insert(file.to_string()) {
+        if !visited.insert(file) {
             return;
         }
         if let Some(js) = dep.js {
-            out.push(js.to_string());
+            out.push(js);
         }
         for import in dep.imports {
             visit(import, dependency, visited, out);
         }
         for css in dep.css {
-            out.push((*css).to_string());
+            out.push(css);
         }
     }
-    let mut visited = std::collections::HashSet::from([owner.to_string()]);
+    let mut visited = std::collections::HashSet::from([owner]);
     let mut out = Vec::new();
     visit(file, dependency, &mut visited, &mut out);
     out
@@ -695,7 +698,8 @@ pub(crate) fn fill_preload_markers<'d>(
                 let mut seen = std::collections::HashSet::new();
                 collect_preload_dependencies(&normalized, file, dependency)
                     .into_iter()
-                    .filter(|d| seen.insert(d.clone()))
+                    .filter(|d| seen.insert(*d))
+                    .map(str::to_string)
                     .collect()
             }
             None => Vec::new(),

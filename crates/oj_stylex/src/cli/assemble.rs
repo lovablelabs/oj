@@ -158,7 +158,7 @@ fn run_incremental_bench(rules: Vec<StylexRule>, cfg: &AssembleConfig, deltas: u
     let warm_start = Instant::now();
     let initial = registry.emit(cfg).expect("initial emit");
     let warmup_ms = warm_start.elapsed().as_secs_f64() * 1e3;
-    let initial_matches = initial == one_shot;
+    let initial_matches = *initial == *one_shot;
 
     let mut per_delta_us: Vec<f64> = Vec::with_capacity(deltas as usize);
     let mut toggled = vec![false; chunks.len()];
@@ -184,8 +184,8 @@ fn run_incremental_bench(rules: Vec<StylexRule>, cfg: &AssembleConfig, deltas: u
         std::hint::black_box(css.len());
     }
 
-    let final_matches = registry.emit(cfg).expect("final emit")
-        == assemble(&registry.all_rules(), cfg).expect("final one-shot");
+    let final_matches = *registry.emit(cfg).expect("final emit")
+        == *assemble(&registry.all_rules(), cfg).expect("final one-shot");
 
     let mut ranked = per_delta_us.clone();
     ranked.sort_by(|a, b| a.total_cmp(b));

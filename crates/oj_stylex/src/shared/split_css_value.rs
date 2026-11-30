@@ -35,7 +35,7 @@ pub fn split_value<'a>(value: Option<&StyleScalar<'a>>) -> Vec<Option<StyleScala
 
 // parity: split-css-value.js printNode — `before`/`after` padding is dropped
 // and an unclosed function is re-printed closed.
-fn print_node(node: Node) -> String {
+fn print_node(node: Node<'_>) -> String {
     match node.kind {
         Kind::Str | Kind::Func => {
             let mut out =
@@ -43,11 +43,11 @@ fn print_node(node: Node) -> String {
             push_node(&node, &mut out);
             out
         }
-        _ => node.value,
+        _ => node.value.into_owned(),
     }
 }
 
-fn push_node(node: &Node, out: &mut String) {
+fn push_node(node: &Node<'_>, out: &mut String) {
     match node.kind {
         Kind::Str => {
             let quote = node.quote as char;

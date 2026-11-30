@@ -73,7 +73,11 @@ fn golden_replay_byte_exact() {
             let got = assemble(&rules, &cfg);
             let mut registry = RuleRegistry::new();
             registry.set_file_rules("input.ts", rules);
-            assert_eq!(registry.emit(&cfg), got, "registry: {name}");
+            assert_eq!(
+                registry.emit(&cfg).map(|css| css.to_string()),
+                got,
+                "registry: {name}"
+            );
             match (case.get("css").and_then(|c| c.as_str()), got) {
                 (Some(want), Ok(css)) => {
                     if css != want {
@@ -278,14 +282,18 @@ fn registry_matches_one_shot_over_random_edit_sequences() {
             .flat_map(|k| shadow[*k].iter().cloned())
             .collect();
         let expected = assemble(&one_shot_input, cfg);
-        let emitted = registry.emit(cfg);
+        let emitted = registry.emit(cfg).map(|css| css.to_string());
         assert_eq!(
             emitted, expected,
             "step {step} diverged from one-shot assemble"
         );
         // Memoized re-emit must be identical and must not bump the generation.
         let generation = registry.generation();
-        assert_eq!(registry.emit(cfg), expected, "step {step} re-emit diverged");
+        assert_eq!(
+            registry.emit(cfg).map(|css| css.to_string()),
+            expected,
+            "step {step} re-emit diverged"
+        );
         assert_eq!(registry.generation(), generation);
     }
 }
@@ -362,7 +370,7 @@ fn registry_incremental_swap_parity() {
         registry.set_file_rules(key, rules);
         let cfg = &configs[step % configs.len()];
         assert_eq!(
-            registry.emit(cfg),
+            registry.emit(cfg).map(|css| css.to_string()),
             assemble(&registry.all_rules(), cfg),
             "step {step} diverged"
         );
@@ -430,7 +438,7 @@ fn assert_css(rules: &[StylexRule], cfg: serde_json::Value, want: &str) {
         let other = rules[(i + 1) % rules.len()].clone();
         registry.set_file_rules(path, vec![other]);
         assert_eq!(
-            registry.emit(&cfg),
+            registry.emit(&cfg).map(|css| css.to_string()),
             assemble(&registry.all_rules(), &cfg),
             "swap {i}"
         );
@@ -750,7 +758,7 @@ fn registry_shared_owners_match_full_assembly_across_batches() {
         }
         for cfg in &configs {
             assert_eq!(
-                registry.emit(cfg),
+                registry.emit(cfg).map(|css| css.to_string()),
                 assemble(&registry.all_rules(), cfg),
                 "step {step}"
             );
@@ -771,9 +779,15 @@ fn registry_unicode_and_non_finite_priorities_match_full_path() {
         let mut registry = RuleRegistry::new();
         registry.set_file_rules("a.ts", vec![plain_rule("xd", ".xd{margin:0}", 2000.0)]);
         registry.set_file_rules("b.ts", vec![odd.clone()]);
-        assert_eq!(registry.emit(&cfg), assemble(&registry.all_rules(), &cfg));
+        assert_eq!(
+            registry.emit(&cfg).map(|css| css.to_string()),
+            assemble(&registry.all_rules(), &cfg)
+        );
         registry.set_file_rules("a.ts", vec![plain_rule("xe", ".xe{margin:1px}", 2000.0)]);
-        assert_eq!(registry.emit(&cfg), assemble(&registry.all_rules(), &cfg));
+        assert_eq!(
+            registry.emit(&cfg).map(|css| css.to_string()),
+            assemble(&registry.all_rules(), &cfg)
+        );
     }
 }
 
@@ -797,7 +811,10 @@ fn registry_const_value_swap_reassembles() {
     registry.set_file_rules("consts.ts", vec![const_rule("12px")]);
     let css = registry.emit(&cfg).unwrap();
     assert!(css.contains("gap:12px"), "{css}");
-    assert_eq!(Ok(css), assemble(&registry.all_rules(), &cfg));
+    assert_eq!(
+        Ok(String::from(&*css)),
+        assemble(&registry.all_rules(), &cfg)
+    );
 }
 
 // Exact duplicates are dropped before the keyed sort; the undeduped comparator

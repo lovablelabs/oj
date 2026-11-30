@@ -1,6 +1,7 @@
 //! `url()` / `@import` rewriting: lightningcss placeholders for a compile,
 //! Vite's text rewrite for inlined imports.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -11,82 +12,122 @@ use regex::Regex;
 use crate::path::{is_external, join_relative, normalize, posix_join, relative_path, split_query};
 use crate::resolve::CssResolve;
 
-/// Rewrite the relative urls of a stylesheet in `from_dir` so they are
-/// correct from `to_dir`, where it is being inlined. Text-based like Vite's
-/// `rebaseUrls`: `url()`, `@import "x.css"` and `image-set()` strings.
-/// Only a url naming a file in `from_dir` moves: Vite's url rewrite
-/// resolves each url from the file that wrote it (the PostCSS node's
-/// source) and leaves one that resolves nowhere as written, with a
+/// The rewrite of the relative urls of a stylesheet in `from_dir` so they
+/// are correct from `to_dir`, where it is being inlined. Text-based like
+/// Vite's `rebaseUrls`: `url()`, `@import "x.css"` and `image-set()`
+/// strings. Only a url naming a file in `from_dir` moves: Vite's url
+/// rewrite resolves each url from the file that wrote it (the PostCSS
+/// node's source) and leaves one that resolves nowhere as written, with a
 /// warning, so an inlined file's `url(./nope.png)` stays `./nope.png`.
+pub(crate) struct DirRebase<'a, 'r> {
+    from_dir: &'a Path,
+    /// `from_dir` relative to `to_dir`, which every moved url joins.
+    base: String,
+    resolve: &'a CssResolve<'r>,
+}
+
+impl<'a, 'r> DirRebase<'a, 'r> {
+    /// None when the two directories are one: nothing moves.
+    pub(crate) fn new(
+        from_dir: &'a Path,
+        to_dir: &Path,
+        resolve: &'a CssResolve<'r>,
+    ) -> Option<Self> {
+        (from_dir != to_dir).then(|| DirRebase {
+            from_dir,
+            base: relative_path(to_dir, from_dir),
+            resolve,
+        })
+    }
+
+    /// `css` with its urls rebased; None when none moved.
+    pub(crate) fn apply(&self, css: &str) -> Option<String> {
+        let rebase = |url: &str| -> Option<String> {
+            // Aliased specs keep their spelling for the entry's own resolution.
+            if !is_relative_spec(url) || self.resolve.alias_spec(url).is_some() {
+                return None;
+            }
+            let (path, suffix) = split_query(url);
+            // Vite resolves `decodeURI(url)` minus its query and fragment.
+            if !normalize(&self.from_dir.join(percent_decode(path))).is_file() {
+                return None;
+            }
+            Some(format!("{}{suffix}", join_relative(&self.base, path)))
+        };
+        let mut out: Option<String> = None;
+        let passes: [Pass<'_>; 4] = [
+            (&["@import"], &|css| rewrite_import_css(css, &rebase)),
+            (&["url("], &|css| rewrite_css_urls(css, &rebase)),
+            (&["image-set("], &|css| {
+                rewrite_image_set_strings(css, &rebase)
+            }),
+            (&["@source", "@plugin", "@config"], &|css| {
+                rebase_tailwind_paths(css, &self.base)
+            }),
+        ];
+        for (needles, pass) in passes {
+            let current = out.as_deref().unwrap_or(css);
+            if needles.iter().any(|needle| current.contains(needle)) {
+                if let Some(rewritten) = pass(current) {
+                    out = Some(rewritten);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// One of `DirRebase::apply`'s passes: the needles a sheet has to hold for
+/// it to run, and the rewrite, which returns None when nothing moved.
+type Pass<'p> = (&'p [&'p str], &'p dyn Fn(&str) -> Option<String>);
+
+/// [`DirRebase`] applied to one sheet.
+#[cfg(test)]
 pub(crate) fn rebase_to_dir(
     css: &str,
     from_dir: &Path,
     to_dir: &Path,
     resolve: &CssResolve<'_>,
 ) -> String {
-    if from_dir == to_dir {
-        return css.to_string();
-    }
-    let base = relative_path(to_dir, from_dir);
-    let rebase = |url: &str| -> Option<String> {
-        // Aliased specs keep their spelling for the entry's own resolution.
-        if rebase_relative(url, "/x").is_none() || resolve.alias_spec(url).is_some() {
-            return None;
-        }
-        let (path, suffix) = split_query(url);
-        // Vite resolves `decodeURI(url)` minus its query and fragment.
-        if !normalize(&from_dir.join(percent_decode(path))).is_file() {
-            return None;
-        }
-        Some(format!("{}{suffix}", join_relative(&base, path)))
-    };
-    let mut out = css.to_string();
-    if out.contains("@import") {
-        out = rewrite_import_css(&out, &rebase);
-    }
-    if out.contains("url(") {
-        out = rewrite_css_urls(&out, &rebase);
-    }
-    if out.contains("image-set(") {
-        out = rewrite_image_set_strings(&out, &rebase);
-    }
-    if out.contains("@source") || out.contains("@plugin") || out.contains("@config") {
-        out = rebase_tailwind_paths(&out, &base);
-    }
-    out
+    DirRebase::new(from_dir, to_dir, resolve)
+        .and_then(|rebase| rebase.apply(css))
+        .unwrap_or_else(|| css.to_string())
 }
 
 /// Tailwind's `@source` / `@plugin` / `@config "./x"` name a path relative to
 /// the file they are written in, which `@tailwindcss/postcss` rebases from
 /// each node's source file (its fix-relative-paths step). An inlined file
 /// loses that origin, so its paths are rebased here: a quoted `./` / `../`
-/// param, after an optional `!`, made relative to the inlining sheet.
-fn rebase_tailwind_paths(css: &str, base: &str) -> String {
+/// param, after an optional `!`, made relative to the inlining sheet. None
+/// when nothing matched.
+fn rebase_tailwind_paths(css: &str, base: &str) -> Option<String> {
     static TAILWIND_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"@[\w-]*(?:source|plugin|config)[\w-]*\s+("[^"]*"|'[^']*')\s*;"#).unwrap()
     });
-    TAILWIND_PATH_RE
-        .replace_all(css, |caps: &regex::Captures<'_>| {
-            let param = caps.get(1).unwrap();
-            let quote = &param.as_str()[..1];
-            let inner = &param.as_str()[1..param.as_str().len() - 1];
-            let (bang, path) = match inner.strip_prefix('!') {
-                Some(path) => ("!", path),
-                None => ("", inner),
-            };
-            if !path.starts_with("./") && !path.starts_with("../") {
-                return caps[0].to_string();
-            }
-            let whole = caps.get(0).unwrap();
-            let at = param.start() - whole.start();
-            format!(
-                "{}{quote}{bang}{}{quote}{}",
-                &whole.as_str()[..at],
-                join_relative(base, path),
-                &whole.as_str()[at + param.len()..]
-            )
-        })
-        .into_owned()
+    let rebased = TAILWIND_PATH_RE.replace_all(css, |caps: &regex::Captures<'_>| {
+        let param = caps.get(1).unwrap();
+        let quote = &param.as_str()[..1];
+        let inner = &param.as_str()[1..param.as_str().len() - 1];
+        let (bang, path) = match inner.strip_prefix('!') {
+            Some(path) => ("!", path),
+            None => ("", inner),
+        };
+        if !path.starts_with("./") && !path.starts_with("../") {
+            return caps[0].to_string();
+        }
+        let whole = caps.get(0).unwrap();
+        let at = param.start() - whole.start();
+        format!(
+            "{}{quote}{bang}{}{quote}{}",
+            &whole.as_str()[..at],
+            join_relative(base, path),
+            &whole.as_str()[at + param.len()..]
+        )
+    });
+    match rebased {
+        Cow::Owned(rebased) => Some(rebased),
+        Cow::Borrowed(_) => None,
+    }
 }
 
 pub type Rebase<'a> = dyn Fn(&str) -> Option<String> + 'a;
@@ -105,26 +146,29 @@ static IMAGE_SET_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// `css` with each match of `re` replaced by `f(match, match start)` (None
-/// keeps it). Plain matches, no capture groups: those need the slower engine.
+/// keeps it); None when every match was kept. Plain matches, no capture
+/// groups: those need the slower engine.
 fn replace_matches(
     css: &str,
     re: &Regex,
     mut f: impl FnMut(&str, usize) -> Option<String>,
-) -> String {
-    let mut out = String::with_capacity(css.len());
+) -> Option<String> {
+    let mut out: Option<String> = None;
     let mut copied = 0;
     for m in re.find_iter(css) {
         if let Some(replacement) = f(m.as_str(), m.start()) {
+            let out = out.get_or_insert_with(|| String::with_capacity(css.len()));
             out.push_str(&css[copied..m.start()]);
             out.push_str(&replacement);
             copied = m.end();
         }
     }
+    let mut out = out?;
     out.push_str(&css[copied..]);
-    out
+    Some(out)
 }
 
-fn rewrite_css_urls(css: &str, rebase: &Rebase<'_>) -> String {
+fn rewrite_css_urls(css: &str, rebase: &Rebase<'_>) -> Option<String> {
     replace_matches(css, &URL_RE, |m, start| {
         let before = &css[..start];
         // `(?<=^|[^\w\-\u0080-\uffff])`: not the tail of a longer name.
@@ -142,7 +186,7 @@ fn rewrite_css_urls(css: &str, rebase: &Rebase<'_>) -> String {
     })
 }
 
-fn rewrite_import_css(css: &str, rebase: &Rebase<'_>) -> String {
+fn rewrite_import_css(css: &str, rebase: &Rebase<'_>) -> Option<String> {
     replace_matches(css, &IMPORT_CSS_RE, |m, _| {
         let spec = m["@import".len()..].trim_start();
         let (prefix, spec) = match spec.strip_prefix("url(") {
@@ -160,7 +204,7 @@ fn rewrite_import_css(css: &str, rebase: &Rebase<'_>) -> String {
 
 /// The bare `"x" 1x` candidates of `image-set()`; its `url()` ones were
 /// already rewritten.
-fn rewrite_image_set_strings(css: &str, rebase: &Rebase<'_>) -> String {
+fn rewrite_image_set_strings(css: &str, rebase: &Rebase<'_>) -> Option<String> {
     replace_matches(css, &IMAGE_SET_RE, |m, _| {
         let body = &m["image-set(".len()..m.len() - 1];
         let mut out = String::with_capacity(body.len());
@@ -203,15 +247,12 @@ fn rewrite_image_set_strings(css: &str, rebase: &Rebase<'_>) -> String {
 /// `doUrlReplace` quotes: the original quote kept, a bare url gaining `"`
 /// only when `encodeURI` would change it or it holds a `)`.
 pub fn rewrite_css_asset_urls(css: &str, rebase: &Rebase<'_>) -> String {
-    let mut out = if URL_RE.is_match(css) {
-        rewrite_css_urls(css, rebase)
-    } else {
-        css.to_string()
-    };
-    if IMAGE_SET_RE.is_match(&out) {
-        out = rewrite_css_image_set(&out, rebase);
+    let urls = rewrite_css_urls(css, rebase);
+    let current = urls.as_deref().unwrap_or(css);
+    match rewrite_image_set_candidates(current, rebase) {
+        Some(out) => out,
+        None => urls.unwrap_or_else(|| css.to_string()),
     }
-    out
 }
 
 /// Vite's `rewriteCssImageSet` (its url-rewrite PostCSS plugin): each
@@ -220,6 +261,11 @@ pub fn rewrite_css_asset_urls(css: &str, rebase: &Rebase<'_>) -> String {
 /// url as written, with a warning, and `doUrlReplace` wraps it all the
 /// same), gradients and other images left alone, the list re-joined.
 pub fn rewrite_css_image_set(css: &str, rebase: &Rebase<'_>) -> String {
+    rewrite_image_set_candidates(css, rebase).unwrap_or_else(|| css.to_string())
+}
+
+/// [`rewrite_css_image_set`]; None for a sheet without an `image-set()`.
+fn rewrite_image_set_candidates(css: &str, rebase: &Rebase<'_>) -> Option<String> {
     static NOT_PROCESSED_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?:gradient|element|cross-fade|image)\(").unwrap());
     replace_matches(css, &IMAGE_SET_RE, |m, _| {
@@ -228,7 +274,7 @@ pub fn rewrite_css_image_set(css: &str, rebase: &Rebase<'_>) -> String {
             .into_iter()
             .map(|(url, descriptor)| {
                 let url = if URL_RE.is_match(&url) {
-                    rewrite_css_urls(&url, rebase)
+                    rewrite_css_urls(&url, rebase).unwrap_or(url)
                 } else if !NOT_PROCESSED_RE.is_match(&url) {
                     match url_replace(&url, rebase) {
                         Some((wrap, new)) => format!("url({wrap}{new}{wrap})"),
@@ -282,19 +328,21 @@ fn parse_srcset(srcset: &str) -> Vec<(String, String)> {
 /// url-rewrite PostCSS plugin does in dev: `url()`s, then `image-set()`
 /// candidates, rebased as in a sheet served at `url`. Text only, as under
 /// Vite's default PostCSS transformer, so the declarations stay as written.
-pub fn rewrite_style_attribute_dev(url: &str, code: &str, resolve: &CssResolve<'_>) -> String {
+pub fn rewrite_style_attribute_dev<'c>(
+    url: &str,
+    code: &'c str,
+    resolve: &CssResolve<'_>,
+) -> Cow<'c, str> {
     let Some(base) = css_base_dir(url) else {
-        return code.to_string();
+        return Cow::Borrowed(code);
     };
     let rebase = |spec: &str| Some(dev_url_of(spec, &base, resolve));
-    let mut out = code.to_string();
-    if URL_RE.is_match(&out) {
-        out = rewrite_css_urls(&out, &rebase);
+    let urls = rewrite_css_urls(code, &rebase);
+    let current = urls.as_deref().unwrap_or(code);
+    match rewrite_image_set_candidates(current, &rebase) {
+        Some(out) => Cow::Owned(out),
+        None => urls.map_or(Cow::Borrowed(code), Cow::Owned),
     }
-    if IMAGE_SET_RE.is_match(&out) {
-        out = rewrite_css_image_set(&out, &rebase);
-    }
-    out
 }
 
 /// Vite's `doUrlReplace`: the new url and the quote to wrap it in, or None to
@@ -458,9 +506,15 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
+/// A spec that resolves against the sheet's directory: not empty,
+/// root-absolute, a fragment, a subpath import or external.
+fn is_relative_spec(spec: &str) -> bool {
+    !(spec.is_empty() || spec.starts_with(['/', '#']) || is_external(spec))
+}
+
 /// A relative spec joined onto `base_dir`; None for anything not relative.
 fn rebase_relative(spec: &str, base_dir: &str) -> Option<String> {
-    if spec.is_empty() || spec.starts_with(['/', '#']) || is_external(spec) {
+    if !is_relative_spec(spec) {
         return None;
     }
     let (path, suffix) = split_query(spec);

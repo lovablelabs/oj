@@ -98,6 +98,11 @@ pub(crate) struct RuntimeEnv {
     /// env had one: what the module serves while the key has no value.
     fallbacks: BTreeMap<String, String>,
     module_url: String,
+    /// The statement a compile puts first in a module that reads the global
+    /// (`import "<module_url>";`), looked for in every compiled body served.
+    import_stmt: String,
+    /// The classic worker's form of it: `importScripts` of the script.
+    import_scripts_stmt: String,
     /// Tells this server's generations from another's: they count from zero
     /// in every image, and a tab outlives a restart.
     boot: String,
@@ -124,6 +129,7 @@ impl RuntimeEnv {
                 statics.push((name.to_string(), v.clone()));
             }
         }
+        let module_url = dev_html::posix_join(&[base.unwrap_or("/"), MODULE_PATH]);
         RuntimeEnv {
             // Each key once: the state counts them against the values set.
             keys: cfg.keys.into_iter().fold(Vec::new(), |mut keys, key| {
@@ -134,7 +140,12 @@ impl RuntimeEnv {
             }),
             statics,
             fallbacks,
-            module_url: dev_html::posix_join(&[base.unwrap_or("/"), MODULE_PATH]),
+            import_stmt: format!("import {};", json_str(&module_url)),
+            import_scripts_stmt: format!(
+                "importScripts({});",
+                json_str(&format!("{module_url}?{CLASSIC_QUERY}"))
+            ),
+            module_url,
             boot: boot_id(),
             inner: Mutex::new(Inner::default()),
         }
@@ -523,40 +534,46 @@ pub(crate) const CLASSIC_QUERY: &str = "classic";
 /// type (`new Worker(url, options)` with options oj cannot read) gets the
 /// script itself, on the import's line, which either kind of worker runs,
 /// as vite:worker inlines its env for it.
-pub(crate) fn worker_body(env: &RuntimeEnv, url: &str, body: String) -> String {
+pub(crate) fn worker_body(env: &RuntimeEnv, url: &str, mut body: String) -> String {
     let worker_type = url.split_once('?').and_then(|(_, query)| {
         let mut kvs = query.split('&');
         kvs.any(|kv| kv == "worker_file")
             .then(|| query.split('&').find_map(|kv| kv.strip_prefix("type=")))
             .flatten()
     });
-    let script = json_str(&format!("{}?{CLASSIC_QUERY}", env.module_url));
     match worker_type {
         // Same line count, so the map stands.
-        Some("classic") => body.replacen(&env.import(), &format!("importScripts({script});"), 1),
+        Some("classic") => {
+            env.replace_import(&mut body, &env.import_scripts_stmt);
+            body
+        }
         Some("ignore") => env.inlined(body),
         _ => body,
     }
 }
 
 impl RuntimeEnv {
-    /// The statement a compile puts first in a module that reads the global.
-    fn import(&self) -> String {
-        format!("import {};", json_str(&self.module_url))
-    }
-
     /// Whether compiled `code` imports the module.
     pub(crate) fn imported_by(&self, code: &str) -> bool {
-        code.contains(&self.import())
+        code.contains(&self.import_stmt)
     }
 
     /// `body` with the script itself where its import of the module stood,
     /// which a classic script and a module both run. One line, so the map
     /// stands: the values are JSON, which holds no line break outside the
     /// ones the rendering puts between fields.
-    pub(crate) fn inlined(&self, body: String) -> String {
-        let script = self.classic_js().replace('\n', " ").trim_end().to_string();
-        body.replacen(&self.import(), &script, 1)
+    pub(crate) fn inlined(&self, mut body: String) -> String {
+        let script = self.classic_js().replace('\n', " ");
+        self.replace_import(&mut body, script.trim_end());
+        body
+    }
+
+    /// Puts `with` where the first import of the module stands in `body`,
+    /// in place: a served body is not copied for it.
+    fn replace_import(&self, body: &mut String, with: &str) {
+        if let Some(at) = body.find(&self.import_stmt) {
+            body.replace_range(at..at + self.import_stmt.len(), with);
+        }
     }
 }
 

@@ -377,19 +377,11 @@ impl ImporterFormats {
             .insert(url.to_string(), format);
     }
 
-    /// Whether `url`'s last compile was under the format `file` has now.
-    pub(crate) fn current(&self, url: &str, file: &Path) -> bool {
+    /// Whether `url`'s last compile was under the format its module `id`
+    /// (the file with the url's query, its hook id) has now.
+    pub(crate) fn current(&self, url: &str, id: &str) -> bool {
         let last = self.compiled.lock().unwrap().get(url).copied();
-        last.is_none_or(|last| last == importer_format(self, &importer_id(file, url)))
-    }
-}
-
-/// The id Vite's import analysis has for a module: its file with the query
-/// of the url it was requested under.
-pub(crate) fn importer_id(file: &Path, url: &str) -> String {
-    match url.split_once('?') {
-        Some((_, query)) => format!("{}?{query}", file.display()),
-        None => file.to_string_lossy().into_owned(),
+        last.is_none_or(|last| last == importer_format(self, id))
     }
 }
 
@@ -403,9 +395,10 @@ pub(crate) fn importer_id(file: &Path, url: &str) -> String {
 /// one that is no absolute path is not.
 ///
 /// Each call walks up from the file's directory with one stat per directory
-/// and reads a package.json only when its stamp moved, so one created,
-/// deleted or changed while the server runs counts from the next request.
-/// Vite's watcher drops a changed or deleted one from its package cache.
+/// as far as the nearest package.json Vite loads, and reads one only when
+/// its stamp moved, so one created, deleted or changed while the server runs
+/// counts from the next request, ahead of the watcher's word. Vite's watcher
+/// drops a changed or deleted one from its package cache.
 pub(crate) fn importer_format(
     formats: &ImporterFormats,
     id: &str,
@@ -441,26 +434,21 @@ pub(crate) fn importer_format(
             continue;
         };
         let stamp: ManifestStamp = (meta.modified().ok(), meta.len());
-        let known = formats.manifests.lock().unwrap().get(&manifest).cloned();
-        let kind = match known {
-            Some((at, kind)) if at == stamp => kind,
-            _ => {
-                let kind = oj_config::manifest_type(&manifest);
-                formats
-                    .manifests
-                    .lock()
-                    .unwrap()
-                    .insert(manifest, (stamp, kind.clone()));
-                kind
-            }
-        };
-        // One Vite cannot load is passed over for the next one up.
-        if let Some(kind) = kind {
-            return ImporterFormat {
-                esm: kind.as_deref() == Some("module"),
-                explicit: matches!(kind.as_deref(), Some("module" | "commonjs")),
-            };
+        // Read under the one lock, with no copy of what the manifest said.
+        let mut manifests = formats.manifests.lock().unwrap();
+        let read = matches!(manifests.get(&manifest), Some((at, _)) if *at == stamp);
+        if !read {
+            let kind = oj_config::manifest_type(&manifest);
+            manifests.insert(manifest.clone(), (stamp, kind));
         }
+        // One Vite cannot load is passed over for the next one up.
+        let Some(kind) = &manifests[&manifest].1 else {
+            continue;
+        };
+        return ImporterFormat {
+            esm: kind.as_deref() == Some("module"),
+            explicit: matches!(kind.as_deref(), Some("module" | "commonjs")),
+        };
     }
     none
 }
@@ -536,6 +524,31 @@ mod importer_format_tests {
                 "{rel}"
             );
         }
+    }
+
+    /// A manifest created, changed or deleted counts from the next call,
+    /// with no word from a watcher.
+    #[test]
+    fn a_manifest_that_comes_changes_or_goes_counts_from_the_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let formats = ImporterFormats::new(false);
+        // Whatever the directory above the temp dir says.
+        let outside = importer_format(&formats, &root.join("a.js").to_string_lossy());
+        let id = root.join("src/a.js").to_string_lossy().into_owned();
+        std::fs::write(root.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        assert_eq!(importer_format(&formats, &id), ImporterFormat::ESM);
+        // Changed: its size differs, whatever the clock's grain.
+        std::fs::write(root.join("package.json"), r#"{"type":"commonjs"}"#).unwrap();
+        assert_eq!(importer_format(&formats, &id), CJS);
+        // Created nearer: the nearest decides.
+        std::fs::write(root.join("src/package.json"), r#"{"type":"module"}"#).unwrap();
+        assert_eq!(importer_format(&formats, &id), ImporterFormat::ESM);
+        // Gone, both: the walk finds nothing of its own.
+        std::fs::remove_file(root.join("src/package.json")).unwrap();
+        std::fs::remove_file(root.join("package.json")).unwrap();
+        assert_eq!(importer_format(&formats, &id), outside);
     }
 
     /// The provisional verdict for a dep read at serve time: CommonJS only
