@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-11-30
+
 ### Fixed
 
 - StyleX: a namespace read by a `stylex.props` call the compiler cannot flatten (one with a dynamic argument beside it) keeps its null properties (a shorthand's longhand resets, `gap` beside `rowGap: null, columnGap: null` under `application-order`) when its `stylex.create` sits below the component that reads it, as StyleX's plugin keeps them: Babel's evaluate refuses a binding read before its declaration ends, so the call's member counts as non-static. 0.5.1 read the style map directly for such a member and pruned the resets of every namespace declared below its use (a large app lost them in 6 chunks, and the chunks' identifiers moved with them).
