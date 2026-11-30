@@ -6841,6 +6841,11 @@ fn sheet_text_for_hooks(source: &str) -> String {
     }
 }
 
+/// Each chunk's `importedCss` and `importedAssets` as the generateBundle
+/// hooks left them, by the chunk's file (see
+/// [`ChunkSheets::with_chunk_metadata`]).
+pub(crate) type ChunkMetadata = std::collections::HashMap<String, (Vec<String>, Vec<String>)>;
+
 /// The stylesheets a build emitted outside its bundle, by source module:
 /// what a chunk "imported" is the sheets of the modules it holds, which is
 /// what Vite's css plugin records as a chunk's `viteMetadata.importedCss`.
@@ -6849,6 +6854,9 @@ pub(crate) struct ChunkSheets {
     /// The sheets a chunk took over from the pure CSS chunks it imported, by
     /// the chunk's preliminary file name.
     inherited: std::collections::HashMap<String, Vec<String>>,
+    /// The assets a chunk took over with those sheets (their `url()` files),
+    /// by the chunk's preliminary file name (see `with_inherited_assets`).
+    inherited_assets: std::collections::HashMap<String, Vec<String>>,
     /// The assets written for a module, by module id (see `with_assets`).
     assets_by_module: std::collections::HashMap<String, Vec<String>>,
     /// Every asset written, with its source file.
@@ -6875,6 +6883,11 @@ pub(crate) struct ChunkSheets {
     /// bytes again (rolldown dedupes the two into one asset under every
     /// name), by file: the manifest keeps a row under each.
     asset_origins: std::collections::HashMap<String, Vec<String>>,
+    /// A chunk's `importedCss` and `importedAssets` as the generateBundle
+    /// hooks left them when Vite's manifest plugin reads them, by the
+    /// chunk's file (see `with_chunk_metadata`): `of` and `assets_of` are
+    /// these for such a chunk.
+    chunk_metadata: ChunkMetadata,
 }
 
 /// A file a Start bundle wrote outside rolldown's bundle (a `?url` import's
@@ -6901,6 +6914,7 @@ impl ChunkSheets {
         Self {
             by_module: sheets.into_iter().collect(),
             inherited: Default::default(),
+            inherited_assets: Default::default(),
             assets_by_module: Default::default(),
             asset_rows: Vec::new(),
             sheet_assets: Vec::new(),
@@ -6910,7 +6924,24 @@ impl ChunkSheets {
             sheet_origins: Default::default(),
             emitted_assets: Vec::new(),
             asset_origins: Default::default(),
+            chunk_metadata: Default::default(),
         }
+    }
+
+    /// The chunks' metadata as the generateBundle hooks left it, by chunk
+    /// file: Vite's manifest plugin rebuilds a chunk's row's `css` and
+    /// `assets` from the chunk's `importedCss` and `importedAssets` Sets as
+    /// its generateBundle finds them, so a hook's `delete(old); add(new)`
+    /// of a sheet it re-emitted lists the sheet last. The manifest written
+    /// after the hooks lists what they left; a Set a hook emptied leaves the
+    /// row as the native plugin wrote it (`if (importedAssets?.size)`),
+    /// here the records' own. The sheets a chunk takes over from the pure
+    /// CSS chunks it imports follow its own (`of`): css-post's generateBundle
+    /// adds them to the importer's Set before the manifest plugin reads it,
+    /// and oj drops the pure chunks after the hooks.
+    pub fn with_chunk_metadata(mut self, metadata: ChunkMetadata) -> Self {
+        self.chunk_metadata = metadata;
+        self
     }
 
     /// The files the build wrote outside its bundle, for the bundle the
@@ -6972,6 +7003,19 @@ impl ChunkSheets {
         self
     }
 
+    /// The assets a chunk took over from the pure CSS chunks it imported, by
+    /// preliminary file name: css-post's generateBundle adds a dropped
+    /// chunk's `importedAssets` (its sheet's `url()` files) to each
+    /// importer's with its `importedCss`, so `assets_of` lists them after
+    /// the chunk's own.
+    pub fn with_inherited_assets(
+        mut self,
+        inherited: std::collections::HashMap<String, Vec<String>>,
+    ) -> Self {
+        self.inherited_assets = inherited;
+        self
+    }
+
     /// The assets the emitter wrote for a module (`?url` imports, workers,
     /// a sheet's `url()`s), by module id, and every written asset with its
     /// source: Vite's `viteMetadata.importedAssets` and the manifest's asset
@@ -7004,14 +7048,35 @@ impl ChunkSheets {
         self
     }
 
-    /// The assets of `chunk`'s modules (Vite's `importedAssets`), each once.
+    /// The assets of `chunk`'s modules (Vite's `importedAssets`), each once:
+    /// what the hooks left when they left any, else the records' own, then
+    /// those it took over from pure CSS chunks (see `with_inherited_assets`).
     pub fn assets_of(&self, chunk: &rolldown_common::OutputChunk) -> Vec<String> {
         let mut files: Vec<String> = Vec::new();
-        for id in &chunk.module_ids {
-            for file in self.assets_by_module.get(id.as_str()).into_iter().flatten() {
-                if !files.contains(file) {
-                    files.push(file.clone());
+        match self
+            .chunk_metadata
+            .get(chunk.filename.as_str())
+            .filter(|(_, assets)| !assets.is_empty())
+        {
+            Some((_, assets)) => files.clone_from(assets),
+            None => {
+                for id in &chunk.module_ids {
+                    for file in self.assets_by_module.get(id.as_str()).into_iter().flatten() {
+                        if !files.contains(file) {
+                            files.push(file.clone());
+                        }
+                    }
                 }
+            }
+        }
+        for file in self
+            .inherited_assets
+            .get(&chunk.preliminary_filename)
+            .into_iter()
+            .flatten()
+        {
+            if !files.contains(file) {
+                files.push(file.clone());
             }
         }
         files
@@ -7029,24 +7094,34 @@ impl ChunkSheets {
     /// those it took over from pure CSS chunks.
     pub fn of(&self, chunk: &rolldown_common::OutputChunk) -> Vec<String> {
         let mut files: Vec<String> = Vec::new();
-        if self.by_module.is_empty() && self.inherited.is_empty() {
+        let hooks_left = self
+            .chunk_metadata
+            .get(chunk.filename.as_str())
+            .filter(|(css, _)| !css.is_empty());
+        if let Some((css, _)) = hooks_left {
+            // The hooks' own list; what the chunk takes over from the pure
+            // CSS chunks it imports follows (see `with_chunk_metadata`).
+            files.clone_from(css);
+        } else if self.by_module.is_empty() && self.inherited.is_empty() {
             return files;
-        }
-        for id in &chunk.module_ids {
-            let id: &str = id.as_ref();
-            // A `?url`, `?inline`, `?raw` or `?transform-only` module of a
-            // sheet brings the chunk no sheet (see the emitter's chunk_sheet).
-            let query = id.split_once('?').map(|(_, q)| q).unwrap_or("");
-            if query
-                .split('&')
-                .any(|p| matches!(p, "url" | "inline" | "raw" | "transform-only"))
-            {
-                continue;
-            }
-            let path = Path::new(id.split(['?', '#']).next().unwrap_or(id));
-            if let Some(file) = self.by_module.get(path) {
-                if !files.contains(file) {
-                    files.push(file.clone());
+        } else {
+            for id in &chunk.module_ids {
+                let id: &str = id.as_ref();
+                // A `?url`, `?inline`, `?raw` or `?transform-only` module of
+                // a sheet brings the chunk no sheet (see the emitter's
+                // chunk_sheet).
+                let query = id.split_once('?').map(|(_, q)| q).unwrap_or("");
+                if query
+                    .split('&')
+                    .any(|p| matches!(p, "url" | "inline" | "raw" | "transform-only"))
+                {
+                    continue;
+                }
+                let path = Path::new(id.split(['?', '#']).next().unwrap_or(id));
+                if let Some(file) = self.by_module.get(path) {
+                    if !files.contains(file) {
+                        files.push(file.clone());
+                    }
                 }
             }
         }
@@ -13144,6 +13219,20 @@ fn drop_pure_css_chunks(
                     })
                     .collect();
                 sources.sort();
+                // The files the sheet names by url(): css-post sets the
+                // sheet's `importedAssets` to each owning entry chunk's in
+                // turn, when it has any (one sheet, so every owner names the
+                // same files).
+                let assets: Vec<String> = owners
+                    .iter()
+                    .rev()
+                    .find_map(|(f, _)| {
+                        chunk_css_assets
+                            .iter()
+                            .find(|(chunk, assets)| chunk == *f && !assets.is_empty())
+                            .map(|(_, assets)| assets.clone())
+                    })
+                    .unwrap_or_default();
                 manifest_assets.push(ManifestAsset {
                     key: key.clone(),
                     file: sheet.clone(),
@@ -13151,6 +13240,7 @@ fn drop_pure_css_chunks(
                     name: owners.last().map(|(_, name)| (*name).clone()),
                     names,
                     src: sources.first().filter(|s| **s != key).cloned(),
+                    assets,
                 });
             }
         }
@@ -13752,6 +13842,10 @@ struct ManifestAsset {
     /// The row's `src` when not the key: a deduped asset's row (one object
     /// under every original file name) names the first of them.
     src: Option<String>,
+    /// A CSS entry's `assets`: the files its sheet names by url(). css-post
+    /// moves the dropped entry chunk's `importedAssets` to the sheet's
+    /// record, and the manifest plugin lists them under the sheet's row.
+    assets: Vec<String>,
 }
 
 impl ManifestAsset {
@@ -13764,6 +13858,7 @@ impl ManifestAsset {
             names: Vec::new(),
             is_entry: false,
             src: None,
+            assets: Vec::new(),
         }
     }
 }
@@ -14023,6 +14118,17 @@ pub(crate) fn chunk_source_key(facade: Option<&str>, root: &Path) -> Option<Stri
         return Some(id);
     }
     Some(relative_to(root, &id))
+}
+
+/// A file's name relative to `root`, climbing out of it (`../x`) for a
+/// file elsewhere, as Vite names an asset's original file
+/// (`path.relative(root, file)`); a relative `path` is itself.
+pub(crate) fn root_relative(root: &Path, path: &str) -> String {
+    if Path::new(path).is_absolute() {
+        relative_to(root, path)
+    } else {
+        path.replace('\\', "/")
+    }
 }
 
 /// Node's `path.relative(from, to)` for two absolute paths, `/`-separated.
@@ -14353,6 +14459,11 @@ fn build_manifest_with_workers(
         );
         if a.is_entry {
             row.insert("isEntry".into(), true.into());
+        }
+        // Vite's manifest plugin adds a CSS entry's `assets` after the row's
+        // other fields.
+        if !a.assets.is_empty() {
+            row.insert("assets".into(), a.assets.clone().into());
         }
         sorted.insert(a.key.clone(), serde_json::Value::Object(row));
     }
@@ -16132,6 +16243,116 @@ mod tests {
         assert_eq!(m["_lazy-xyz.js"]["isDynamicEntry"], true);
     }
 
+    /// A chunk's manifest `css` and `assets` are what the generateBundle
+    /// hooks left in its Sets, when they left any; the sheets it takes over
+    /// from a pure CSS chunk it imports follow, and the assets with them
+    /// (the sheet's url() files), as css-post adds both to the importer's
+    /// Sets before the manifest plugin reads them.
+    #[test]
+    fn chunk_sheets_list_what_the_hooks_left_then_the_inherited_sheets() {
+        let chunk = rolldown_common::OutputChunk {
+            name: "about".into(),
+            is_entry: false,
+            is_dynamic_entry: true,
+            facade_module_id: None,
+            module_ids: vec!["/app/src/routes/about.tsx".into()],
+            exports: vec![],
+            filename: "assets/about-abc12345.js".into(),
+            modules: rolldown_common::Modules {
+                keys: vec![],
+                values: vec![],
+            },
+            imports: vec![],
+            dynamic_imports: vec![],
+            code: String::new(),
+            map: None,
+            sourcemap_filename: None,
+            preliminary_filename: "assets/about-!~{001}~.js".into(),
+        };
+        let inherited = std::collections::HashMap::from([(
+            "assets/about-!~{001}~.js".to_string(),
+            vec!["assets/accent-abc12345.css".to_string()],
+        )]);
+        let inherited_assets = std::collections::HashMap::from([(
+            "assets/about-!~{001}~.js".to_string(),
+            vec!["assets/accent-dots-abc12345.svg".to_string()],
+        )]);
+        let own = ChunkSheets::new(vec![(
+            PathBuf::from("/app/src/routes/about.tsx"),
+            "assets/about-abc12345.css".to_string(),
+        )])
+        .with_inherited(inherited.clone())
+        .with_inherited_assets(inherited_assets.clone())
+        .with_assets(
+            std::collections::HashMap::from([(
+                "/app/src/routes/about.tsx".to_string(),
+                vec!["assets/a.png".to_string(), "assets/b.png".to_string()],
+            )]),
+            vec![],
+        );
+        assert_eq!(
+            own.of(&chunk),
+            vec!["assets/about-abc12345.css", "assets/accent-abc12345.css"]
+        );
+        assert_eq!(
+            own.assets_of(&chunk),
+            vec![
+                "assets/a.png",
+                "assets/b.png",
+                "assets/accent-dots-abc12345.svg"
+            ]
+        );
+        // The hooks re-emitted the sheet under a new name (delete + add) and
+        // swapped the assets' order.
+        let left = own.with_chunk_metadata(std::collections::HashMap::from([(
+            "assets/about-abc12345.js".to_string(),
+            (
+                vec!["assets/about-renamed.css".to_string()],
+                vec!["assets/b.png".to_string(), "assets/a.png".to_string()],
+            ),
+        )]));
+        assert_eq!(
+            left.of(&chunk),
+            vec!["assets/about-renamed.css", "assets/accent-abc12345.css"]
+        );
+        assert_eq!(
+            left.assets_of(&chunk),
+            vec![
+                "assets/b.png",
+                "assets/a.png",
+                "assets/accent-dots-abc12345.svg"
+            ]
+        );
+        // Sets the hooks emptied leave the records' own.
+        let emptied = ChunkSheets::new(vec![])
+            .with_inherited(inherited)
+            .with_inherited_assets(inherited_assets)
+            .with_chunk_metadata(std::collections::HashMap::from([(
+                "assets/about-abc12345.js".to_string(),
+                (vec![], vec![]),
+            )]));
+        assert_eq!(emptied.of(&chunk), vec!["assets/accent-abc12345.css"]);
+        assert_eq!(
+            emptied.assets_of(&chunk),
+            vec!["assets/accent-dots-abc12345.svg"]
+        );
+    }
+
+    /// Vite names an emitted asset's original file `path.relative(root,
+    /// file)`: inside the root a plain relative path, outside it one that
+    /// climbs; a relative name is kept.
+    #[test]
+    fn root_relative_climbs_out_of_the_root_as_vites_path_relative_does() {
+        let root = Path::new("/w/app");
+        assert_eq!(root_relative(root, "/w/app/src/a.png"), "src/a.png");
+        assert_eq!(
+            root_relative(root, "/w/store/pkg/files/f.woff2"),
+            "../store/pkg/files/f.woff2"
+        );
+        assert_eq!(root_relative(root, "/other/f.woff2"), "../../other/f.woff2");
+        assert_eq!(root_relative(root, "src/b.png"), "src/b.png");
+    }
+
     #[test]
     fn manifest_asset_rows_are_keyed_by_source_and_chunks_list_assets() {
         let root = scratch("manifest-css-rows");
@@ -16155,6 +16376,17 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].key, "src/style.css");
         assert_eq!(rows[1].key, "_gen-1.css");
+        // A CSS entry's sheet, naming a file by url(): its row lists the
+        // file under `assets`, after the fields rolldown's manifest writes.
+        rows.push(ManifestAsset {
+            key: "theme.css".into(),
+            file: "assets/theme-7.css".into(),
+            name: Some("theme".into()),
+            names: vec!["theme.css".into()],
+            is_entry: true,
+            src: None,
+            assets: vec!["assets/mark-1.svg".into()],
+        });
         let m = build_manifest(
             &[ManifestEntry {
                 key: "src/main.ts".into(),
@@ -16176,7 +16408,14 @@ mod tests {
         // rolldown's manifest names only a CSS entry's sheet.
         assert!(m["src/style.css"].get("name").is_none());
         assert!(m["src/style.css"].get("isEntry").is_none());
+        assert!(m["src/style.css"].get("assets").is_none());
         assert_eq!(m["_gen-1.css"]["file"], "assets/gen-1.css");
+        assert_eq!(
+            m["theme.css"]["assets"],
+            serde_json::json!(["assets/mark-1.svg"])
+        );
+        let keys: Vec<&String> = m["theme.css"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["file", "name", "names", "src", "isEntry", "assets"]);
     }
 
     /// Vite's bundleWorkerEntry hands rolldown `true` under oxc, `'dce-only'`

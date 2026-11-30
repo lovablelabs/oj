@@ -563,6 +563,10 @@ struct ChunkSheet {
     url: String,
     modules: Vec<PathBuf>,
     pure: bool,
+    /// Vite's `originalFileName` for the sheet's asset (css-post emits it
+    /// under getChunkOriginalFileName: the chunk's facade relative to the
+    /// root, NULs dropped), none for a chunk without a facade.
+    origin: Option<String>,
 }
 
 /// `output.assetFileNames` for the sheets written here: a pattern, or the
@@ -633,6 +637,11 @@ pub(crate) struct Emitter {
     /// The sheets a chunk took over from the pure CSS chunks it imported
     /// (generateBundle dropped them), by the chunk's preliminary file name.
     inherited: Mutex<HashMap<String, Vec<String>>>,
+    /// The assets a chunk took over from the pure CSS chunks it imported
+    /// (their sheets' `url()` files), by the chunk's preliminary file name:
+    /// css-post's generateBundle adds a dropped chunk's `importedAssets` to
+    /// each importer's with its `importedCss` (see `drop_pure_chunks`).
+    inherited_assets: Mutex<HashMap<String, Vec<String>>>,
     /// The original file names generateBundle hooks gave an emitted asset
     /// by emitting its bytes again (rolldown dedupes the two into one asset
     /// under every name), by file: the manifest keeps a row under each.
@@ -697,6 +706,12 @@ pub(crate) struct Emitter {
     /// unfinished bundle is never shared with another chain, which could be
     /// the one it waits on (a cycle between two workers the client imports).
     worker_bundling: Mutex<WorkerBundling>,
+    /// Each chunk's `viteMetadata` as the generateBundle hooks left it
+    /// when Vite's manifest plugin reads it, by the chunk's file: its
+    /// `importedCss` and `importedAssets`, which the manifest row's `css`
+    /// and `assets` list in that order (a hook's `importedAssets.delete(old);
+    /// add(new)` ends a sheet it re-emitted last). See `set_chunk_metadata`.
+    chunk_metadata: Mutex<crate::build::ChunkMetadata>,
     /// Worker files written to the output: the entries this emitter's
     /// bundles wrote, and the client's worker files a server emitter took
     /// over (`adopt_live_workers`).
@@ -712,6 +727,11 @@ pub(crate) struct Emitter {
     /// on this emitter (the server's, sharing the client's) never removes
     /// their files.
     kept_url_sheets: Mutex<std::collections::HashSet<String>>,
+    /// A `?url` sheet's source path by the sheet's file: Vite's
+    /// `originalFileName` for the asset (css-post emits a `?url` sheet
+    /// under `cleanUrl(id)`, the absolute path), which the bundle the hooks
+    /// read carries and the manifest keys the row by.
+    url_sheet_origins: Mutex<HashMap<String, String>>,
 }
 
 impl Emitter {
@@ -729,6 +749,7 @@ impl Emitter {
             module_css: Mutex::new(HashMap::new()),
             chunk_sheets: Mutex::new(HashMap::new()),
             inherited: Mutex::new(HashMap::new()),
+            inherited_assets: Mutex::new(HashMap::new()),
             asset_origins: Mutex::new(HashMap::new()),
             removed_pure: Mutex::new(HashMap::new()),
             pure_unfacaded_sheets: Mutex::new(Vec::new()),
@@ -748,9 +769,11 @@ impl Emitter {
             worker_order: Mutex::new(Vec::new()),
             worker_bundling: Mutex::new(HashMap::new()),
             worker_files: Mutex::new(Default::default()),
+            chunk_metadata: Mutex::new(HashMap::new()),
             worker_error: Mutex::new(None),
             url_sheets: Mutex::new(Vec::new()),
             kept_url_sheets: Mutex::new(Default::default()),
+            url_sheet_origins: Mutex::new(HashMap::new()),
         }
     }
 
@@ -921,13 +944,43 @@ impl Emitter {
     pub fn chunk_sheets(&self) -> crate::build::ChunkSheets {
         crate::build::ChunkSheets::new(self.sheet_files())
             .with_inherited(self.inherited.lock().unwrap().clone())
+            .with_inherited_assets(self.inherited_assets.lock().unwrap().clone())
             .with_assets(
                 self.manifest_module_assets(),
                 self.asset_rows.lock().unwrap().clone(),
             )
+            .with_chunk_metadata(self.chunk_metadata.lock().unwrap().clone())
             .with_workers(self.worker_manifest_rows(), self.worker_asset_files())
             .with_pure_sheets(self.pure_unfacaded_sheets.lock().unwrap().clone())
             .with_asset_origins(self.asset_origins.lock().unwrap().clone())
+            .with_sheet_origins(self.sheet_origins())
+    }
+
+    /// Each sheet's `originalFileNames` as the bundle the hooks read lists
+    /// them (Vite's css-post emits a chunk's sheet under the chunk's facade,
+    /// root-relative, and a `?url` sheet under its own absolute path; a
+    /// sheet without one, a facade-less chunk's, has none): by file, the
+    /// names sorted, as rolldown merges those of one asset emitted twice.
+    pub fn sheet_origins(&self) -> HashMap<String, Vec<String>> {
+        let mut origins: HashMap<String, Vec<String>> = HashMap::new();
+        for sheet in self.chunk_sheets.lock().unwrap().values() {
+            if let Some(origin) = &sheet.origin {
+                let names = origins.entry(sheet.file.clone()).or_default();
+                if !names.contains(origin) {
+                    names.push(origin.clone());
+                }
+            }
+        }
+        for (file, origin) in self.url_sheet_origins.lock().unwrap().iter() {
+            let names = origins.entry(file.clone()).or_default();
+            if !names.contains(origin) {
+                names.push(origin.clone());
+            }
+        }
+        for names in origins.values_mut() {
+            names.sort();
+        }
+        origins
     }
 
     /// An original file name a hook gave the emitted asset `file` (see
@@ -1012,7 +1065,9 @@ impl Emitter {
     /// module; the manifest reads a chunk's modules in order (build.rs
     /// `ChunkSheets::assets_of`), so a `?url` sheet stays ahead of the chunk
     /// sheet's files whichever module came first. The map other readers use
-    /// (`assets_of_modules`) is left as noted.
+    /// (`assets_of_modules`) is left as noted. The generateBundle hooks
+    /// read these as the chunks' `importedAssets`; what they leave comes
+    /// back through `set_chunk_metadata`, and the manifest reads that.
     fn manifest_module_assets(&self) -> HashMap<String, Vec<String>> {
         let mut assets = self.module_assets.lock().unwrap().clone();
         let chunks = self.chunk_modules.lock().unwrap().clone();
@@ -1067,6 +1122,16 @@ impl Emitter {
         assets
     }
 
+    /// A chunk's `importedCss` and `importedAssets` as the generateBundle
+    /// hooks left them for the manifest (see `chunk_metadata`): the chunk's
+    /// manifest row lists them so, whatever the records say.
+    pub fn set_chunk_metadata(&self, chunk: &str, css: Vec<String>, assets: Vec<String>) {
+        self.chunk_metadata
+            .lock()
+            .unwrap()
+            .insert(chunk.to_string(), (css, assets));
+    }
+
     /// The output-relative file a URL this emitter returned names.
     pub fn written_file(&self, url: &str) -> String {
         self.file_of(url)
@@ -1118,13 +1183,11 @@ impl Emitter {
                         .and_then(|s| s.file_name())
                         .map(|n| vec![n.to_string_lossy().into_owned()])
                         .unwrap_or_default(),
+                    // Root-relative, climbing out of the root as Vite's
+                    // `path.relative(root, file)` does for a dependency's
+                    // file: the manifest keys the asset by this name.
                     original_file_names: named
-                        .map(|s| {
-                            vec![s
-                                .strip_prefix(root)
-                                .map(|r| r.to_string_lossy().replace('\\', "/"))
-                                .unwrap_or_else(|_| s.to_string_lossy().into_owned())]
-                        })
+                        .map(|s| vec![crate::build::root_relative(root, &s.to_string_lossy())])
                         .unwrap_or_default(),
                     source: bytes,
                 },
@@ -1167,11 +1230,7 @@ impl Emitter {
     /// manifest then has no row for it), and the old file goes.
     pub fn rename_asset(&self, old: &str, new: &str) {
         for files in self.module_assets.lock().unwrap().values_mut() {
-            for file in files.iter_mut() {
-                if file == old {
-                    *file = new.to_string();
-                }
-            }
+            rename_in_list(files, old, new);
         }
         self.asset_rows
             .lock()
@@ -1232,14 +1291,20 @@ impl Emitter {
             rename_file(&mut sheet.file);
             rename_url(&mut sheet.url);
         }
+        {
+            let mut origins = self.url_sheet_origins.lock().unwrap();
+            if let Some(origin) = origins.remove(old) {
+                origins.entry(new.to_string()).or_insert(origin);
+            }
+        }
         for files in self.inherited.lock().unwrap().values_mut() {
-            files.iter_mut().for_each(&rename_file);
+            rename_in_list(files, old, new);
         }
         for files in self.removed_pure.lock().unwrap().values_mut() {
-            files.iter_mut().for_each(&rename_file);
+            rename_in_list(files, old, new);
         }
         for files in self.module_assets.lock().unwrap().values_mut() {
-            files.iter_mut().for_each(&rename_file);
+            rename_in_list(files, old, new);
         }
         self.emitted_css
             .lock()
@@ -1273,7 +1338,25 @@ impl Emitter {
         let file = url.strip_prefix(self.base.as_str()).unwrap_or(url);
         file.trim_start_matches('/').to_string()
     }
+}
 
+/// `old` in a record's list of files becomes `new`, in its place (where
+/// the manifest lists it is the hooks' own order, see
+/// `Emitter::set_chunk_metadata`); a list already naming `new` drops `old`.
+fn rename_in_list(files: &mut Vec<String>, old: &str, new: &str) {
+    if !files.iter().any(|f| f == old) {
+        return;
+    }
+    if files.iter().any(|f| f == new) {
+        files.retain(|f| f != old);
+    } else {
+        for file in files.iter_mut().filter(|f| *f == old) {
+            *file = new.to_string();
+        }
+    }
+}
+
+impl Emitter {
     /// Links the sheets the page gets render-blocking, in the order Vite's
     /// css-post collects them: the written client bundle's entry chunk and
     /// what it reaches by static imports (dependencies first), each chunk's
@@ -1360,8 +1443,8 @@ impl Emitter {
     /// file's its base name) is written under: Vite's default, the app's
     /// `assetFileNames`, or what its function answers for the asset, given
     /// as Vite's `PreRenderedAsset` (its `originalFileName` the chunk
-    /// sheet's facade, the `?url` sheet's or the file's root-relative
-    /// path; binary `source` goes as text).
+    /// sheet's facade or the file's path relative to the root, a `?url`
+    /// sheet's own absolute path; binary `source` goes as text).
     async fn asset_pattern(
         &self,
         name: &str,
@@ -1477,19 +1560,17 @@ impl Emitter {
         // the `?url` asset's name, not `PartnersProgramSteps-<hash>.css`).
         let key = source_hash(css.as_bytes());
         let existing = self.by_source.lock().unwrap().get(&key).cloned();
+        // Vite's css-post emits the sheet with the chunk's facade as
+        // `originalFileName` (getChunkOriginalFileName: the facade id
+        // relative to the root, NULs dropped), none without one: the app's
+        // `assetFileNames` reads it, the hooks' bundle lists it.
+        let original = chunk.facade_module_id.as_ref().map(|f| {
+            let clean: String = f.as_str().chars().filter(|c| *c != '\0').collect();
+            crate::build::root_relative(self.styles.root(), &clean)
+        });
         let file = match existing {
             Some(file) => file,
             None => {
-                // Vite's css-post emits the sheet with the chunk's facade
-                // as `originalFileName` (getChunkOriginalFileName: the
-                // facade id root-relative, NULs dropped), none without one.
-                let original = chunk.facade_module_id.as_ref().and_then(|f| {
-                    let clean: String = f.as_str().chars().filter(|c| *c != '\0').collect();
-                    Path::new(&clean)
-                        .strip_prefix(self.styles.root())
-                        .ok()
-                        .map(|p| p.to_string_lossy().replace('\\', "/"))
-                });
                 let pattern = self
                     .asset_pattern(&format!("{stem}.css"), original.as_deref(), css.as_bytes())
                     .await?;
@@ -1533,6 +1614,7 @@ impl Emitter {
                 file,
                 modules,
                 pure,
+                origin: original,
             });
         Ok(Some(sheet.file.clone()))
     }
@@ -1571,7 +1653,8 @@ impl Emitter {
     /// dropped from `bundle` (its map with it), the chunks that imported it
     /// lose the import (the statement from their code, the file from their
     /// `imports`) and take over its sheet, which their preload lists and
-    /// `viteMetadata.importedCss` then name.
+    /// `viteMetadata.importedCss` then name, and its assets (the sheet's
+    /// `url()` files), which their `importedAssets` then name.
     pub fn drop_pure_chunks(&self, bundle: &mut Vec<rolldown_common::Output>) {
         use rolldown_common::Output;
         let pure_prelims: std::collections::HashSet<String> = {
@@ -1616,7 +1699,23 @@ impl Emitter {
             basenames.join("|")
         ))
         .expect("a file-name alternation is a valid pattern");
+        // Each pure chunk's `importedAssets` as its manifest row would list
+        // them (its sheet's url() files, as the hooks left them), to hand
+        // to its importers with the sheet.
+        let pure_assets: HashMap<String, Vec<String>> = {
+            let view = self.chunk_sheets();
+            bundle
+                .iter()
+                .filter_map(|o| match o {
+                    Output::Chunk(c) if pure_prelims.contains(&c.preliminary_filename) => {
+                        Some((c.preliminary_filename.clone(), view.assets_of(c)))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
         let mut inherited = self.inherited.lock().unwrap();
+        let mut inherited_assets = self.inherited_assets.lock().unwrap();
         let sheets = self.chunk_sheets.lock().unwrap();
         {
             // What each dropped chunk brought: a chunk importing it with
@@ -1656,6 +1755,7 @@ impl Emitter {
                 .dynamic_imports
                 .retain(|import| !pure_files.contains(&import.to_string()));
             let mut took: Vec<String> = Vec::new();
+            let mut took_assets: Vec<String> = Vec::new();
             chunk.imports.retain(|import| {
                 let import = import.to_string();
                 if !pure_files.contains(&import) {
@@ -1668,6 +1768,7 @@ impl Emitter {
                     for file in inherited.get(prelim).cloned().unwrap_or_default() {
                         took.push(file);
                     }
+                    took_assets.extend(pure_assets.get(prelim).cloned().unwrap_or_default());
                 }
                 false
             });
@@ -1677,6 +1778,16 @@ impl Emitter {
             for file in took {
                 if !mine.contains(&file) {
                     mine.push(file);
+                }
+            }
+            if !took_assets.is_empty() {
+                let mine = inherited_assets
+                    .entry(chunk.preliminary_filename.clone())
+                    .or_default();
+                for file in took_assets {
+                    if !mine.contains(&file) {
+                        mine.push(file);
+                    }
                 }
             }
             // Vite's css-post (getEmptyChunkReplacer) leaves a comment the
@@ -1770,11 +1881,18 @@ impl Emitter {
             file.rsplit('/').next().unwrap_or(file)
         }
         // A sheet a generateBundle hook replaced (`rename_sheet`), asked for
-        // again by the same text (the server bundle's `?url` import of it):
-        // the replacement, written here too when this emitter has its own
-        // output (a server emitting its assets), as Vite's server bundle
-        // ends with the client's name for it.
-        let renamed = self.renamed.lock().unwrap().get(&rendered).cloned();
+        // again by the same text: the Node server's bundle, served beside
+        // the client's files, takes the replacement, the client's name for
+        // it. A server with an output of its own emits the sheet as compiled,
+        // as Vite's server environment emits its own copy: its hooks run on
+        // its bundle and replace the sheet themselves (the StyleX plugin
+        // appends its rules there too, and the name ends as the client's
+        // when the rules do), and a sheet no hook touches stays as compiled.
+        let renamed = if self.server {
+            None
+        } else {
+            self.renamed.lock().unwrap().get(&rendered).cloned()
+        };
         let (mine, bytes) = match &renamed {
             Some((file, source)) => (file.clone(), source.as_bytes()),
             None => (rendered, bytes),
@@ -1992,14 +2110,20 @@ impl Emitter {
             if !link {
                 // A compiled .scss/.less sheet ships as .css, named as
                 // css-post emits a `?url` sheet: `originalFileName` the
-                // sheet's own path (cleanUrl(id)), root-relative.
+                // sheet's own path (`cleanUrl(id)`, absolute, as the
+                // app's `assetFileNames` and the hooks' bundle see it).
+                let original = path.to_string_lossy().replace('\\', "/");
                 let url = self
                     .write(
                         &path.with_extension("css"),
                         css.as_bytes(),
-                        self.root_relative(path),
+                        Some(original.clone()),
                     )
                     .await?;
+                self.url_sheet_origins
+                    .lock()
+                    .unwrap()
+                    .insert(self.file_of(&url), original);
                 let mut emitted = self.emitted_css.lock().unwrap();
                 if !emitted.contains(&url) {
                     emitted.push(url.clone());

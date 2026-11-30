@@ -109,6 +109,7 @@ const CASES: &[&str] = &[
     "treeshake-object",
     "resolve-defaults",
     "css-entries",
+    "css-entry-assets",
     "css-url-forms",
     "css-import-layout",
     "asset-queries",
@@ -143,6 +144,8 @@ const CASES: &[&str] = &[
     "ssr-manifest",
     "ssr-manifest-unminified",
     "ssr-manifest-no-split",
+    "css-pure-chunk-assets",
+    "css-pure-chunk-appended",
     "html-inline-index",
     "html-module-case",
     "html-asset-query",
@@ -175,6 +178,7 @@ const CASES: &[&str] = &[
     "start-stylex",
     "start-cloudflare-wasm",
     "start-preserve-symlinks",
+    "start-cloudflare-stylex",
 ];
 
 /// Start cases whose build prerenders pages (`tanstackStart({ pages,
@@ -223,6 +227,7 @@ const MAPS_BY_PRESENCE: &[&str] = &[
     "start-sentry-inject",
     "start-cloudflare-wasm",
     "start-preserve-symlinks",
+    "start-cloudflare-stylex",
 ];
 
 /// Files of a Cloudflare case's server (the one server a case compares, see
@@ -850,18 +855,73 @@ const MAP_SAME_LINE_MIN: f64 = 0.999;
 const MAP_SAME_COLUMN_MIN: f64 = 0.9;
 
 /// Maps held to bounds of their own (the file, the line and column shares,
-/// the reason): a Cloudflare case's server-function provider chunk
-/// (`routes-HASH1` there, the first of its two route chunks by content),
+/// the reason): a Cloudflare case's server-function provider chunks (the
+/// route chunk `routes-HASH1`, the first of its two by content, where the
+/// functions live in route files; the `*.functions` modules where they have
+/// modules of their own, most of whose mappings the declarations are),
 /// where Start's compiler leaves the handler declaration it synthesizes
 /// unmapped, so a lookup on it falls on the mapping before it (a comment
-/// line of the route file), while oj maps it to the `createServerFn` call
-/// it stands for.
-const MAP_FIDELITY_GAPS: &[(&str, f64, f64, &str)] = &[(
-    "server/assets/routes-HASH1.js.map",
-    0.65,
-    0.45,
-    "the synthesized handler declaration, unmapped by Start's compiler",
-)];
+/// line of the route file, the import line of a functions module), while
+/// oj maps it to the `createServerFn` call it stands for.
+const MAP_FIDELITY_GAPS: &[(&str, f64, f64, &str)] = &[
+    (
+        "server/assets/routes-HASH1.js.map",
+        0.65,
+        0.45,
+        "the synthesized handler declaration, unmapped by Start's compiler",
+    ),
+    (
+        "server/assets/count.functions-HASH.js.map",
+        0.55,
+        0.45,
+        "the synthesized handler declarations, unmapped by Start's compiler",
+    ),
+    (
+        "server/assets/greet.functions-HASH.js.map",
+        0.55,
+        0.45,
+        "the synthesized handler declarations, unmapped by Start's compiler",
+    ),
+];
+
+/// Maps of a case compared by presence alone (the case, the file, the
+/// reason): a Worker's maps of the modules the StyleX plugin compiled. The
+/// plugin's transform returns no map (its Babel run asks for none), so
+/// Vite's map reads the compiled code as the module's text and resolves
+/// into that; oj compiles StyleX natively with a map, so its map resolves
+/// into the file as written.
+const MAP_SOURCE_GAPS: &[(&str, &str, &str)] = &[
+    (
+        "start-cloudflare-stylex",
+        "server/assets/Button-HASH.js.map",
+        "a StyleX-compiled module's text is the compiled code in Vite's map",
+    ),
+    (
+        "start-cloudflare-stylex",
+        "server/assets/about-HASH.js.map",
+        "a StyleX-compiled module's text is the compiled code in Vite's map",
+    ),
+    (
+        "start-cloudflare-stylex",
+        "server/assets/router-HASH.js.map",
+        "a StyleX-compiled module's text is the compiled code in Vite's map",
+    ),
+    (
+        "start-cloudflare-stylex",
+        "server/assets/routes-HASH.js.map",
+        "a StyleX-compiled module's text is the compiled code in Vite's map",
+    ),
+    (
+        "start-cloudflare-stylex",
+        "server/assets/Panel-HASH.js.map",
+        "a StyleX-compiled module's text is the compiled code in Vite's map",
+    ),
+    (
+        "start-cloudflare-stylex",
+        "server/assets/notes-HASH.js.map",
+        "a StyleX-compiled module's text is the compiled code in Vite's map",
+    ),
+];
 
 /// How closely one source map follows another: for every mapping of the
 /// recorded map, what oj's map resolves at the same generated position,
@@ -930,7 +990,7 @@ fn map_fidelity(want: &str, got: &str) -> Result<MapFidelity, String> {
 /// The [`MAPS_BY_PRESENCE`] cases' maps, resolved against the recording's:
 /// every map on both sides names the same sources with the same contents,
 /// and resolves the recorded mappings within [`MAP_SAME_LINE_MIN`] and
-/// [`MAP_SAME_COLUMN_MIN`].
+/// [`MAP_SAME_COLUMN_MIN`]; a [`MAP_SOURCE_GAPS`] map's presence alone.
 fn check_map_fidelity(
     case: &str,
     expected: &BTreeMap<String, Vec<u8>>,
@@ -945,6 +1005,12 @@ fn check_map_fidelity(
         let Some(got) = actual.get(path) else {
             continue;
         };
+        if MAP_SOURCE_GAPS
+            .iter()
+            .any(|(c, file, _)| *c == case && file == path)
+        {
+            continue;
+        }
         let (Ok(want), Ok(got)) = (std::str::from_utf8(want), std::str::from_utf8(got)) else {
             continue;
         };
@@ -1071,9 +1137,12 @@ golden! {
     start_stylex_as_a_library_and_an_app_two_plugin_instances_appending_layers_to_one_linked_sheet => "start-stylex",
     a_cloudflare_start_apps_dependency_imports_wasm_under_the_workerd_condition_beside_init_and_url => "start-cloudflare-wasm",
     a_cloudflare_start_app_under_preserve_symlinks_keeps_every_id_under_its_root_in_each_environment => "start-preserve-symlinks",
+    a_cloudflare_start_app_with_stylex_a_dependencys_fonts_and_five_server_functions => "start-cloudflare-stylex",
     a_small_html_file_imported_with_url_is_emitted_and_a_public_url_keeps_its_text => "asset-html-url",
     a_vite_ignored_public_script_keeps_its_src_under_a_base => "html-vite-ignore-public",
     css_global_module_and_lazy_sheet => "css",
+    a_pure_css_chunks_sheet_and_its_url_file_pass_to_the_chunks_that_imported_it => "css-pure-chunk-assets",
+    a_chunk_with_a_sheet_of_its_own_lists_a_pure_css_chunks_sheet_and_files_after_its_own => "css-pure-chunk-appended",
     assets_inlined_emitted_and_public => "assets",
     workers_module_inline_and_url => "worker",
     worker_output_names_follow_worker_rolldown_options => "worker-output-names",
@@ -1144,6 +1213,7 @@ golden! {
     treeshake_minify_and_comments_as_objects => "treeshake-object",
     resolution_defaults_of_a_browser_build => "resolve-defaults",
     empty_and_styled_css_entry_points => "css-entries",
+    a_css_entrys_row_lists_the_files_its_sheet_names => "css-entry-assets",
     css_url_queries_encoding_and_public_files => "css-url-forms",
     postcss_import_layout_of_inlined_sheets => "css-import-layout",
     asset_imports_with_extra_queries => "asset-queries",

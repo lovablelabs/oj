@@ -477,6 +477,66 @@ test("only an order-post generateBundle hook sees the manifest in the bundle", a
   }
 });
 
+// Vite's manifest plugin rebuilds a chunk's row's `css` and `assets` from
+// the chunk's `importedCss` and `importedAssets` Sets as its generateBundle
+// finds them (native:manifest-compatible): after the app's unordered hooks,
+// before its `order: "post"` ones. A hook that re-emits a sheet and swaps
+// it in the Sets (`delete(old); add(new)`) lists it last. The reply hands
+// each chunk's Sets back as arrays in that state, for the manifest oj
+// writes after the hooks.
+test("a chunk's metadata goes back as the manifest plugin read it", async () => {
+  const fx = tmpProject({ prefix: "oj-host-gb-metadata-" });
+  fx.write("package.json", '{"name":"a","type":"module"}');
+  fx.write(
+    "vite.config.mjs",
+    `export default {
+       build: { manifest: true },
+       plugins: [
+         { name: "swaps", generateBundle(_o, bundle) {
+           const { importedCss, importedAssets } = bundle["assets/a-x.js"].viteMetadata;
+           importedCss.delete("assets/a-x.css"); importedCss.add("assets/a-y.css");
+           importedAssets.delete("assets/g-1.css"); importedAssets.add("assets/g-2.css");
+         } },
+         { name: "late", generateBundle: { order: "post", handler(_o, bundle) {
+           bundle["assets/a-x.js"].viteMetadata.importedAssets.add("assets/late.png");
+         } } },
+       ],
+     };\n`,
+  );
+  const host = buildHost(fx);
+  try {
+    await host.initSignal();
+    const bundle = {
+      "assets/a-x.js": {
+        type: "chunk",
+        fileName: "assets/a-x.js",
+        code: "x",
+        isEntry: true,
+        imports: [],
+        viteMetadata: { importedCss: ["assets/a-x.css"], importedAssets: ["assets/g-1.css", "assets/f-1.woff2"] },
+      },
+      ".vite/manifest.json": {
+        type: "asset",
+        fileName: ".vite/manifest.json",
+        name: "manifest.json",
+        names: ["manifest.json"],
+        source: "{}",
+      },
+    };
+    const g = await host.send({ id: 2, hook: "generateBundle", args: [JSON.stringify(bundle), "true"] }, 20000);
+    assert.equal(g.error, undefined, host.stderr());
+    const changed = JSON.parse(g.result);
+    assert.deepEqual(
+      changed["assets/a-x.js"].viteMetadata,
+      { importedCss: ["assets/a-y.css"], importedAssets: ["assets/f-1.woff2", "assets/g-2.css"] },
+      "the Sets as the unordered hooks left them, the swapped files last, the order-post hook's addition not yet made",
+    );
+  } finally {
+    host.close();
+    fx.cleanup();
+  }
+});
+
 // Vite's builder resolves the config per environment with process.env.NODE_ENV
 // already set from the mode's `.env` files (`NODE_ENV=development` ->
 // VITE_USER_NODE_ENV -> process.env.NODE_ENV, config.ts 1855-1874), so the

@@ -1,0 +1,15 @@
+/* The entry's own sheet, imported beside the globals: the chunk's
+   stylesheet then differs from the linked globals sheet, so the two are
+   two files (identical assets are written once). */
+@layer base {
+  h1,
+  h2 {
+    font-weight: 650;
+    letter-spacing: -0.01em;
+  }
+
+  p {
+    margin-block: 0;
+    line-height: 1.5;
+  }
+}

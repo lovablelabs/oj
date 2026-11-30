@@ -100,6 +100,10 @@ try {
   // expand to still patches in place: a file under their scan base they do
   // not match, and a matching one that came and went before the batch
   // settled (GNU sed's temp, an editor's safe-write).
+  // The client engine watches on its own and may take the temp's creation
+  // up before its removal, expand the glob over it and fail to load it: the
+  // rebundle then waits for the engine's update over the removal (pinned by
+  // `a_member_that_came_and_went_inside_a_batch_leaves_its_edit_hot`).
   const hotCount = () => log.split("oj start: hot updated").length - 1;
   for (const [label, create, scans] of [
     ["a create no glob pattern matches", () => fs.writeFileSync(draft, "draft")],

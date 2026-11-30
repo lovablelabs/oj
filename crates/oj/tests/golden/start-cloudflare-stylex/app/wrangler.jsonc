@@ -1,0 +1,6 @@
+{
+  "name": "golden-start-cloudflare-stylex",
+  "main": "@tanstack/react-start/server-entry",
+  "compatibility_date": "2025-09-01",
+  "compatibility_flags": ["nodejs_compat"]
+}
