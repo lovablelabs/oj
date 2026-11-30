@@ -421,14 +421,16 @@ async fn serve_file(
                 serve_asset_query(state, file, ext, kind, query, public_url).await,
             );
         }
-        // The file, as Vite's static middleware serves it; a public file's
-        // route below does the same with sirv's validators. Never the bare
-        // asset route: an svg's would answer the url module without the
-        // query, which a small svg inlines, the one thing `?no-inline` says
-        // not to do.
-        if !in_public {
-            return vary_on_fetch_dest(serve_raw_file(state, file, ext).await);
-        }
+        // The file, with sirv's validators and byte ranges, as Vite's static
+        // middlewares serve it (servePublicMiddleware, serveStaticMiddleware).
+        // Never the bare asset route: an svg's would answer the url module
+        // without the query, which a small svg inlines, the one thing
+        // `?no-inline` says not to do.
+        let response = match tokio::fs::metadata(file).await {
+            Ok(meta) => crate::public_file_response(file, &meta, &Method::GET, headers).await,
+            Err(err) => read_error(err),
+        };
+        return vary_on_fetch_dest(response);
     }
     if is_style_ext(ext) && !in_public {
         let mut response = vary_on_fetch_dest(serve_style(state, headers, file, query).await);

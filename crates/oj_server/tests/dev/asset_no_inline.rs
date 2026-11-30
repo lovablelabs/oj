@@ -27,6 +27,8 @@ fn app() -> App {
         (
             "src/main.js",
             "import icon from \"./icons/a.png?no-inline\";\n\
+             import abs from \"/src/icons/a.png?no-inline\";\n\
+             import spelled from \"./icons/a.png?no-inline=1\";\n\
              import kept from \"./icons/a.png?url&no-inline\";\n\
              const icons = import.meta.glob(\"./icons/*.png\", \
              { eager: true, import: \"default\", query: \"?no-inline\" });\n\
@@ -44,15 +46,20 @@ async fn no_inline_import_is_marked_a_module_request() {
     let app = app();
     let server = app.serve().await;
     let main = server.text("/src/main.js").await;
-    // The static import and the glob's both carry Vite's `?import` mark, so
-    // the server tells them from the `<img src>` fetch of the exported url
-    // even where the browser sends no fetch metadata (plain http on a LAN
-    // address, a proxy that drops it).
+    // The relative import, the root-absolute one and the glob's all carry
+    // Vite's `?import` mark, so the server tells them from the `<img src>`
+    // fetch of the exported url even where the browser sends no fetch
+    // metadata (plain http on a LAN address, a proxy that drops it); so does
+    // another spelling of the query (Vite's `[?&]no-inline\b`).
     assert_eq!(
         main.matches("\"/src/icons/a.png?no-inline&import\"")
             .count(),
-        2,
+        3,
         "the `?no-inline` imports are marked `&import`:\n{main}"
+    );
+    assert!(
+        main.contains("\"/src/icons/a.png?no-inline=1&import\""),
+        "`?no-inline=1` is marked too:\n{main}"
     );
     assert!(
         main.contains("\"/src/icons/a.png?url&no-inline\""),
@@ -134,6 +141,29 @@ async fn no_inline_url_fetched_as_a_resource_is_the_file() {
             res.headers
         );
     }
+    // Another spelling exports itself; its `<img>` fetch is the file too.
+    let spelled = server.text("/src/icons/a.png?no-inline=1&import").await;
+    assert_eq!(
+        spelled.trim(),
+        "export default \"/src/icons/a.png?no-inline=1\";"
+    );
+    let req = Request::get("/src/icons/a.png?no-inline=1")
+        .header("sec-fetch-dest", "image")
+        .body(Body::empty())
+        .unwrap();
+    let res = server.request(req).await;
+    assert_eq!(res.headers["content-type"], "image/png");
+    // The file comes with sirv's validators and byte ranges, as from Vite's
+    // static middleware: a `<video src>` in Safari plays only off a 206.
+    let req = Request::get("/src/icons/a.png?no-inline")
+        .header("sec-fetch-dest", "video")
+        .header("range", "bytes=0-3")
+        .body(Body::empty())
+        .unwrap();
+    let res = server.request(req).await;
+    assert_eq!(res.status, 206, "{:?}", res.headers);
+    assert_eq!(res.headers["content-range"], "bytes 0-3/69");
+    assert!(res.headers.contains_key("etag"), "{:?}", res.headers);
     // A module import of the same url varies on it too.
     let req = Request::get("/src/icons/a.png?no-inline")
         .header("sec-fetch-dest", "script")
@@ -149,4 +179,59 @@ async fn no_inline_url_fetched_as_a_resource_is_the_file() {
         "{:?}",
         res.headers
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn public_asset_under_no_inline_is_marked_and_told_from_its_fetch() {
+    // A public file imported by its url with `?no-inline`: the same mark
+    // (importAnalysis marks it like any asset import; servePublicMiddleware
+    // steps aside for the mark, isImportRequest), the same two answers.
+    let app = App::new(&[
+        (
+            "package.json",
+            r#"{"name":"no-inline-public","version":"1.0.0"}"#,
+        ),
+        (
+            "src/main.js",
+            "import logo from \"/assets/logo.png?no-inline\";\nwindow.__LOGO = logo;\n",
+        ),
+        ("index.html", INDEX_HTML),
+    ]);
+    std::fs::create_dir_all(app.root.join("public/assets")).unwrap();
+    std::fs::write(app.root.join("public/assets/logo.png"), PNG_1X1).unwrap();
+    let server = app.serve().await;
+
+    let main = server.text("/src/main.js").await;
+    assert!(
+        main.contains("\"/assets/logo.png?no-inline&import\""),
+        "the public asset's `?no-inline` import is marked:\n{main}"
+    );
+    let module = server.text("/assets/logo.png?no-inline&import").await;
+    assert_eq!(
+        module.trim(),
+        "export default \"/assets/logo.png?no-inline\";"
+    );
+    // By its public url, and by its path under the public dir, which is no
+    // public url (checkPublicFile) but the file all the same.
+    for (url, dest) in [
+        ("/assets/logo.png?no-inline", Some("image")),
+        ("/assets/logo.png?no-inline", None),
+        ("/public/assets/logo.png?no-inline", Some("image")),
+    ] {
+        let mut req = Request::get(url);
+        if let Some(dest) = dest {
+            req = req.header("sec-fetch-dest", dest);
+        }
+        let res = server.request(req.body(Body::empty()).unwrap()).await;
+        assert_eq!(res.status, 200, "{url} {dest:?}");
+        assert_eq!(res.headers["content-type"], "image/png", "{url} {dest:?}");
+        assert!(
+            res.headers
+                .get_all("vary")
+                .iter()
+                .any(|v| v.to_str().unwrap().contains("sec-fetch-dest")),
+            "{url} {dest:?}: {:?}",
+            res.headers
+        );
+    }
 }
