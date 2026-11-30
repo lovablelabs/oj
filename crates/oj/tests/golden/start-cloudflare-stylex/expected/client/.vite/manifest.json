@@ -1,0 +1,79 @@
+{
+  "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-cyrillic-ext-wght-normal.woff2": {
+    "file": "assets/roboto-mono-cyrillic-ext-wght-normal-HASH.woff2",
+    "src": "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-cyrillic-ext-wght-normal.woff2"
+  },
+  "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-cyrillic-wght-normal.woff2": {
+    "file": "assets/roboto-mono-cyrillic-wght-normal-HASH.woff2",
+    "src": "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-cyrillic-wght-normal.woff2"
+  },
+  "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-greek-wght-normal.woff2": {
+    "file": "assets/roboto-mono-greek-wght-normal-HASH.woff2",
+    "src": "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-greek-wght-normal.woff2"
+  },
+  "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-latin-ext-wght-normal.woff2": {
+    "file": "assets/roboto-mono-latin-ext-wght-normal-HASH.woff2",
+    "src": "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-latin-ext-wght-normal.woff2"
+  },
+  "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-latin-wght-normal.woff2": {
+    "file": "assets/roboto-mono-latin-wght-normal-HASH.woff2",
+    "src": "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-latin-wght-normal.woff2"
+  },
+  "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-vietnamese-wght-normal.woff2": {
+    "file": "assets/roboto-mono-vietnamese-wght-normal-HASH.woff2",
+    "src": "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-vietnamese-wght-normal.woff2"
+  },
+  "_Button-HASH.js": {
+    "file": "assets/Button-HASH.js",
+    "name": "Button",
+    "imports": [
+      "src/client.tsx"
+    ]
+  },
+  "_globals-HASH.css": {
+    "file": "assets/globals-HASH.css",
+    "src": "_globals-HASH.css"
+  },
+  "src/client.tsx": {
+    "file": "assets/index-HASH.js",
+    "name": "index",
+    "src": "src/client.tsx",
+    "isEntry": true,
+    "dynamicImports": [
+      "src/routes/index.tsx?tsr-split=component",
+      "src/routes/about.tsx?tsr-split=component"
+    ],
+    "css": [
+      "assets/index-HASH.css"
+    ],
+    "assets": [
+      "assets/roboto-mono-cyrillic-ext-wght-normal-HASH.woff2",
+      "assets/roboto-mono-cyrillic-wght-normal-HASH.woff2",
+      "assets/roboto-mono-greek-wght-normal-HASH.woff2",
+      "assets/roboto-mono-vietnamese-wght-normal-HASH.woff2",
+      "assets/roboto-mono-latin-ext-wght-normal-HASH.woff2",
+      "assets/roboto-mono-latin-wght-normal-HASH.woff2",
+      "assets/globals-HASH.css"
+    ]
+  },
+  "src/routes/about.tsx?tsr-split=component": {
+    "file": "assets/about-HASH.js",
+    "name": "about",
+    "src": "src/routes/about.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_Button-HASH.js",
+      "src/client.tsx"
+    ]
+  },
+  "src/routes/index.tsx?tsr-split=component": {
+    "file": "assets/routes-HASH.js",
+    "name": "routes",
+    "src": "src/routes/index.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_Button-HASH.js",
+      "src/client.tsx"
+    ]
+  }
+}

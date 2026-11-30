@@ -6786,6 +6786,11 @@ fn sheet_text_for_hooks(source: &str) -> String {
     }
 }
 
+/// Each chunk's `importedCss` and `importedAssets` as the generateBundle
+/// hooks left them, by the chunk's file (see
+/// [`ChunkSheets::with_chunk_metadata`]).
+pub(crate) type ChunkMetadata = std::collections::HashMap<String, (Vec<String>, Vec<String>)>;
+
 /// The stylesheets a build emitted outside its bundle, by source module:
 /// what a chunk "imported" is the sheets of the modules it holds, which is
 /// what Vite's css plugin records as a chunk's `viteMetadata.importedCss`.
@@ -6820,6 +6825,11 @@ pub(crate) struct ChunkSheets {
     /// bytes again (rolldown dedupes the two into one asset under every
     /// name), by file: the manifest keeps a row under each.
     asset_origins: std::collections::HashMap<String, Vec<String>>,
+    /// A chunk's `importedCss` and `importedAssets` as the generateBundle
+    /// hooks left them when Vite's manifest plugin reads them, by the
+    /// chunk's file (see `with_chunk_metadata`): `of` and `assets_of` are
+    /// these for such a chunk.
+    chunk_metadata: ChunkMetadata,
 }
 
 /// A file a Start bundle wrote outside rolldown's bundle (a `?url` import's
@@ -6855,7 +6865,21 @@ impl ChunkSheets {
             sheet_origins: Default::default(),
             emitted_assets: Vec::new(),
             asset_origins: Default::default(),
+            chunk_metadata: Default::default(),
         }
+    }
+
+    /// The chunks' metadata as the generateBundle hooks left it, by chunk
+    /// file: Vite's manifest plugin rebuilds a chunk's row's `css` and
+    /// `assets` from the chunk's `importedCss` and `importedAssets` Sets as
+    /// its generateBundle finds them, so a hook's `delete(old); add(new)`
+    /// of a sheet it re-emitted lists the sheet last. The manifest written
+    /// after the hooks lists what they left; a Set a hook emptied leaves the
+    /// row as the native plugin wrote it (`if (importedAssets?.size)`),
+    /// here the records' own.
+    pub fn with_chunk_metadata(mut self, metadata: ChunkMetadata) -> Self {
+        self.chunk_metadata = metadata;
+        self
     }
 
     /// The files the build wrote outside its bundle, for the bundle the
@@ -6951,6 +6975,13 @@ impl ChunkSheets {
 
     /// The assets of `chunk`'s modules (Vite's `importedAssets`), each once.
     pub fn assets_of(&self, chunk: &rolldown_common::OutputChunk) -> Vec<String> {
+        if let Some((_, assets)) = self
+            .chunk_metadata
+            .get(chunk.filename.as_str())
+            .filter(|(_, assets)| !assets.is_empty())
+        {
+            return assets.clone();
+        }
         let mut files: Vec<String> = Vec::new();
         for id in &chunk.module_ids {
             for file in self.assets_by_module.get(id.as_str()).into_iter().flatten() {
@@ -6973,6 +7004,13 @@ impl ChunkSheets {
     /// The sheets of `chunk`'s modules, in module order, each once, then
     /// those it took over from pure CSS chunks.
     pub fn of(&self, chunk: &rolldown_common::OutputChunk) -> Vec<String> {
+        if let Some((css, _)) = self
+            .chunk_metadata
+            .get(chunk.filename.as_str())
+            .filter(|(css, _)| !css.is_empty())
+        {
+            return css.clone();
+        }
         let mut files: Vec<String> = Vec::new();
         if self.by_module.is_empty() && self.inherited.is_empty() {
             return files;
@@ -13919,6 +13957,17 @@ pub(crate) fn chunk_source_key(facade: Option<&str>, root: &Path) -> Option<Stri
     Some(relative_to(root, &id))
 }
 
+/// A file's name relative to `root`, climbing out of it (`../x`) for a
+/// file elsewhere, as Vite names an asset's original file
+/// (`path.relative(root, file)`); a relative `path` is itself.
+pub(crate) fn root_relative(root: &Path, path: &str) -> String {
+    if Path::new(path).is_absolute() {
+        relative_to(root, path)
+    } else {
+        path.replace('\\', "/")
+    }
+}
+
 /// Node's `path.relative(from, to)` for two absolute paths, `/`-separated.
 fn relative_to(from: &Path, to: &str) -> String {
     let from: Vec<String> = from
@@ -16024,6 +16073,21 @@ mod tests {
         assert!(m["_vendor-def456.js"].get("src").is_none());
         // Dynamic entry is flagged.
         assert_eq!(m["_lazy-xyz.js"]["isDynamicEntry"], true);
+    }
+
+    /// Vite names an emitted asset's original file `path.relative(root,
+    /// file)`: inside the root a plain relative path, outside it one that
+    /// climbs; a relative name is kept.
+    #[test]
+    fn root_relative_climbs_out_of_the_root_as_vites_path_relative_does() {
+        let root = Path::new("/w/app");
+        assert_eq!(root_relative(root, "/w/app/src/a.png"), "src/a.png");
+        assert_eq!(
+            root_relative(root, "/w/store/pkg/files/f.woff2"),
+            "../store/pkg/files/f.woff2"
+        );
+        assert_eq!(root_relative(root, "/other/f.woff2"), "../../other/f.woff2");
+        assert_eq!(root_relative(root, "src/b.png"), "src/b.png");
     }
 
     #[test]

@@ -438,6 +438,47 @@ fn checked(output: rolldown::BundleOutput) -> anyhow::Result<rolldown::BundleOut
 }
 
 /// The files the plugins emitted (`this.emitFile` assets), written into `dir`.
+/// The StyleX plugin's sheet appended to one stylesheet `emitter` wrote,
+/// as the plugin's generateBundle appends it: to the sheet its
+/// `cssInjectionTarget` (a predicate over the sheets' file names, an app
+/// sending its rules to `globals-*.css`) picks, else to the plugin's
+/// default pick; the sheet is re-emitted under the hash of its new text.
+async fn append_stylex_sheet(
+    start: &StartConfig,
+    host: Option<&BundleHost>,
+    emitter: &Emitter,
+) -> anyhow::Result<()> {
+    let Some(plugin) = start.stylex.as_ref() else {
+        return Ok(());
+    };
+    let Some(sheet) = crate::stylex_plugin::stylesheet(plugin, &start.root)? else {
+        return Ok(());
+    };
+    let names = emitter.css_file_names();
+    let mut picked = None;
+    if let Some(handle) = host
+        .and_then(|h| h.facts.stylex_css_injection_target.as_ref())
+        .and_then(super::facts::fn_handle)
+    {
+        let host = &host.expect("the handle's host").host;
+        for name in &names {
+            let answer = host
+                .call_start_fn(handle, &serde_json::json!([name]))
+                .await
+                .map_err(|e| anyhow::anyhow!("stylex cssInjectionTarget: {e}"))?;
+            if super::chunks::truthy(&answer) {
+                picked = Some(name.clone());
+                break;
+            }
+        }
+    }
+    let picked =
+        picked.or_else(|| oj_stylex::plugin::pick_css_asset(&names).map(|at| names[at].clone()));
+    emitter
+        .append_generated_css_to(picked, "stylex.css", &sheet)
+        .map_err(|e| anyhow::anyhow!(e))
+}
+
 async fn write_emitted(host: &oj_server::plugins::PluginHost, dir: &Path) -> anyhow::Result<()> {
     let files = host
         .emitted_files()
@@ -803,37 +844,8 @@ pub(crate) async fn build(
         let host_stylex = client_host
             .as_ref()
             .is_some_and(|h| h.facts.stylex_host_driven);
-        if let Some(plugin) = start.stylex.as_ref().filter(|_| !host_stylex) {
-            if let Some(sheet) = crate::stylex_plugin::stylesheet(plugin, &start.root)? {
-                let names = emitter.css_file_names();
-                // The plugin's `cssInjectionTarget`, a predicate over the
-                // sheets' file names (an app sending its rules to
-                // `globals-*.css`), first; the plugin's default pick else.
-                let mut picked = None;
-                if let Some(handle) = client_host
-                    .as_ref()
-                    .and_then(|h| h.facts.stylex_css_injection_target.as_ref())
-                    .and_then(super::facts::fn_handle)
-                {
-                    let host = &client_host.as_ref().expect("the handle's host").host;
-                    for name in &names {
-                        let answer = host
-                            .call_start_fn(handle, &serde_json::json!([name]))
-                            .await
-                            .map_err(|e| anyhow::anyhow!("stylex cssInjectionTarget: {e}"))?;
-                        if super::chunks::truthy(&answer) {
-                            picked = Some(name.clone());
-                            break;
-                        }
-                    }
-                }
-                let picked = picked.or_else(|| {
-                    oj_stylex::plugin::pick_css_asset(&names).map(|at| names[at].clone())
-                });
-                emitter
-                    .append_generated_css_to(picked, "stylex.css", &sheet)
-                    .map_err(|e| anyhow::anyhow!(e))?;
-            }
+        if !host_stylex {
+            append_stylex_sheet(&start, client_host.as_ref(), &emitter).await?;
         }
         // Vite's `build.manifest` for the client environment: its chunks and
         // stylesheets by source, for what reads a route's chunk closure off
@@ -1295,6 +1307,14 @@ pub(crate) async fn build(
                 None
             }
         };
+        // A server with an output of its own takes the StyleX sheet too: the
+        // plugin's generateBundle appends its rules to the sheet of every
+        // environment whose bundle holds the target (the Worker's copy of the
+        // `?url` sheet, emitted as compiled), and the sheet ends under the
+        // client's name when the rules are the same.
+        if server_emits_assets && !host_stylex {
+            append_stylex_sheet(&start, server_host.as_ref(), &server_emitter).await?;
+        }
         if let Some(h) = &server_host {
             write_emitted(&h.host, &server_out_dir).await?;
             h.host

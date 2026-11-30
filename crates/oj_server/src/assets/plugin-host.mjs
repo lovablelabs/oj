@@ -7968,11 +7968,27 @@ async function generateBundle(c, bundleJson, isWrite) {
   const manifestKey = ".vite/manifest.json";
   const manifest = bundle[manifestKey];
   if (manifest) delete bundle[manifestKey];
+  // The chunks' `viteMetadata` as the manifest plugin's generateBundle
+  // reads it (native:manifest-compatible rebuilds a chunk's row's `css` and
+  // `assets` from its Sets, in their order, so a hook's
+  // `importedAssets.delete(old); add(new)` ends a re-emitted sheet's row
+  // last): the state after the unordered hooks, before the `order: "post"`
+  // ones. Each chunk carries it back for the manifest oj writes after the
+  // hooks.
+  const metadataAtManifest = new Map();
   let manifestStep = false;
   const viteManifest = () => {
-    if (manifestStep || !manifest) return;
+    if (manifestStep) return;
     manifestStep = true;
-    bundle[manifestKey] ??= manifest;
+    for (const [file, out] of Object.entries(bundle)) {
+      const metadata = out && out.type === "chunk" ? out.viteMetadata : null;
+      if (!metadata) continue;
+      metadataAtManifest.set(file, {
+        importedCss: Array.from(metadata.importedCss ?? []),
+        importedAssets: Array.from(metadata.importedAssets ?? []),
+      });
+    }
+    if (manifest) bundle[manifestKey] ??= manifest;
   };
   // An asset a hook emits by name joins this bundle under rolldown's name
   // for it (see emitFile).
@@ -7995,14 +8011,16 @@ async function generateBundle(c, bundleJson, isWrite) {
   const changed = {};
   for (const [file, out] of Object.entries(bundle)) {
     const state = lazy.get(file);
+    const metadata = metadataAtManifest.get(file);
     if (!out || typeof out !== "object" || !state || state.obj !== out) {
-      changed[file] = out;
+      changed[file] = metadata && out && out.type === "chunk" ? { ...out, viteMetadata: metadata } : out;
       continue;
     }
     const copy = {};
     for (const key of Object.keys(out)) {
       if (key !== state.key) copy[key] = out[key];
     }
+    if (metadata) copy.viteMetadata = metadata;
     // A hook that assigned through the accessor, or that replaced it with a
     // plain value (`delete chunk.code; chunk.code = x`, defineProperty).
     const text = Object.getOwnPropertyDescriptor(out, state.key);
@@ -8036,8 +8054,10 @@ function markerBytes(text) {
 }
 
 // A hook's bundle entry whose `source` is bytes goes back in the marker form
-// (JSON has no bytes; a Buffer's own toJSON is `{ type, data }`).
+// (JSON has no bytes; a Buffer's own toJSON is `{ type, data }`), and a
+// `viteMetadata` Set as the array it came as, in its order.
 function bytesAsMarker(_key, value) {
+  if (value instanceof Set) return Array.from(value);
   if (value instanceof Uint8Array) return `\0base64:${Buffer.from(value).toString("base64")}`;
   if (value && typeof value === "object" && value.type === "Buffer" && Array.isArray(value.data)) {
     return `\0base64:${Buffer.from(value.data).toString("base64")}`;

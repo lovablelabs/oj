@@ -459,6 +459,179 @@ console.log(a, b);
     assert!(std::fs::read_dir(client.join("assets")).unwrap().count() >= 3);
 }
 
+/// The bundle the generateBundle hooks read names an emitted file's
+/// original file relative to the root, climbing out of it for a
+/// dependency's file, as Vite's asset plugin names it
+/// (`path.relative(root, file)`): the manifest keys the asset by that
+/// name, and by that name alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_emitted_files_original_name_is_root_relative_even_outside_the_root() {
+    let app = App::new(&[("src/a.png", "inside")]);
+    let outside = app.dir.parent().unwrap().join(format!(
+        "oj-start-bundle-outside-{}",
+        app.dir.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::create_dir_all(outside.join("files")).unwrap();
+    std::fs::write(outside.join("files/f.woff2"), "outside").unwrap();
+    let start = app.start();
+    let client = app.dir.join("dist/client");
+    let emitter = Emitter::new(&client, "/", Arc::new(Styles::new(&start)));
+    emitter.emit(&app.dir.join("src/a.png")).await.unwrap();
+    emitter.emit(&outside.join("files/f.woff2")).await.unwrap();
+    let mut names: Vec<Vec<String>> = emitter
+        .emitted_assets()
+        .into_iter()
+        .map(|a| a.original_file_names)
+        .collect();
+    names.sort();
+    let _ = std::fs::remove_dir_all(&outside);
+    assert_eq!(
+        names,
+        vec![
+            vec![format!(
+                "../{}/files/f.woff2",
+                outside.file_name().unwrap().to_string_lossy()
+            )],
+            vec!["src/a.png".to_string()],
+        ]
+    );
+}
+
+/// A sheet or asset a generateBundle hook re-emitted under a new name keeps
+/// its place in the modules' records under the new name (a record already
+/// naming it drops the old one): where the manifest lists it is the hooks'
+/// own order, which the manifest reads from the chunks' metadata.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_file_keeps_its_place_in_a_modules_records() {
+    let app = App::new(&[
+        ("src/a.css", ".a{color:red}"),
+        ("src/b.png", "b"),
+        ("src/c.png", "c"),
+    ]);
+    let start = app.start();
+    let client = app.dir.join("dist/client");
+    let emitter = Emitter::new(&client, "/", Arc::new(Styles::new(&start)));
+    let a = emitter.emit(&app.dir.join("src/a.css")).await.unwrap();
+    let b = emitter.emit(&app.dir.join("src/b.png")).await.unwrap();
+    let c = emitter.emit(&app.dir.join("src/c.png")).await.unwrap();
+    for url in [&a, &b, &c] {
+        emitter.note_module_asset("/app/src/root.tsx", url);
+    }
+    let file = |url: &str| url.trim_start_matches('/').to_string();
+    assert_eq!(
+        emitter.assets_of_modules(["/app/src/root.tsx"]),
+        vec![file(&a), file(&b), file(&c)]
+    );
+    emitter.rename_sheet(&file(&a), "assets/a-renamed.css", ".a{color:red}.x{}");
+    assert_eq!(
+        emitter.assets_of_modules(["/app/src/root.tsx"]),
+        vec!["assets/a-renamed.css".to_string(), file(&b), file(&c)]
+    );
+    emitter.rename_asset(&file(&b), &file(&c));
+    assert_eq!(
+        emitter.assets_of_modules(["/app/src/root.tsx"]),
+        vec!["assets/a-renamed.css".to_string(), file(&c)]
+    );
+}
+
+/// The manifest lists a chunk's `css` and `assets` as the generateBundle
+/// hooks left the chunk's `importedCss` and `importedAssets` when Vite's
+/// manifest plugin read them (the host hands the Sets back as arrays, the
+/// plugin host plugin records them): a sheet a hook re-emitted and re-added
+/// ends last, whatever order the emitter wrote the files in. A chunk the
+/// hooks left no metadata for lists its records.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_manifest_lists_a_chunks_css_and_assets_as_the_hooks_left_them() {
+    let app = App::new(&[
+        ("src/a.css", ".a{color:red}"),
+        ("src/b.png", "b"),
+        ("src/c.png", "c"),
+    ]);
+    let start = app.start();
+    let client = app.dir.join("dist/client");
+    let emitter = Emitter::new(&client, "/", Arc::new(Styles::new(&start)));
+    let a = emitter.emit(&app.dir.join("src/a.css")).await.unwrap();
+    let b = emitter.emit(&app.dir.join("src/b.png")).await.unwrap();
+    let c = emitter.emit(&app.dir.join("src/c.png")).await.unwrap();
+    for url in [&a, &b, &c] {
+        emitter.note_module_asset("/app/src/root.tsx", url);
+    }
+    emitter.note_module_asset("/app/src/other.tsx", &c);
+    let file = |url: &str| url.trim_start_matches('/').to_string();
+    let chunk = |name: &str, module: &str| rolldown_common::OutputChunk {
+        name: name.into(),
+        is_entry: true,
+        is_dynamic_entry: false,
+        facade_module_id: None,
+        module_ids: vec![module.into()],
+        exports: vec![],
+        filename: format!("assets/{name}-abc12345.js").into(),
+        modules: rolldown_common::Modules {
+            keys: vec![],
+            values: vec![],
+        },
+        imports: vec![],
+        dynamic_imports: vec![],
+        code: String::new(),
+        map: None,
+        sourcemap_filename: None,
+        preliminary_filename: format!("assets/{name}-!~{{000}}~.js"),
+    };
+    let root = chunk("root", "/app/src/root.tsx");
+    let other = chunk("other", "/app/src/other.tsx");
+    let sheets = emitter.chunk_sheets();
+    assert_eq!(sheets.assets_of(&root), vec![file(&a), file(&b), file(&c)]);
+    assert_eq!(sheets.of(&root), Vec::<String>::new());
+    // The hooks re-emitted the sheet under a new name, deleted the old from
+    // the chunk's Set and added the new, and gave the chunk a sheet.
+    emitter.set_chunk_metadata(
+        root.filename.as_str(),
+        vec!["assets/root-abc12345.css".to_string()],
+        vec![file(&b), file(&c), "assets/a-renamed.css".to_string()],
+    );
+    let sheets = emitter.chunk_sheets();
+    assert_eq!(
+        sheets.assets_of(&root),
+        vec![file(&b), file(&c), "assets/a-renamed.css".to_string()]
+    );
+    assert_eq!(
+        sheets.of(&root),
+        vec!["assets/root-abc12345.css".to_string()]
+    );
+    assert_eq!(sheets.assets_of(&other), vec![file(&c)]);
+}
+
+/// A server with an output of its own emits a `?url` sheet as compiled,
+/// as Vite's server environment emits its own copy, not the replacement
+/// the client's hooks made of it: its own hooks replace it, or nothing
+/// does. The Node server, served beside the client's files, takes the
+/// replacement.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_output_of_its_own_emits_a_sheet_as_compiled_not_as_the_client_renamed_it() {
+    let app = App::new(&[("src/g.css", ".g{color:red}")]);
+    let start = app.start();
+    let styles = Arc::new(Styles::new(&start));
+    let client = Emitter::new(&app.dir.join("dist/client"), "/", Arc::clone(&styles));
+    let sheet = app.dir.join("src/g.css");
+    let raw = client.emit(&sheet).await.unwrap();
+    let raw_file = raw.trim_start_matches('/').to_string();
+    client.rename_sheet(&raw_file, "assets/g-appended.css", ".g{color:red}\n.x{}");
+    // The same emitter asked again (the Node server's bundle): the replacement.
+    assert_eq!(client.emit(&sheet).await.unwrap(), "/assets/g-appended.css");
+    let server_dir = app.dir.join("dist/server");
+    let server =
+        Emitter::for_server(&server_dir, "/", Arc::clone(&styles)).sharing_renames(&client);
+    let own = server.emit(&sheet).await.unwrap();
+    assert_eq!(
+        own, raw,
+        "the Worker's copy is the compiled sheet under its own hash"
+    );
+    assert_eq!(
+        std::fs::read_to_string(server_dir.join(&raw_file)).unwrap(),
+        ".g{color:red}\n"
+    );
+}
+
 /// The StyleX sheet joins the first stylesheet the client emitted, under the
 /// name and link it already has, as the plugin's generateBundle appends it;
 /// with none it is the plugin's unlinked `assets/stylex.css`.

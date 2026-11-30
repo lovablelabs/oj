@@ -790,9 +790,16 @@ mod tests {
 
         // Touch the leaf: it and its importer chain bump, the sibling stays.
         std::fs::write(&leaf, "export const a = 2;").unwrap();
+        // A kernel stamps a file's mtime from a coarse clock (a few ms a
+        // tick), so a rewrite within the tick of the first write would not
+        // move it: a distinct mtime, forced.
         let bumped_at = std::fs::metadata(&leaf).unwrap().modified().unwrap();
-        // Belt and braces for coarse mtime clocks: force a distinct mtime.
-        let _ = bumped_at;
+        std::fs::File::options()
+            .write(true)
+            .open(&leaf)
+            .unwrap()
+            .set_modified(bumped_at + std::time::Duration::from_secs(1))
+            .unwrap();
         let dropped = graph.invalidate();
         assert!(dropped >= 2, "leaf + importer chain, got {dropped}");
         assert_eq!(graph.version_of(&leaf_id), 1);

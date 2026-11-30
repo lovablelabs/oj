@@ -472,7 +472,11 @@ pub(crate) fn write_server_fn_resolver(
         }
     }
     files.sort();
-    let mut manifest = String::new();
+    // The entries by id, as Start's resolver module lists them
+    // (server-fn-resolver-module.ts `getResolverManifestEntries` sorts
+    // `serverFnsById` by key): the chunk's text, and the order the server
+    // bundle meets the provider modules in, are Vite's.
+    let mut entries: Vec<(String, String)> = Vec::new();
     let mut count = 0;
     let app_modules = oj_compiler::server_fns::FsModules::new(root);
     for path in &files {
@@ -535,14 +539,19 @@ pub(crate) fn write_server_fn_resolver(
                 ));
             }
             for id in ids {
-                manifest.push_str(&format!(
-                    "  {}: {{ functionName: {handler}, importer: {importer} }},\n",
-                    json(&id),
+                entries.push((
+                    id.clone(),
+                    format!(
+                        "  {}: {{ functionName: {handler}, importer: {importer} }},\n",
+                        json(&id),
+                    ),
                 ));
             }
             count += 1;
         }
     }
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let manifest: String = entries.into_iter().map(|(_, line)| line).collect();
     // Start's resolver module (server-fn-resolver-module.ts), statement for
     // statement: the manifest and the lookup with its errors, so a bundle
     // renders the same chunk text as Vite's. The manifest is Start's plain
@@ -1019,6 +1028,60 @@ mod tests {
             env_copy.client_copies_public_dir(),
             "the environment's own copyPublicDir wins"
         );
+    }
+
+    /// Start's resolver module lists its entries by id
+    /// (`getResolverManifestEntries` sorts `serverFnsById` by key), not by
+    /// the file or the order within it, so the chunk's text and the order
+    /// the server bundle meets the provider modules in are Vite's.
+    #[test]
+    fn the_server_fn_resolver_lists_its_entries_by_id() {
+        let root = tempfile_dir();
+        let cache = root.join(".oj-cache/v1/start");
+        std::fs::create_dir_all(root.join("src/a")).unwrap();
+        std::fs::create_dir_all(root.join("src/b")).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let module = |names: &[&str]| {
+            let mut s = String::from("import { createServerFn } from \"@tanstack/react-start\";\n");
+            for n in names {
+                s.push_str(&format!(
+                    "export const {n} = createServerFn().handler(async () => 1);\n"
+                ));
+            }
+            s
+        };
+        std::fs::write(
+            root.join("src/a/one.ts"),
+            module(&["alpha", "beta", "gamma"]),
+        )
+        .unwrap();
+        std::fs::write(root.join("src/b/two.ts"), module(&["delta", "epsilon"])).unwrap();
+        assert_eq!(write_server_fn_resolver(&root, &cache, false).unwrap(), 5);
+        let out = std::fs::read_to_string(cache.join(server_fn_resolver_file(false))).unwrap();
+        let listed: Vec<&str> = out
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix('"'))
+            .map(|rest| rest.split('"').next().unwrap())
+            .collect();
+        let mut by_id: Vec<String> = [
+            ("src/a/one.ts", "alpha"),
+            ("src/a/one.ts", "beta"),
+            ("src/a/one.ts", "gamma"),
+            ("src/b/two.ts", "delta"),
+            ("src/b/two.ts", "epsilon"),
+        ]
+        .iter()
+        .map(|(file, name)| {
+            oj_compiler::server_fns::handler_id(file, &format!("{name}_createServerFn_handler"))
+        })
+        .collect();
+        let by_file = by_id.clone();
+        by_id.sort();
+        assert_ne!(
+            by_id, by_file,
+            "the fixture's ids must not already be in file order"
+        );
+        assert_eq!(listed, by_id, "{out}");
     }
 
     #[test]

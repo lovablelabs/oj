@@ -1172,6 +1172,37 @@ impl Plugin for StartHostPlugin {
         // appends its rules and re-emits the sheet under a new hash): the
         // emitter's records follow the new name, which rolldown writes.
         if let Some(emitter) = &self.sheets {
+            // The chunks' `viteMetadata` as the hooks left it when Vite's
+            // manifest plugin reads it (the host hands it back with each
+            // chunk, Sets as arrays): the manifest written after the hooks
+            // lists a chunk's `css` and `assets` so, a sheet a hook
+            // re-emitted and re-added to the Set last, as Vite's does.
+            for (key, entry) in &after {
+                if entry.get("type").and_then(|t| t.as_str()) != Some("chunk") {
+                    continue;
+                }
+                let Some(metadata) = entry.get("viteMetadata") else {
+                    continue;
+                };
+                let list = |name: &str| -> Option<Vec<String>> {
+                    let items = metadata.get(name)?.as_array()?;
+                    Some(
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect(),
+                    )
+                };
+                let (Some(css), Some(assets)) = (list("importedCss"), list("importedAssets"))
+                else {
+                    continue;
+                };
+                let file = entry
+                    .get("fileName")
+                    .and_then(|f| f.as_str())
+                    .unwrap_or(key.as_str());
+                emitter.set_chunk_metadata(file, css, assets);
+            }
             // An emitted asset whose bytes a hook emitted again under another
             // original file name (rolldown dedupes the two into one asset):
             // the names reach the emitter's records, for the manifest's rows.

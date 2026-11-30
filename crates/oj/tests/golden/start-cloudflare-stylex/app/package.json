@@ -1,0 +1,19 @@
+{
+  "name": "golden-start-cloudflare-stylex",
+  "private": true,
+  "type": "module",
+  "browserslist": ["chrome >= 120", "firefox >= 120", "safari >= 17"],
+  "dependencies": {
+    "@fontsource-variable/roboto-mono": "*",
+    "@stylexjs/stylex": "*",
+    "@tanstack/react-router": "*",
+    "@tanstack/react-start": "*",
+    "react": "*",
+    "react-dom": "*"
+  },
+  "devDependencies": {
+    "@stylexjs/unplugin": "*",
+    "@vitejs/plugin-react": "*",
+    "vite": "*"
+  }
+}
