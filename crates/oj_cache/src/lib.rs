@@ -115,11 +115,12 @@ pub fn source_hash(source: &[u8]) -> SourceHash {
 
 /// The dev server's in-memory module cache key: the compile mode (with the
 /// import stamps and the other inputs the server folds in), the served url
-/// and the source's hash.
-pub fn module_key(source: &SourceHash, url: &str, mode: &str) -> String {
-    hash_nul_joined(&[mode.as_bytes(), url.as_bytes(), source])
-        .to_hex()
-        .to_string()
+/// and the source's hash. The digest itself: the server compares and
+/// copies keys on every request, and writes none to disk.
+pub type ModuleKey = [u8; 32];
+
+pub fn module_key(source: &SourceHash, url: &str, mode: &str) -> ModuleKey {
+    *hash_nul_joined(&[mode.as_bytes(), url.as_bytes(), source]).as_bytes()
 }
 
 pub(crate) fn hash_nul_joined(fields: &[&[u8]]) -> blake3::Hash {

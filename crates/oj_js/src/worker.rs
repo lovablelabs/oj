@@ -102,10 +102,11 @@ fn engine_loaders(
     let pkg_json_resolver = resolver_factory.pkg_json_resolver().clone();
 
     let root_url = deno_path_util::url_from_directory_path(root).map_err(boot)?;
+    let virtual_referrer = root_url.join("__oj_virtual__.mjs").unwrap_or(root_url);
     let module_loader = Rc::new(EngineModuleLoader {
         node_resolver: node_resolver.clone(),
         npm_module_loader,
-        root: root_url,
+        virtual_referrer,
         host,
         code_cache: code_cache.clone(),
     });

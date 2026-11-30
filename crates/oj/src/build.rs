@@ -638,10 +638,17 @@ fn addon_option(s: Option<String>) -> Option<rolldown_common::AddonOutputOption>
     s.map(|s| rolldown_common::AddonOutputOption::String(Some(s)))
 }
 
+/// The sheets a build compiled, by module path in load order, shared by the
+/// plugin that compiles them and the build that writes them. Each sheet is
+/// behind an `Arc`: a chunk's render reads the whole set.
+type CollectedCss = Arc<Mutex<Vec<(Arc<str>, Arc<str>)>>>;
+
 #[derive(Debug)]
 struct OjCssPlugin {
-    collected: Arc<Mutex<Vec<(String, String)>>>,
+    collected: CollectedCss,
     root: PathBuf,
+    /// `virtual:oj-routes`' id: `oj-routes.tsx` under the root.
+    routes_id: String,
     has_postcss: bool,
     client: bool,
     inline_limit: u64,
@@ -650,9 +657,11 @@ struct OjCssPlugin {
     // preprocesses/compiles them, matching Vite where CSS is a real module.
     host: Option<Arc<PluginHost>>,
     css_transform_enabled: Arc<tokio::sync::OnceCell<bool>>,
-    /// `css.preprocessorOptions` (Sass additionalData/loadPaths, Less/Stylus
-    /// options), applied the same way the dev server applies them.
-    css: Option<oj_config::CssConfig>,
+    /// The config's `css` block alone (`preprocessorOptions`: Sass
+    /// additionalData/loadPaths, Less/Stylus options, applied the same way
+    /// the dev server applies them; `modules`; `transformer`), as a config
+    /// `oj_config`'s css helpers read it off.
+    css: Arc<oj_config::OjConfig>,
     /// The `json` block (`namedExports`, `stringify`) for the JSON modules.
     json: oj_config::JsonOptions,
     /// The resolver an `import.meta.glob` pattern's static prefix maps
@@ -705,6 +714,24 @@ struct OjCssPlugin {
     /// Where the chunks' sheets are recorded for the bundle hooks (see
     /// [`PlainChunkSheet`]); None where no hook could read them.
     sheets_record: Option<SheetRecord>,
+    /// Each chunk's rendered sheet by the chunk's preliminary file name (see
+    /// `rendered_sheet`): augmentChunkHash and renderChunk ask for the same
+    /// one.
+    rendered: Mutex<std::collections::HashMap<String, Option<Arc<ChunkStylesheet>>>>,
+}
+
+/// `virtual:oj-routes`' module id under `root`.
+fn routes_module_id(root: &Path) -> String {
+    root.join("oj-routes.tsx").to_string_lossy().into_owned()
+}
+
+/// A config of the `css` block alone, as `oj_config`'s css helpers read the
+/// block off a whole config.
+fn css_only_config(css: Option<oj_config::CssConfig>) -> oj_config::OjConfig {
+    oj_config::OjConfig {
+        css,
+        ..Default::default()
+    }
 }
 
 /// The app build settings an inline worker bundle shares with its importer:
@@ -1434,8 +1461,7 @@ fn public_url_expr(
     let read = |file: &Path| {
         std::fs::read(file).map_err(|e| anyhow::anyhow!("cannot read {}: {e}", file.display()))
     };
-    let kind = split_asset_query(&format!("x?{query}")).map(|(_, q)| q);
-    match kind.as_deref() {
+    match asset_query_kind(query) {
         Some("raw") => {
             let text = String::from_utf8_lossy(&read(&file()?)?).into_owned();
             return Ok(json_str(&text));
@@ -1560,8 +1586,10 @@ impl BuiltUrl {
     fn in_string(&self) -> String {
         match self {
             BuiltUrl::Text(text) => {
-                let quoted = json_str(text);
-                quoted[1..quoted.len() - 1].to_string()
+                let mut quoted = json_str(text);
+                quoted.pop();
+                quoted.remove(0);
+                quoted
             }
             BuiltUrl::Runtime(runtime) => format!("\"+{runtime}+\""),
         }
@@ -2050,7 +2078,7 @@ struct FileUrlMetadata {
 
 /// A JavaScript string literal of `text` (JSON's quoting).
 fn json_str(text: &str) -> String {
-    serde_json::Value::String(text.to_string()).to_string()
+    serde_json::to_string(text).expect("a string serializes")
 }
 
 /// `export default "<url>"`: a URL module's text, as vite:asset writes one.
@@ -2320,16 +2348,12 @@ async fn compile_stylesheet(
     host: &Option<Arc<oj_server::plugins::PluginHost>>,
     css_transform_enabled: &tokio::sync::OnceCell<bool>,
     has_postcss: bool,
-    css: &Option<oj_config::CssConfig>,
+    cfg: &oj_config::OjConfig,
     resolve: &oj_css::CssResolveConfig,
     path: &str,
     id: &str,
     emit: Option<(&PluginContext, &EmitState)>,
 ) -> anyhow::Result<oj_css::CssOutput> {
-    let cfg = oj_config::OjConfig {
-        css: css.clone(),
-        ..Default::default()
-    };
     let preprocess_lang = oj_server::sidecar::preprocess_lang(path);
     // The plugins' load hooks first (a virtual sheet, or one a plugin serves
     // in place of the file), then the file.
@@ -2364,8 +2388,8 @@ async fn compile_stylesheet(
         } else {
             "scss"
         };
-        let data = oj_config::css_additional_data(&cfg, lang);
-        let load_paths: Vec<PathBuf> = oj_config::css_load_paths(&cfg, lang)
+        let data = oj_config::css_additional_data(cfg, lang);
+        let load_paths: Vec<PathBuf> = oj_config::css_load_paths(cfg, lang)
             .into_iter()
             .map(|p| root.join(p))
             .collect();
@@ -2384,18 +2408,19 @@ async fn compile_stylesheet(
         if lang == "sss" {
             sss_source = Some(source.clone());
         }
-        if let Some(data) = oj_config::css_additional_data(&cfg, lang).filter(|d| !d.is_empty()) {
+        if let Some(data) = oj_config::css_additional_data(cfg, lang).filter(|d| !d.is_empty()) {
             source = format!("{data}\n{source}");
         }
         let opts = match lang {
             "sss" => oj_server::sidecar::sss_engine_options(&resolve.as_ref()),
-            _ => oj_config::css_preprocessor_json(&cfg, lang),
+            _ => oj_config::css_preprocessor_json(cfg, lang),
         };
         source = preprocess_via_engine(root, std::path::Path::new(path), &source, opts).await?;
     }
     // What Vite hands PostCSS, whose CSS-module names hash it: a SugarSS
-    // sheet's own text, which PostCSS parses.
-    let postcss_input = sss_source.unwrap_or_else(|| source.clone());
+    // sheet's own text, which PostCSS parses. Only a CSS module reads it.
+    let postcss_input =
+        oj_css::is_css_module(path).then(|| sss_source.unwrap_or_else(|| source.clone()));
     // Plain `@import`s are inlined (postcss-import parity) so the concatenated
     // chunk stylesheet does not carry imports that 404 from `assets/`. It runs
     // before PostCSS, as postcss-import is the first plugin of Vite's chain, so
@@ -2407,19 +2432,20 @@ async fn compile_stylesheet(
     // `oj_css::compile_css_for_build`): under `css.transformer:
     // "lightningcss"` on every sheet; under its default, PostCSS, never (a
     // sheet is PostCSS's output, or as written when nothing touches it).
-    let lowered = css
+    let lowered = cfg
+        .css
         .as_ref()
         .and_then(|c| c.transformer.as_deref())
         .is_some_and(|t| t == "lightningcss");
     if !tailwind || has_postcss {
         // An imported `.scss` compiles under `css.preprocessorOptions.scss`
         // (additionalData, loadPaths), as the importing sheet would.
-        let scss_data = oj_config::css_additional_data(&cfg, "scss");
-        let scss_load_paths: Vec<PathBuf> = oj_config::css_load_paths(&cfg, "scss")
+        let scss_data = oj_config::css_additional_data(cfg, "scss");
+        let scss_load_paths: Vec<PathBuf> = oj_config::css_load_paths(cfg, "scss")
             .into_iter()
             .map(|p| root.join(p))
             .collect();
-        source = oj_css::inline_imports_preprocessing(
+        if let Cow::Owned(inlined) = oj_css::inline_imports_preprocessing(
             &source,
             std::path::Path::new(path),
             &resolve.as_ref(),
@@ -2427,7 +2453,10 @@ async fn compile_stylesheet(
             &scss_load_paths,
             &mut Vec::new(),
         )
-        .map_err(|e| anyhow::anyhow!(e))?;
+        .map_err(|e| anyhow::anyhow!(e))?
+        {
+            source = inlined;
+        }
     }
     // PostCSS/Tailwind run on the preprocessor OUTPUT (Vite orders them the same
     // way), on the source as transformed so far rather than re-read from disk.
@@ -2440,10 +2469,11 @@ async fn compile_stylesheet(
     };
     // Vite's "normal" plugins see a CSS module with its classes scoped
     // (postcss-modules runs inside vite:css), so the scoping comes first.
-    if oj_css::is_css_module(path) {
+    if let Some(postcss_input) = postcss_input {
         // `css.modules.exportGlobals`: a global selector's classes and ids
         // are exported as themselves.
-        let export_globals = css
+        let export_globals = cfg
+            .css
             .as_ref()
             .and_then(|c| c.modules.as_ref())
             .and_then(|m| m.export_globals)
@@ -2457,7 +2487,7 @@ async fn compile_stylesheet(
         )
         .map_err(|e| anyhow::anyhow!(e))?;
         let css = css_transform_phase(host, scoped.css, id, "normal", emit).await?;
-        let out = oj_css::compile_scoped_css_for_build(&css_id, &css, &resolve.as_ref(), lowered)
+        let out = oj_css::compile_scoped_css_for_build(&css_id, css, &resolve.as_ref(), lowered)
             .map_err(|e| anyhow::anyhow!(e))?;
         return Ok(oj_css::CssOutput {
             css: out.css,
@@ -2465,7 +2495,7 @@ async fn compile_stylesheet(
         });
     }
     source = css_transform_phase(host, source, id, "normal", emit).await?;
-    oj_css::compile_css_for_build(&css_id, &source, &resolve.as_ref(), lowered)
+    oj_css::compile_css_for_build(&css_id, source, &resolve.as_ref(), lowered)
         .map_err(|e| anyhow::anyhow!(e))
 }
 
@@ -2474,15 +2504,26 @@ async fn compile_stylesheet(
 /// `?worker&url`, `?sharedworker...`, and the single `?url`/`?raw`/`?inline`/
 /// `?init`/`?react`. Other queries (`?v=1`, `?tsr-split=x`) are not oj's.
 pub(crate) fn split_asset_query(spec: &str) -> Option<(String, String)> {
+    asset_query(spec).map(|(file, query)| (file.to_string(), query.to_string()))
+}
+
+/// [`split_asset_query`] without the copies: the file as a slice of `spec`,
+/// the normalized query one of a fixed set.
+pub(crate) fn asset_query(spec: &str) -> Option<(&str, &'static str)> {
     let (base, query) = spec.split_once('?')?;
-    let params: Vec<&str> = query.split('&').filter(|p| !p.is_empty()).collect();
+    Some((base, asset_query_kind(query)?))
+}
+
+/// The normalized oj asset query of a `?`-less query (see
+/// [`split_asset_query`]), None when the query is not oj's.
+fn asset_query_kind(query: &str) -> Option<&'static str> {
+    let params = || query.split('&').filter(|p| !p.is_empty());
     // `url`, `raw`, the workers and `init` match whole (Vite's urlRE, rawRE,
     // workerOrSharedWorkerRE); `inline` and `no-inline` as Vite's
     // word-bounded inlineRE / noInlineRE (`inline=1`, `no-inline-x` too).
-    let word = |p: &str, name: &str| oj_server::has_word_param(&format!("?{p}"), name);
     let has = |k: &str| match k {
-        "inline" | "no-inline" => params.iter().any(|p| word(p, k)),
-        _ => params.contains(&k),
+        "inline" | "no-inline" => params().any(|p| query_has_word(p, k)),
+        _ => params().any(|p| p == k),
     };
     let worker_kind = if has("worker") {
         Some("worker")
@@ -2495,44 +2536,56 @@ pub(crate) fn split_asset_query(spec: &str) -> Option<(String, String)> {
         // Both flags survive canonicalization: the BUILD inlines when
         // `&inline` is present (Vite's bundled precedence), while unbundled
         // dev ignores it and serves `&url` -- each consumer picks.
-        let mut q = kind.to_string();
-        if has("inline") {
-            q.push_str("&inline");
-        }
-        if has("url") {
-            q.push_str("&url");
-        }
-        return Some((base.to_string(), q));
+        return Some(match (kind, has("inline"), has("url")) {
+            ("worker", false, false) => "worker",
+            ("worker", true, false) => "worker&inline",
+            ("worker", false, true) => "worker&url",
+            ("worker", true, true) => "worker&inline&url",
+            (_, false, false) => "sharedworker",
+            (_, true, false) => "sharedworker&inline",
+            (_, false, true) => "sharedworker&url",
+            (_, true, true) => "sharedworker&inline&url",
+        });
     }
     // Vite's rawRE (`(\?|&)raw(?:&|$)`) takes `raw` anywhere in the query,
     // and vite:asset reads it before `url` or `inline`.
     if has("raw") {
-        return Some((base.to_string(), "raw".to_string()));
+        return Some("raw");
     }
     // Vite's combinable asset queries (urlRE/inlineRE/noInlineRE match in any
     // position): `no-inline` always wins (the asset is emitted, never
     // data-URI'd -- asset.ts shouldInline checks it first), `inline` beats
     // `url` otherwise. `init`/`react` never combine in Vite's grammar.
-    if !params.is_empty()
-        && params
-            .iter()
-            .all(|p| *p == "url" || word(p, "inline") || word(p, "no-inline"))
+    if params().next().is_some()
+        && params()
+            .all(|p| p == "url" || query_has_word(p, "inline") || query_has_word(p, "no-inline"))
     {
-        let q = if has("no-inline") {
+        return Some(if has("no-inline") {
             "no-inline"
         } else if has("inline") {
             "inline"
         } else {
             "url"
-        };
-        return Some((base.to_string(), q.to_string()));
+        });
     }
-    for kind in ["init", "react"] {
-        if params.len() == 1 && has(kind) {
-            return Some((base.to_string(), kind.to_string()));
-        }
-    }
-    None
+    ["init", "react"]
+        .into_iter()
+        .find(|&kind| params().count() == 1 && has(kind))
+        .map(|v| v as _)
+}
+
+/// `oj_server::has_word_param` for a `?`-less query: whether it has `name`
+/// as Vite's word-bounded regexes read it (`inline`, `inline=1`, `inline-x`,
+/// never `inlinex`).
+fn query_has_word(query: &str, name: &str) -> bool {
+    query.split('&').any(|kv| {
+        kv.strip_prefix(name).is_some_and(|rest| {
+            !rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    })
 }
 
 /// `(file, ctor, inline, url)` for a resolved worker id (`x.ts?worker&inline`).
@@ -2680,14 +2733,11 @@ impl Plugin for ViteOxcSlot {
         if !self.lower.handles(args.id) {
             return Ok(None);
         }
-        let lowered = self.lower.lower(args.id, args.code, self.sourcemap)?;
-        let map = lowered
-            .map
-            .as_deref()
-            .and_then(parse_plugin_map)
-            .map_or(rolldown_plugin::HookTransformOutputMap::Omitted, Into::into);
+        // The map as oxc built it: rolldown takes the value, no JSON between.
+        let (code, map) = self.lower.lower_map(args.id, args.code, self.sourcemap)?;
+        let map = map.map_or(rolldown_plugin::HookTransformOutputMap::Omitted, Into::into);
         Ok(Some(HookTransformOutput {
-            code: Some(lowered.code),
+            code: Some(code),
             map,
             module_type: Some(rolldown_common::ModuleType::Js),
             ..Default::default()
@@ -3690,6 +3740,7 @@ impl OjCssPlugin {
         OjCssPlugin {
             collected: Arc::new(Mutex::new(Vec::new())),
             root: self.root.clone(),
+            routes_id: self.routes_id.clone(),
             has_postcss: self.has_postcss,
             client: true,
             inline_limit: self.inline_limit,
@@ -3716,6 +3767,7 @@ impl OjCssPlugin {
             file_url_assets: Default::default(),
             emit: None,
             sheets_record: None,
+            rendered: Default::default(),
         }
     }
 
@@ -3756,10 +3808,9 @@ impl OjCssPlugin {
         query: &str,
         limit: InlineLimit,
     ) -> InlineRule {
-        let q = format!("?{query}");
         InlineRule {
-            no_inline: oj_server::has_word_param(&q, "no-inline"),
-            inline: oj_server::has_word_param(&q, "inline"),
+            no_inline: query_has_word(query, "no-inline"),
+            inline: query_has_word(query, "inline"),
             // A library build inlines every asset (`inline_limit` is set to
             // u64::MAX for one).
             lib: self.inline_limit == u64::MAX,
@@ -4084,19 +4135,45 @@ impl OjCssPlugin {
     /// under the build's registry (a sheet of bytes another chunk's sheet
     /// already has takes that one's name). None when no module of the chunk
     /// has CSS, or the sheet finished empty (Vite emits one then for a CSS
-    /// entry alone, which the bundle pass handles).
+    /// entry alone, which the bundle pass handles). Rendered once per chunk:
+    /// augmentChunkHash and renderChunk both ask, in either order.
     fn rendered_sheet(
         &self,
         ctx: &PluginContext,
         chunk: &rolldown_common::RollupRenderedChunk,
-    ) -> Option<ChunkStylesheet> {
+    ) -> Option<Arc<ChunkStylesheet>> {
         let (out_dir, asset_names) = self.chunk_css_hashing.as_ref()?;
-        let css_map: std::collections::HashMap<String, String> =
-            self.collected.lock().unwrap().iter().cloned().collect();
-        let module_ids: Vec<String> = chunk.modules.keys.iter().map(|m| m.to_string()).collect();
+        if let Some(sheet) = self.rendered.lock().unwrap().get(chunk.filename.as_str()) {
+            return sheet.clone();
+        }
+        let sheet = self
+            .render_sheet(ctx, chunk, out_dir, asset_names)
+            .map(Arc::new);
+        self.rendered
+            .lock()
+            .unwrap()
+            .insert(chunk.filename.to_string(), sheet.clone());
+        sheet
+    }
+
+    /// [`Self::rendered_sheet`]'s one pass: the sheets of the chunk's modules
+    /// (every module is loaded by the time a chunk renders, so the collected
+    /// set is complete) finished and named.
+    fn render_sheet(
+        &self,
+        ctx: &PluginContext,
+        chunk: &rolldown_common::RollupRenderedChunk,
+        out_dir: &Path,
+        asset_names: &str,
+    ) -> Option<ChunkStylesheet> {
+        let collected = self.collected.lock().unwrap().clone();
+        let css_map: std::collections::HashMap<&str, &str> = collected
+            .iter()
+            .map(|(id, css)| (id.as_ref(), css.as_ref()))
+            .collect();
         let opts = CssAssetOpts {
             inline_limit: self.inline_limit,
-            asset_names: Some(asset_names.as_str()),
+            asset_names: Some(asset_names),
             resolve: self.resolve.as_ref(),
             known_assets: None,
             url_base: None,
@@ -4108,7 +4185,7 @@ impl OjCssPlugin {
                 chunk.is_entry,
                 chunk.facade_module_id.as_deref(),
             ),
-            &module_ids,
+            chunk.modules.keys.iter().map(|m| -> &str { m.as_ref() }),
             &css_map,
             &self.root,
             out_dir,
@@ -4177,16 +4254,11 @@ impl Plugin for OjCssPlugin {
         ctx: &PluginContext,
         chunk: Arc<rolldown_common::RollupRenderedChunk>,
     ) -> impl std::future::Future<Output = rolldown_plugin::HookAugmentChunkHashReturn> + Send {
-        // The sheet renderChunk recorded for this chunk, else computed here.
-        let recorded = self.sheets_record.as_ref().and_then(|record| {
-            record
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|s| s.chunk == chunk.filename.as_str())
-                .map(|s| s.file.clone())
-        });
-        let name = recorded.or_else(|| self.rendered_sheet(ctx, &chunk).map(|sheet| sheet.name));
+        // The sheet renderChunk rendered for this chunk, else rendered here
+        // (see `rendered_sheet`).
+        let name = self
+            .rendered_sheet(ctx, &chunk)
+            .map(|sheet| sheet.name.clone());
         async move { Ok(name) }
     }
 
@@ -4244,14 +4316,13 @@ impl Plugin for OjCssPlugin {
                 let mut record = record.lock().unwrap();
                 if !record.iter().any(|s| s.file == sheet.name) {
                     record.push(PlainChunkSheet {
-                        chunk: args.chunk.filename.to_string(),
                         modules: sheet
                             .sources
                             .iter()
                             .map(|id| PathBuf::from(id.split(['?', '#']).next().unwrap_or(id)))
                             .collect(),
                         file: sheet.name.clone(),
-                        css: sheet.css.clone(),
+                        css: Arc::from(sheet.css.as_str()),
                     });
                 }
             }
@@ -4284,26 +4355,24 @@ impl Plugin for OjCssPlugin {
             args.specifier == oj_compiler::glob::DYNAMIC_IMPORT_HELPER_ID;
         let is_wasm_helper = args.specifier == WASM_HELPER_ID;
         let is_routes = args.specifier == "virtual:oj-routes";
-        let routes_id = self
-            .root
-            .join("oj-routes.tsx")
-            .to_string_lossy()
-            .into_owned();
-        let asset_query = split_asset_query(args.specifier);
-        let importer = args.importer.map(str::to_string);
+        // Borrow, do not copy: the future lives as long as `args`, `ctx` and
+        // `self` (`Pluginable::call_resolve_id` boxes it for them), so the
+        // specifier and the settings are read in place.
+        let routes_id = self.routes_id.as_str();
+        let queried = asset_query(args.specifier);
+        let importer = args.importer;
         // Vite's resolve plugin reads a root-absolute id (`/src/x`) as a file
         // under the root first; one not under it can be a public file. The
         // query rides along (`/vite.svg?url`, `/src/x.svg?raw`).
         let (spec_path, spec_query) = match args.specifier.split_once('?') {
-            Some((path, query)) => (path, Some(query.to_string())),
+            Some((path, query)) => (path, Some(query)),
             None => (args.specifier, None),
         };
         let root_absolute = spec_path
             .strip_prefix('/')
-            .filter(|rest| !rest.starts_with('/') && !Path::new(spec_path).starts_with(&self.root))
-            .map(str::to_string);
-        let root = self.root.clone();
-        let public_dir = self.resolve.public_dir.clone();
+            .filter(|rest| !rest.starts_with('/') && !Path::new(spec_path).starts_with(&self.root));
+        let root = &self.root;
+        let public_dir = &self.resolve.public_dir;
         let html_proxy = args.specifier.contains("?html-proxy&index=").then(|| {
             let spec = args.specifier.strip_prefix("./").unwrap_or(args.specifier);
             if Path::new(spec).is_absolute() {
@@ -4319,8 +4388,7 @@ impl Plugin for OjCssPlugin {
         let page_script = args.importer.is_some_and(|i| i.ends_with(".html"))
             && Path::new(spec_path).is_absolute();
         let import_kind = args.kind;
-        let ctx = ctx.clone();
-        let written = args.specifier.to_string();
+        let written = args.specifier;
         async move {
             if page_script {
                 let options = rolldown_plugin::PluginContextResolveOptions {
@@ -4328,10 +4396,7 @@ impl Plugin for OjCssPlugin {
                     skip_self: true,
                     ..Default::default()
                 };
-                if let Ok(Ok(resolved)) = ctx
-                    .resolve(&written, importer.as_deref(), Some(options))
-                    .await
-                {
+                if let Ok(Ok(resolved)) = ctx.resolve(written, importer, Some(options)).await {
                     let mut out = HookResolveIdOutput::from_resolved_id(resolved);
                     out.side_effects = Some(rolldown_common::side_effects::HookSideEffects::True);
                     return Ok(Some(out));
@@ -4356,24 +4421,24 @@ impl Plugin for OjCssPlugin {
             if let Some(id) = html_proxy {
                 return Ok(Some(HookResolveIdOutput::from_id(id)));
             }
-            if let Some((base, query)) = &asset_query {
+            if let Some((base, query)) = queried {
                 let mut custom = rolldown_plugin::CustomField::new();
-                custom.insert(crate::start_bundle::alias::QueriedImport, written);
+                custom.insert(
+                    crate::start_bundle::alias::QueriedImport,
+                    written.to_string(),
+                );
                 let options = rolldown_plugin::PluginContextResolveOptions {
                     custom: Arc::new(custom),
                     ..Default::default()
                 };
-                if let Ok(Ok(resolved)) =
-                    ctx.resolve(base, importer.as_deref(), Some(options)).await
-                {
+                if let Ok(Ok(resolved)) = ctx.resolve(base, importer, Some(options)).await {
                     let id = format!("{}?{query}", resolved.id.as_str());
                     return Ok(Some(HookResolveIdOutput::from_id(id)));
                 }
             }
             // vite:asset's resolveId filter (`DEFAULT_ASSETS_RE`, `urlRE`): an
             // asset import keeps whatever query it has; the load reads it.
-            if let (None, None, Some(query)) = (&asset_query, &root_absolute, spec_query.as_deref())
-            {
+            if let (None, None, Some(query)) = (queried, root_absolute, spec_query) {
                 let ext = Path::new(spec_path)
                     .extension()
                     .and_then(|e| e.to_str())
@@ -4381,9 +4446,7 @@ impl Plugin for OjCssPlugin {
                 let is_asset =
                     oj_compiler::assets::is_asset_ext(ext) || query.split('&').any(|p| p == "url");
                 if is_asset && asset_query_only(query) {
-                    if let Ok(Ok(resolved)) =
-                        ctx.resolve(spec_path, importer.as_deref(), None).await
-                    {
+                    if let Ok(Ok(resolved)) = ctx.resolve(spec_path, importer, None).await {
                         return Ok(Some(HookResolveIdOutput::from_id(format!(
                             "{}?{query}",
                             resolved.id.as_str()
@@ -4392,17 +4455,16 @@ impl Plugin for OjCssPlugin {
                 }
             }
             if let Some(rest) = root_absolute {
-                let with_query = |id: &str| match &spec_query {
+                let with_query = |id: &str| match spec_query {
                     Some(q) => format!("{id}?{q}"),
                     None => id.to_string(),
                 };
-                let in_root = root.join(&rest).to_string_lossy().into_owned();
-                if let Ok(Ok(resolved)) = ctx.resolve(&in_root, importer.as_deref(), None).await {
+                let in_root = root.join(rest).to_string_lossy().into_owned();
+                if let Ok(Ok(resolved)) = ctx.resolve(&in_root, importer, None).await {
                     // A page's `<script type="module" src>` keeps its side
                     // effects under `treeshake.moduleSideEffects: false`, as
                     // Vite's html plugin marks it (html.ts ~598).
                     let from_html = importer
-                        .as_deref()
                         .is_some_and(|i| i.ends_with(".html") || i.contains("?html-proxy&index="));
                     return Ok(Some(HookResolveIdOutput {
                         id: with_query(resolved.id.as_str()).into(),
@@ -4415,22 +4477,18 @@ impl Plugin for OjCssPlugin {
                 // public dir at its own URL, never bundled or hashed. Only an
                 // asset type or a `?url` import is one (a public `/data.json`
                 // stays unresolved); a worker query is not an asset import.
-                let params: Vec<&str> = spec_query
-                    .as_deref()
-                    .map_or(vec![], |q| q.split('&').collect());
-                let worker = params
-                    .iter()
-                    .any(|p| *p == "worker" || *p == "sharedworker");
-                let asset = params.contains(&"url")
-                    || Path::new(&rest)
+                let mut params = spec_query.into_iter().flat_map(|q| q.split('&'));
+                let worker = params.clone().any(|p| p == "worker" || p == "sharedworker");
+                let asset = params.any(|p| p == "url")
+                    || Path::new(rest)
                         .extension()
                         .and_then(|e| e.to_str())
                         .is_some_and(oj_compiler::assets::is_asset_ext)
                     || oj_compiler::assets::is_included_asset(
-                        &root,
-                        &root.join(&rest).to_string_lossy(),
+                        root,
+                        &root.join(rest).to_string_lossy(),
                     );
-                if asset && !worker && public_file(&public_dir, &rest).is_some() {
+                if asset && !worker && public_file(public_dir, rest).is_some() {
                     // The id is the URL itself, as vite:asset's resolveId
                     // answers (a chunk's module comment and map name it so).
                     let id = with_query(&format!("/{rest}"));
@@ -4475,12 +4533,7 @@ impl Plugin for OjCssPlugin {
                 // The rewrites keep every line: a line map, as Vite's
                 // native plugins return one (no map at all makes
                 // rolldown drop the module's mappings).
-                let map = oxc_sourcemap::SourceMap::from_json_string(&oj_compiler::line_map_json(
-                    id, code, &out,
-                ))
-                .ok()
-                .map(|m| m.into_owned())
-                .map_or(rolldown_plugin::HookTransformOutputMap::Omitted, Into::into);
+                let map = oj_compiler::line_map(id, code, &out).into();
                 rolldown_plugin::HookTransformOutput {
                     code: Some(out),
                     map,
@@ -4495,26 +4548,29 @@ impl Plugin for OjCssPlugin {
         ctx: SharedLoadPluginContext,
         args: &HookLoadArgs<'_>,
     ) -> impl std::future::Future<Output = HookLoadReturn> + Send {
-        let id = args.id.to_string();
-        let collected = Arc::clone(&self.collected);
-        let root = self.root.clone();
-        let routes_id = root.join("oj-routes.tsx").to_string_lossy().into_owned();
+        // Borrow, do not copy: the future lives as long as `args` and `self`
+        // (`Pluginable::call_load` boxes it for them), so the id and the
+        // settings are read in place; most modules are not this plugin's.
+        let id: &str = args.id;
+        let collected = &self.collected;
+        let root = &self.root;
+        let routes_id = self.routes_id.as_str();
         let client = self.client;
         let inline_limit = self.inline_limit;
-        let worker_chain = Arc::clone(&self.worker_chain);
-        let host = self.host.clone();
-        let css_transform_enabled = Arc::clone(&self.css_transform_enabled);
+        let worker_chain = &self.worker_chain;
+        let host = &self.host;
+        let css_transform_enabled = &self.css_transform_enabled;
         let self_has_postcss = self.has_postcss;
-        let css_cfg = self.css.clone();
-        let css_resolve = self.resolve.clone();
-        let html_inline = Arc::clone(&self.html_inline);
-        let worker = self.worker.clone();
-        let base = self.base.clone();
-        let page = self.pages.get(&id).cloned();
-        let url_sheets = self.url_sheets.clone();
-        let sheet_registry = self.sheet_registry.clone();
-        let url_postfixes = Arc::clone(&self.url_postfixes);
-        let emit_state = self.emit.clone();
+        let css_cfg = &self.css;
+        let css_resolve = &self.resolve;
+        let html_inline = &self.html_inline;
+        let worker = &self.worker;
+        let base = self.base.as_str();
+        let page = self.pages.get(id);
+        let url_sheets = &self.url_sheets;
+        let sheet_registry = &self.sheet_registry;
+        let url_postfixes = &self.url_postfixes;
+        let emit_state = &self.emit;
         let this = self;
         let load = async move {
             let emit = emit_state.as_deref().map(|e| (&ctx.inner, e));
@@ -4526,7 +4582,7 @@ impl Plugin for OjCssPlugin {
                 }))
             };
             if let Some(proxy) = page {
-                return js(proxy);
+                return js(proxy.clone());
             }
             if id == oj_compiler::glob::DYNAMIC_IMPORT_HELPER_ID {
                 return js(oj_compiler::glob::DYNAMIC_IMPORT_HELPER_JS.to_string());
@@ -4552,7 +4608,7 @@ impl Plugin for OjCssPlugin {
                 let rest = id.strip_prefix('/')?;
                 let path = rest.split('?').next().unwrap_or(rest);
                 (!rest.starts_with('/')
-                    && !Path::new(&id).starts_with(&root)
+                    && !Path::new(id).starts_with(root)
                     && public_file(&css_resolve.public_dir, path).is_some())
                 .then_some(rest)
             });
@@ -4561,21 +4617,21 @@ impl Plugin for OjCssPlugin {
                 // the build's inlining rules (resolveBuiltAsset re-assigns
                 // the id to the public file), emitted when too large.
                 let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-                if split_asset_query(&format!("x?{query}")).is_some_and(|(_, k)| k == "inline") {
+                if asset_query_kind(query) == Some("inline") {
                     let file = public_file(&css_resolve.public_dir, path)
                         .ok_or_else(|| anyhow::anyhow!("public file /{path} is gone"))?;
                     let limit = this.inline_limit_for(&file).await?;
-                    let rule = this.inline_rule(&ctx.inner, &id, query, limit);
+                    let rule = this.inline_rule(&ctx.inner, id, query, limit);
                     let expr = public_file_inline_expr(
                         &ctx.inner,
-                        &root,
+                        root,
                         &css_resolve.public_dir,
                         path,
                         rule,
                     )?;
                     return js(format!("export default {expr}"));
                 }
-                return public_file_module(&css_resolve.public_dir, rest, &base, client).map(
+                return public_file_module(&css_resolve.public_dir, rest, base, client).map(
                     |code| {
                         Some(rolldown_plugin::HookLoadOutput {
                             code: arcstr::ArcStr::from(code),
@@ -4587,7 +4643,7 @@ impl Plugin for OjCssPlugin {
                 );
             }
             if id.contains("?html-proxy&index=") {
-                if let Some(body) = html_inline.lock().unwrap().get(&id).cloned() {
+                if let Some(body) = html_inline.lock().unwrap().get(id).cloned() {
                     return Ok(Some(rolldown_plugin::HookLoadOutput {
                         code: arcstr::ArcStr::from(body),
                         module_type: Some(rolldown_common::ModuleType::Js),
@@ -4606,7 +4662,7 @@ impl Plugin for OjCssPlugin {
                     if is_css_module_path(file) {
                         bail!(
                             "?url is not supported with CSS modules. (tried to import {})",
-                            json_str(&id)
+                            json_str(id)
                         );
                     }
                     // `import u from './a.scss?url'`: the URL of the COMPILED
@@ -4616,12 +4672,12 @@ impl Plugin for OjCssPlugin {
                     // the `?url` one imports and vite:css-post leaves empty.
                     let transform_only = format!("{file}?transform-only");
                     let out = compile_stylesheet(
-                        &root,
-                        &host,
-                        &css_transform_enabled,
+                        root,
+                        host,
+                        css_transform_enabled,
                         self_has_postcss,
-                        &css_cfg,
-                        &css_resolve,
+                        css_cfg,
+                        css_resolve,
                         file,
                         &transform_only,
                         emit,
@@ -4634,14 +4690,14 @@ impl Plugin for OjCssPlugin {
                     // Finished and named like a chunk's stylesheet, as Vite's
                     // renderChunk emits it: the same sheet linked elsewhere is
                     // the same file.
-                    let sheet = match &url_sheets {
+                    let sheet = match url_sheets {
                         Some((out_dir, asset_names)) => chunk_stylesheet(
                             stem,
-                            &[file.to_string()],
-                            &std::collections::HashMap::from([(file.to_string(), out.css.clone())]),
-                            &root,
+                            [file],
+                            &std::collections::HashMap::from([(file, out.css.as_str())]),
+                            root,
                             out_dir,
-                            &base,
+                            base,
                             CssAssetOpts {
                                 inline_limit,
                                 asset_names: Some(asset_names.as_str()),
@@ -4682,7 +4738,7 @@ impl Plugin for OjCssPlugin {
                             None,
                         )
                         .map_err(|e| anyhow::anyhow!(e))?;
-                    if let (Some(registry), Some(hash)) = (&sheet_registry, hash) {
+                    if let (Some(registry), Some(hash)) = (sheet_registry, hash) {
                         registry
                             .lock()
                             .unwrap()
@@ -4706,9 +4762,9 @@ impl Plugin for OjCssPlugin {
                 let bytes =
                     std::fs::read(file).map_err(|e| anyhow::anyhow!("cannot read {file}: {e}"))?;
                 let limit = this.inline_limit_for(Path::new(file)).await?;
-                let rule = this.inline_rule(&ctx.inner, &id, "url", limit);
+                let rule = this.inline_rule(&ctx.inner, id, "url", limit);
                 let code =
-                    emit_asset_module(&ctx.inner, &root, file, bytes, rule, "", &url_postfixes)?;
+                    emit_asset_module(&ctx.inner, root, file, bytes, rule, "", url_postfixes)?;
                 return Ok(Some(rolldown_plugin::HookLoadOutput {
                     code: arcstr::ArcStr::from(code),
                     module_type: Some(rolldown_common::ModuleType::Js),
@@ -4734,9 +4790,9 @@ impl Plugin for OjCssPlugin {
                 let bytes =
                     std::fs::read(file).map_err(|e| anyhow::anyhow!("cannot read {file}: {e}"))?;
                 let limit = this.inline_limit_for(Path::new(file)).await?;
-                let rule = this.inline_rule(&ctx.inner, &id, "no-inline", limit);
+                let rule = this.inline_rule(&ctx.inner, id, "no-inline", limit);
                 let code =
-                    emit_asset_module(&ctx.inner, &root, file, bytes, rule, "", &url_postfixes)?;
+                    emit_asset_module(&ctx.inner, root, file, bytes, rule, "", url_postfixes)?;
                 return Ok(Some(rolldown_plugin::HookLoadOutput {
                     code: arcstr::ArcStr::from(code),
                     module_type: Some(rolldown_common::ModuleType::Js),
@@ -4747,20 +4803,20 @@ impl Plugin for OjCssPlugin {
             // Vite's wasm plugin (ahead of vite:asset): a `.wasm` imported as
             // a module (the WebAssembly ESM integration) is instantiated by
             // glue code, `?source` compiled to a `WebAssembly.Module`.
-            if let Some(wasm) = wasm_module_kind(&id) {
-                let file = id.split('?').next().unwrap_or(&id);
+            if let Some(wasm) = wasm_module_kind(id) {
+                let file = id.split('?').next().unwrap_or(id);
                 let bytes =
                     std::fs::read(file).map_err(|e| anyhow::anyhow!("cannot read {file}: {e}"))?;
                 let limit = this.inline_limit_for(Path::new(file)).await?;
-                let rule = this.inline_rule(&ctx.inner, &id, "", limit);
+                let rule = this.inline_rule(&ctx.inner, id, "", limit);
                 let code = wasm_esm_module(
                     &ctx.inner,
-                    &root,
+                    root,
                     file,
                     &bytes,
                     wasm,
                     rule,
-                    &url_postfixes,
+                    url_postfixes,
                     !client,
                 )?;
                 return js(code);
@@ -4770,19 +4826,19 @@ impl Plugin for OjCssPlugin {
             // `url`, `inline` and `no-inline` read from the query and the rest
             // of it a postfix on the emitted file's URL.
             if let Some((file, query)) = id.split_once('?') {
-                if asset_query_only(query) && is_build_asset(&root, file) {
+                if asset_query_only(query) && is_build_asset(root, file) {
                     let bytes = std::fs::read(file)
                         .map_err(|e| anyhow::anyhow!("cannot read {file}: {e}"))?;
                     let limit = this.inline_limit_for(Path::new(file)).await?;
-                    let rule = this.inline_rule(&ctx.inner, &id, query, limit);
+                    let rule = this.inline_rule(&ctx.inner, id, query, limit);
                     let code = emit_asset_module(
                         &ctx.inner,
-                        &root,
+                        root,
                         file,
                         bytes,
                         rule,
                         &asset_import_postfix(query),
-                        &url_postfixes,
+                        url_postfixes,
                     )?;
                     return Ok(Some(rolldown_plugin::HookLoadOutput {
                         code: arcstr::ArcStr::from(code),
@@ -4801,9 +4857,9 @@ impl Plugin for OjCssPlugin {
             // twice on the componentized output.
             if !id.contains('?') && id.ends_with(".svg") {
                 if let Some(host) = &host {
-                    let svg = std::fs::read_to_string(&id)
+                    let svg = std::fs::read_to_string(id)
                         .map_err(|e| anyhow::anyhow!("cannot read {id}: {e}"))?;
-                    if let Ok(out) = host.transform(&svg, &id, "{}").await.map(|t| t.code) {
+                    if let Ok(out) = host.transform(&svg, id, "{}").await.map(|t| t.code) {
                         if out != svg && !out.trim_start().starts_with('<') {
                             return Ok(Some(rolldown_plugin::HookLoadOutput {
                                 code: arcstr::ArcStr::from(out),
@@ -4814,13 +4870,12 @@ impl Plugin for OjCssPlugin {
                     }
                 }
             }
-            if !id.contains('?') && is_build_asset(&root, &id) {
+            if !id.contains('?') && is_build_asset(root, id) {
                 let bytes =
-                    std::fs::read(&id).map_err(|e| anyhow::anyhow!("cannot read {id}: {e}"))?;
+                    std::fs::read(id).map_err(|e| anyhow::anyhow!("cannot read {id}: {e}"))?;
                 let limit = this.inline_limit_for(Path::new(&id)).await?;
-                let rule = this.inline_rule(&ctx.inner, &id, "", limit);
-                let code =
-                    emit_asset_module(&ctx.inner, &root, &id, bytes, rule, "", &url_postfixes)?;
+                let rule = this.inline_rule(&ctx.inner, id, "", limit);
+                let code = emit_asset_module(&ctx.inner, root, id, bytes, rule, "", url_postfixes)?;
                 return Ok(Some(rolldown_plugin::HookLoadOutput {
                     code: arcstr::ArcStr::from(code),
                     module_type: Some(rolldown_common::ModuleType::Js),
@@ -4837,15 +4892,15 @@ impl Plugin for OjCssPlugin {
                 let bytes =
                     std::fs::read(file).map_err(|e| anyhow::anyhow!("cannot read {file}: {e}"))?;
                 let limit = this.inline_limit_for(Path::new(file)).await?;
-                let rule = this.inline_rule(&ctx.inner, &id, "", limit);
+                let rule = this.inline_rule(&ctx.inner, id, "", limit);
                 let url_expr = asset_url_expr(
                     &ctx.inner,
-                    &root,
+                    root,
                     file,
                     bytes,
                     rule,
                     "",
-                    Some(&url_postfixes),
+                    Some(url_postfixes),
                     !client,
                 )?
                 .expr();
@@ -4875,14 +4930,14 @@ impl Plugin for OjCssPlugin {
                     // `import css from './a.css?inline'` is the compiled CSS text,
                     // as in dev and Vite, not a base64 data URI of the source.
                     let out = compile_stylesheet(
-                        &root,
-                        &host,
-                        &css_transform_enabled,
+                        root,
+                        host,
+                        css_transform_enabled,
                         self_has_postcss,
-                        &css_cfg,
-                        &css_resolve,
+                        css_cfg,
+                        css_resolve,
                         file,
-                        &id,
+                        id,
                         emit,
                     )
                     .await?;
@@ -4897,7 +4952,7 @@ impl Plugin for OjCssPlugin {
                     let emitter = |abs: &Path, data: &[u8], postfix: &str| -> Option<String> {
                         let name = abs.file_name()?.to_str()?.to_string();
                         let original = abs
-                            .strip_prefix(&root)
+                            .strip_prefix(root)
                             .ok()
                             .map(|p| p.to_string_lossy().replace('\\', "/"));
                         let reference = ctx
@@ -4915,12 +4970,12 @@ impl Plugin for OjCssPlugin {
                             .ok()?;
                         Some(file_url_placeholder(&reference, postfix))
                     };
-                    let css = match &url_sheets {
+                    let css = match url_sheets {
                         Some((out_dir, asset_names)) => rebase_css_urls(
                             &out.css,
-                            std::path::Path::new(file).parent().unwrap_or(&root),
+                            std::path::Path::new(file).parent().unwrap_or(root),
                             out_dir,
-                            &base,
+                            base,
                             CssAssetOpts {
                                 inline_limit,
                                 asset_names: Some(asset_names.as_str()),
@@ -4931,7 +4986,8 @@ impl Plugin for OjCssPlugin {
                             },
                             &mut Vec::new(),
                             &mut std::collections::HashMap::new(),
-                        ),
+                        )
+                        .into_owned(),
                         None => out.css,
                     };
                     let resolve = css_resolve.as_ref();
@@ -4985,15 +5041,15 @@ impl Plugin for OjCssPlugin {
                     ..Default::default()
                 }));
             }
-            if oj_server::sidecar::is_svelte(&id) {
-                let js = svelte_via_engine(&root, std::path::Path::new(&id)).await?;
+            if oj_server::sidecar::is_svelte(id) {
+                let js = svelte_via_engine(root, std::path::Path::new(&id)).await?;
                 return Ok(Some(rolldown_plugin::HookLoadOutput {
                     code: arcstr::ArcStr::from(js),
                     module_type: Some(rolldown_common::ModuleType::Js),
                     ..Default::default()
                 }));
             }
-            if let Some((file, ctor, inline, url)) = worker_id_parts(&id) {
+            if let Some((file, ctor, inline, url)) = worker_id_parts(id) {
                 // A worker naming itself (`new Worker(new URL('./self.js',
                 // import.meta.url))`, `?worker&url` of its own file) is
                 // `self.location.href` (worker.ts, workerImportMetaUrl.ts);
@@ -5022,7 +5078,7 @@ impl Plugin for OjCssPlugin {
                         .map(String::as_str)
                         .chain([file])
                         .map(|w| {
-                            Path::new(w).strip_prefix(&root).map_or_else(
+                            Path::new(w).strip_prefix(root).map_or_else(
                                 |_| w.to_string(),
                                 |r| r.to_string_lossy().replace('\\', "/"),
                             )
@@ -5038,18 +5094,18 @@ impl Plugin for OjCssPlugin {
                 // Vite builds a worker with `worker.plugins` alone: the app's
                 // own plugins never see its modules or stylesheets (the
                 // bundle sets its own container).
-                let mut chain = (*worker_chain).clone();
+                let mut chain = Vec::clone(worker_chain);
                 chain.push(file.to_string());
                 let nested = this.worker_nested(Arc::new(chain));
                 if inline {
                     // `?worker&inline`: the worker's bundled code travels inside
                     // this chunk and starts from a Blob URL (data: URL fallback).
                     // Bundled once per entry and chain, as Vite caches it.
-                    let cell = this
-                        .worker_slot((format!("{file}\0inline"), Arc::clone(&worker_chain)), &id);
+                    let cell =
+                        this.worker_slot((format!("{file}\0inline"), Arc::clone(worker_chain)), id);
                     let outcome = cell
                         .get_or_try_init(|| {
-                            bundle_worker_inline(&root, file, worker.as_ref(), nested)
+                            bundle_worker_inline(root, file, worker.as_ref(), nested)
                         })
                         .await?;
                     let module = worker_is_module(worker.as_ref());
@@ -5068,10 +5124,10 @@ impl Plugin for OjCssPlugin {
                 }
                 // The chain above this bundle is part of the key: it names the
                 // bundle the worker's files are emitted into.
-                let cell = this.worker_slot((file.to_string(), Arc::clone(&worker_chain)), &id);
+                let cell = this.worker_slot((file.to_string(), Arc::clone(worker_chain)), id);
                 let outcome = cell
                     .get_or_try_init(|| {
-                        bundle_worker_entry(&ctx, &root, file, worker.as_ref(), nested)
+                        bundle_worker_entry(&ctx, root, file, worker.as_ref(), nested)
                     })
                     .await?;
                 let reference = outcome
@@ -5097,11 +5153,11 @@ impl Plugin for OjCssPlugin {
                     ..Default::default()
                 }));
             }
-            let path = id.split('?').next().unwrap_or(&id);
+            let path = id.split('?').next().unwrap_or(id);
             if client && is_server_module_path(path) {
                 let source = std::fs::read_to_string(path)
                     .map_err(|e| anyhow::anyhow!("cannot read {path}: {e}"))?;
-                let url = match std::path::Path::new(path).strip_prefix(&root) {
+                let url = match std::path::Path::new(path).strip_prefix(root) {
                     Ok(rel) => format!("/{}", rel.display()),
                     Err(_) => path.to_string(),
                 };
@@ -5126,14 +5182,14 @@ impl Plugin for OjCssPlugin {
                 return Ok(None);
             }
             let output = compile_stylesheet(
-                &root,
-                &host,
-                &css_transform_enabled,
+                root,
+                host,
+                css_transform_enabled,
                 self_has_postcss,
-                &css_cfg,
-                &css_resolve,
+                css_cfg,
+                css_resolve,
                 path,
-                &id,
+                id,
                 emit,
             )
             .await?;
@@ -5150,7 +5206,7 @@ impl Plugin for OjCssPlugin {
             collected
                 .lock()
                 .unwrap()
-                .push((path.to_string(), output.css));
+                .push((Arc::from(path), Arc::from(output.css)));
             // A plain sheet's empty module stays in its chunk (css-post's
             // `no-treeshake`), so `module_ids` maps each stylesheet to the chunk
             // that imported it, split or not. A CSS module's class map is a
@@ -5166,10 +5222,10 @@ impl Plugin for OjCssPlugin {
                 map: vite_asset_map(),
             }))
         };
-        let (plugin, failed) = (self.name(), args.id.to_string());
+        let plugin = self.name();
         async move {
             load.await
-                .map_err(|e| oj_server::load_error::load_failed(plugin, &failed, e))
+                .map_err(|e| oj_server::load_error::load_failed(plugin, id, e))
         }
     }
 }
@@ -5761,12 +5817,9 @@ impl EmitState {
 /// directory and its text.
 #[derive(Debug, Clone)]
 pub(crate) struct PlainChunkSheet {
-    /// The chunk's preliminary file name (its hash a placeholder), as
-    /// renderChunk and augmentChunkHash both name it.
-    chunk: String,
     modules: Vec<PathBuf>,
     file: String,
-    css: String,
+    css: Arc<str>,
 }
 
 type SheetRecord = Arc<Mutex<Vec<PlainChunkSheet>>>;
@@ -5935,7 +5988,7 @@ impl OjUserPlugin {
     /// sheet (getChunkOriginalFileName: the chunk's facade module, relative
     /// to the root; an HTML page's is the page).
     fn hook_sheets(&self, bundle: &[rolldown_common::Output]) -> Option<ChunkSheets> {
-        let record = self.sheets_record.as_ref()?.lock().unwrap().clone();
+        let record = self.sheets_record.as_ref()?.lock().unwrap();
         if record.is_empty() {
             return None;
         }
@@ -5943,11 +5996,11 @@ impl OjUserPlugin {
         let mut by_module: Vec<(PathBuf, String)> = Vec::new();
         let mut assets: Vec<(String, String)> = Vec::new();
         let mut origins: std::collections::HashMap<String, Vec<String>> = Default::default();
-        for sheet in &record {
+        for sheet in record.iter() {
             for module in &sheet.modules {
                 by_module.push((module.clone(), sheet.file.clone()));
             }
-            assets.push((sheet.file.clone(), sheet.css.clone()));
+            assets.push((sheet.file.clone(), sheet.css.to_string()));
             let owner = bundle.iter().find_map(|out| match out {
                 rolldown_common::Output::Chunk(c)
                     if c.module_ids.iter().any(|id| {
@@ -6260,14 +6313,16 @@ impl Plugin for OjUserPlugin {
             self.skipped_resolve
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let host = Arc::clone(&self.host);
-        let spec = args.specifier.to_string();
-        let importer = args.importer.unwrap_or("").to_string();
+        // The future may borrow `args` (see `OjCssPlugin::load`): nothing is
+        // copied for the modules the plugins do not resolve.
+        let host = &self.host;
+        let spec: &str = args.specifier;
+        let importer = args.importer.unwrap_or("");
         async move {
             if !pass {
                 return Ok(None);
             }
-            host.resolve_id(&spec, &importer)
+            host.resolve_id(spec, importer)
                 .await
                 .map(|r| r.map(HookResolveIdOutput::from_id))
                 .map_err(|e| anyhow::anyhow!("plugin resolveId failed for {spec}:\n{e}"))
@@ -6287,8 +6342,8 @@ impl Plugin for OjUserPlugin {
             self.skipped_load
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let host = Arc::clone(&self.host);
-        let id = args.id.to_string();
+        let host = &self.host;
+        let id: &str = args.id;
         let plugin = self.name();
         async move {
             if !pass {
@@ -6296,12 +6351,12 @@ impl Plugin for OjUserPlugin {
             }
             // A throwing plugin `load`/`transform` fails the build, as in Vite;
             // bundling the raw source instead would ship wrong output silently.
-            host.load(&id)
+            host.load(id)
                 .await
-                .map_err(|e| oj_server::load_error::load_failed(plugin, &id, anyhow::anyhow!(e)))
+                .map_err(|e| oj_server::load_error::load_failed(plugin, id, anyhow::anyhow!(e)))
                 .map(|loaded| {
                     loaded.map(|code| {
-                        let path = id.split(['?', '#']).next().unwrap_or(&id);
+                        let path = id.split(['?', '#']).next().unwrap_or(id);
                         if path.ends_with(".css") {
                             // A plugin-served virtual CSS module (e.g. UnoCSS's layer
                             // placeholder): its real CSS is routed through the
@@ -6323,7 +6378,7 @@ impl Plugin for OjUserPlugin {
                             // module keeps its JSX/TS semantics (e.g. unplugin-icons'
                             // `~icons/*.jsx`); a hardcoded Js made oxc parse the JSX
                             // as plain JS and fail.
-                            module_type: Some(module_type_for_id(&id)),
+                            module_type: Some(module_type_for_id(id)),
                             ..Default::default()
                         }
                     })
@@ -8324,7 +8379,7 @@ pub async fn build(
         bail!("build.rollupOptions.input resolved to no entries");
     }
 
-    let collected_css: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let collected_css: CollectedCss = Arc::new(Mutex::new(Vec::new()));
     let css_split = css_code_split_of(&config);
     let sheets_record: SheetRecord = Arc::new(Mutex::new(Vec::new()));
     let sheet_registry: SharedSheetRegistry = Arc::default();
@@ -8450,6 +8505,7 @@ pub async fn build(
     oj_plugins.push(Pluginable::new_shared(OjCssPlugin {
         collected: Arc::clone(&collected_css),
         root: root.to_path_buf(),
+        routes_id: routes_module_id(&root),
         has_postcss: oj_server::has_postcss_config(&root),
         inline_limit: assets_inline_limit_of(&config),
         client: true,
@@ -8457,7 +8513,7 @@ pub async fn build(
         base: decoded_base(config.base.as_deref().unwrap_or("/"))?,
         host: plugin_host.clone(),
         css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
-        css: config.css.clone(),
+        css: Arc::new(css_only_config(config.css.clone())),
         json: oj_config::json_options(&config),
         glob_paths: glob_paths_resolver(&root, &config, "client"),
         html_inline: Arc::clone(&html_inline),
@@ -8481,6 +8537,7 @@ pub async fn build(
         file_url_assets: Arc::clone(&file_url_assets),
         emit: Some(Arc::clone(&emit)),
         sheets_record: Some(Arc::clone(&sheets_record)),
+        rendered: Default::default(),
     }));
     oj_plugins.push(Pluginable::new_shared(ViteLoadFallback));
     let sourcemap_ov = ro_sourcemap_options(ro_opts);
@@ -8653,9 +8710,9 @@ pub async fn build(
                 id.split(['?', '#']).next().unwrap_or(&id).to_string()
             };
             let mut collected = collected_css.lock().unwrap();
-            match collected.iter_mut().find(|(k, _)| *k == src) {
-                Some(entry) => entry.1 = css,
-                None => collected.push((src, css)),
+            match collected.iter_mut().find(|(k, _)| **k == *src) {
+                Some(entry) => entry.1 = css.into(),
+                None => collected.push((src.into(), css.into())),
             }
         }
         match host.emitted_files().await {
@@ -8683,6 +8740,7 @@ pub async fn build(
     let has_postcss = oj_server::has_postcss_config(&root);
     let link_css_transform_enabled: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::new();
     let link_css_resolve = css_resolve_of(&root, &config, "client", is_production);
+    let link_css_config = css_only_config(config.css.clone());
     // The assets rolldown emitted, by content: a url() asset of the same
     // bytes is that file (vite:asset emits both through emitFile, which
     // dedups by source hash).
@@ -8780,18 +8838,17 @@ pub async fn build(
             None
         } else {
             let css_entries = css_bundle_order(&output.assets, css_entries);
-            let sources = css_entries.clone();
             let mut seen_assets: std::collections::HashMap<PathBuf, String> =
                 std::collections::HashMap::new();
             let combined: String = css_entries
-                .into_iter()
+                .iter()
                 .map(|(src, css)| {
-                    let dir = Path::new(&src)
+                    let dir = Path::new(&**src)
                         .parent()
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| root.to_path_buf());
                     rebase_css_urls(
-                        &css,
+                        css,
                         &dir,
                         &out_dir,
                         &base,
@@ -8825,7 +8882,6 @@ pub async fn build(
                     css_name.clone(),
                 ));
             }
-            let _ = &sources;
             Some(css_name)
         }
     } else {
@@ -8858,7 +8914,7 @@ pub async fn build(
         .lock()
         .unwrap()
         .iter()
-        .map(|(src, _)| src.clone())
+        .map(|(src, _)| src.to_string())
         .collect();
     let removed_pure = drop_pure_css_chunks(
         &mut output,
@@ -8978,7 +9034,7 @@ pub async fn build(
                         doc_entry_files.push(file.clone());
                     }
                 }
-                let mut preloads: std::collections::BTreeSet<String> =
+                let mut preloads: std::collections::BTreeSet<&str> =
                     std::collections::BTreeSet::new();
                 for entry in &doc_entry_files {
                     preloads.extend(transitive_imports(entry, &imports_map));
@@ -9002,7 +9058,11 @@ pub async fn build(
         page_entry_files.extend(doc_entry_files.iter().cloned());
         for entry in &doc_entry_files {
             all_sync_chunks.insert(entry.clone());
-            all_sync_chunks.extend(transitive_imports(entry, &imports_map));
+            all_sync_chunks.extend(
+                transitive_imports(entry, &imports_map)
+                    .into_iter()
+                    .map(str::to_string),
+            );
         }
 
         // A plugin-emitted page's `<link rel="stylesheet" href>` to a local file
@@ -9024,7 +9084,7 @@ pub async fn build(
                     &plugin_host,
                     &link_css_transform_enabled,
                     has_postcss,
-                    &config.css,
+                    &link_css_config,
                     &link_css_resolve,
                     &src_str,
                     &src_str,
@@ -9044,7 +9104,8 @@ pub async fn build(
                     css_asset_opts,
                     &mut emitted,
                     &mut seen_link_assets,
-                );
+                )
+                .into_owned();
                 let hash = css_asset_hash(&css);
                 let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("style");
                 let name = render_asset_name(
@@ -10633,7 +10694,7 @@ fn rebase_inline_css_urls(
     root: &Path,
 ) -> String {
     let before: std::collections::HashSet<PathBuf> = seen.keys().cloned().collect();
-    let out = rebase_css_urls(css, html_dir, out_dir, page_base, opts, emitted, seen);
+    let out = rebase_css_urls(css, html_dir, out_dir, page_base, opts, emitted, seen).into_owned();
     let mut added: Vec<(&PathBuf, &String)> =
         seen.iter().filter(|(k, _)| !before.contains(*k)).collect();
     added.sort_by_key(|(_, file)| emitted.iter().position(|(e, _)| e == *file));
@@ -10658,13 +10719,14 @@ async fn compile_inline_css(
     lowered: bool,
 ) -> anyhow::Result<String> {
     let mut source = oj_css::inline_imports_with(css, proxy, &resolve.as_ref())
-        .map_err(|e| anyhow::anyhow!(e))?;
+        .map_err(|e| anyhow::anyhow!(e))?
+        .into_owned();
     if has_postcss || oj_server::sidecar::is_tailwind_css(&source) {
         source = expand_css_via_engine(root, proxy, &source).await?;
     }
     let out = oj_css::compile_css_for_build(
         "/index.html?html-proxy&inline-css.css",
-        &source,
+        source,
         &resolve.as_ref(),
         lowered,
     )
@@ -10738,7 +10800,7 @@ pub(crate) async fn build_ssr(
 
     fs::create_dir_all(out_dir)?;
     let started = Instant::now();
-    let collected_css: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let collected_css: CollectedCss = Arc::new(Mutex::new(Vec::new()));
 
     let node_env = app_env.node_env().to_string();
     let is_production = app_env.is_production();
@@ -10845,6 +10907,7 @@ pub(crate) async fn build_ssr(
     oj_plugins.push(Pluginable::new_shared(OjCssPlugin {
         collected: Arc::clone(&collected_css),
         root: root.to_path_buf(),
+        routes_id: routes_module_id(root),
         has_postcss: oj_server::has_postcss_config(root),
         inline_limit: assets_inline_limit_of(config),
         client: false,
@@ -10852,7 +10915,7 @@ pub(crate) async fn build_ssr(
         base: base.clone(),
         host: plugin_host.clone(),
         css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
-        css: config.css.clone(),
+        css: Arc::new(css_only_config(config.css.clone())),
         json: oj_config::json_options(config),
         glob_paths: glob_paths_resolver(root, config, "ssr"),
         html_inline: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -10868,6 +10931,7 @@ pub(crate) async fn build_ssr(
         file_url_assets: Arc::clone(&file_url_assets),
         emit: Some(Arc::clone(&emit)),
         sheets_record: None,
+        rendered: Default::default(),
     }));
     oj_plugins.push(Pluginable::new_shared(ViteLoadFallback));
     let ssr_entry_pattern = ro_output_str(ro_opts, "entryFileNames");
@@ -11117,14 +11181,14 @@ pub(crate) async fn build_ssr(
                 let mut seen_assets: std::collections::HashMap<PathBuf, String> =
                     std::collections::HashMap::new();
                 let combined: String = css_entries
-                    .into_iter()
+                    .iter()
                     .map(|(src, css)| {
-                        let dir = Path::new(&src)
+                        let dir = Path::new(&**src)
                             .parent()
                             .map(Path::to_path_buf)
                             .unwrap_or_else(|| root.to_path_buf());
                         rebase_css_urls(
-                            &css,
+                            css,
                             &dir,
                             out_dir,
                             &base,
@@ -11217,7 +11281,7 @@ async fn build_server_fns(
     let is_production = app_env.is_production();
     let entry_path = root.join("_oj_server_fns_entry.tsx");
     fs::write(&entry_path, OJ_SERVER_FNS_JS)?;
-    let collected: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let collected: CollectedCss = Arc::new(Mutex::new(Vec::new()));
     let ext_rule = Arc::new(oj_config::ssr_externals(config));
     let dep_resolver = Arc::new(oj_server::ssr_resolver(root, config));
     let resolve_root = root.to_path_buf();
@@ -11249,6 +11313,7 @@ async fn build_server_fns(
         plugins.push(Pluginable::new_shared(OjCssPlugin {
             collected: Arc::clone(&collected),
             root: root.to_path_buf(),
+            routes_id: routes_module_id(root),
             has_postcss: oj_server::has_postcss_config(root),
             inline_limit: 4096,
             client: false,
@@ -11256,7 +11321,7 @@ async fn build_server_fns(
             base: decoded_base(config.base.as_deref().unwrap_or("/"))?,
             host: None,
             css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
-            css: config.css.clone(),
+            css: Arc::new(css_only_config(config.css.clone())),
             json: oj_config::json_options(config),
             glob_paths: glob_paths_resolver(root, config, "ssr"),
             html_inline: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -11271,6 +11336,7 @@ async fn build_server_fns(
             file_url_assets: Default::default(),
             emit: None,
             sheets_record: None,
+            rendered: Default::default(),
         }));
         let mut bundler = BundlerBuilder::default()
             .with_plugins(plugins)
@@ -11648,7 +11714,7 @@ async fn build_client_entry(
         .and_then(|s| s.to_str())
         .unwrap_or("client")
         .to_string();
-    let collected_css: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let collected_css: CollectedCss = Arc::new(Mutex::new(Vec::new()));
 
     let node_env = app_env.node_env().to_string();
     let is_production = app_env.is_production();
@@ -11690,6 +11756,7 @@ async fn build_client_entry(
     oj_plugins.push(Pluginable::new_shared(OjCssPlugin {
         collected: Arc::clone(&collected_css),
         root: root.to_path_buf(),
+        routes_id: routes_module_id(root),
         has_postcss: oj_server::has_postcss_config(root),
         // A library inlines every asset (vite:asset's shouldInline under
         // `build.lib`), whatever `assetsInlineLimit` says.
@@ -11699,7 +11766,7 @@ async fn build_client_entry(
         base: decoded_base(config.base.as_deref().unwrap_or("/"))?,
         host: plugin_host.clone(),
         css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
-        css: config.css.clone(),
+        css: Arc::new(css_only_config(config.css.clone())),
         json: oj_config::json_options(config),
         glob_paths: glob_paths_resolver(root, config, "client"),
         html_inline: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -11714,6 +11781,7 @@ async fn build_client_entry(
         file_url_assets: Default::default(),
         emit: Some(Arc::clone(&emit)),
         sheets_record: None,
+        rendered: Default::default(),
     }));
 
     oj_plugins.push(Pluginable::new_shared(ViteLoadFallback));
@@ -11958,7 +12026,7 @@ async fn build_library(
     )?;
     copy_public_into(root, config, out_dir)?;
     let started = Instant::now();
-    let collected_css: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let collected_css: CollectedCss = Arc::new(Mutex::new(Vec::new()));
     let mut emitted: Vec<(String, usize)> = Vec::new();
     let mut lib_modules = 0usize;
     // The StyleX plugin, one instance across the formats: each records the
@@ -12040,6 +12108,7 @@ async fn build_library(
             plugins.push(Pluginable::new_shared(OjCssPlugin {
                 collected: Arc::clone(&collected_css),
                 root: root.to_path_buf(),
+                routes_id: routes_module_id(root),
                 has_postcss: oj_server::has_postcss_config(root),
                 // Vite inlines every asset of a library build.
                 inline_limit: u64::MAX,
@@ -12050,7 +12119,7 @@ async fn build_library(
                 base: decoded_base(config.base.as_deref().unwrap_or("/"))?,
                 host: plugin_host.clone(),
                 css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
-                css: config.css.clone(),
+                css: Arc::new(css_only_config(config.css.clone())),
                 html_inline: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 worker: None,
                 worker_bundles: Default::default(),
@@ -12063,6 +12132,7 @@ async fn build_library(
                 file_url_assets: Default::default(),
                 emit: None,
                 sheets_record: None,
+                rendered: Default::default(),
             }));
             plugins.push(Pluginable::new_shared(ViteLoadFallback));
             let es_lib = matches!(fmt.as_str(), "es" | "esm");
@@ -12187,9 +12257,9 @@ async fn build_library(
                 id.split(['?', '#']).next().unwrap_or(&id).to_string()
             };
             let mut collected = collected_css.lock().unwrap();
-            match collected.iter_mut().find(|(k, _)| *k == src) {
-                Some(entry) => entry.1 = css,
-                None => collected.push((src, css)),
+            match collected.iter_mut().find(|(k, _)| **k == *src) {
+                Some(entry) => entry.1 = css.into(),
+                None => collected.push((src.into(), css.into())),
             }
         }
     }
@@ -12422,17 +12492,21 @@ fn relative_chunk_path(from: &str, to: &str) -> String {
     out
 }
 
-/// All chunks reachable from `entry` via static imports (excludes `entry`).
-fn transitive_imports(
+/// All chunks reachable from `entry` via static imports (excludes `entry`),
+/// as `map` names them.
+fn transitive_imports<'m>(
     entry: &str,
-    map: &std::collections::HashMap<String, Vec<String>>,
-) -> std::collections::BTreeSet<String> {
+    map: &'m std::collections::HashMap<String, Vec<String>>,
+) -> std::collections::BTreeSet<&'m str> {
     let mut seen = std::collections::BTreeSet::new();
-    let mut stack: Vec<String> = map.get(entry).cloned().unwrap_or_default();
+    let mut stack: Vec<&str> = map
+        .get(entry)
+        .map(|deps| deps.iter().map(String::as_str).collect())
+        .unwrap_or_default();
     while let Some(f) = stack.pop() {
-        if seen.insert(f.clone()) {
-            if let Some(deps) = map.get(&f) {
-                stack.extend(deps.iter().cloned());
+        if seen.insert(f) {
+            if let Some(deps) = map.get(f) {
+                stack.extend(deps.iter().map(String::as_str));
             }
         }
     }
@@ -12448,25 +12522,36 @@ pub(crate) fn ordered_sync_chunks(
     entries: &[String],
     map: &std::collections::HashMap<String, Vec<String>>,
 ) -> Vec<String> {
-    fn visit(
-        f: &str,
-        map: &std::collections::HashMap<String, Vec<String>>,
-        seen: &mut std::collections::HashSet<String>,
-        out: &mut Vec<String>,
+    sync_chunks_in_order(entries, map)
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+/// [`ordered_sync_chunks`] as the names `entries` and `map` hold.
+fn sync_chunks_in_order<'m>(
+    entries: &'m [impl AsRef<str>],
+    map: &'m std::collections::HashMap<String, Vec<String>>,
+) -> Vec<&'m str> {
+    fn visit<'m>(
+        f: &'m str,
+        map: &'m std::collections::HashMap<String, Vec<String>>,
+        seen: &mut std::collections::HashSet<&'m str>,
+        out: &mut Vec<&'m str>,
     ) {
-        if !seen.insert(f.to_string()) {
+        if !seen.insert(f) {
             return;
         }
         for dep in map.get(f).into_iter().flatten() {
             visit(dep, map, seen, out);
         }
-        out.push(f.to_string()); // dependencies before the chunk itself
+        out.push(f); // dependencies before the chunk itself
     }
 
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for e in entries {
-        visit(e, map, &mut seen, &mut out);
+        visit(e.as_ref(), map, &mut seen, &mut out);
     }
     out
 }
@@ -12815,28 +12900,28 @@ fn strip_no_inline_query(query: &str) -> String {
 /// Rewrite relative `url()` refs in one stylesheet to point at emitted,
 /// content-hashed assets, since the stylesheet is concatenated into
 /// `/assets/style-*.css` where the original relative paths would 404.
-fn rebase_css_urls(
-    css: &str,
+fn rebase_css_urls<'c>(
+    css: &'c str,
     css_dir: &Path,
     out_dir: &Path,
     base: &str,
     opts: CssAssetOpts<'_>,
     emitted: &mut Vec<(String, usize)>,
     seen: &mut std::collections::HashMap<PathBuf, String>,
-) -> String {
+) -> Cow<'c, str> {
     if !css.contains("url(") && !css.contains("image-set(") {
-        return css.to_string();
+        return Cow::Borrowed(css);
     }
     // Vite's url rewrite: `url()` (not an `@import`'s, not `xurl(`) and
     // `image-set()` candidates (lightningcss prints one as a bare string),
     // each keeping its quoting, a bare url quoted only where the new one
     // needs it (doUrlReplace).
     let state = std::cell::RefCell::new((emitted, seen));
-    oj_css::rewrite_css_asset_urls(css, &|url: &str| {
+    Cow::Owned(oj_css::rewrite_css_asset_urls(css, &|url: &str| {
         let mut state = state.borrow_mut();
         let (emitted, seen) = &mut *state;
         emit_css_url(url, css_dir, out_dir, base, opts, emitted, seen)
-    })
+    }))
 }
 
 /// Vite's css-post generateBundle for the pure CSS chunks: a chunk of
@@ -13126,7 +13211,7 @@ fn blank_pure_css_imports(code: &str, chunk_file: &str, pure: &[String]) -> Stri
 #[allow(clippy::too_many_arguments)]
 fn emit_split_css_files(
     output: &rolldown::BundleOutput,
-    collected_css: &Arc<Mutex<Vec<(String, String)>>>,
+    collected_css: &CollectedCss,
     out_dir: &Path,
     root: &Path,
     base: &str,
@@ -13139,29 +13224,39 @@ fn emit_split_css_files(
     stylex_css: &mut Option<String>,
     chunk_css_assets: &mut Vec<(String, Vec<String>)>,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    let css_map: std::collections::HashMap<String, String> =
-        collected_css.lock().unwrap().iter().cloned().collect();
+    // The build is over: the sheets are read in place for the whole pass.
+    let collected = collected_css.lock().unwrap();
+    let css_map: std::collections::HashMap<&str, &str> = collected
+        .iter()
+        .map(|(id, css)| (id.as_ref(), css.as_ref()))
+        .collect();
     let mut chunk_css: Vec<(String, String)> = Vec::new();
     if css_map.is_empty() {
         return Ok(chunk_css);
     }
     let mut seen_assets: std::collections::HashMap<PathBuf, String> =
         std::collections::HashMap::new();
+    // The sources `seen_assets` held before the chunk at hand: the chunk's
+    // own url() files are the rest.
+    let mut seen_before: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut sheets: Vec<(&rolldown_common::OutputChunk, ChunkStylesheet)> = Vec::new();
     for asset in &output.assets {
         let rolldown_common::Output::Chunk(chunk) = asset else {
             continue;
         };
-        let module_ids: Vec<String> = chunk.modules.keys.iter().map(|m| m.to_string()).collect();
         let emitted_before = emitted.len();
-        let seen_before: std::collections::HashSet<PathBuf> = seen_assets.keys().cloned().collect();
+        for source in seen_assets.keys() {
+            if !seen_before.contains(source) {
+                seen_before.insert(source.clone());
+            }
+        }
         let Some(mut sheet) = chunk_stylesheet(
             &chunk_sheet_stem_of(
                 &chunk.name,
                 chunk.is_entry,
                 chunk.facade_module_id.as_deref(),
             ),
-            &module_ids,
+            chunk.modules.keys.iter().map(|m| -> &str { m.as_ref() }),
             &css_map,
             root,
             out_dir,
@@ -13313,6 +13408,7 @@ fn emit_split_css_files(
 /// A chunk's stylesheet asset: its CSS modules' sheets in the chunk's module
 /// order, `url()`s emitted, finished as one sheet, and named by its hash
 /// before anything (StyleX) joins it, as Vite names the asset it emits.
+#[derive(Debug)]
 struct ChunkStylesheet {
     css: String,
     name: String,
@@ -13320,10 +13416,10 @@ struct ChunkStylesheet {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn chunk_stylesheet(
+fn chunk_stylesheet<'m>(
     chunk_name: &str,
-    module_ids: &[String],
-    css_map: &std::collections::HashMap<String, String>,
+    module_ids: impl IntoIterator<Item = &'m str>,
+    css_map: &std::collections::HashMap<&str, &str>,
     root: &Path,
     out_dir: &Path,
     base: &str,
@@ -13335,7 +13431,7 @@ fn chunk_stylesheet(
     let mut sources: Vec<String> = Vec::new();
     for mid in module_ids {
         if let Some(src) = css_map.get(mid) {
-            sources.push(mid.clone());
+            sources.push(mid.to_string());
             let dir = Path::new(mid)
                 .parent()
                 .map(Path::to_path_buf)
@@ -13370,8 +13466,8 @@ fn page_css_files<'a>(
     imports_map: &std::collections::HashMap<String, Vec<String>>,
 ) -> Vec<&'a str> {
     let mut out: Vec<&str> = Vec::new();
-    for chunk in ordered_sync_chunks(&[entry.to_string()], imports_map) {
-        for (_, css) in chunk_css.iter().filter(|(c, _)| *c == chunk) {
+    for chunk in sync_chunks_in_order(&[entry], imports_map) {
+        for (_, css) in chunk_css.iter().filter(|(c, _)| c == chunk) {
             if !out.contains(&css.as_str()) {
                 out.push(css);
             }
@@ -13822,8 +13918,8 @@ fn manifest_asset_rows(
 /// path.
 fn css_bundle_order(
     bundle: &[rolldown_common::Output],
-    sheets: Vec<(String, String)>,
-) -> Vec<(String, String)> {
+    sheets: Vec<(Arc<str>, Arc<str>)>,
+) -> Vec<(Arc<str>, Arc<str>)> {
     use rolldown_common::Output;
     let chunks: std::collections::HashMap<&str, &rolldown_common::OutputChunk> = bundle
         .iter()
@@ -13832,13 +13928,21 @@ fn css_bundle_order(
             _ => None,
         })
         .collect();
+    // Each source's sheets (their indexes, in order), so a module finds its
+    // own without a scan of them all.
+    let mut by_source: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, (src, _)) in sheets.iter().enumerate() {
+        by_source.entry(src.as_ref()).or_default().push(i);
+    }
     struct Walk<'a> {
         chunks: &'a std::collections::HashMap<&'a str, &'a rolldown_common::OutputChunk>,
-        sheets: &'a [(String, String)],
+        sheets: &'a [(Arc<str>, Arc<str>)],
+        by_source: &'a std::collections::HashMap<&'a str, Vec<usize>>,
         seen: std::collections::HashSet<&'a str>,
         used: std::collections::HashSet<usize>,
         dynamic: Vec<&'a str>,
-        ordered: Vec<(String, String)>,
+        ordered: Vec<(Arc<str>, Arc<str>)>,
     }
     impl<'a> Walk<'a> {
         fn collect(&mut self, file: &'a str) {
@@ -13859,9 +13963,10 @@ fn css_bundle_order(
             for module in &chunk.modules.keys {
                 let id: &str = module.as_ref();
                 let path = id.split(['?', '#']).next().unwrap_or(id);
-                for (i, (src, css)) in self.sheets.iter().enumerate() {
-                    if src == path && self.used.insert(i) {
-                        self.ordered.push((src.clone(), css.clone()));
+                for &i in self.by_source.get(path).into_iter().flatten() {
+                    if self.used.insert(i) {
+                        let (src, css) = &self.sheets[i];
+                        self.ordered.push((Arc::clone(src), Arc::clone(css)));
                     }
                 }
             }
@@ -13870,6 +13975,7 @@ fn css_bundle_order(
     let mut walk = Walk {
         chunks: &chunks,
         sheets: &sheets,
+        by_source: &by_source,
         seen: Default::default(),
         used: Default::default(),
         dynamic: Vec::new(),
@@ -13888,7 +13994,7 @@ fn css_bundle_order(
         walk.collect(file);
         at += 1;
     }
-    let mut rest: Vec<(String, String)> = sheets
+    let mut rest: Vec<(Arc<str>, Arc<str>)> = sheets
         .iter()
         .enumerate()
         .filter(|(i, _)| !walk.used.contains(i))
@@ -17586,6 +17692,88 @@ mod tests {
     }
 
     #[test]
+    fn asset_query_slices_the_specifier() {
+        assert_eq!(
+            asset_query("./w.ts?inline&worker"),
+            Some(("./w.ts", "worker&inline"))
+        );
+        assert_eq!(
+            asset_query("/abs/a.png?url&no-inline"),
+            Some(("/abs/a.png", "no-inline"))
+        );
+        assert_eq!(asset_query("./a.png?v=1"), None);
+        assert_eq!(asset_query("./a.png"), None);
+        // The query alone, as the loaders hold it.
+        assert_eq!(asset_query_kind("url&inline"), Some("inline"));
+        assert_eq!(
+            asset_query_kind("sharedworker&url"),
+            Some("sharedworker&url")
+        );
+        assert_eq!(asset_query_kind(""), None);
+        assert_eq!(asset_query_kind("tsr-split=component"), None);
+        // Vite's word boundary on a `?`-less query.
+        assert!(query_has_word("inline", "inline"));
+        assert!(query_has_word("inline=1", "inline"));
+        assert!(query_has_word("v=1&no-inline-x", "no-inline"));
+        assert!(!query_has_word("inlinex", "inline"));
+        assert!(!query_has_word("inline_", "inline"));
+        assert!(!query_has_word("", "inline"));
+    }
+
+    #[test]
+    fn json_str_quotes_as_a_json_value_does() {
+        for text in [
+            "plain",
+            "a\"b\\c",
+            "tab\there\nnext",
+            "\u{2028}\u{2029}",
+            "\u{0}\u{1f}\u{7f}",
+            "\u{e9}moji \u{1f389}",
+            "</script>",
+            "",
+        ] {
+            assert_eq!(
+                json_str(text),
+                serde_json::Value::String(text.to_string()).to_string()
+            );
+        }
+        // Inside a literal: the quoted text minus its quotes.
+        assert_eq!(
+            BuiltUrl::Text("a\"b\\".to_string()).in_string(),
+            "a\\\"b\\\\"
+        );
+        assert_eq!(BuiltUrl::Text(String::new()).in_string(), "");
+    }
+
+    #[test]
+    fn rebase_css_urls_borrows_a_sheet_without_urls() {
+        let resolve = oj_css::CssResolveConfig::default();
+        let opts = CssAssetOpts {
+            inline_limit: 4096,
+            asset_names: None,
+            resolve: resolve.as_ref(),
+            known_assets: None,
+            url_base: None,
+            emitter: None,
+        };
+        let mut emitted = Vec::new();
+        let mut seen = std::collections::HashMap::new();
+        let css = ".a{color:red}@import \"x.css\";";
+        let out = rebase_css_urls(
+            css,
+            Path::new("/app/src"),
+            Path::new("/app/dist"),
+            "/",
+            opts,
+            &mut emitted,
+            &mut seen,
+        );
+        assert!(matches!(out, Cow::Borrowed(_)));
+        assert_eq!(&*out, css);
+        assert!(emitted.is_empty());
+    }
+
+    #[test]
     fn asset_queries_split_in_any_combination() {
         assert_eq!(
             split_asset_query("./w.ts?worker"),
@@ -17779,7 +17967,7 @@ mod tests {
         let reachable = transitive_imports("a", &map);
         assert_eq!(
             reachable.into_iter().collect::<Vec<_>>(),
-            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+            vec!["a", "b", "c"]
         );
         // An unknown entry reaches nothing.
         assert!(transitive_imports("missing", &map).is_empty());
@@ -17790,7 +17978,7 @@ mod tests {
             transitive_imports("a", &selfish)
                 .into_iter()
                 .collect::<Vec<_>>(),
-            vec!["a".to_string()]
+            vec!["a"]
         );
     }
 
@@ -17813,13 +18001,8 @@ mod tests {
             ("mid.js", &["deep.js"]),
         ]);
         assert_eq!(
-            ordered_sync_chunks(&["entry.js".to_string()], &imports),
-            vec![
-                "base.js".to_string(),
-                "deep.js".to_string(),
-                "mid.js".to_string(),
-                "entry.js".to_string(),
-            ]
+            sync_chunks_in_order(&["entry.js"], &imports),
+            vec!["base.js", "deep.js", "mid.js", "entry.js"]
         );
         // A shared dep is visited once, and a cycle terminates.
         let shared = map(&[
@@ -17827,12 +18010,8 @@ mod tests {
             ("b.js", &["shared.js", "a.js"]),
         ]);
         assert_eq!(
-            ordered_sync_chunks(&["a.js".to_string()], &shared),
-            vec![
-                "shared.js".to_string(),
-                "b.js".to_string(),
-                "a.js".to_string(),
-            ]
+            sync_chunks_in_order(&["a.js"], &shared),
+            vec!["shared.js", "b.js", "a.js"]
         );
         // A dep shared by two entries is emitted once, under the first.
         let entries = map(&[
@@ -17840,13 +18019,8 @@ mod tests {
             ("y.js", &["shared.js", "y-only.js"]),
         ]);
         assert_eq!(
-            ordered_sync_chunks(&["x.js".to_string(), "y.js".to_string()], &entries),
-            vec![
-                "shared.js".to_string(),
-                "x.js".to_string(),
-                "y-only.js".to_string(),
-                "y.js".to_string(),
-            ]
+            sync_chunks_in_order(&["x.js", "y.js"], &entries),
+            vec!["shared.js", "x.js", "y-only.js", "y.js"]
         );
     }
 

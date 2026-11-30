@@ -546,7 +546,8 @@ pub(crate) async fn inline_css_module(
         serde_json::to_string(&module.code).unwrap()
     );
     let id = format!("{}?inline", file.display());
-    css_post(state, file, &url, &id, code).await
+    let out = css_post(state, file, &url, &id, std::borrow::Cow::Owned(code)).await?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 pub(crate) fn base64_encode(bytes: &[u8]) -> String {

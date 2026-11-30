@@ -25,6 +25,9 @@ use rolldown_utils::pattern_filter::{filter as pattern_filter, StringOrRegex};
 
 pub(crate) struct ViteTransform {
     root: PathBuf,
+    /// `root` as the filters take it (rolldown's pattern filter reads the
+    /// cwd as text).
+    cwd: String,
     /// A server consumer's environment: no Fast Refresh.
     is_server_consumer: bool,
     /// The environment's `oxc` options as Vite resolved them.
@@ -48,7 +51,8 @@ pub(crate) struct ViteTransform {
     jsx_inject: Option<String>,
 }
 
-/// A lowered module: the printed code and its map (JSON), when asked for.
+/// A lowered module: the printed code and its map (JSON), when asked for
+/// (see [`ViteTransform::lower_map`] for the map as built).
 pub(crate) struct Lowered {
     pub code: String,
     pub map: Option<String>,
@@ -80,6 +84,7 @@ impl ViteTransform {
         transform_options: BundlerTransformOptions,
     ) -> Self {
         Self {
+            cwd: root.to_string_lossy().into_owned(),
             root,
             is_server_consumer,
             transform_options: BundlerTransformOptions {
@@ -169,10 +174,6 @@ impl ViteTransform {
         self
     }
 
-    fn cwd(&self) -> String {
-        self.root.to_string_lossy().into_owned()
-    }
-
     /// The plugin's jsxRefreshFilter.
     fn jsx_refresh_filter(&self, id: &str, cwd: &str) -> RefreshFilter {
         if self.jsx_refresh_include.is_empty() && self.jsx_refresh_exclude.is_empty() {
@@ -197,7 +198,7 @@ impl ViteTransform {
         if self.disabled || id.contains('\0') {
             return false;
         }
-        let cwd = self.cwd();
+        let cwd = self.cwd.as_str();
         if self.include.is_empty() && self.exclude.is_empty() {
             let ext = Path::new(id.split(['?', '#']).next().unwrap_or(id))
                 .extension()
@@ -212,19 +213,35 @@ impl ViteTransform {
         }
         let exclude = (!self.exclude.is_empty()).then_some(self.exclude.as_slice());
         let include = (!self.include.is_empty()).then_some(self.include.as_slice());
-        if pattern_filter(exclude, include, id, &cwd).inner() {
+        if pattern_filter(exclude, include, id, cwd).inner() {
             return true;
         }
         let cleaned = id.split(['?', '#']).next().unwrap_or(id);
-        if cleaned != id && pattern_filter(exclude, include, cleaned, &cwd).inner() {
+        if cleaned != id && pattern_filter(exclude, include, cleaned, cwd).inner() {
             return true;
         }
-        self.jsx_refresh_filter(id, &cwd) == RefreshFilter::True
+        self.jsx_refresh_filter(id, cwd) == RefreshFilter::True
     }
 
-    /// The module lowered and printed as the plugin prints it.
+    /// The module lowered and printed as the plugin prints it, its map as
+    /// JSON (the plugin host's chain carries maps as text).
     pub fn lower(&self, id: &str, code: &str, sourcemap: bool) -> anyhow::Result<Lowered> {
-        let cwd = self.cwd();
+        let (code, map) = self.lower_map(id, code, sourcemap)?;
+        Ok(Lowered {
+            code,
+            map: map.map(|m| m.to_json_string()),
+        })
+    }
+
+    /// [`ViteTransform::lower`] with the map as oxc built it, for a reader
+    /// that takes the value (rolldown's transform output).
+    pub fn lower_map(
+        &self,
+        id: &str,
+        code: &str,
+        sourcemap: bool,
+    ) -> anyhow::Result<(String, Option<oxc_sourcemap::SourceMap<'static>>)> {
+        let cwd = self.cwd.as_str();
         let clean = id.split(['?', '#']).next().unwrap_or(id);
         // vite:oxc reads the lang off the id as written when its tail is a
         // script extension (`App.vue?vue&type=script&lang.ts`), else off
@@ -236,7 +253,7 @@ impl ViteTransform {
         };
         // A module only the refresh include names, with an extension of its
         // own (an .mdx), is read as JavaScript.
-        let refresh_lang = self.jsx_refresh_filter(id, &cwd) == RefreshFilter::True
+        let refresh_lang = self.jsx_refresh_filter(id, cwd) == RefreshFilter::True
             && !matches!(ext.as_deref(), Some("js" | "jsx" | "mjs" | "ts" | "tsx"));
         let source_type = if refresh_lang {
             SourceType::mjs()
@@ -267,7 +284,7 @@ impl ViteTransform {
                 let imports_runtime = code.contains(&format!("{import_source}/jsx-runtime"))
                     || code.contains(&format!("{import_source}/jsx-dev-runtime"));
                 let disabled = self.is_server_consumer
-                    || self.jsx_refresh_filter(id, &cwd) == RefreshFilter::False
+                    || self.jsx_refresh_filter(id, cwd) == RefreshFilter::False
                     || !(ext.as_deref().is_some_and(|e| e.ends_with('x')) || imports_runtime);
                 if disabled {
                     jsx.refresh = None;
@@ -335,10 +352,9 @@ impl ViteTransform {
             Some(inject) => format!("{inject};{}", out.code),
             None => out.code,
         };
-        Ok(Lowered {
-            code,
-            map: out.map.map(|m| m.to_json_string()),
-        })
+        // The map names the allocator's copies of the source and names:
+        // its own copies, to outlive the parse.
+        Ok((code, out.map.map(|m| m.into_owned())))
     }
 }
 

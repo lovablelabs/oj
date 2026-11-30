@@ -1287,10 +1287,19 @@ impl ScriptNonceScan {
         if self.found.is_some() {
             return;
         }
-        let mut buf = std::mem::take(&mut self.carry);
-        buf.extend_from_slice(chunk);
+        // Scanned where it is, unless the last chunk left a tag open: then
+        // the kept bytes and this chunk are read as one.
+        let joined;
+        let buf: &[u8] = if self.carry.is_empty() {
+            chunk
+        } else {
+            let mut kept = std::mem::take(&mut self.carry);
+            kept.extend_from_slice(chunk);
+            joined = kept;
+            &joined
+        };
         let mut at = 0;
-        while let Some(lt) = script_open(&buf, at) {
+        while let Some(lt) = script_open(buf, at) {
             let Some(gt) = tag_end(&buf[lt..]) else {
                 self.keep(&buf[lt..]);
                 return;
@@ -2025,7 +2034,9 @@ async fn rebundle_worker(
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let routes = state.routes.clone();
-    let mut prev_routes = list_route_files(&routes.dir);
+    // The route files as of the last run, shared with it: a run that touches
+    // nothing under the routes directory keeps the set as it is.
+    let mut prev_routes = Arc::new(list_route_files(&routes.dir));
     // Each route file's server-only shape, for the edits that flip it.
     let shapes = {
         let dir = routes.dir.clone();
@@ -2092,7 +2103,7 @@ async fn rebundle_worker(
             let (r, c, m) = (root.clone(), cache.clone(), state.mode.clone());
             let env = Arc::clone(&state.script_env);
             let bundler = Arc::clone(&state.bundler);
-            let routes_prev = prev_routes.clone();
+            let routes_prev = Arc::clone(&prev_routes);
             let changed: Vec<PathBuf> = paths.clone();
             let generation = state.bundler.hot.generation();
             let deferral = Arc::clone(&state);
@@ -2103,7 +2114,11 @@ async fn rebundle_worker(
             // must still recompile at the next bundle.
             bundler.note_changes(&changed);
             tokio::task::spawn_blocking(move || {
-                let routes_now = list_route_files(&routes.dir);
+                // Listed again every batch, whatever paths it names: a route
+                // file the watcher never reported (a copy the editor made
+                // under a name it was not watching yet) still counts at the
+                // next edit.
+                let routes_now = Arc::new(list_route_files(&routes.dir));
                 let routes_changed = routes_now != routes_prev;
                 // An edit that flips a route's only-`server` shape moves it in
                 // or out of the client's tree: Start invalidates the tree and
@@ -4645,10 +4660,10 @@ async fn start_hmr_socket(
                     Ok(f) if f.client.is_none() || f.client == page => f.text.clone(),
                     Ok(_) => continue,
                     // A missed patch leaves the page behind: reload it.
-                    Err(broadcast::error::RecvError::Lagged(_)) => "reload".to_string(),
+                    Err(broadcast::error::RecvError::Lagged(_)) => "reload".into(),
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
-                if !send_within(&mut socket, Message::Text(text.into()), deadline).await {
+                if !send_within(&mut socket, Message::Text(text), deadline).await {
                     break;
                 }
             },
@@ -4953,14 +4968,15 @@ async fn serve_client_chunk(
         )
             .into_response();
     };
-    let chunk = served.chunk;
     let pages = state.error_tx.clone();
+    let hash = served.chunk.hash;
     let expected = oj_cache::integrity::ExpectedFile {
-        size: chunk.size,
-        hash: chunk.hash.clone().unwrap_or_default(),
+        size: served.chunk.size,
+        hash: hash.clone().unwrap_or_default(),
     };
-    let path = chunk.path.clone();
-    let what = name.clone();
+    let path = served.chunk.path;
+    let mime = asset_mime(name.rsplit('.').next().unwrap_or(""));
+    let what = name;
     let retained = !served.current;
     let read = move || async move {
         match tokio::task::spawn_blocking(move || read_chunk(&path, &expected)).await {
@@ -4993,8 +5009,6 @@ async fn serve_client_chunk(
                 .into_response()),
         }
     };
-    let ext = name.rsplit('.').next().unwrap_or("");
-    let mime = asset_mime(ext);
     // Every chunk but the entry is named by rolldown's `[name]-[hash]`, and
     // a name's content never changes. What changes is whether the dev
     // server still answers for the name: a page that took a change as a hot
@@ -5022,11 +5036,11 @@ async fn serve_client_chunk(
     // built hot, see `DevBundler::run`) and still revalidates here, which
     // costs it a 304 per chunk and no more.
     let immutable = !served.entry && !state.bundler.hot_bundle();
-    match chunk.hash.clone() {
+    match &hash {
         Some(hash) => {
             let chunk = Chunk {
                 mime,
-                hash: &hash,
+                hash,
                 immutable,
             };
             respond(req, chunk, Some(&state.gzip), read).await
@@ -7856,6 +7870,18 @@ mod tests {
         let mut scan = ScriptNonceScan::default();
         scan.feed(b"<scripts nonce=\"no\">");
         assert_eq!(scan.nonce(), None);
+        // A tag split across chunks is read whole once the next chunk closes
+        // it, after chunks that left nothing open.
+        let mut scan = ScriptNonceScan::default();
+        scan.feed(b"<html><body><p>x</p>");
+        scan.feed(b"<script type=\"module\" non");
+        assert_eq!(scan.nonce(), None);
+        scan.feed(b"ce=\"split\" src=\"/a.js\"></script>");
+        assert_eq!(scan.nonce(), Some("split"));
+        let mut scan = ScriptNonceScan::default();
+        scan.feed(b"<p>1</p>");
+        scan.feed(b"<script nonce='later'></script>");
+        assert_eq!(scan.nonce(), Some("later"));
     }
 
     // Vite's NODE_ENV rule for the dev server: the shell wins (so

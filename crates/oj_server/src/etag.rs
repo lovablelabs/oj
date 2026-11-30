@@ -15,10 +15,10 @@ pub fn weak_etag(hash: &str) -> String {
 /// `If-None-Match` uses (RFC 9110 13.1.2): a list of tags, `*` matching any,
 /// and `W/` ignored on both sides.
 pub fn not_modified(req: &HeaderMap, etag: &str) -> bool {
-    let opaque = |t: &str| {
+    fn opaque(t: &str) -> &str {
         let t = t.trim();
-        t.strip_prefix("W/").unwrap_or(t).to_string()
-    };
+        t.strip_prefix("W/").unwrap_or(t)
+    }
     let ours = opaque(etag);
     req.get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())

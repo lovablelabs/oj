@@ -143,7 +143,12 @@ pub(crate) fn canonicalize_memo(state: &ServerState, p: &str) -> PathBuf {
     }
 }
 
-pub(crate) fn urldecode(input: &str) -> String {
+/// `input` with its `%XX` escapes decoded: the input itself when it has
+/// none (most request paths), else one new string.
+pub(crate) fn urldecode(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.contains('%') {
+        return std::borrow::Cow::Borrowed(input);
+    }
     let bytes = input.as_bytes();
     let nibble = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let mut out = Vec::with_capacity(bytes.len());
@@ -159,5 +164,8 @@ pub(crate) fn urldecode(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    match String::from_utf8(out) {
+        Ok(decoded) => std::borrow::Cow::Owned(decoded),
+        Err(e) => std::borrow::Cow::Owned(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    }
 }

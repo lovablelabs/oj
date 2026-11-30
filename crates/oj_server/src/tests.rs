@@ -1536,6 +1536,50 @@ fn strip_hmr_timestamp_removes_only_the_t_param() {
 }
 
 #[test]
+fn query_params_are_dropped_wherever_they_stand_and_a_clean_url_is_borrowed() {
+    use crate::hmr::{is_hmr_timestamp, joined_without_query_params, without_query_params};
+    use std::borrow::Cow;
+    let stamp = |kv: &str| is_hmr_timestamp(kv);
+    // Nothing to drop: the url comes back as it is, path only or not.
+    assert!(matches!(
+        without_query_params("/a.tsx", stamp),
+        Cow::Borrowed("/a.tsx")
+    ));
+    assert!(matches!(
+        without_query_params("/a.tsx?x=1&y", stamp),
+        Cow::Borrowed("/a.tsx?x=1&y")
+    ));
+    // The whole query dropped: the path, still borrowed.
+    assert!(matches!(
+        without_query_params("/a.tsx?t=1700000000000", stamp),
+        Cow::Borrowed("/a.tsx")
+    ));
+    // First, middle and last: the others keep their order and separators.
+    assert_eq!(
+        without_query_params("/a.tsx?t=1700000000000&x=1&y", stamp),
+        "/a.tsx?x=1&y"
+    );
+    assert_eq!(
+        without_query_params("/a.tsx?x=1&t=1700000000000&y", stamp),
+        "/a.tsx?x=1&y"
+    );
+    assert_eq!(
+        without_query_params("/a.tsx?x=1&y&t=1700000000000", stamp),
+        "/a.tsx?x=1&y"
+    );
+    assert_eq!(
+        joined_without_query_params("/a.tsx", "t=1700000000000&import", |kv| {
+            stamp(kv) || kv == "import"
+        }),
+        "/a.tsx"
+    );
+    assert_eq!(
+        joined_without_query_params("/a.tsx", "react", stamp),
+        "/a.tsx?react"
+    );
+}
+
+#[test]
 fn resolve_host_maps_wildcards_to_all_interfaces() {
     let any: std::net::IpAddr = [0, 0, 0, 0].into();
     let local: std::net::IpAddr = [127, 0, 0, 1].into();

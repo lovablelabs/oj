@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 pub(crate) async fn ws_upgrade(
     State(state): State<Arc<ServerState>>,
@@ -294,10 +295,10 @@ pub(crate) async fn handle_plugin_server_event(state: &Arc<ServerState>, ev: &se
             } else {
                 return;
             };
-            for url in url_variants(&url) {
-                state.mtime_keys.lock().unwrap().remove(&url);
-                state.memory.lock().unwrap().remove(&url);
-            }
+            for_url_variants(&url, |url| {
+                state.mtime_keys.lock().unwrap().remove(url);
+                state.memory.lock().unwrap().remove(url);
+            });
             if path.is_file() && state.graph.lock().unwrap().contains(Path::new(&url)) {
                 for message in decide(state, &[path.to_path_buf()], &Default::default()).await {
                     let _ = state.reload_tx.send(message);
@@ -341,9 +342,9 @@ pub(crate) fn handle_client_message(state: &Arc<ServerState>, text: &str) {
             {
                 let mut keys = state.mtime_keys.lock().unwrap();
                 for d in &dirty {
-                    for url in url_variants(&d.display().to_string()) {
-                        keys.remove(&url);
-                    }
+                    for_url_variants(&d.to_string_lossy(), |url| {
+                        keys.remove(url);
+                    });
                 }
             }
             match targets {
@@ -412,23 +413,57 @@ fn forward_custom_to_host(state: &Arc<ServerState>, msg: &serde_json::Value) {
 
 /// Hot-context/Fast Refresh id: the url minus oj's `t=<timestamp>`, other query kept.
 /// Must match the clean path in update messages or accepts never fire (Vite removeTimestampQuery).
-pub(crate) fn strip_hmr_timestamp(url: &str) -> String {
+pub(crate) fn strip_hmr_timestamp(url: &str) -> Cow<'_, str> {
+    without_query_params(url, is_hmr_timestamp)
+}
+
+/// Whether a query parameter is oj's HMR buster. The timestamp is exactly
+/// 13 digits (now_millis); match only that, as Vite's `timestampRE` does, so
+/// a user's own `t=` query is never stripped.
+pub(crate) fn is_hmr_timestamp(kv: &str) -> bool {
+    kv.starts_with("t=") && kv.len() == 15 && kv[2..].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `url` minus the query parameters `drop` names: the url itself when it
+/// carries none of them (most requests), its path when nothing else is
+/// left, else one new string.
+pub(crate) fn without_query_params(url: &str, drop: impl Fn(&str) -> bool) -> Cow<'_, str> {
     let Some((base, query)) = url.split_once('?') else {
-        return url.to_string();
+        return Cow::Borrowed(url);
     };
-    // The timestamp is exactly 13 digits (now_millis); match only that, as Vite's
-    // `timestampRE` does, so a user's own `t=` query is never stripped.
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|kv| {
-            !(kv.starts_with("t=") && kv.len() == 15 && kv[2..].bytes().all(|b| b.is_ascii_digit()))
-        })
-        .collect();
-    if kept.is_empty() {
-        base.to_string()
-    } else {
-        format!("{base}?{}", kept.join("&"))
+    if !query.split('&').any(&drop) {
+        return Cow::Borrowed(url);
     }
+    let mut kept = query.split('&').filter(|kv| !drop(kv));
+    let Some(first) = kept.next() else {
+        return Cow::Borrowed(base);
+    };
+    let mut out = String::with_capacity(url.len());
+    out.push_str(base);
+    out.push('?');
+    out.push_str(first);
+    for kv in kept {
+        out.push('&');
+        out.push_str(kv);
+    }
+    Cow::Owned(out)
+}
+
+/// `base?query` minus the query parameters `drop` names, as one string.
+pub(crate) fn joined_without_query_params(
+    base: &str,
+    query: &str,
+    drop: impl Fn(&str) -> bool,
+) -> String {
+    let mut joined = format!("{base}?{query}");
+    // Borrowed is the joined string itself, or its path once the whole
+    // query is dropped: a prefix either way.
+    let kept = match without_query_params(&joined, drop) {
+        Cow::Owned(stripped) => return stripped,
+        Cow::Borrowed(kept) => kept.len(),
+    };
+    joined.truncate(kept);
+    joined
 }
 
 /// The HMR clock: the time in milliseconds, strictly increasing across
@@ -1168,7 +1203,8 @@ pub(crate) async fn decide(
         }
     }
 
-    let mut paths: Vec<PathBuf> = paths.to_vec();
+    // The batch's own list, copied only once a path joins or leaves it.
+    let mut paths: Cow<'_, [PathBuf]> = Cow::Borrowed(paths);
     retry_failed_resolves(state, &mut paths);
     for importer in glob_importers_hit(state, &paths) {
         println!("oj: glob importer {importer} re-expanded");
@@ -1176,13 +1212,17 @@ pub(crate) async fn decide(
         state.memory.lock().unwrap().remove(&importer);
         let file = state.root.join(importer.trim_start_matches('/'));
         if !paths.contains(&file) {
-            paths.push(file);
+            paths.to_mut().push(file);
         }
     }
 
     // Vite's default watch ignores: `**/node_modules/**` and `**/.git/**`
     // at any depth (a nested package's node_modules included).
-    paths.retain(|path| gate_relevant(path) && !path.components().any(|c| c.as_os_str() == ".git"));
+    let watched =
+        |path: &PathBuf| gate_relevant(path) && !path.components().any(|c| c.as_os_str() == ".git");
+    if !paths.iter().all(watched) {
+        paths.to_mut().retain(watched);
+    }
     // Each file's hotUpdate runs concurrently, as Vite's watcher handles each
     // event on its own: a hook that debounces a burst by awaiting a timer and
     // checking for a newer call sees that newer call. The outcomes are then
@@ -1296,7 +1336,7 @@ pub(crate) fn drop_resolver_misses(
 
 /// A created file may be one a module failed to import: re-process those importers
 /// (Vite's `_hasResolveFailedErrorModules`); notify can't tell create from modify, so exists-but-not-in-graph counts as new.
-fn retry_failed_resolves(state: &ServerState, paths: &mut Vec<PathBuf>) {
+fn retry_failed_resolves(state: &ServerState, paths: &mut Cow<'_, [PathBuf]>) {
     let new_file = paths.iter().any(|p| {
         p.is_file()
             && !state
@@ -1309,6 +1349,10 @@ fn retry_failed_resolves(state: &ServerState, paths: &mut Vec<PathBuf>) {
         return;
     }
     let failed: Vec<String> = state.resolve_failed.lock().unwrap().drain().collect();
+    if failed.is_empty() {
+        return;
+    }
+    let paths = paths.to_mut();
     for url in failed {
         paths.push(state.root.join(url.trim_start_matches('/')));
     }
@@ -1328,8 +1372,8 @@ fn glob_importers_hit(state: &ServerState, paths: &[PathBuf]) -> Vec<String> {
         if p.exists() && known {
             continue;
         }
+        let file = p.to_string_lossy().replace('\\', "/");
         for (importer, patterns) in globs.iter() {
-            let file = p.to_string_lossy().replace('\\', "/");
             if patterns.iter().any(|m| m.is_match(&file)) && !hit.contains(importer) {
                 hit.push(importer.clone());
             }
@@ -1592,9 +1636,9 @@ fn stamp_chains(state: &ServerState, seeds: &[&Path], timestamp: u64) {
     };
     let mut keys = state.mtime_keys.lock().unwrap();
     for d in &dirty {
-        for url in url_variants(&d.display().to_string()) {
-            keys.remove(&url);
-        }
+        for_url_variants(&d.to_string_lossy(), |url| {
+            keys.remove(url);
+        });
     }
 }
 
@@ -1612,9 +1656,9 @@ pub(crate) fn hard_invalidate(state: &ServerState, url: &str) {
         .invalidate_on_change(Path::new(url), |m| !is_style_url(&m.to_string_lossy()));
     let mut keys = state.mtime_keys.lock().unwrap();
     for module in hard {
-        for url in url_variants(&module.display().to_string()) {
-            keys.remove(&url);
-        }
+        for_url_variants(&module.to_string_lossy(), |url| {
+            keys.remove(url);
+        });
     }
 }
 

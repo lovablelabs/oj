@@ -100,37 +100,39 @@ fn pseudo_class_table(pseudo: &str) -> Option<f64> {
 
 // Chains of simple pseudo-classes/elements only; any functional part opts out.
 fn compound_pseudo_priority(key: &str) -> Option<f64> {
-    let parts = pseudo_parts(key);
-    if parts.len() <= 1 || parts.iter().any(|p| p.contains('(')) {
-        return None;
-    }
     let mut total = 0.0;
-    for part in parts {
+    let mut count = 0;
+    for part in pseudo_parts(key) {
+        if part.contains('(') {
+            return None;
+        }
+        count += 1;
         total += if part.starts_with("::") {
             5000.0
         } else {
             pseudo_class_table(part).unwrap_or(40.0)
         };
     }
-    Some(total)
+    (count > 1).then_some(total)
 }
 
 // Equivalent of matching /::[a-zA-Z-]+|:[a-zA-Z-]+(?:\([^)]*\))?/g.
-fn pseudo_parts(key: &str) -> Vec<&str> {
+fn pseudo_parts(key: &str) -> impl Iterator<Item = &str> {
     let bytes = key.as_bytes();
-    let mut parts = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b':'
-            && let Some(end) = pseudo_part_end(bytes, i)
-        {
-            parts.push(&key[i..end]);
-            i = end;
-            continue;
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            if bytes[i] == b':'
+                && let Some(end) = pseudo_part_end(bytes, i)
+            {
+                let part = &key[i..end];
+                i = end;
+                return Some(part);
+            }
+            i += 1;
         }
-        i += 1;
-    }
-    parts
+        None
+    })
 }
 
 fn pseudo_part_end(bytes: &[u8], start: usize) -> Option<usize> {
@@ -196,29 +198,35 @@ enum Relational {
     AnySibling,
 }
 
+// A cursor over the key's bytes: every literal and name the shapes match is
+// ASCII, and the whitespace class is read a character at a time.
 struct RelScanner<'a> {
-    chars: Vec<char>,
     src: &'a str,
     pos: usize,
 }
 
 impl<'a> RelScanner<'a> {
     fn new(src: &'a str) -> Self {
-        Self {
-            chars: src.chars().collect(),
-            src,
-            pos: 0,
-        }
+        Self { src, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
     }
 
     fn lit(&mut self, s: &str) -> bool {
-        for expected in s.chars() {
-            if self.chars.get(self.pos) != Some(&expected) {
-                return false;
-            }
-            self.pos += 1;
+        if self.rest().starts_with(s) {
+            self.pos += s.len();
+            true
+        } else {
+            false
         }
-        true
+    }
+
+    fn take_while(&mut self, keep: impl Fn(u8) -> bool) -> usize {
+        let taken = self.rest().bytes().take_while(|&b| keep(b)).count();
+        self.pos += taken;
+        taken
     }
 
     // \.[0-9a-zA-Z_-]+ — the marker class; ≥1 char
@@ -226,46 +234,25 @@ impl<'a> RelScanner<'a> {
         if !self.lit(".") {
             return false;
         }
-        let start = self.pos;
-        while self
-            .chars
-            .get(self.pos)
-            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        {
-            self.pos += 1;
-        }
-        self.pos > start
+        self.take_while(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') > 0
     }
 
     // (:[a-zA-Z-]+) — the captured pseudo; ≥1 name char
     fn pseudo_capture(&mut self) -> Option<&'a str> {
-        if self.chars.get(self.pos) != Some(&':') {
-            return None;
-        }
         let start = self.pos;
-        self.pos += 1;
-        while self
-            .chars
-            .get(self.pos)
-            .is_some_and(|c| c.is_ascii_alphabetic() || *c == '-')
-        {
-            self.pos += 1;
-        }
-        if self.pos == start + 1 {
+        if !self.lit(":") {
             return None;
         }
-        let byte_start: usize = self.chars[..start].iter().map(|c| c.len_utf8()).sum();
-        let byte_len: usize = self.chars[start..self.pos]
-            .iter()
-            .map(|c| c.len_utf8())
-            .sum();
-        Some(&self.src[byte_start..byte_start + byte_len])
+        if self.take_while(|b| b.is_ascii_alphabetic() || b == b'-') == 0 {
+            return None;
+        }
+        Some(&self.src[start..self.pos])
     }
 
     fn ws(&mut self, at_least_one: bool, at_most_one: bool) -> bool {
         let start = self.pos;
-        while self.chars.get(self.pos).is_some_and(|c| is_js_ws(*c)) {
-            self.pos += 1;
+        while let Some(c) = self.rest().chars().next().filter(|&c| is_js_ws(c)) {
+            self.pos += c.len_utf8();
             if at_most_one {
                 break;
             }
@@ -274,7 +261,7 @@ impl<'a> RelScanner<'a> {
     }
 
     fn eof(&self) -> bool {
-        self.pos == self.chars.len()
+        self.pos == self.src.len()
     }
 }
 

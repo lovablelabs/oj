@@ -66,7 +66,7 @@ fn pinned_pseudo_sort() {
     for case in cases {
         let input: Vec<&str> = case.input.iter().map(String::as_str).collect();
         assert_eq!(
-            sort_pseudos(&input),
+            sort_pseudos(input.clone()),
             case.expected,
             "input {:?}",
             case.input
@@ -82,7 +82,7 @@ fn pinned_at_rule_sort() {
     for case in cases {
         let input: Vec<&str> = case.input.iter().map(String::as_str).collect();
         assert_eq!(
-            sort_at_rules(&input),
+            sort_at_rules(input.clone()),
             case.expected,
             "input {:?}",
             case.input

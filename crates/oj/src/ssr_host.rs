@@ -296,8 +296,9 @@ fn claims_dependency(id: &str) -> bool {
 /// runtime loaded itself. One the pipeline served (versioned: `ssr.noExternal`,
 /// or a file Node cannot take) resolves through the pipeline instead, as
 /// Vite's runner fetches every import of a module it did not externalize.
-fn node_resolves_imports_of(importer: &str) -> bool {
-    importer_id(importer).contains("/node_modules/") && versioned_id(importer).is_none()
+/// `importer_id` is the importer's module id (see [`importer_id`]).
+fn node_resolves_imports_of(importer: &str, importer_id: &str) -> bool {
+    importer_id.contains("/node_modules/") && versioned_id(importer).is_none()
 }
 
 /// The module id an importer specifier stands for (version stripped), for
@@ -338,7 +339,7 @@ impl SsrHost {
         // Vite never externalizes a relative or absolute specifier
         // (createIsExternal), so its `import "./select.css"` reaches the css
         // pipeline instead of the runtime loading the stylesheet as JS.
-        if node_resolves_imports_of(importer) {
+        if node_resolves_imports_of(importer, &importer_id) {
             if claims_dependency(&importer_id) {
                 if let Ok(SsrResolution::Module(id)) =
                     self.bridge.resolve(&importer_id, specifier).await
@@ -669,11 +670,10 @@ mod tests {
     #[test]
     fn only_a_dependency_the_runtime_loaded_resolves_with_node() {
         let dep = "/app/node_modules/nox/index.js";
-        assert!(node_resolves_imports_of(
-            "file:///app/node_modules/nox/index.js"
-        ));
-        assert!(!node_resolves_imports_of(&specifier(dep, 2)));
-        assert!(!node_resolves_imports_of(&specifier("/app/src/main.js", 1)));
+        let node_resolves = |s: &str| node_resolves_imports_of(s, &importer_id(s));
+        assert!(node_resolves("file:///app/node_modules/nox/index.js"));
+        assert!(!node_resolves(&specifier(dep, 2)));
+        assert!(!node_resolves(&specifier("/app/src/main.js", 1)));
     }
 
     // The shared version graph drives both hosts' warm reload: a changed file

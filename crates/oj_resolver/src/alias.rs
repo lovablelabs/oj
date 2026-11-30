@@ -31,35 +31,79 @@ struct Compiled {
     global: bool,
 }
 
-/// Compiled finds by their encoded form; `None` for one that does not compile
-/// (it matches nothing, as Vite would never have loaded such a config).
+/// `None` for a find that does not compile (it matches nothing, as Vite
+/// would never have loaded such a config).
+fn compile(source: &str, flags: &str) -> Option<Arc<Compiled>> {
+    // `y` (sticky, from `lastIndex` 0) anchors at the start; `g` and
+    // `d` change nothing about one match.
+    let own: String = flags
+        .chars()
+        .filter(|c| matches!(c, 'i' | 'm' | 's' | 'u' | 'v'))
+        .collect();
+    let source = if flags.contains('y') {
+        format!("^(?:{source})")
+    } else {
+        source.to_string()
+    };
+    let re = regress::Regex::with_flags(&source, own.as_str()).ok()?;
+    Some(Arc::new(Compiled {
+        re,
+        global: flags.contains('g'),
+    }))
+}
+
+/// Compiled finds by their encoded form, for the callers that hold the list
+/// as strings.
 static COMPILED: LazyLock<Mutex<HashMap<String, Option<Arc<Compiled>>>>> =
     LazyLock::new(Default::default);
 
 fn compiled(find: &str) -> Option<Arc<Compiled>> {
     let (source, flags) = regex_parts(find)?;
     let mut cache = COMPILED.lock().unwrap_or_else(|e| e.into_inner());
-    cache
-        .entry(find.to_string())
-        .or_insert_with(|| {
-            // `y` (sticky, from `lastIndex` 0) anchors at the start; `g` and
-            // `d` change nothing about one match.
-            let own: String = flags
-                .chars()
-                .filter(|c| matches!(c, 'i' | 'm' | 's' | 'u' | 'v'))
-                .collect();
-            let source = if flags.contains('y') {
-                format!("^(?:{source})")
-            } else {
-                source.to_string()
-            };
-            let re = regress::Regex::with_flags(&source, own.as_str()).ok()?;
-            Some(Arc::new(Compiled {
-                re,
-                global: flags.contains('g'),
-            }))
-        })
-        .clone()
+    if let Some(compiled) = cache.get(find) {
+        return compiled.clone();
+    }
+    let compiled = compile(source, flags);
+    cache.insert(find.to_string(), compiled.clone());
+    compiled
+}
+
+/// One `resolve.alias` entry with its RegExp `find` compiled once: what a
+/// resolver holds for the list it applies to every specifier.
+#[derive(Clone)]
+pub struct Alias {
+    find: String,
+    replacement: String,
+    /// `Some` for a RegExp `find`, holding its compiled form when it
+    /// compiles.
+    regex: Option<Option<Arc<Compiled>>>,
+}
+
+impl Alias {
+    pub fn new(find: &str, replacement: &str) -> Self {
+        Self {
+            find: find.to_string(),
+            replacement: replacement.to_string(),
+            regex: regex_parts(find).map(|(source, flags)| compile(source, flags)),
+        }
+    }
+
+    /// Whether `find` is a RegExp.
+    pub fn is_regex(&self) -> bool {
+        self.regex.is_some()
+    }
+
+    pub fn replacement(&self) -> &str {
+        &self.replacement
+    }
+
+    /// `id` after `find` → `replacement`, when `find` takes it.
+    pub fn rewrite(&self, id: &str) -> Option<String> {
+        match &self.regex {
+            None => rewrite_plain(&self.find, &self.replacement, id),
+            Some(compiled) => rewrite_regex(compiled.as_deref()?, &self.replacement, id),
+        }
+    }
 }
 
 /// Whether `find` takes `id` (the plugin's `matches`).
@@ -76,10 +120,20 @@ pub fn matches(find: &str, id: &str) -> bool {
 /// `id` after `find` → `replacement`, when `find` takes it.
 pub fn rewrite(find: &str, replacement: &str, id: &str) -> Option<String> {
     if regex_parts(find).is_none() {
-        let rest = id.strip_prefix(find)?;
-        return (rest.is_empty() || rest.starts_with('/')).then(|| format!("{replacement}{rest}"));
+        return rewrite_plain(find, replacement, id);
     }
     let compiled = compiled(find)?;
+    rewrite_regex(&compiled, replacement, id)
+}
+
+/// A string `find`'s rewrite: the id itself or the id plus `/…`.
+fn rewrite_plain(find: &str, replacement: &str, id: &str) -> Option<String> {
+    let rest = id.strip_prefix(find)?;
+    (rest.is_empty() || rest.starts_with('/')).then(|| format!("{replacement}{rest}"))
+}
+
+/// A RegExp `find`'s rewrite: `id.replace(find, replacement)`.
+fn rewrite_regex(compiled: &Compiled, replacement: &str, id: &str) -> Option<String> {
     let mut matches = compiled.re.find_iter(id).peekable();
     matches.peek()?;
     let mut out = String::with_capacity(id.len() + replacement.len());

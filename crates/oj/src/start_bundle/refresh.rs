@@ -169,15 +169,11 @@ impl Plugin for RefreshTransform {
             return Ok(None);
         }
         let (code, map) =
-            oj_compiler::transform_for_bundle(Path::new(path), args.code, &self.jsx, true)
+            oj_compiler::transform_for_bundle_map(Path::new(path), args.code, &self.jsx, true)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(Some(HookTransformOutput {
             code: Some(code),
-            map: match map.and_then(|m| {
-                oxc_sourcemap::SourceMap::from_json_string(&m)
-                    .ok()
-                    .map(|s| s.into_owned())
-            }) {
+            map: match map {
                 Some(map) => HookTransformOutputMap::Sourcemap(Box::new(map)),
                 None => HookTransformOutputMap::Omitted,
             },

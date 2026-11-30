@@ -213,22 +213,21 @@ impl ModuleGraph {
         if unchanged {
             return Vec::new();
         }
+        // The dropped imports come out of the set as they are, not copied;
+        // each then takes this importer off the module it names.
         let stale: Vec<PathBuf> = self
             .ensure_module(importer)
             .imports
-            .iter()
-            .filter(|old| !listed(old))
-            .cloned()
+            .extract_if(|old| !listed(old))
             .collect();
         let mut pruned = Vec::new();
         for old in stale {
             if let Some(node) = self.modules.get_mut(&old) {
                 node.importers.remove(importer);
                 if node.importers.is_empty() {
-                    pruned.push(old.clone());
+                    pruned.push(old);
                 }
             }
-            self.ensure_module(importer).imports.remove(&old);
         }
         for import in imports {
             self.add_import(importer, import.as_ref());
@@ -278,14 +277,11 @@ impl ModuleGraph {
         // `changed` as a dep included: Vite passes `[...mod.importers]`
         // (self-imports left out) to `updateModules`, which invalidates each
         // and walks up from it.
-        let importers: Vec<PathBuf> = node
+        let node = &self.modules[changed];
+        let mut dirty: Vec<PathBuf> = node
             .importers
             .iter()
             .filter(|p| p.as_path() != changed)
-            .cloned()
-            .collect();
-        let mut dirty: Vec<PathBuf> = importers
-            .iter()
             .flat_map(|importer| self.dirty_closure(importer))
             .filter(|p| p != changed)
             .collect();
@@ -336,34 +332,42 @@ impl ModuleGraph {
         }
         self.invalidation_stamp += 1;
         let stamp = self.invalidation_stamp;
-        let mut hard: Vec<PathBuf> = Vec::new();
-        let mut seen_hard: HashSet<PathBuf> = HashSet::new();
-        let mut seen_soft: HashSet<PathBuf> = HashSet::new();
-        let mut stack: Vec<(PathBuf, bool)> = vec![(changed.to_path_buf(), false)];
+        // The walk reads the graph and names its modules by the graph's own
+        // paths; the stamping, which the walk never reads, follows it.
+        let mut hard: Vec<&Path> = Vec::new();
+        let mut seen_hard: HashSet<&Path> = HashSet::new();
+        let mut seen_soft: HashSet<&Path> = HashSet::new();
+        let mut stack: Vec<(&Path, bool)> = vec![(changed, false)];
         while let Some((path, is_soft)) = stack.pop() {
             // Vite's `seen` check: a module is revisited only to move it from
             // soft to hard.
-            if seen_hard.contains(&path) || (is_soft && !seen_soft.insert(path.clone())) {
+            if seen_hard.contains(path) || (is_soft && !seen_soft.insert(path)) {
                 continue;
             }
-            let Some(node) = self.modules.get_mut(&path) else {
+            let Some((path, node)) = self.modules.get_key_value(path) else {
                 continue;
             };
+            let path = path.as_path();
             if !is_soft {
-                seen_hard.insert(path.clone());
-                node.last_invalidation_timestamp = stamp;
-                hard.push(path.clone());
+                seen_hard.insert(path);
+                hard.push(path);
             }
-            let importers: Vec<PathBuf> = node.importers.iter().cloned().collect();
-            for importer in importers {
+            for importer in &node.importers {
+                let importer = importer.as_path();
                 let accepts = self
                     .modules
-                    .get(&importer)
-                    .is_some_and(|n| n.accepted_hmr_deps.contains(&path));
+                    .get(importer)
+                    .is_some_and(|n| n.accepted_hmr_deps.contains(path));
                 if !accepts {
-                    let importer_soft = soft(&importer);
+                    let importer_soft = soft(importer);
                     stack.push((importer, importer_soft));
                 }
+            }
+        }
+        let hard: Vec<PathBuf> = hard.into_iter().map(Path::to_path_buf).collect();
+        for path in &hard {
+            if let Some(node) = self.modules.get_mut(path) {
+                node.last_invalidation_timestamp = stamp;
             }
         }
         hard

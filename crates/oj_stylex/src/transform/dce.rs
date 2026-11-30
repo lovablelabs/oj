@@ -18,11 +18,13 @@ pub fn compute_vars_to_keep(tuples: &[StyleVarToKeep]) -> BTreeMap<String, Keep>
     for tuple in tuples {
         match out.get_mut(&tuple.var_name) {
             Some(Keep::All) => {}
-            Some(Keep::Namespaces(list)) => match &tuple.namespace {
-                None => {
-                    out.insert(tuple.var_name.clone(), Keep::All);
+            Some(entry @ Keep::Namespaces(_)) => match &tuple.namespace {
+                None => *entry = Keep::All,
+                Some(ns) => {
+                    if let Keep::Namespaces(list) = entry {
+                        list.push(ns.clone());
+                    }
                 }
-                Some(ns) => list.push(ns.clone()),
             },
             None => {
                 let keep = match &tuple.namespace {

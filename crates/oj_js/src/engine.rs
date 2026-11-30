@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::bridge::EngineHooks;
+use crate::convert::CallArg;
 use crate::host::ModuleHost;
 use crate::lock;
 use crate::scheduler;
@@ -41,7 +42,7 @@ pub(crate) enum Job {
     Call {
         module: String,
         export: String,
-        args: Vec<serde_json::Value>,
+        args: Vec<CallArg>,
         deadline: Option<Duration>,
         reply: Reply,
     },
@@ -250,6 +251,19 @@ impl JsEngine {
         module: impl Into<String>,
         export: &str,
         args: Vec<serde_json::Value>,
+        deadline: Option<Duration>,
+    ) -> Result<serde_json::Value, EngineError> {
+        let args = args.into_iter().map(CallArg::Json).collect();
+        self.call_with(module, export, args, deadline).await
+    }
+
+    /// [`Self::call`] with arguments the caller may share rather than hand
+    /// over (see [`CallArg`]).
+    pub async fn call_with(
+        &self,
+        module: impl Into<String>,
+        export: &str,
+        args: Vec<CallArg>,
         deadline: Option<Duration>,
     ) -> Result<serde_json::Value, EngineError> {
         let module = module.into();

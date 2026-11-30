@@ -149,8 +149,11 @@ fn normalize_plain<'v>(
             None => Cow::Borrowed(value),
         });
     }
-    let mut out = String::with_capacity(value.len());
-    let mut first = true;
+    // The output is written only from the first word that changes or sits
+    // off its place (not at the start, or after other than one space); up
+    // to there the value reads as its own normalization.
+    let mut out: Option<String> = None;
+    let mut prev_end: Option<usize> = None;
     let mut pos = 0;
     while pos < bytes.len() {
         if bytes[pos] <= b' ' {
@@ -161,19 +164,36 @@ fn normalize_plain<'v>(
         while pos < bytes.len() && bytes[pos] > b' ' {
             pos += 1;
         }
-        if !first {
-            out.push(' ');
-        }
-        first = false;
         // Word edges sit on ASCII whitespace or the value's ends.
         let word = &value[start..pos];
-        match normalize_word(word, rules) {
-            Some(changed) => out.push_str(&changed),
-            None => out.push_str(word),
+        let changed = normalize_word(word, rules);
+        let in_place = match prev_end {
+            None => start == 0,
+            Some(end) => start == end + 1 && bytes[end] == b' ',
+        };
+        if out.is_none() && (changed.is_some() || !in_place) {
+            let mut written = String::with_capacity(value.len());
+            written.push_str(&value[..prev_end.unwrap_or(0)]);
+            out = Some(written);
         }
+        if let Some(out) = &mut out {
+            if prev_end.is_some() {
+                out.push(' ');
+            }
+            match &changed {
+                Some(changed) => out.push_str(changed),
+                None => out.push_str(word),
+            }
+        }
+        prev_end = Some(pos);
     }
     // Whitespace only: the parser path reports the empty value.
-    (!first).then_some(Cow::Owned(out))
+    let end = prev_end?;
+    Some(match out {
+        Some(out) => Cow::Owned(out),
+        None if end == bytes.len() => Cow::Borrowed(value),
+        None => Cow::Owned(value[..end].to_string()),
+    })
 }
 
 /// One top-level word through the per-word normalizers, in pipeline order;
@@ -217,7 +237,7 @@ fn normalize_word(word: &str, rules: WordRules) -> Option<String> {
 // The top level decides: input that ends inside a nested node leaves every
 // enclosing function unclosed too. An unclosed function is reported ahead of
 // an unclosed string wherever each sits.
-fn detect_unclosed(nodes: &[Node]) -> Result<(), CssValueError> {
+fn detect_unclosed(nodes: &[Node<'_>]) -> Result<(), CssValueError> {
     let mut unclosed_string = false;
     for node in nodes {
         match node.kind {
@@ -234,7 +254,7 @@ fn detect_unclosed(nodes: &[Node]) -> Result<(), CssValueError> {
 }
 
 // parity: normalizers/whitespace.js
-fn normalize_whitespace(nodes: &mut Vec<Node>) -> Result<(), CssValueError> {
+fn normalize_whitespace(nodes: &mut Vec<Node<'_>>) -> Result<(), CssValueError> {
     // Upstream indexes nodes[0]/nodes[last] unguarded; empty input crashes there.
     if nodes.first().ok_or(CssValueError::EmptyValue)?.kind == Kind::Space {
         nodes.remove(0);
@@ -253,8 +273,8 @@ fn normalize_whitespace(nodes: &mut Vec<Node>) -> Result<(), CssValueError> {
             Kind::Space => set_single_space(&mut nodes[i].value),
             Kind::Div => normalize_div_spacing(&mut nodes[i]),
             Kind::Func => {
-                nodes[i].before.clear();
-                nodes[i].after.clear();
+                nodes[i].before = Cow::Borrowed("");
+                nodes[i].after = Cow::Borrowed("");
                 if !is_url(&nodes[i]) {
                     whitespace_walk_nested(&mut nodes[i].nodes);
                 }
@@ -270,31 +290,30 @@ fn normalize_whitespace(nodes: &mut Vec<Node>) -> Result<(), CssValueError> {
     Ok(())
 }
 
-fn normalize_div_spacing(node: &mut Node) {
+fn normalize_div_spacing(node: &mut Node<'_>) {
     if node.value == "," {
-        node.before.clear();
-        node.after.clear();
+        node.before = Cow::Borrowed("");
+        node.after = Cow::Borrowed("");
     } else {
         set_single_space(&mut node.before);
         set_single_space(&mut node.after);
     }
 }
 
-fn set_single_space(s: &mut String) {
-    if s != " " {
-        s.clear();
-        s.push(' ');
+fn set_single_space(s: &mut Cow<'_, str>) {
+    if s.as_ref() != " " {
+        *s = Cow::Borrowed(" ");
     }
 }
 
-fn whitespace_walk_nested(nodes: &mut [Node]) {
+fn whitespace_walk_nested(nodes: &mut [Node<'_>]) {
     for node in nodes.iter_mut() {
         match node.kind {
             Kind::Space => set_single_space(&mut node.value),
             Kind::Div => normalize_div_spacing(node),
             Kind::Func => {
-                node.before.clear();
-                node.after.clear();
+                node.before = Cow::Borrowed("");
+                node.after = Cow::Borrowed("");
                 if !is_url(node) {
                     whitespace_walk_nested(&mut node.nodes);
                 }
@@ -308,12 +327,12 @@ fn whitespace_walk_nested(nodes: &mut [Node]) {
 
 // The normalizers leave a `url()`'s contents as the author wrote them. No
 // non-ASCII letter lowercases into "url", so the ASCII fold is exact.
-fn is_url(node: &Node) -> bool {
+fn is_url(node: &Node<'_>) -> bool {
     node.kind == Kind::Func && node.value.eq_ignore_ascii_case("url")
 }
 
 // parity: normalizers/timings.js — ms >= 10 becomes seconds
-fn normalize_timings(nodes: &mut [Node]) {
+fn normalize_timings(nodes: &mut [Node<'_>]) {
     walk_pruned(nodes, &mut |node| {
         if is_url(node) {
             return false;
@@ -321,7 +340,7 @@ fn normalize_timings(nodes: &mut [Node]) {
         if node.kind == Kind::Word
             && let Some(seconds) = timing_word(&node.value)
         {
-            node.value = seconds;
+            node.value = Cow::Owned(seconds);
         }
         true
     });
@@ -342,7 +361,7 @@ fn timing_word(value: &str) -> Option<String> {
 // parity: normalizers/zero-dimensions.js. `end_function` is the furthest end
 // of any function seen so far, cleared once a node starts past it; a zero
 // inside a function keeps its unit.
-fn normalize_zero_dimensions(nodes: &mut [Node], key: &str) {
+fn normalize_zero_dimensions(nodes: &mut [Node<'_>], key: &str) {
     if key.starts_with("--") {
         return;
     }
@@ -361,8 +380,7 @@ fn normalize_zero_dimensions(nodes: &mut [Node], key: &str) {
             && let Some(zero) = zero_dimension_word(&node.value, end_function != 0)
             && node.value != zero
         {
-            node.value.clear();
-            node.value.push_str(zero);
+            node.value = Cow::Borrowed(zero);
         }
         true
     });
@@ -396,7 +414,7 @@ fn zero_dimension_word(value: &str, in_function: bool) -> Option<&'static str> {
 }
 
 // parity: normalizers/leading-zero.js
-fn normalize_leading_zero(nodes: &mut [Node]) {
+fn normalize_leading_zero(nodes: &mut [Node<'_>]) {
     walk_pruned(nodes, &mut |node| {
         if is_url(node) {
             return false;
@@ -404,7 +422,7 @@ fn normalize_leading_zero(nodes: &mut [Node]) {
         if node.kind == Kind::Word
             && let Some(stripped) = leading_zero_word(&node.value)
         {
-            node.value = stripped;
+            node.value = Cow::Owned(stripped);
         }
         true
     });
@@ -453,7 +471,7 @@ fn at_least_one(bytes: &[u8]) -> bool {
 }
 
 // parity: normalizers/quotes.js — empty strings get double quotes
-fn normalize_quotes(nodes: &mut [Node]) {
+fn normalize_quotes(nodes: &mut [Node<'_>]) {
     walk(nodes, &mut |node| {
         if node.kind == Kind::Str && node.value.is_empty() {
             node.quote = b'"';
@@ -466,20 +484,20 @@ fn is_camel_case_key(key: &str) -> bool {
 }
 
 // parity: normalizers/convert-camel-case-values.js — top-level words only
-fn convert_camel_case_values(nodes: &mut [Node], key: &str) {
+fn convert_camel_case_values(nodes: &mut [Node<'_>], key: &str) {
     if !is_camel_case_key(key) {
         return;
     }
     for node in nodes.iter_mut() {
         if node.kind == Kind::Word && !node.value.starts_with("--") {
-            node.value = dashify(&node.value);
+            node.value = Cow::Owned(dashify(&node.value));
         }
     }
 }
 
 // parity: normalizers/font-size-px-to-rem.js — appended last, so leading zeros
 // are already stripped ('.5px' → '.03125rem') and '0px' already collapsed to '0'.
-fn convert_font_size_to_rem(nodes: &mut [Node], key: &str) {
+fn convert_font_size_to_rem(nodes: &mut [Node<'_>], key: &str) {
     if key != "fontSize" {
         return;
     }
@@ -487,7 +505,7 @@ fn convert_font_size_to_rem(nodes: &mut [Node], key: &str) {
         if node.kind == Kind::Word
             && let Some(rem) = font_size_rem_word(&node.value)
         {
-            node.value = rem;
+            node.value = Cow::Owned(rem);
         }
     });
 }

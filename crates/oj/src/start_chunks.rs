@@ -260,7 +260,13 @@ impl GzipCache {
     /// The gzip body for `hash`, compressing `plain` off the async workers on
     /// first use. Concurrent first requests share one compression.
     async fn get_or_compress(&self, hash: &str, plain: Bytes) -> Bytes {
-        let cell = self.lock().entry(hash.to_string()).or_default().clone();
+        let cell = {
+            let mut bodies = self.lock();
+            match bodies.get(hash) {
+                Some(cell) => Arc::clone(cell),
+                None => Arc::clone(bodies.entry(hash.to_string()).or_default()),
+            }
+        };
         cell.get_or_init(|| compress(plain)).await.clone()
     }
 

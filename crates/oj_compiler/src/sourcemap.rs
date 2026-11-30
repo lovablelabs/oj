@@ -21,6 +21,76 @@ pub fn map_json_to_data_url(json: &str) -> String {
 /// the last line aligned, so a rewrite that keeps its lines in place maps
 /// each to its own even where their text changed.
 pub fn line_map_json(source: &str, original: &str, generated: &str) -> String {
+    let lines = generated.split('\n').count();
+    let mut mappings = String::new();
+    let (mut at_line, mut first) = (0usize, true);
+    let (mut prev_gen_col, mut prev_src_line, mut prev_src_col) = (0i64, 0i64, 0i64);
+    line_segments(
+        original,
+        generated,
+        &mut |line, gen_col, src_line, src_col| {
+            let line = line as usize;
+            while at_line < line {
+                mappings.push(';');
+                at_line += 1;
+                first = true;
+                prev_gen_col = 0;
+            }
+            if !first {
+                mappings.push(',');
+            }
+            first = false;
+            let (gen_col, src_line, src_col) = (gen_col as i64, src_line as i64, src_col as i64);
+            vlq(&mut mappings, gen_col - prev_gen_col);
+            vlq(&mut mappings, 0);
+            vlq(&mut mappings, src_line - prev_src_line);
+            vlq(&mut mappings, src_col - prev_src_col);
+            prev_gen_col = gen_col;
+            prev_src_line = src_line;
+            prev_src_col = src_col;
+        },
+    );
+    while at_line + 1 < lines {
+        mappings.push(';');
+        at_line += 1;
+    }
+    // Printed straight into one string: a JSON value here held a copy of
+    // the source and of the mappings only to print them.
+    let mut json = String::with_capacity(source.len() + original.len() + mappings.len() + 80);
+    json.push_str("{\"version\":3,\"sources\":[");
+    crate::scan::push_json_string(&mut json, source);
+    json.push_str("],\"sourcesContent\":[");
+    crate::scan::push_json_string(&mut json, original);
+    json.push_str("],\"names\":[],\"mappings\":");
+    crate::scan::push_json_string(&mut json, &mappings);
+    json.push('}');
+    json
+}
+
+/// `line_map_json` as oxc's own map value, for a rolldown hook that hands
+/// the map over as one (the JSON print and its re-parse skipped).
+pub fn line_map(
+    source: &str,
+    original: &str,
+    generated: &str,
+) -> oxc_sourcemap::SourceMap<'static> {
+    let mut b = oxc_sourcemap::SourceMapBuilder::default();
+    let src = b.add_source_and_content(source, original);
+    line_segments(
+        original,
+        generated,
+        &mut |line, gen_col, src_line, src_col| {
+            b.add_token(line, gen_col, src_line, src_col, Some(src), None);
+        },
+    );
+    b.into_sourcemap().into_owned()
+}
+
+/// The segments of a line map, `(generated line, generated column, source
+/// line, source column)` in generated order, with every line's columns in
+/// UTF-16 code units. The per-line scratch (the lines' chars, their unit
+/// offsets, the token starts) is reused across lines.
+fn line_segments(original: &str, generated: &str, emit: &mut dyn FnMut(u32, u32, u32, u32)) {
     let olines: Vec<&str> = original.split('\n').collect();
     let glines: Vec<&str> = generated.split('\n').collect();
     let same_count = olines.len() == glines.len();
@@ -62,35 +132,32 @@ pub fn line_map_json(source: &str, original: &str, generated: &str) -> String {
             })
             .collect()
     };
-    let mut mappings = String::new();
-    let (mut prev_src_line, mut prev_src_col) = (0i64, 0i64);
-    for (line, g) in glines.iter().enumerate() {
-        if line > 0 {
-            mappings.push(';');
+    let (mut gc, mut oc): (Vec<char>, Vec<char>) = (Vec::new(), Vec::new());
+    let (mut gu, mut ou): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+    let mut starts: Vec<usize> = Vec::new();
+    let units = |cs: &[char], out: &mut Vec<u32>| {
+        out.clear();
+        let mut n = 0u32;
+        for c in cs {
+            out.push(n);
+            n += c.len_utf16() as u32;
         }
+        out.push(n);
+    };
+    for (line, g) in glines.iter().enumerate() {
         let src_line = aligned[line];
         let o = olines.get(src_line).copied().unwrap_or("");
-        let gc: Vec<char> = g.chars().collect();
-        let oc: Vec<char> = o.chars().collect();
-        let units = |cs: &[char]| -> Vec<i64> {
-            let mut out = Vec::with_capacity(cs.len() + 1);
-            let mut n = 0i64;
-            for c in cs {
-                out.push(n);
-                n += c.len_utf16() as i64;
-            }
-            out.push(n);
-            out
-        };
-        let (gu, ou) = (units(&gc), units(&oc));
-        let starts: Vec<usize> = {
-            (0..gc.len())
-                .filter(|&k| {
-                    let c = gc[k];
-                    !c.is_whitespace() && (k == 0 || !is_word(c) || !is_word(gc[k - 1]))
-                })
-                .collect()
-        };
+        gc.clear();
+        gc.extend(g.chars());
+        oc.clear();
+        oc.extend(o.chars());
+        units(&gc, &mut gu);
+        units(&oc, &mut ou);
+        starts.clear();
+        starts.extend((0..gc.len()).filter(|&k| {
+            let c = gc[k];
+            !c.is_whitespace() && (k == 0 || !is_word(c) || !is_word(gc[k - 1]))
+        }));
         let prefix = gc.iter().zip(&oc).take_while(|(a, b)| a == b).count();
         let max_suffix = gc.len().min(oc.len()) - prefix;
         let suffix = gc
@@ -100,11 +167,11 @@ pub fn line_map_json(source: &str, original: &str, generated: &str) -> String {
             .take(max_suffix)
             .take_while(|(a, b)| a == b)
             .count();
-        let mut segments: Vec<(i64, i64)> = Vec::new();
-        if starts.is_empty() || starts[0] != 0 {
-            segments.push((0, if prefix > 0 { 0 } else { ou[0] }));
+        let (line, src_line) = (line as u32, src_line as u32);
+        if starts.first() != Some(&0) {
+            emit(line, 0, src_line, if prefix > 0 { 0 } else { ou[0] });
         }
-        for k in starts {
+        for &k in &starts {
             let src = if k < prefix {
                 k
             } else if k >= gc.len() - suffix {
@@ -112,30 +179,9 @@ pub fn line_map_json(source: &str, original: &str, generated: &str) -> String {
             } else {
                 prefix
             };
-            segments.push((gu[k], ou[src.min(oc.len())]));
-        }
-        let mut prev_gen_col = 0i64;
-        for (i, (gen_col, src_col)) in segments.into_iter().enumerate() {
-            if i > 0 {
-                mappings.push(',');
-            }
-            vlq(&mut mappings, gen_col - prev_gen_col);
-            vlq(&mut mappings, 0);
-            vlq(&mut mappings, src_line as i64 - prev_src_line);
-            vlq(&mut mappings, src_col - prev_src_col);
-            prev_gen_col = gen_col;
-            prev_src_line = src_line as i64;
-            prev_src_col = src_col;
+            emit(line, gu[k], src_line, ou[src.min(oc.len())]);
         }
     }
-    serde_json::json!({
-        "version": 3,
-        "sources": [source],
-        "sourcesContent": [original],
-        "names": [],
-        "mappings": mappings,
-    })
-    .to_string()
 }
 
 fn is_word(c: char) -> bool {
@@ -164,27 +210,20 @@ fn vlq(out: &mut String, value: i64) {
 
 /// Folds oj's map through the plugin `input_maps` (applied last to first) so
 /// served positions trace to the original source. Unparseable plugin maps are
-/// skipped; a failed fold degrades to oj's own map.
+/// skipped. Each map is parsed once and the fold printed once.
 pub(crate) fn compose_input_maps_json(
     oj_map: &oxc_sourcemap::SourceMap,
     input_maps: &[String],
 ) -> String {
-    let mut acc = oj_map.to_json_string();
+    let mut acc: Option<oxc_sourcemap::SourceMap<'static>> = None;
     for pm in input_maps.iter().rev() {
-        let outer = match oxc_sourcemap::SourceMap::from_json_string(&acc) {
-            Ok(m) => m,
-            Err(_) => return oj_map.to_json_string(),
+        let Ok(inner) = oxc_sourcemap::SourceMap::from_json_string(pm) else {
+            continue;
         };
-        let inner = match oxc_sourcemap::SourceMap::from_json_string(pm) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        acc = compose_two(&outer, &inner).to_json_string();
+        let outer = acc.as_ref().unwrap_or(oj_map);
+        acc = Some(compose_two(outer, &inner).into_owned());
     }
-    match oxc_sourcemap::SourceMap::from_json_string(&acc) {
-        Ok(m) => m.to_json_string(),
-        Err(_) => oj_map.to_json_string(),
-    }
+    acc.as_ref().unwrap_or(oj_map).to_json_string()
 }
 
 /// `outer` (served -> intermediate) through `inner` (intermediate -> original).
@@ -221,6 +260,23 @@ fn compose_two<'i>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_map_prints_as_the_json_value_did() {
+        let source = "src/\"x\" é.ts";
+        let original = "const a = \"\\n\";\n\u{1}\n";
+        let generated = "const a = \"\\n\";\nconst b = 1;\n\u{1}\n";
+        let json = line_map_json(source, original, generated);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let value = serde_json::json!({
+            "version": 3,
+            "sources": [source],
+            "sourcesContent": [original],
+            "names": [],
+            "mappings": parsed["mappings"].as_str().unwrap(),
+        });
+        assert_eq!(json, value.to_string());
+    }
 
     #[test]
     fn a_line_map_keeps_columns_around_an_edit() {
@@ -284,6 +340,31 @@ mod tests {
         assert!(line(10) >= 9, "the appended export maps to the end");
     }
 
+    #[test]
+    fn the_typed_line_map_has_the_json_line_map_tokens() {
+        let original =
+            "import a from \"a\";\nconst x = handler(), y = \"é\" + z;\n\nexport { x };\n";
+        let generated = "import a from \"a\";\nconst x = rpc(\"id\"), y = \"é\" + z;\nexport { x };\nexport { y };\n";
+        let json = line_map_json("src/x.ts", original, generated);
+        let parsed = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
+        let typed = line_map("src/x.ts", original, generated);
+        let tokens = |m: &oxc_sourcemap::SourceMap| -> Vec<(u32, u32, u32, u32)> {
+            m.get_tokens()
+                .map(|t| {
+                    (
+                        t.get_dst_line(),
+                        t.get_dst_col(),
+                        t.get_src_line(),
+                        t.get_src_col(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(tokens(&typed), tokens(&parsed));
+        assert_eq!(typed.get_source(0), Some("src/x.ts"));
+        assert_eq!(typed.get_source_content(0), Some(original));
+        assert_eq!(typed.to_json_string(), parsed.to_json_string());
+    }
     #[test]
     fn a_shorter_edit_shifts_the_columns_after_it() {
         let original = "const x = createServerFnHandler(), tail = 1;\n";
