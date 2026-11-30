@@ -1,0 +1,8 @@
+:root {
+  --grid: 8px;
+}
+
+.grid {
+  background-image: url(./grid.svg);
+  background-size: var(--grid) var(--grid);
+}

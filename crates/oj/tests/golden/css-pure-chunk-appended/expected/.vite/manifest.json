@@ -1,0 +1,71 @@
+{
+  "_accent-HASH.css": {
+    "file": "assets/accent-HASH.css",
+    "src": "_accent-HASH.css"
+  },
+  "_accent-HASH.js": {
+    "file": "assets/accent-HASH.js",
+    "name": "accent",
+    "css": [
+      "assets/accent-HASH.css",
+      "assets/tokens-HASH.css"
+    ],
+    "assets": [
+      "assets/dot-HASH.svg",
+      "assets/grid-HASH.svg"
+    ]
+  },
+  "_tokens-HASH.css": {
+    "file": "assets/tokens-HASH.css",
+    "src": "_tokens-HASH.css"
+  },
+  "index.html": {
+    "file": "assets/index-HASH.js",
+    "name": "index",
+    "src": "index.html",
+    "isEntry": true,
+    "dynamicImports": [
+      "src/a.js",
+      "src/b.js",
+      "src/c.js"
+    ]
+  },
+  "src/a.js": {
+    "file": "assets/a-HASH.js",
+    "name": "a",
+    "src": "src/a.js",
+    "isDynamicEntry": true,
+    "imports": [
+      "_accent-HASH.js"
+    ]
+  },
+  "src/b.js": {
+    "file": "assets/b-HASH.js",
+    "name": "b",
+    "src": "src/b.js",
+    "isDynamicEntry": true,
+    "imports": [
+      "_accent-HASH.js"
+    ]
+  },
+  "src/c.js": {
+    "file": "assets/c-HASH.js",
+    "name": "c",
+    "src": "src/c.js",
+    "isDynamicEntry": true,
+    "css": [
+      "assets/tokens-HASH.css"
+    ],
+    "assets": [
+      "assets/grid-HASH.svg"
+    ]
+  },
+  "src/dot.svg": {
+    "file": "assets/dot-HASH.svg",
+    "src": "src/dot.svg"
+  },
+  "src/grid.svg": {
+    "file": "assets/grid-HASH.svg",
+    "src": "src/grid.svg"
+  }
+}

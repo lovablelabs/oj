@@ -1,0 +1,5 @@
+.accent {
+  text-decoration: underline;
+  background-image: url(./dot.svg);
+  background-repeat: repeat-x;
+}
