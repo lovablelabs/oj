@@ -563,6 +563,10 @@ struct ChunkSheet {
     url: String,
     modules: Vec<PathBuf>,
     pure: bool,
+    /// Vite's `originalFileName` for the sheet's asset (css-post emits it
+    /// under getChunkOriginalFileName: the chunk's facade relative to the
+    /// root, NULs dropped), none for a chunk without a facade.
+    origin: Option<String>,
 }
 
 /// `output.assetFileNames` for the sheets written here: a pattern, or the
@@ -722,6 +726,11 @@ pub(crate) struct Emitter {
     /// on this emitter (the server's, sharing the client's) never removes
     /// their files.
     kept_url_sheets: Mutex<std::collections::HashSet<String>>,
+    /// A `?url` sheet's source path by the sheet's file: Vite's
+    /// `originalFileName` for the asset (css-post emits a `?url` sheet
+    /// under `cleanUrl(id)`, the absolute path), which the bundle the hooks
+    /// read carries and the manifest keys the row by.
+    url_sheet_origins: Mutex<HashMap<String, String>>,
 }
 
 impl Emitter {
@@ -763,6 +772,7 @@ impl Emitter {
             worker_error: Mutex::new(None),
             url_sheets: Mutex::new(Vec::new()),
             kept_url_sheets: Mutex::new(Default::default()),
+            url_sheet_origins: Mutex::new(HashMap::new()),
         }
     }
 
@@ -942,6 +952,34 @@ impl Emitter {
             .with_workers(self.worker_manifest_rows(), self.worker_asset_files())
             .with_pure_sheets(self.pure_unfacaded_sheets.lock().unwrap().clone())
             .with_asset_origins(self.asset_origins.lock().unwrap().clone())
+            .with_sheet_origins(self.sheet_origins())
+    }
+
+    /// Each sheet's `originalFileNames` as the bundle the hooks read lists
+    /// them (Vite's css-post emits a chunk's sheet under the chunk's facade,
+    /// root-relative, and a `?url` sheet under its own absolute path; a
+    /// sheet without one, a facade-less chunk's, has none): by file, the
+    /// names sorted, as rolldown merges those of one asset emitted twice.
+    pub fn sheet_origins(&self) -> HashMap<String, Vec<String>> {
+        let mut origins: HashMap<String, Vec<String>> = HashMap::new();
+        for sheet in self.chunk_sheets.lock().unwrap().iter() {
+            if let Some(origin) = &sheet.origin {
+                let names = origins.entry(sheet.file.clone()).or_default();
+                if !names.contains(origin) {
+                    names.push(origin.clone());
+                }
+            }
+        }
+        for (file, origin) in self.url_sheet_origins.lock().unwrap().iter() {
+            let names = origins.entry(file.clone()).or_default();
+            if !names.contains(origin) {
+                names.push(origin.clone());
+            }
+        }
+        for names in origins.values_mut() {
+            names.sort();
+        }
+        origins
     }
 
     /// An original file name a hook gave the emitted asset `file` (see
@@ -1251,6 +1289,12 @@ impl Emitter {
             rename_file(&mut sheet.file);
             rename_url(&mut sheet.url);
         }
+        {
+            let mut origins = self.url_sheet_origins.lock().unwrap();
+            if let Some(origin) = origins.remove(old) {
+                origins.entry(new.to_string()).or_insert(origin);
+            }
+        }
         for files in self.inherited.lock().unwrap().values_mut() {
             rename_in_list(files, old, new);
         }
@@ -1397,8 +1441,8 @@ impl Emitter {
     /// file's its base name) is written under: Vite's default, the app's
     /// `assetFileNames`, or what its function answers for the asset, given
     /// as Vite's `PreRenderedAsset` (its `originalFileName` the chunk
-    /// sheet's facade, the `?url` sheet's or the file's root-relative
-    /// path; binary `source` goes as text).
+    /// sheet's facade or the file's path relative to the root, a `?url`
+    /// sheet's own absolute path; binary `source` goes as text).
     async fn asset_pattern(
         &self,
         name: &str,
@@ -1517,19 +1561,17 @@ impl Emitter {
         // the `?url` asset's name, not `PartnersProgramSteps-<hash>.css`).
         let key = source_hash(css.as_bytes());
         let existing = self.by_source.lock().unwrap().get(&key).cloned();
+        // Vite's css-post emits the sheet with the chunk's facade as
+        // `originalFileName` (getChunkOriginalFileName: the facade id
+        // relative to the root, NULs dropped), none without one: the app's
+        // `assetFileNames` reads it, the hooks' bundle lists it.
+        let original = chunk.facade_module_id.as_ref().map(|f| {
+            let clean: String = f.as_str().chars().filter(|c| *c != '\0').collect();
+            crate::build::root_relative(self.styles.root(), &clean)
+        });
         let file = match existing {
             Some(file) => file,
             None => {
-                // Vite's css-post emits the sheet with the chunk's facade
-                // as `originalFileName` (getChunkOriginalFileName: the
-                // facade id root-relative, NULs dropped), none without one.
-                let original = chunk.facade_module_id.as_ref().and_then(|f| {
-                    let clean: String = f.as_str().chars().filter(|c| *c != '\0').collect();
-                    Path::new(&clean)
-                        .strip_prefix(self.styles.root())
-                        .ok()
-                        .map(|p| p.to_string_lossy().replace('\\', "/"))
-                });
                 let pattern = self
                     .asset_pattern(&format!("{stem}.css"), original.as_deref(), css.as_bytes())
                     .await?;
@@ -1572,6 +1614,7 @@ impl Emitter {
             file: file.clone(),
             modules,
             pure,
+            origin: original,
         });
         Ok(Some(file))
     }
@@ -2068,14 +2111,20 @@ impl Emitter {
             if !link {
                 // A compiled .scss/.less sheet ships as .css, named as
                 // css-post emits a `?url` sheet: `originalFileName` the
-                // sheet's own path (cleanUrl(id)), root-relative.
+                // sheet's own path (`cleanUrl(id)`, absolute, as the
+                // app's `assetFileNames` and the hooks' bundle see it).
+                let original = path.to_string_lossy().replace('\\', "/");
                 let url = self
                     .write(
                         &path.with_extension("css"),
                         css.as_bytes(),
-                        self.root_relative(path),
+                        Some(original.clone()),
                     )
                     .await?;
+                self.url_sheet_origins
+                    .lock()
+                    .unwrap()
+                    .insert(self.file_of(&url), original);
                 let mut emitted = self.emitted_css.lock().unwrap();
                 if !emitted.contains(&url) {
                     emitted.push(url.clone());

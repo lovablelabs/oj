@@ -497,6 +497,89 @@ async fn an_emitted_files_original_name_is_root_relative_even_outside_the_root()
     );
 }
 
+/// The bundle the generateBundle hooks read names a chunk's sheet after the
+/// chunk's facade, relative to the root (Vite's css-post emits the sheet
+/// under getChunkOriginalFileName), and a `?url` sheet after its own
+/// absolute path (css-post's `cleanUrl(id)`, which rolldown's manifest keys
+/// the row by); a facade-less chunk's sheet has no name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sheets_original_name_is_its_chunks_facade_and_a_url_sheets_its_own_path() {
+    let app = App::new(&[
+        ("src/about.css", ".about{color:red}"),
+        ("src/shared.css", ".shared{color:blue}"),
+        ("src/theme.css", ".theme{color:green}"),
+    ]);
+    let start = app.start();
+    let client = app.dir.join("dist/client");
+    let emitter = Emitter::new(&client, "/", Arc::new(Styles::new(&start)));
+    for name in ["about", "shared"] {
+        let path = app.dir.join(format!("src/{name}.css"));
+        let css = std::fs::read_to_string(&path).unwrap();
+        emitter.css(&path, css, None).await.unwrap();
+    }
+    let chunk =
+        |name: &str, facade: Option<String>, module: &Path| rolldown_common::RollupRenderedChunk {
+            name: name.into(),
+            is_entry: false,
+            is_dynamic_entry: facade.is_some(),
+            facade_module_id: facade.map(|f| f.as_str().into()),
+            module_ids: vec![module.to_str().unwrap().into()],
+            exports: vec![],
+            filename: format!("assets/{name}-!~{{000}}~.js").into(),
+            modules: rolldown_common::Modules {
+                keys: vec![],
+                values: vec![],
+            },
+            imports: vec![],
+            dynamic_imports: vec![],
+            originate_from: rolldown_common::ChunkIdx::from(0usize),
+        };
+    let facade = app.dir.join("src/routes/about.tsx");
+    let about = chunk(
+        "about",
+        Some(facade.to_string_lossy().into_owned()),
+        &app.dir.join("src/about.css"),
+    );
+    let about_file = emitter.chunk_sheet(&about, false).await.unwrap().unwrap();
+    let shared = chunk("shared", None, &app.dir.join("src/shared.css"));
+    let shared_file = emitter.chunk_sheet(&shared, false).await.unwrap().unwrap();
+    let theme = app.dir.join("src/theme.css");
+    let theme_url = emitter
+        .css_asset(&theme, std::fs::read_to_string(&theme).unwrap(), None)
+        .await
+        .unwrap();
+    let theme_file = theme_url.trim_start_matches('/').to_string();
+    let origins = emitter.sheet_origins();
+    assert_eq!(
+        origins.get(&about_file),
+        Some(&vec!["src/routes/about.tsx".to_string()])
+    );
+    assert_eq!(origins.get(&shared_file), None, "{origins:?}");
+    assert_eq!(
+        origins.get(&theme_file),
+        Some(&vec![theme.to_string_lossy().replace('\\', "/")])
+    );
+    // The hooks' bundle lists them on the sheets' assets (the host adds
+    // the sheets' texts to the view, see StartHostPlugin::generate_bundle).
+    let view = emitter
+        .chunk_sheets()
+        .with_sheet_assets(emitter.sheet_assets());
+    let (json, _) = crate::build::serialize_bundle_for_hooks(&[], Some(&app.dir), Some(&view));
+    let bundle: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        bundle[&about_file]["originalFileNames"],
+        serde_json::json!(["src/routes/about.tsx"])
+    );
+    assert_eq!(
+        bundle[&shared_file]["originalFileNames"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        bundle[&theme_file]["originalFileNames"],
+        serde_json::json!([theme.to_string_lossy().replace('\\', "/")])
+    );
+}
+
 /// A sheet or asset a generateBundle hook re-emitted under a new name keeps
 /// its place in the modules' records under the new name (a record already
 /// naming it drops the old one): where the manifest lists it is the hooks'
