@@ -267,8 +267,19 @@ async fn asset_urls_take_the_origin_and_base_and_small_svgs_inline() {
         let want = format!("export default \"{want}\"");
         let ssr = module(id.clone(), query).await;
         assert!(ssr.contains(&want), "ssr {id}?{query}: {ssr}");
-        let client = server.text(&format!("/app/{path}?{query}")).await;
-        assert!(client.contains(&want), "client {path}?{query}: {client}");
+        // `?no-inline` stays on the url the module exports, so the page's
+        // `<img src>` fetches that same url and gets the file; the module is
+        // for an import, which the rewriter marks `&import` as Vite's
+        // importAnalysis does (see asset_no_inline.rs).
+        let client_query = match *query {
+            "no-inline" => "no-inline&import",
+            other => other,
+        };
+        let client = server.text(&format!("/app/{path}?{client_query}")).await;
+        assert!(
+            client.contains(&want),
+            "client {path}?{client_query}: {client}"
+        );
     }
 
     // `?inline` on a file vite:asset does not load is the plain module.

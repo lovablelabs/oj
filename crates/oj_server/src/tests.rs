@@ -2840,6 +2840,20 @@ fn inline_params_match_as_vites_word_bounded_regexes() {
         assert_eq!(query_asset_kind(Some(query)), Some("url"), "{query}");
     }
     assert_eq!(query_asset_kind(Some("no-inlinex")), None);
+    // Alone it names no module of its own: the server serves such a request
+    // as a module only when it is an import, the file otherwise, since the
+    // url the module exports keeps the query (fileToDevUrl).
+    for query in [
+        "no-inline",
+        "no-inline=1",
+        "no-inline&import",
+        "t=1&no-inline",
+    ] {
+        assert_eq!(explicit_asset_kind(Some(query)), None, "{query}");
+    }
+    for (query, kind) in [("url&no-inline", "url"), ("no-inline&raw", "raw")] {
+        assert_eq!(explicit_asset_kind(Some(query)), Some(kind), "{query}");
+    }
 }
 
 // A prelude of N lines moves every generated line of the map down by N.
