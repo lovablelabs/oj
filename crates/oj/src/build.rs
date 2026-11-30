@@ -6799,6 +6799,9 @@ pub(crate) struct ChunkSheets {
     /// The sheets a chunk took over from the pure CSS chunks it imported, by
     /// the chunk's preliminary file name.
     inherited: std::collections::HashMap<String, Vec<String>>,
+    /// The assets a chunk took over with those sheets (their `url()` files),
+    /// by the chunk's preliminary file name (see `with_inherited_assets`).
+    inherited_assets: std::collections::HashMap<String, Vec<String>>,
     /// The assets written for a module, by module id (see `with_assets`).
     assets_by_module: std::collections::HashMap<String, Vec<String>>,
     /// Every asset written, with its source file.
@@ -6856,6 +6859,7 @@ impl ChunkSheets {
         Self {
             by_module: sheets.into_iter().collect(),
             inherited: Default::default(),
+            inherited_assets: Default::default(),
             assets_by_module: Default::default(),
             asset_rows: Vec::new(),
             sheet_assets: Vec::new(),
@@ -6944,6 +6948,19 @@ impl ChunkSheets {
         self
     }
 
+    /// The assets a chunk took over from the pure CSS chunks it imported, by
+    /// preliminary file name: css-post's generateBundle adds a dropped
+    /// chunk's `importedAssets` (its sheet's `url()` files) to each
+    /// importer's with its `importedCss`, so `assets_of` lists them after
+    /// the chunk's own.
+    pub fn with_inherited_assets(
+        mut self,
+        inherited: std::collections::HashMap<String, Vec<String>>,
+    ) -> Self {
+        self.inherited_assets = inherited;
+        self
+    }
+
     /// The assets the emitter wrote for a module (`?url` imports, workers,
     /// a sheet's `url()`s), by module id, and every written asset with its
     /// source: Vite's `viteMetadata.importedAssets` and the manifest's asset
@@ -6976,21 +6993,35 @@ impl ChunkSheets {
         self
     }
 
-    /// The assets of `chunk`'s modules (Vite's `importedAssets`), each once.
+    /// The assets of `chunk`'s modules (Vite's `importedAssets`), each once:
+    /// what the hooks left when they left any, else the records' own, then
+    /// those it took over from pure CSS chunks (see `with_inherited_assets`).
     pub fn assets_of(&self, chunk: &rolldown_common::OutputChunk) -> Vec<String> {
-        if let Some((_, assets)) = self
+        let mut files: Vec<String> = Vec::new();
+        match self
             .chunk_metadata
             .get(chunk.filename.as_str())
             .filter(|(_, assets)| !assets.is_empty())
         {
-            return assets.clone();
-        }
-        let mut files: Vec<String> = Vec::new();
-        for id in &chunk.module_ids {
-            for file in self.assets_by_module.get(id.as_str()).into_iter().flatten() {
-                if !files.contains(file) {
-                    files.push(file.clone());
+            Some((_, assets)) => files.clone_from(assets),
+            None => {
+                for id in &chunk.module_ids {
+                    for file in self.assets_by_module.get(id.as_str()).into_iter().flatten() {
+                        if !files.contains(file) {
+                            files.push(file.clone());
+                        }
+                    }
                 }
+            }
+        }
+        for file in self
+            .inherited_assets
+            .get(&chunk.preliminary_filename)
+            .into_iter()
+            .flatten()
+        {
+            if !files.contains(file) {
+                files.push(file.clone());
             }
         }
         files
@@ -16083,8 +16114,9 @@ mod tests {
 
     /// A chunk's manifest `css` and `assets` are what the generateBundle
     /// hooks left in its Sets, when they left any; the sheets it takes over
-    /// from a pure CSS chunk it imports follow, as css-post adds them to the
-    /// importer's Set before the manifest plugin reads it.
+    /// from a pure CSS chunk it imports follow, and the assets with them
+    /// (the sheet's url() files), as css-post adds both to the importer's
+    /// Sets before the manifest plugin reads them.
     #[test]
     fn chunk_sheets_list_what_the_hooks_left_then_the_inherited_sheets() {
         let chunk = rolldown_common::OutputChunk {
@@ -16110,11 +16142,16 @@ mod tests {
             "assets/about-!~{001}~.js".to_string(),
             vec!["assets/accent-abc12345.css".to_string()],
         )]);
+        let inherited_assets = std::collections::HashMap::from([(
+            "assets/about-!~{001}~.js".to_string(),
+            vec!["assets/accent-dots-abc12345.svg".to_string()],
+        )]);
         let own = ChunkSheets::new(vec![(
             PathBuf::from("/app/src/routes/about.tsx"),
             "assets/about-abc12345.css".to_string(),
         )])
         .with_inherited(inherited.clone())
+        .with_inherited_assets(inherited_assets.clone())
         .with_assets(
             std::collections::HashMap::from([(
                 "/app/src/routes/about.tsx".to_string(),
@@ -16126,7 +16163,14 @@ mod tests {
             own.of(&chunk),
             vec!["assets/about-abc12345.css", "assets/accent-abc12345.css"]
         );
-        assert_eq!(own.assets_of(&chunk), vec!["assets/a.png", "assets/b.png"]);
+        assert_eq!(
+            own.assets_of(&chunk),
+            vec![
+                "assets/a.png",
+                "assets/b.png",
+                "assets/accent-dots-abc12345.svg"
+            ]
+        );
         // The hooks re-emitted the sheet under a new name (delete + add) and
         // swapped the assets' order.
         let left = own.with_chunk_metadata(std::collections::HashMap::from([(
@@ -16140,16 +16184,27 @@ mod tests {
             left.of(&chunk),
             vec!["assets/about-renamed.css", "assets/accent-abc12345.css"]
         );
-        assert_eq!(left.assets_of(&chunk), vec!["assets/b.png", "assets/a.png"]);
+        assert_eq!(
+            left.assets_of(&chunk),
+            vec![
+                "assets/b.png",
+                "assets/a.png",
+                "assets/accent-dots-abc12345.svg"
+            ]
+        );
         // Sets the hooks emptied leave the records' own.
         let emptied = ChunkSheets::new(vec![])
             .with_inherited(inherited)
+            .with_inherited_assets(inherited_assets)
             .with_chunk_metadata(std::collections::HashMap::from([(
                 "assets/about-abc12345.js".to_string(),
                 (vec![], vec![]),
             )]));
         assert_eq!(emptied.of(&chunk), vec!["assets/accent-abc12345.css"]);
-        assert!(emptied.assets_of(&chunk).is_empty());
+        assert_eq!(
+            emptied.assets_of(&chunk),
+            vec!["assets/accent-dots-abc12345.svg"]
+        );
     }
 
     /// Vite names an emitted asset's original file `path.relative(root,

@@ -31,6 +31,9 @@
     ],
     "css": [
       "assets/accent-HASH.css"
+    ],
+    "assets": [
+      "assets/accent-dots-HASH.svg"
     ]
   },
   "_Panel-HASH.js": {
@@ -41,6 +44,9 @@
     ],
     "css": [
       "assets/accent-HASH.css"
+    ],
+    "assets": [
+      "assets/accent-dots-HASH.svg"
     ]
   },
   "_accent-HASH.css": {
@@ -73,6 +79,10 @@
       "assets/roboto-mono-latin-wght-normal-HASH.woff2",
       "assets/globals-HASH.css"
     ]
+  },
+  "src/lib/accent-dots.svg": {
+    "file": "assets/accent-dots-HASH.svg",
+    "src": "src/lib/accent-dots.svg"
   },
   "src/routes/about.tsx?tsr-split=component": {
     "file": "assets/about-HASH.js",

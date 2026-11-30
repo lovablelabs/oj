@@ -43,6 +43,9 @@
     ],
     "css": [
       "assets/accent-HASH.css"
+    ],
+    "assets": [
+      "assets/accent-dots-HASH.svg"
     ]
   },
   "_Match-HASH.js": {
@@ -62,6 +65,9 @@
     ],
     "css": [
       "assets/accent-HASH.css"
+    ],
+    "assets": [
+      "assets/accent-dots-HASH.svg"
     ]
   },
   "___23tanstack-start-server-fn-resolver-HASH.js": {
@@ -106,6 +112,10 @@
   "_jsx-runtime-HASH.js": {
     "file": "assets/jsx-runtime-HASH.js",
     "name": "jsx-runtime"
+  },
+  "src/lib/accent-dots.svg": {
+    "file": "assets/accent-dots-HASH.svg",
+    "src": "src/lib/accent-dots.svg"
   },
   "src/lib/count.functions.ts?tss-serverfn-split": {
     "file": "assets/count.functions-HASH.js",

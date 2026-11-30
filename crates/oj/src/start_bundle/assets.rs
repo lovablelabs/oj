@@ -632,6 +632,11 @@ pub(crate) struct Emitter {
     /// The sheets a chunk took over from the pure CSS chunks it imported
     /// (generateBundle dropped them), by the chunk's preliminary file name.
     inherited: Mutex<HashMap<String, Vec<String>>>,
+    /// The assets a chunk took over from the pure CSS chunks it imported
+    /// (their sheets' `url()` files), by the chunk's preliminary file name:
+    /// css-post's generateBundle adds a dropped chunk's `importedAssets` to
+    /// each importer's with its `importedCss` (see `drop_pure_chunks`).
+    inherited_assets: Mutex<HashMap<String, Vec<String>>>,
     /// The original file names generateBundle hooks gave an emitted asset
     /// by emitting its bytes again (rolldown dedupes the two into one asset
     /// under every name), by file: the manifest keeps a row under each.
@@ -734,6 +739,7 @@ impl Emitter {
             module_css: Mutex::new(HashMap::new()),
             chunk_sheets: Mutex::new(Vec::new()),
             inherited: Mutex::new(HashMap::new()),
+            inherited_assets: Mutex::new(HashMap::new()),
             asset_origins: Mutex::new(HashMap::new()),
             removed_pure: Mutex::new(HashMap::new()),
             pure_unfacaded_sheets: Mutex::new(Vec::new()),
@@ -927,6 +933,7 @@ impl Emitter {
     pub fn chunk_sheets(&self) -> crate::build::ChunkSheets {
         crate::build::ChunkSheets::new(self.sheet_files())
             .with_inherited(self.inherited.lock().unwrap().clone())
+            .with_inherited_assets(self.inherited_assets.lock().unwrap().clone())
             .with_assets(
                 self.manifest_module_assets(),
                 self.asset_rows.lock().unwrap().clone(),
@@ -1604,7 +1611,8 @@ impl Emitter {
     /// dropped from `bundle` (its map with it), the chunks that imported it
     /// lose the import (the statement from their code, the file from their
     /// `imports`) and take over its sheet, which their preload lists and
-    /// `viteMetadata.importedCss` then name.
+    /// `viteMetadata.importedCss` then name, and its assets (the sheet's
+    /// `url()` files), which their `importedAssets` then name.
     pub fn drop_pure_chunks(&self, bundle: &mut Vec<rolldown_common::Output>) {
         use rolldown_common::Output;
         let pure_prelims: std::collections::HashSet<String> = {
@@ -1649,7 +1657,23 @@ impl Emitter {
             basenames.join("|")
         ))
         .expect("a file-name alternation is a valid pattern");
+        // Each pure chunk's `importedAssets` as its manifest row would list
+        // them (its sheet's url() files, as the hooks left them), to hand
+        // to its importers with the sheet.
+        let pure_assets: HashMap<String, Vec<String>> = {
+            let view = self.chunk_sheets();
+            bundle
+                .iter()
+                .filter_map(|o| match o {
+                    Output::Chunk(c) if pure_prelims.contains(&c.preliminary_filename) => {
+                        Some((c.preliminary_filename.clone(), view.assets_of(c)))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
         let mut inherited = self.inherited.lock().unwrap();
+        let mut inherited_assets = self.inherited_assets.lock().unwrap();
         let sheets = self.chunk_sheets.lock().unwrap();
         {
             // What each dropped chunk brought: a chunk importing it with
@@ -1689,6 +1713,7 @@ impl Emitter {
                 .dynamic_imports
                 .retain(|import| !pure_files.contains(&import.to_string()));
             let mut took: Vec<String> = Vec::new();
+            let mut took_assets: Vec<String> = Vec::new();
             chunk.imports.retain(|import| {
                 let import = import.to_string();
                 if !pure_files.contains(&import) {
@@ -1701,6 +1726,7 @@ impl Emitter {
                     for file in inherited.get(prelim).cloned().unwrap_or_default() {
                         took.push(file);
                     }
+                    took_assets.extend(pure_assets.get(prelim).cloned().unwrap_or_default());
                 }
                 false
             });
@@ -1710,6 +1736,16 @@ impl Emitter {
             for file in took {
                 if !mine.contains(&file) {
                     mine.push(file);
+                }
+            }
+            if !took_assets.is_empty() {
+                let mine = inherited_assets
+                    .entry(chunk.preliminary_filename.clone())
+                    .or_default();
+                for file in took_assets {
+                    if !mine.contains(&file) {
+                        mine.push(file);
+                    }
                 }
             }
             // Vite's css-post (getEmptyChunkReplacer) leaves a comment the

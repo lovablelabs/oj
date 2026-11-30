@@ -1,6 +1,11 @@
-/* The accent a Panel's title and a Button's label share. */
+/* The accent a Panel's title and a Button's label share. The dotted
+   backdrop is a file the sheet names by url(): an asset of the pure CSS
+   chunk, which the chunks importing it take over with the sheet. */
 .accent {
   text-decoration: underline;
   text-decoration-thickness: 2px;
   text-underline-offset: 3px;
+  background-image: url(./accent-dots.svg);
+  background-repeat: repeat-x;
+  background-position: left bottom;
 }
