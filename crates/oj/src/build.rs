@@ -13134,6 +13134,20 @@ fn drop_pure_css_chunks(
                     })
                     .collect();
                 sources.sort();
+                // The files the sheet names by url(): css-post sets the
+                // sheet's `importedAssets` to each owning entry chunk's in
+                // turn, when it has any (one sheet, so every owner names the
+                // same files).
+                let assets: Vec<String> = owners
+                    .iter()
+                    .rev()
+                    .find_map(|(f, _)| {
+                        chunk_css_assets
+                            .iter()
+                            .find(|(chunk, assets)| chunk == *f && !assets.is_empty())
+                            .map(|(_, assets)| assets.clone())
+                    })
+                    .unwrap_or_default();
                 manifest_assets.push(ManifestAsset {
                     key: key.clone(),
                     file: sheet.clone(),
@@ -13141,6 +13155,7 @@ fn drop_pure_css_chunks(
                     name: owners.last().map(|(_, name)| (*name).clone()),
                     names,
                     src: sources.first().filter(|s| **s != key).cloned(),
+                    assets,
                 });
             }
         }
@@ -13731,6 +13746,10 @@ struct ManifestAsset {
     /// The row's `src` when not the key: a deduped asset's row (one object
     /// under every original file name) names the first of them.
     src: Option<String>,
+    /// A CSS entry's `assets`: the files its sheet names by url(). css-post
+    /// moves the dropped entry chunk's `importedAssets` to the sheet's
+    /// record, and the manifest plugin lists them under the sheet's row.
+    assets: Vec<String>,
 }
 
 impl ManifestAsset {
@@ -13743,6 +13762,7 @@ impl ManifestAsset {
             names: Vec::new(),
             is_entry: false,
             src: None,
+            assets: Vec::new(),
         }
     }
 }
@@ -14333,6 +14353,11 @@ fn build_manifest_with_workers(
         );
         if a.is_entry {
             row.insert("isEntry".into(), true.into());
+        }
+        // Vite's manifest plugin adds a CSS entry's `assets` after the row's
+        // other fields.
+        if !a.assets.is_empty() {
+            row.insert("assets".into(), a.assets.clone().into());
         }
         sorted.insert(a.key.clone(), serde_json::Value::Object(row));
     }
@@ -16245,6 +16270,17 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].key, "src/style.css");
         assert_eq!(rows[1].key, "_gen-1.css");
+        // A CSS entry's sheet, naming a file by url(): its row lists the
+        // file under `assets`, after the fields rolldown's manifest writes.
+        rows.push(ManifestAsset {
+            key: "theme.css".into(),
+            file: "assets/theme-7.css".into(),
+            name: Some("theme".into()),
+            names: vec!["theme.css".into()],
+            is_entry: true,
+            src: None,
+            assets: vec!["assets/mark-1.svg".into()],
+        });
         let m = build_manifest(
             &[ManifestEntry {
                 key: "src/main.ts".into(),
@@ -16266,7 +16302,14 @@ mod tests {
         // rolldown's manifest names only a CSS entry's sheet.
         assert!(m["src/style.css"].get("name").is_none());
         assert!(m["src/style.css"].get("isEntry").is_none());
+        assert!(m["src/style.css"].get("assets").is_none());
         assert_eq!(m["_gen-1.css"]["file"], "assets/gen-1.css");
+        assert_eq!(
+            m["theme.css"]["assets"],
+            serde_json::json!(["assets/mark-1.svg"])
+        );
+        let keys: Vec<&String> = m["theme.css"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["file", "name", "names", "src", "isEntry", "assets"]);
     }
 
     /// Vite's bundleWorkerEntry hands rolldown `true` under oxc, `'dce-only'`

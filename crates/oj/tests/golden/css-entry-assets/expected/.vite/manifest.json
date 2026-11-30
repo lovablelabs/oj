@@ -1,0 +1,24 @@
+{
+  "index.html": {
+    "file": "assets/index-HASH.js",
+    "name": "index",
+    "src": "index.html",
+    "isEntry": true
+  },
+  "mark.svg": {
+    "file": "assets/mark-HASH.svg",
+    "src": "mark.svg"
+  },
+  "styled.css": {
+    "file": "assets/styled-HASH.css",
+    "name": "styled",
+    "names": [
+      "styled.css"
+    ],
+    "src": "styled.css",
+    "isEntry": true,
+    "assets": [
+      "assets/mark-HASH.svg"
+    ]
+  }
+}
