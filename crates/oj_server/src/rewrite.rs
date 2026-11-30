@@ -66,6 +66,57 @@ pub(crate) fn rewrite_specifier(
     spec: &str,
     css_import_marker: bool,
 ) -> Option<String> {
+    let rewritten = rewrite_specifier_inner(
+        root,
+        public_dir,
+        from,
+        resolver,
+        fs_allow,
+        dir_cache,
+        spec,
+        css_import_marker,
+    );
+    match rewritten {
+        Some(url) => Some(mark_no_inline_import(url)),
+        // A root-relative url is servable as written and stays so, unless
+        // it takes the mark.
+        None if spec.starts_with('/') && !spec.starts_with("//") => {
+            let marked = mark_no_inline_import(spec.to_string());
+            (marked != spec).then_some(marked)
+        }
+        None => None,
+    }
+}
+
+/// Vite's importAnalysis marks every import that is not a script or a
+/// stylesheet `?import` (isExplicitImportRequired). The server reads the
+/// asset queries (`?url`, `?raw`, `?inline`, a worker's) as marks of their
+/// own, but `?no-inline` is the one query the url a module exports keeps
+/// (fileToDevUrl), so an import whose only asset query is `no-inline` takes
+/// the mark, in every spelling (`?no-inline=1`, `?no-inline&v=2`) and however
+/// it was resolved (relative, aliased, root-absolute, a public url): the
+/// server tells it from the `<img src>` fetch of that url by the mark alone
+/// where the browser sends no fetch metadata.
+fn mark_no_inline_import(url: String) -> String {
+    let query = url.split_once('?').map(|(_, q)| q);
+    let marked = query.is_some_and(|q| q.split('&').any(|kv| kv == "import"));
+    if marked || explicit_asset_kind(query).is_some() || query_asset_kind(query).is_none() {
+        return url;
+    }
+    format!("{url}&import")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_specifier_inner(
+    root: &Path,
+    public_dir: Option<&Path>,
+    from: Importer<'_>,
+    resolver: &OjResolver,
+    fs_allow: &Mutex<std::collections::HashSet<PathBuf>>,
+    dir_cache: &Mutex<DirCache>,
+    spec: &str,
+    css_import_marker: bool,
+) -> Option<String> {
     let (dir, importer) = (from.dir, from.file);
     if spec.starts_with('/') {
         return rewrite_absolute(root, fs_allow, dir_cache, spec)
@@ -191,9 +242,11 @@ fn rewrite_absolute(
 /// mark its servePublicMiddleware steps aside for, so the asset plugin's
 /// load serves `export default "/assets/logo.png"` (fileToDevUrl) where the
 /// bare url is the file's bytes. One that already carries a query (`?url`,
-/// `?raw`, `?inline`) is left as written: the server reads that query. A
-/// public file that is not an asset never gets here: the import is refused
-/// first (see [`public_non_asset_import`]).
+/// `?raw`, `?inline`) is left as written: the server reads that query. The
+/// exception is `?no-inline`, the one query the exported url keeps, which
+/// is returned as written for [`mark_no_inline_import`] to mark `&import`.
+/// A public file that is not an asset never gets here: the import is
+/// refused first (see [`public_non_asset_import`]).
 fn mark_public_asset_import(
     root: &Path,
     public_dir: Option<&Path>,
@@ -201,13 +254,21 @@ fn mark_public_asset_import(
     spec: &str,
 ) -> Option<String> {
     let public = public_dir?;
-    let rel = spec.strip_prefix('/')?;
-    if rel.starts_with('/') || spec.contains(['?', '#']) {
+    let (clean, query) = spec
+        .split_once('?')
+        .map_or((spec, None), |(clean, query)| (clean, Some(query)));
+    let mark = match query {
+        None => "?url",
+        Some(_) if explicit_asset_kind(query).is_none() && query_asset_kind(query).is_some() => "",
+        Some(_) => return None,
+    };
+    let rel = clean.strip_prefix('/')?;
+    if rel.starts_with('/') || clean.contains('#') {
         return None;
     }
     let file = normalize(&public.join(rel));
     (file.starts_with(public) && is_file_cached(dir_cache, &file) && is_asset_path(root, &file))
-        .then(|| format!("{spec}?url"))
+        .then(|| format!("{spec}{mark}"))
 }
 
 /// Vite's urlRE (`(\?|&)url(?:&|$)`): the import asks for the file's url.
