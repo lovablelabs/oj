@@ -2,8 +2,11 @@
 // Copyright (c) 2026 Raphael Amorim
 
 // `?no-inline` (Vite's asset plugin): the asset's URL, never a data URL, even
-// under assetsInlineLimit; in dev it behaves like `?url`. Run with a built
-// target/debug/oj.
+// under assetsInlineLimit. In dev the module exports the url with the query
+// kept (fileToDevUrl strips only `url`), so the page's `<img src>` fetches
+// that same url and gets the file: only an import request (`?import`, the
+// mark the rewriter adds as Vite's importAnalysis does) gets the module. Run
+// with a built target/debug/oj.
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -51,10 +54,19 @@ function check(label, ok, detail) {
     check("dev server starts", up, "no response on 6306");
     if (up) {
       const main = await (await fetch(`http://localhost:${port}/src/main.js`)).text();
-      check("dev: the ?no-inline import is kept as an asset import", /small\.png\?no-inline/.test(main), main);
-      const mod = await (await fetch(`http://localhost:${port}/src/small.png?no-inline`)).text();
+      check("dev: the ?no-inline import is marked a module request", /small\.png\?no-inline&import/.test(main), main);
+      const mod = await (await fetch(`http://localhost:${port}/src/small.png?no-inline&import`)).text();
       // Vite's asset load strips only `url` (removeUrlQuery); fileToDevUrl keeps the rest.
       check("dev: ?no-inline module exports the url", /export default "\/src\/small\.png\?no-inline"/.test(mod), mod);
+      // The exported url, fetched as the page's `<img>` fetches it (no `?import`,
+      // no `Sec-Fetch-Dest: script`): the image, as Vite's static middleware
+      // serves it, never the module again.
+      const img = await fetch(`http://localhost:${port}/src/small.png?no-inline`);
+      check(
+        "dev: the exported url is the image",
+        img.headers.get("content-type") === "image/png",
+        img.headers.get("content-type"),
+      );
     }
   } finally {
     srv.kill();

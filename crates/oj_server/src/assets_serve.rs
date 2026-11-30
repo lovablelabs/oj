@@ -9,7 +9,10 @@ pub(crate) fn is_worker_query(url: &str) -> bool {
     }
 }
 
-pub(crate) fn query_asset_kind(query: Option<&str>) -> Option<&'static str> {
+/// The asset module a query asks for by name: Vite's `?raw`, `?url`,
+/// `?inline`, a worker query or `?init`; none for `?no-inline` alone, which
+/// [`query_asset_kind`] reads as `url`.
+pub(crate) fn explicit_asset_kind(query: Option<&str>) -> Option<&'static str> {
     let q = query?;
     let has = |kind| q.split('&').any(|kv| kv == kind);
     // Vite's vite:asset reads `raw` before `url`; vite:worker loads before it.
@@ -26,12 +29,16 @@ pub(crate) fn query_asset_kind(query: Option<&str>) -> Option<&'static str> {
             return Some(kind);
         }
     }
-    // `?no-inline` (Vite's `[?&]no-inline\b`, so `no-inline=1` too) only
-    // differs from `?url` in the build (never inlined).
-    if has_word_param(&format!("?{q}"), "no-inline") {
-        return Some("url");
-    }
     None
+}
+
+/// [`explicit_asset_kind`], or `url` for `?no-inline` (Vite's
+/// `[?&]no-inline\b`, so `no-inline=1` too), which only differs from `?url`
+/// in the build (never inlined) and in the url the module exports, which
+/// keeps it (fileToDevUrl builds the url from the id; only `url` is removed).
+pub(crate) fn query_asset_kind(query: Option<&str>) -> Option<&'static str> {
+    explicit_asset_kind(query)
+        .or_else(|| has_word_param(&format!("?{}", query?), "no-inline").then_some("url"))
 }
 
 /// The url an asset module names: the request's, less `url` (Vite's

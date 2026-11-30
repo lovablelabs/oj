@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `oj dev`: an asset imported `?no-inline` (`import icon from "./icon.webp?no-inline"`, or an `import.meta.glob` with `query: "?no-inline"`, the way to keep one file out of `build.assetsInlineLimit`) renders again. Its module exports the url with the query kept, as Vite's `fileToDevUrl` does, so the page's `<img src>` fetches `/src/icon.webp?no-inline`; oj answered that request with the module too (`export default "/src/icon.webp?no-inline"` as `text/javascript`), so every such image failed to decode. Vite's transform middleware takes such a url as a module only when the request is an import (`?import`, `Sec-Fetch-Dest: script`), and its static middleware serves the file to anything else. oj now does the same, and marks the import `?no-inline&import` as Vite's import analysis does, so the two requests are told apart where a browser sends no fetch metadata (plain http on a LAN address). `?url`, `?raw`, `?inline` and the worker queries are unchanged: no page fetches those urls.
+
 ## [0.5.0] - 2026-11-30
 
 ### Added
