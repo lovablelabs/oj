@@ -459,14 +459,24 @@ pub(crate) struct WorkerBundle {
     /// a `fileName` alone).
     pub assets: Vec<String>,
     pub css: Vec<String>,
+    /// The bundle's other output files, written beside the entry: the
+    /// chunks it loads, every chunk's map, the files rolldown emitted for
+    /// it (Vite's `referencedAssets` of a worker bundle, less the module
+    /// assets above).
+    pub files: Vec<String>,
 }
 
 /// The first plugin of a client or server bundle: once the chunks are
 /// rendered, its generateBundle drops the `?url` sheets no chunk's code
 /// uses (see [`Emitter::prune_unused_url_sheets`]), ahead of the hooks that
-/// read the bundle's assets (the host's generateBundle, the manifest).
+/// read the bundle's assets (the host's generateBundle, the manifest). A
+/// server bundle that emits assets first takes over the client's worker
+/// bundles its modules reference (see [`Emitter::adopt_live_workers`]).
 pub(crate) struct UrlSheetPruner {
     pub emitter: Arc<Emitter>,
+    /// The client's emitter, for a server emitter of its own (a Worker
+    /// environment with `build.emitAssets`): the worker bundles come from it.
+    pub workers_from: Option<Arc<Emitter>>,
 }
 
 impl std::fmt::Debug for UrlSheetPruner {
@@ -489,6 +499,22 @@ impl Plugin for UrlSheetPruner {
         _ctx: &PluginContext,
         args: &mut rolldown_plugin::HookGenerateBundleArgs<'_>,
     ) -> rolldown_plugin::HookNoopReturn {
+        if let Some(client) = &self.workers_from {
+            let modules: Vec<&str> = args
+                .bundle
+                .iter()
+                .filter_map(|o| match o {
+                    rolldown_common::Output::Chunk(c) => {
+                        Some(c.module_ids.iter().map(|id| id.as_ref()))
+                    }
+                    rolldown_common::Output::Asset(_) => None,
+                })
+                .flatten()
+                .collect();
+            self.emitter
+                .adopt_live_workers(client, &modules)
+                .map_err(|e| anyhow::anyhow!("the worker bundles of the server output: {e}"))?;
+        }
         let workers = self.emitter.worker_bundle_codes();
         let codes: Vec<&str> = args
             .bundle
@@ -670,7 +696,9 @@ pub(crate) struct Emitter {
     /// unfinished bundle is never shared with another chain, which could be
     /// the one it waits on (a cycle between two workers the client imports).
     worker_bundling: Mutex<WorkerBundling>,
-    /// Worker entries written to the output.
+    /// Worker files written to the output: the entries this emitter's
+    /// bundles wrote, and the client's worker files a server emitter took
+    /// over (`adopt_live_workers`).
     worker_files: Mutex<std::collections::HashSet<String>>,
     /// The first worker bundle that failed: the parent bundle reports it as a
     /// failed load of the worker, and the worker's own error is what Vite shows.
@@ -2280,6 +2308,87 @@ impl Emitter {
             std::fs::write(&dest, bundle.code.as_bytes()).map_err(|e| e.to_string())?;
         }
         Ok(format!("{}{}", self.base, bundle.file_name))
+    }
+
+    /// The client's worker bundles the modules `module_ids` reference,
+    /// written under this emitter's output too, as Vite's worker plugin
+    /// emits them in every environment whose bundle keeps a referencing
+    /// module live (the worker output cache is the config's, shared by the
+    /// environments; the asset plugin then drops them where
+    /// `build.emitAssets` is off). A worker a live worker references comes
+    /// along. Each bundle's entry, the files beside it, its module assets
+    /// and its sheets are copied once and listed among this emitter's worker
+    /// files, so the bundle's hooks and its manifest see them. The files
+    /// written, sorted.
+    pub fn adopt_live_workers(
+        &self,
+        client: &Emitter,
+        module_ids: &[&str],
+    ) -> std::io::Result<Vec<String>> {
+        let mut written = Vec::new();
+        for bundle in client.live_worker_bundles(module_ids) {
+            let files = std::iter::once(&bundle.file_name)
+                .chain(&bundle.files)
+                .chain(&bundle.assets)
+                .chain(&bundle.css);
+            for file in files {
+                let from = client.out_dir.join(file);
+                let to = self.out_dir.join(file);
+                if from == to || !from.is_file() {
+                    continue;
+                }
+                if !self.worker_files.lock().unwrap().insert(file.clone()) {
+                    continue;
+                }
+                if let Some(parent) = to.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(&from, &to)?;
+                written.push(file.clone());
+            }
+        }
+        written.sort();
+        Ok(written)
+    }
+
+    /// The finished worker bundles a bundle over the modules `module_ids`
+    /// keeps live, in the order they finished: those a module's URL names
+    /// (Vite's worker cache: a reference is kept by the module that holds
+    /// it), and the workers those reference in turn (a nested worker's URL
+    /// is among its parent's module assets), each once. What a bundle's
+    /// output carries of the cache and what its manifest's `_worker_` rows
+    /// list (`getLiveAssetFileNames`, `getChunkManifest`).
+    pub fn live_worker_bundles(&self, module_ids: &[&str]) -> Vec<WorkerBundle> {
+        let referenced: std::collections::HashSet<String> = self
+            .assets_of_modules(module_ids.iter().copied())
+            .into_iter()
+            .collect();
+        let bundles: Vec<WorkerBundle> = {
+            let codes = self.worker_codes.lock().unwrap();
+            self.worker_order
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|entry| codes.get(entry).cloned())
+                .collect()
+        };
+        let mut live: std::collections::HashSet<String> = referenced;
+        loop {
+            let more: Vec<String> = bundles
+                .iter()
+                .filter(|b| live.contains(&b.file_name))
+                .flat_map(|b| b.assets.iter().cloned())
+                .filter(|file| !live.contains(file))
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            live.extend(more);
+        }
+        bundles
+            .into_iter()
+            .filter(|b| live.contains(&b.file_name))
+            .collect()
     }
 }
 

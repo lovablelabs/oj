@@ -174,6 +174,7 @@ const CASES: &[&str] = &[
     "start-sentry-inject",
     "start-stylex",
     "start-cloudflare-wasm",
+    "start-preserve-symlinks",
 ];
 
 /// Start cases whose build prerenders pages (`tanstackStart({ pages,
@@ -221,6 +222,7 @@ const MAPS_BY_PRESENCE: &[&str] = &[
     "start-cloudflare-prerender",
     "start-sentry-inject",
     "start-cloudflare-wasm",
+    "start-preserve-symlinks",
 ];
 
 /// Files of a Cloudflare case's server (the one server a case compares, see
@@ -1068,6 +1070,7 @@ golden! {
     start_sentry_debug_id_in_every_chunk_hidden_maps_a_worker_and_no_release_injection => "start-sentry-inject",
     start_stylex_as_a_library_and_an_app_two_plugin_instances_appending_layers_to_one_linked_sheet => "start-stylex",
     a_cloudflare_start_apps_dependency_imports_wasm_under_the_workerd_condition_beside_init_and_url => "start-cloudflare-wasm",
+    a_cloudflare_start_app_under_preserve_symlinks_keeps_every_id_under_its_root_in_each_environment => "start-preserve-symlinks",
     a_small_html_file_imported_with_url_is_emitted_and_a_public_url_keeps_its_text => "asset-html-url",
     a_vite_ignored_public_script_keeps_its_src_under_a_base => "html-vite-ignore-public",
     css_global_module_and_lazy_sheet => "css",

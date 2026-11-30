@@ -276,6 +276,7 @@ fn client_plugins(
     if matches!(target, CodeTarget::Client) {
         plugins.push(Pluginable::new_shared(super::assets::UrlSheetPruner {
             emitter: Arc::clone(emitter),
+            workers_from: None,
         }));
     }
     plugins.push(Pluginable::new_shared(super::alias::StartPluginAdapters {
@@ -925,10 +926,12 @@ pub(crate) async fn build(
         let server_plugins = |conditions: Option<Vec<String>>| -> Vec<SharedPluginable> {
             // First the `?url` sheets no server chunk uses go (see
             // `UrlSheetPruner`; the client's emitter keeps what the client's
-            // bundle kept).
+            // bundle kept), and a server output of its own takes the
+            // client's worker bundles its modules reference.
             let mut plugins: Vec<SharedPluginable> =
                 vec![Pluginable::new_shared(super::assets::UrlSheetPruner {
                     emitter: Arc::clone(&server_emitter),
+                    workers_from: server_emits_assets.then(|| Arc::clone(&emitter)),
                 })];
             // The resolver's provider imports, ahead of the host's chain (see
             // the module).
@@ -1174,8 +1177,9 @@ pub(crate) async fn build(
                         .flatten()
                         .collect();
                     let live: std::collections::HashSet<String> = emitter
-                        .assets_of_modules(server_modules.iter().copied())
+                        .live_worker_bundles(&server_modules)
                         .into_iter()
+                        .map(|b| b.file_name)
                         .collect();
                     let worker_rows: Vec<(String, serde_json::Value)> = emitter
                         .worker_manifest_rows()
@@ -1522,15 +1526,18 @@ async fn bundle_worker(
         std::fs::write(&dest, bytes).map_err(|e| e.to_string())
     };
     let mut entry = None;
+    // What the bundle writes beside its entry (the entry itself is written
+    // by the emitter, with its URL): a server output that takes the bundle
+    // over copies these with it.
+    let mut files: Vec<String> = Vec::new();
     for o in &output.assets {
         match o {
             rolldown_common::Output::Chunk(c) => {
                 if let Some(map) = &c.map {
                     if !matches!(options.sourcemap, oj_config::Sourcemap::Inline) {
-                        write(
-                            &format!("{}.map", c.filename),
-                            map.to_json_string().as_bytes(),
-                        )?;
+                        let map_file = format!("{}.map", c.filename);
+                        write(&map_file, map.to_json_string().as_bytes())?;
+                        files.push(map_file);
                     }
                 }
                 if c.is_entry {
@@ -1542,15 +1549,23 @@ async fn bundle_worker(
                         assets: emitter
                             .assets_of_modules(c.module_ids.iter().map(|id| id.as_ref())),
                         css: worker_css.clone(),
+                        files: Vec::new(),
                     });
                 } else {
                     write(&c.filename, c.code.as_bytes())?;
+                    files.push(c.filename.to_string());
                 }
             }
-            rolldown_common::Output::Asset(a) => write(&a.filename, a.source.as_bytes())?,
+            rolldown_common::Output::Asset(a) => {
+                write(&a.filename, a.source.as_bytes())?;
+                files.push(a.filename.to_string());
+            }
         }
     }
-    entry.ok_or_else(|| format!("the worker bundle of {} has no entry chunk", file.display()))
+    let mut entry = entry
+        .ok_or_else(|| format!("the worker bundle of {} has no entry chunk", file.display()))?;
+    entry.files = files;
+    Ok(entry)
 }
 
 /// `public/` copied into the client output before the bundle writes, as
