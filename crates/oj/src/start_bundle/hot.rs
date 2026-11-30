@@ -270,12 +270,12 @@ impl HotSession {
         // The engine's watcher reports an edit within milliseconds, unless it
         // is at work: an edit that lands during a build waits for it, and
         // giving up on it then would turn a hot update into a reload.
-        let ready = || {
+        let ready = |files: &[String]| {
             self.events.error.lock().unwrap().is_some() || {
                 let seen = self.events.seen.lock().unwrap();
                 // A file noted as gone that is back is a new file, which the
                 // engine has yet to report.
-                known.iter().all(|p| match seen.get(p) {
+                files.iter().all(|p| match seen.get(p) {
                     Some(Seen::Gone) => !Path::new(p).exists(),
                     Some(_) => true,
                     None => false,
@@ -287,57 +287,91 @@ impl HotSession {
             let _ = self.engine.wait_for_ongoing_bundle().await;
             self.events.tasks.load(Ordering::SeqCst) != done
         };
-        let watched = reported(
-            ready,
-            busy,
-            Duration::from_millis(1000),
-            Duration::from_secs(60),
-        )
-        .await;
-        // A failed hot update over a deleted file is no verdict on the app:
-        // the engine re-fetches every module that depends on a changed file,
-        // a deleted file's own `?raw` module among them, which no longer
-        // loads although nothing imports it any more once its glob's importer
-        // re-expanded. The full build that follows (`latest_output`) starts
-        // over from the entries, as Vite's bundled dev rebuilds after a
-        // failed update when a page needs the output; its error, if it has
-        // one, is the one to report. The engine watches on its own, so the
-        // deletion may belong to a batch after this one (a file deleted while
-        // this rebundle was on its way): the failure then names a module
-        // whose file is gone, with every file of `changed` in place. A
-        // failure with every changed file still on disk and its own module's
-        // too (a syntax error mid-edit) is the edit's own, reported as it
-        // is: the overlay shows it without a full build first.
-        if let Some(err) = self.events.error.lock().unwrap().take() {
-            let mut seen = self.events.seen.lock().unwrap();
-            for p in &known {
-                seen.remove(p);
-            }
-            let gone = deleted_file_behind(&err);
-            if changed.iter().any(|p| !p.exists()) || gone.is_some() {
-                // Asked for here, not left to `latest_output` reading the
-                // engine's state: a second watcher event for the deleted
-                // file starts another update, and the state reads as a
-                // build in progress, not as the failed update, while it
-                // runs. The output before the deletion would stand as the
-                // current one.
-                let _ = self.engine.trigger_full_build();
-                // The deletion is in a batch still to come, and the engine
-                // will say nothing more of the file (its failed update
-                // recorded nothing): that batch's rebundle would wait out
-                // the deadline above and build in full a second time. The
-                // build asked for here covers it.
-                if let Some(gone) = gone.filter(|gone| changed.iter().all(|p| p != Path::new(gone)))
-                {
-                    seen.insert(gone, Seen::Gone);
+        // The files whose report the wait is for: the batch's, then, after a
+        // failed update over a file of the batch that came and went, that
+        // file alone (below).
+        let mut awaited: Vec<String> = known.clone();
+        let mut after_gone = false;
+        let (watched, kinds) = loop {
+            let watched = reported(
+                || ready(&awaited),
+                &busy,
+                Duration::from_millis(1000),
+                Duration::from_secs(60),
+            )
+            .await;
+            // A failed hot update over a deleted file is no verdict on the app:
+            // the engine re-fetches every module that depends on a changed file,
+            // a deleted file's own `?raw` module among them, which no longer
+            // loads although nothing imports it any more once its glob's importer
+            // re-expanded. The full build that follows (`latest_output`) starts
+            // over from the entries, as Vite's bundled dev rebuilds after a
+            // failed update when a page needs the output; its error, if it has
+            // one, is the one to report. The engine watches on its own, so the
+            // deletion may belong to a batch after this one (a file deleted while
+            // this rebundle was on its way): the failure then names a module
+            // whose file is gone, with every file of `changed` in place. A
+            // failure with every changed file still on disk and its own module's
+            // too (a syntax error mid-edit) is the edit's own, reported as it
+            // is: the overlay shows it without a full build first.
+            if let Some(err) = self.events.error.lock().unwrap().take() {
+                let mut seen = self.events.seen.lock().unwrap();
+                for p in &known {
+                    seen.remove(p);
                 }
-                return Ok(false);
+                let gone = deleted_file_behind(&err);
+                // A file of this batch that is gone, and that the last output
+                // never loaded, came and went inside the batch (an editor's
+                // safe-write temp, GNU sed's, under a glob's scan base). The engine
+                // reports each event as it comes: it took the file's creation
+                // up before its removal reached it, expanded the glob's
+                // importer over the file, and failed to load it. The removal
+                // is the engine's next batch, and the update over it expands
+                // the importer to the members there are and fetches again
+                // what the failed update was fetching (its scan merged
+                // nothing; rolldown keeps the modules for the next, the
+                // batch's other edits among them), so the pages are patched as
+                // they would have been had the file never been seen. That
+                // update is waited for, once, and its verdict taken: the full
+                // build below reloaded the page an edit beside such a temp
+                // would have patched.
+                let came_and_went = gone.as_deref().filter(|gone| {
+                    !after_gone
+                        && changed.iter().any(|p| p == Path::new(gone))
+                        && !self.loaded_by_last_output(err.id.as_deref().unwrap_or(gone))
+                });
+                if let Some(gone) = came_and_went {
+                    awaited = vec![gone.to_string()];
+                    after_gone = true;
+                    continue;
+                }
+                if changed.iter().any(|p| !p.exists()) || gone.is_some() {
+                    // Asked for here, not left to `latest_output` reading the
+                    // engine's state: a second watcher event for the deleted
+                    // file starts another update, and the state reads as a
+                    // build in progress, not as the failed update, while it
+                    // runs. The output before the deletion would stand as the
+                    // current one.
+                    let _ = self.engine.trigger_full_build();
+                    // The deletion is in a batch still to come, and the engine
+                    // will say nothing more of the file (its failed update
+                    // recorded nothing): that batch's rebundle would wait out
+                    // the deadline above and build in full a second time. The
+                    // build asked for here covers it.
+                    if let Some(gone) =
+                        gone.filter(|gone| changed.iter().all(|p| p != Path::new(gone)))
+                    {
+                        seen.insert(gone, Seen::Gone);
+                    }
+                    return Ok(false);
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
-        let kinds: Vec<Option<Seen>> = {
-            let mut seen = self.events.seen.lock().unwrap();
-            known.iter().map(|p| seen.remove(p)).collect()
+            let kinds: Vec<Option<Seen>> = {
+                let mut seen = self.events.seen.lock().unwrap();
+                known.iter().map(|p| seen.remove(p)).collect()
+            };
+            break (watched, kinds);
         };
         let unknown = changed.len() > known.len();
         if unknown || !watched {
@@ -347,9 +381,29 @@ impl HotSession {
             && !known.is_empty()
             && watched
             && !unknown
-            && kinds
-                .iter()
-                .all(|k| matches!(k, Some(Seen::Patch | Seen::Noop))))
+            && kinds.iter().all(|k| match k {
+                Some(Seen::Patch | Seen::Noop) => true,
+                // An edit the failed update was fetching, fetched again by
+                // the update over the gone file's removal (above), which
+                // names that file alone.
+                None => after_gone,
+                _ => false,
+            }))
+    }
+
+    /// Whether the last output loaded the module `id`: a file of the graph
+    /// as the pages run it. A module the engine met for the first time in an
+    /// update since is not among them (the engine's module table cannot
+    /// tell: it records a module as its load begins, whether or not it
+    /// loads), nor is one a patch since added: a deletion of that one, still
+    /// imported, waits out the window below before the full build reports it.
+    fn loaded_by_last_output(&self, id: &str) -> bool {
+        self.events
+            .output
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(_, notes)| notes.contains_key(id))
     }
 
     /// The engine's current output: what a rebundle writes for reloads and
@@ -802,6 +856,17 @@ mod tests {
 
     /// An app under a fresh directory and a session over its `src/entry.js`.
     async fn session_over(label: &str, files: &[(&str, &str)]) -> (PathBuf, HotSession) {
+        let (dir, session, _) = session_over_with(label, files, |_| Vec::new()).await;
+        (dir, session)
+    }
+
+    /// `session_over`, with `plugins(dir)` ahead of the app's own, and the
+    /// pages' side of the session.
+    async fn session_over_with(
+        label: &str,
+        files: &[(&str, &str)],
+        plugins: impl FnOnce(&Path) -> Vec<SharedPluginable>,
+    ) -> (PathBuf, HotSession, Arc<HotUpdates>) {
         use super::super::assets::{AssetMode, StartAssetsPlugin, Styles};
         use super::super::code::{CodeTarget, StartCodePlugin};
         use rolldown_plugin::__inner::Pluginable;
@@ -821,6 +886,7 @@ mod tests {
         let css_urls = Arc::new(Mutex::new(super::super::assets::LinkedSheets::default()));
         let glob_scopes = Arc::new(Mutex::new(Vec::new()));
         let styles = Arc::new(DevStyleState::default());
+        let loaded = Arc::new(LoadedInputs::new(&dir));
         let parts = SessionParts {
             options: rolldown::BundlerOptions {
                 input: Some(vec![rolldown::InputItem {
@@ -832,27 +898,34 @@ mod tests {
                 format: Some(rolldown::OutputFormat::Esm),
                 ..Default::default()
             },
-            plugins: vec![
-                Pluginable::new_shared(WatchesTheFileBehindAQuery),
-                Pluginable::new_shared(
-                    StartCodePlugin::new(&dir, CodeTarget::Client)
-                        .recording_globs(Arc::clone(&glob_scopes)),
-                ),
-                Pluginable::new_shared(StartAssetsPlugin::new(
-                    &dir,
-                    Arc::new(Styles::new(&start)),
-                    AssetMode::Dev {
-                        css_urls: Arc::clone(&css_urls),
-                        state: Arc::clone(&styles),
-                        url_base: String::new(),
-                    },
-                )),
-            ],
+            plugins: plugins(&dir)
+                .into_iter()
+                .chain([
+                    Pluginable::new_shared(super::super::inputs::RecordLoadedInputs(Arc::clone(
+                        &loaded,
+                    ))),
+                    Pluginable::new_shared(WatchesTheFileBehindAQuery),
+                    Pluginable::new_shared(
+                        StartCodePlugin::new(&dir, CodeTarget::Client)
+                            .recording_globs(Arc::clone(&glob_scopes)),
+                    ),
+                    Pluginable::new_shared(StartAssetsPlugin::new(
+                        &dir,
+                        Arc::new(Styles::new(&start)),
+                        AssetMode::Dev {
+                            css_urls: Arc::clone(&css_urls),
+                            state: Arc::clone(&styles),
+                            url_base: String::new(),
+                        },
+                    )),
+                ])
+                .collect(),
             css_urls,
             glob_scopes,
             styles,
-            loaded: Arc::new(LoadedInputs::new(&dir)),
+            loaded,
         };
+        let hot = Arc::new(HotUpdates::new("/"));
         let session = HotSession::start(
             parts,
             &dir,
@@ -860,14 +933,14 @@ mod tests {
             runtime,
             Some(&serde_json::Value::Null),
             0,
-            Arc::new(HotUpdates::new("/")),
+            Arc::clone(&hot),
             none_declared(),
             &EngineSlot::default(),
             || vec!["page".to_string()],
         )
         .await
         .unwrap();
-        (dir, session)
+        (dir, session, hot)
     }
 
     fn until(what: &str, done: impl Fn() -> bool) {
@@ -1035,6 +1108,155 @@ mod tests {
             settled.map_err(|e| e.message),
             Ok(false),
             "the rebundle takes the full build"
+        );
+        let built = session
+            .latest_output()
+            .await
+            .map(|(output, _)| code(&output));
+        let failure = built.expect_err("the full build fails on the import of the deleted file");
+        assert!(failure.message.contains("b.md?raw"), "{failure}");
+        session.close(&EngineSlot::default()).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A glob member whose load removes its file: what the engine meets
+    /// when a member came and went inside a batch (an editor's safe-write
+    /// temp) and it took the creation up before the removal reached it. The
+    /// importer's next transform, after the removal, is held a moment, so
+    /// the rebundle for the batch meets the failure before the update over
+    /// the removal lands (as it does: the engine's watcher reports the
+    /// removal while the rebundle is on its way).
+    #[derive(Debug)]
+    struct GoneAtLoad {
+        member: PathBuf,
+        importer: PathBuf,
+        removed: std::sync::atomic::AtomicBool,
+    }
+
+    impl rolldown_plugin::Plugin for GoneAtLoad {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            std::borrow::Cow::Borrowed("test:gone-at-load")
+        }
+
+        fn register_hook_usage(&self) -> rolldown_plugin::HookUsage {
+            rolldown_plugin::HookUsage::Load | rolldown_plugin::HookUsage::Transform
+        }
+
+        async fn load(
+            &self,
+            _ctx: rolldown_plugin::SharedLoadPluginContext,
+            args: &rolldown_plugin::HookLoadArgs<'_>,
+        ) -> rolldown_plugin::HookLoadReturn {
+            let file = args.id.split(['?', '#']).next().unwrap_or(args.id);
+            if Path::new(file) == self.member {
+                let _ = std::fs::remove_file(&self.member);
+                self.removed.store(true, Ordering::SeqCst);
+            }
+            Ok(None)
+        }
+
+        async fn transform(
+            &self,
+            _ctx: rolldown_plugin::SharedTransformPluginContext,
+            args: &rolldown_plugin::HookTransformArgs<'_>,
+        ) -> rolldown_plugin::HookTransformReturn {
+            if self.removed.load(Ordering::SeqCst) && Path::new(args.id) == self.importer {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            Ok(None)
+        }
+    }
+
+    /// A glob member that came and went inside a batch (an editor's
+    /// safe-write temp beside an edit): the engine took its creation up
+    /// before its removal, expanded the glob over it and failed to load it.
+    /// The rebundle for the batch waits for the engine's update over the
+    /// removal, which carries the edit beside the temp, and the pages are
+    /// patched: no full build, no reload.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_that_came_and_went_inside_a_batch_leaves_its_edit_hot() {
+        let (dir, session, hot) = session_over_with(
+            "glob-member-temp",
+            &[
+                (
+                    "src/entry.js",
+                    "const notes = import.meta.glob(\"./notes/*.md\", { query: \"?raw\", eager: true, import: \"default\" });\nconsole.log(notes, \"one\");\n",
+                ),
+                ("src/notes/a.md", "note-a\n"),
+            ],
+            |dir| {
+                vec![rolldown_plugin::__inner::Pluginable::new_shared(GoneAtLoad {
+                    member: dir.join("src/notes/sed4f2a.md"),
+                    importer: dir.join("src/entry.js"),
+                    removed: std::sync::atomic::AtomicBool::new(false),
+                })]
+            },
+        )
+        .await;
+        let temp = dir.join("src/notes/sed4f2a.md");
+        let entry = dir.join("src/entry.js");
+        let mut frames = hot.subscribe();
+        let builds = session.events.outputs.load(Ordering::SeqCst);
+        std::fs::write(&temp, "temp\n").unwrap();
+        std::fs::write(
+            &entry,
+            "const notes = import.meta.glob(\"./notes/*.md\", { query: \"?raw\", eager: true, import: \"default\" });\nconsole.log(notes, \"two\");\n",
+        )
+        .unwrap();
+        // The dev server's batch: the temp it saw come and go, and the edit.
+        let settled = session.settle(&[temp.clone(), entry.clone()], true).await;
+        assert_eq!(
+            settled.as_ref().map_err(|e| e.message.as_str()),
+            Ok(&true),
+            "the edit beside the temp is not hot"
+        );
+        assert_eq!(
+            session.events.outputs.load(Ordering::SeqCst),
+            builds,
+            "the batch built in full"
+        );
+        assert!(!temp.exists(), "the temp is back");
+        let mut patched = false;
+        loop {
+            match frames.try_recv() {
+                Ok(frame) => {
+                    patched |= frame.text.contains("\"oj:hmr\"") && frame.text.contains("entry.js");
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(patched, "no patch for the edit reached the pages");
+        session.close(&EngineSlot::default()).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file of the batch that is gone for good, deleted while a module
+    /// still imports it, is no temp: its module is in the graph, the
+    /// engine's update over the deletion is the app's own failure, and the
+    /// rebundle takes the full build, which names the import, without
+    /// waiting for an update that never comes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_still_imported_file_deleted_in_the_batch_fails_it() {
+        let (dir, session) = session_over(
+            "import-deleted-in-batch",
+            &[
+                (
+                    "src/entry.js",
+                    "import note from \"./notes/b.md?raw\";\nconsole.log(note);\n",
+                ),
+                ("src/notes/b.md", "note-b\n"),
+            ],
+        )
+        .await;
+        let deleted = dir.join("src/notes/b.md");
+        deleted_and_failed(&session, &deleted);
+        let started = std::time::Instant::now();
+        let settled = session.settle(std::slice::from_ref(&deleted), true).await;
+        assert_eq!(settled.map_err(|e| e.message), Ok(false));
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "the rebundle waited for an update over the deletion"
         );
         let built = session
             .latest_output()
