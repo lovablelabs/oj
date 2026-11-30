@@ -571,6 +571,10 @@ impl DevBundler {
     /// Those modules, and whatever the record took the page to hold, are
     /// sent with this answer, as Vite answers each import a module runs
     /// from the file whatever the page loaded before.
+    ///
+    /// With the answer, whether `lacks` reached the engine: an answer made
+    /// before that (no engine yet, a build that failed) leaves them for the
+    /// caller to tell again; one made after, whatever it is, took them.
     pub(crate) async fn lazy_chunk(
         &self,
         proxy: &str,
@@ -578,6 +582,24 @@ impl DevBundler {
         owed: bool,
         named: bool,
         lacks: &[String],
+    ) -> (LazyAnswer, bool) {
+        let mut told = false;
+        let answer = self
+            .lazy_chunk_telling(proxy, client, owed, named, lacks, &mut told)
+            .await;
+        (answer, told)
+    }
+
+    /// [`DevBundler::lazy_chunk`], setting `told` once `lacks` reached the
+    /// engine.
+    async fn lazy_chunk_telling(
+        &self,
+        proxy: &str,
+        client: &str,
+        owed: bool,
+        named: bool,
+        lacks: &[String],
+        told: &mut bool,
     ) -> LazyAnswer {
         // Only the id of an `import()`'s boundary: the engine would scan
         // any other module of the graph it is given as if it had changed.
@@ -657,6 +679,11 @@ impl DevBundler {
             )
             .await;
         }
+        // Whatever the compile below answers: a compile that fails after
+        // this has forgotten them all the same, and told again on a retry
+        // they would be forgotten again, undoing a delivery a chunk of the
+        // page acked in between.
+        *told = true;
         let result = on_rolldown(
             &self.start.rolldown,
             engine.compile_lazy_entry(proxy.to_string(), client.to_string()),

@@ -5078,10 +5078,11 @@ async fn lazy_chunk(state: &StartState, query: Option<&str>) -> Response {
         bundler: Arc::clone(&state.bundler),
         client: client.clone(),
     };
-    // Told to the bundler until a compile took them: what it forgets of
-    // the page stays forgotten, and a compile the hold has asked again must
-    // not forget what a chunk delivered meanwhile. A compile the bundler
-    // did not start (a build that failed, no engine yet) forgot nothing.
+    // Told to the bundler until it says the engine took them: what it
+    // forgets of the page stays forgotten, and a compile the hold has asked
+    // again must not forget what a chunk delivered meanwhile. A compile the
+    // bundler did not start (a build that failed, no engine yet) forgot
+    // nothing; one that failed after the engine took them did forget.
     let mut lacks_to_tell = lacks;
     let end = tokio::time::Instant::now() + LAZY_WAIT_CAP;
     // When a flush was seen with its patches still to be sent.
@@ -5111,16 +5112,18 @@ async fn lazy_chunk(state: &StartState, query: Option<&str>) -> Response {
             tokio::spawn(async move { bundler.lazy_chunk(&id, &client, owed, named, &lacks).await })
         };
         let answer = match tokio::time::timeout_at(end, compile).await {
-            Ok(Ok(answer)) => answer,
+            Ok(Ok((answer, told))) => {
+                if told {
+                    lacks_to_tell.clear();
+                }
+                answer
+            }
             Ok(Err(_)) | Err(_) => {
                 LazyAnswer::Unavailable(crate::start_bundle::errors::BundleError::from_message(
                     "the dev server did not compile the module in time",
                 ))
             }
         };
-        if !matches!(answer, LazyAnswer::Unavailable(_)) {
-            lacks_to_tell.clear();
-        }
         let now = tokio::time::Instant::now();
         match &answer {
             // While the editor's gate holds changes, a chunk that carries a
@@ -5243,16 +5246,7 @@ async fn lazy_chunk(state: &StartState, query: Option<&str>) -> Response {
         // for it again), and otherwise rejects the import. The import waits
         // while the page reloads, where its rejection would put the app's
         // error screen up over a page about to be replaced.
-        LazyAnswer::Gone => {
-            let target = rolldown_common::lazy_proxy_target(&id).unwrap_or(&id);
-            module(format!(
-                "if (globalThis.__rolldown_runtime__?.hmr?.missingFactory({})) await new Promise(() => {{}});\nthrow new Error({});\nexport {{}};\n",
-                serde_json::Value::String(target.to_string()),
-                serde_json::Value::String(format!(
-                    "[oj] the current bundle has no module behind this import: {target}; reload the page"
-                )),
-            ))
-        }
+        LazyAnswer::Gone => module(gone_module(&id)),
         // A module that throws, with the error as the bundler gave it, after
         // showing it in the overlay of the page that asked (Vite's client
         // shows the error of a failed transform).
@@ -5270,6 +5264,28 @@ async fn lazy_chunk(state: &StartState, query: Option<&str>) -> Response {
 /// How long frames may stay parked after a flush before an `import()` stops
 /// waiting for them to go out.
 const PARKED_AFTER_FLUSH: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The answer to an `import()` by the boundary `proxy`, which the engine's
+/// graph has not (`LazyAnswer::Gone`): a module that reloads the page
+/// through the runtime's missing-factory guard, and rejects the import
+/// where the guard reloaded for the same module just before. The guard is
+/// keyed by the module id the runtime's registry uses, which `initModule`
+/// hands it for a module with no factory: the page's `lazyTargets` has it
+/// for the proxy; the proxy's target (the file's absolute id) stands in
+/// for a proxy the page never asked for by that name, so a reload for a
+/// module missing after the page loaded and one for its boundary gone are
+/// one reload, not two.
+fn gone_module(proxy: &str) -> String {
+    let target = rolldown_common::lazy_proxy_target(proxy).unwrap_or(proxy);
+    format!(
+        "const __oj_runtime = globalThis.__rolldown_runtime__;\nif (__oj_runtime?.hmr?.missingFactory(__oj_runtime.lazyTargets?.get({}) ?? {})) await new Promise(() => {{}});\nthrow new Error({});\nexport {{}};\n",
+        serde_json::Value::String(proxy.to_string()),
+        serde_json::Value::String(target.to_string()),
+        serde_json::Value::String(format!(
+            "[oj] the current bundle has no module behind this import: {target}; reload the page"
+        )),
+    )
+}
 
 /// The modules a page says it lacks in its request for an `import()`'s
 /// module (`lacks` as written in the query: the ids its registry knows them
@@ -8116,6 +8132,32 @@ mod tests {
         let read = lacked_modules(Some(&many.join(",")));
         assert_eq!(read.len(), 64);
         assert_eq!(read, many[..64]);
+    }
+
+    // The reload for a boundary the graph lost goes through the guard under
+    // the id the registry knows the module by (what `lazyTargets` maps the
+    // proxy to), so it and the reload `initModule` asks for the same
+    // module are one; the proxy's target stands in where the page has no
+    // such entry.
+    #[test]
+    fn a_gone_boundary_reloads_under_the_registry_id_of_its_module() {
+        let proxy = "/app/src/routes/about.tsx?tsr-split=component?rolldown-lazy=1";
+        let module = gone_module(proxy);
+        assert!(
+            module.contains(
+                r#"missingFactory(__oj_runtime.lazyTargets?.get("/app/src/routes/about.tsx?tsr-split=component?rolldown-lazy=1") ?? "/app/src/routes/about.tsx?tsr-split=component")"#
+            ),
+            "{module}"
+        );
+        assert!(module.contains("await new Promise(() => {})"), "{module}");
+        assert!(
+            module.contains(
+                r#"throw new Error("[oj] the current bundle has no module behind this import: /app/src/routes/about.tsx?tsr-split=component; reload the page")"#
+            ),
+            "{module}"
+        );
+        // An id that is no proxy's: its own target.
+        assert!(gone_module("/app/x.ts").contains(r#"?? "/app/x.ts")"#));
     }
 
     #[test]

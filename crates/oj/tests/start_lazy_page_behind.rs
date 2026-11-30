@@ -614,7 +614,8 @@ fn an_import_of_a_boundary_the_bundle_no_longer_has_reloads_the_page() {
         );
         assert_eq!(status, 200, "{proxy}: {body}");
         assert!(
-            body.contains(".hmr?.missingFactory(") && body.contains(named),
+            body.contains(".hmr?.missingFactory(__oj_runtime.lazyTargets?.get(")
+                && body.contains(named),
             "the import of a boundary the graph has not does not reload the page:\n{body}"
         );
         assert!(
