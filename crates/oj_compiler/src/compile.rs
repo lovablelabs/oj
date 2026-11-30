@@ -466,8 +466,10 @@ fn transform<'a>(
 /// name declared twice (an overload, a merged namespace) and an export of a
 /// name nothing declares to tsc, so a file with either gets the check back.
 /// JSX accepts a reserved word as a tag's object, which lowers to a member
-/// expression no parser accepts (`<import.x />`), and an attribute string
-/// is exempt from the octal-escape rule the lowered object literal is not.
+/// expression no parser accepts (`<import.x />`), two `__proto__`
+/// attributes on one element, which lower to the one duplicate key an
+/// object literal rejects, and an attribute string is exempt from the
+/// octal-escape rule the lowered object literal is not.
 fn emitted_check_needed(source_text: &str, program: &Program<'_>, scoping: &Scoping) -> bool {
     use oxc_ast::ast::ModuleExportName;
     use oxc_semantic::SymbolFlags;
@@ -512,7 +514,9 @@ fn emitted_check_needed(source_text: &str, program: &Program<'_>, scoping: &Scop
         return true;
     }
     source_type.is_jsx()
-        && (jsx_reserved_tag_object(source_text) || has_backslash_digit(source_text))
+        && (jsx_reserved_tag_object(source_text)
+            || has_backslash_digit(source_text)
+            || source_text.contains("__proto__"))
 }
 
 /// A tag written `<word.` where `word` is a reserved word; `this`, `null`,
@@ -562,24 +566,16 @@ fn jsx_reserved_tag_object(source: &str) -> bool {
         "with",
         "yield",
     ];
-    let bytes = source.as_bytes();
     let is_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-    memchr::memchr_iter(b'<', bytes).any(|at| {
-        let mut i = at + 1;
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
-        }
-        let start = i;
-        while bytes.get(i).is_some_and(|b| is_name(*b)) {
-            i += 1;
-        }
-        if i == start || !RESERVED.contains(&&source[start..i]) {
+    // The whitespace JSX allows around the name is JavaScript's, Unicode
+    // spaces included (`<\u{a0}import.x />`), so it is trimmed as such.
+    memchr::memchr_iter(b'<', source.as_bytes()).any(|at| {
+        let rest = source[at + 1..].trim_start();
+        let name = rest.bytes().take_while(|b| is_name(*b)).count();
+        if name == 0 || !RESERVED.contains(&&rest[..name]) {
             return false;
         }
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
-        }
-        bytes.get(i) == Some(&b'.')
+        rest[name..].trim_start().starts_with('.')
     })
 }
 
@@ -901,6 +897,7 @@ mod tests {
             "export const x = <import.met.url/>;",
             "export const x = <for.x />;",
             "export const x = < new.x />;",
+            "export const x = <\u{a0}import.x\u{2003}/>;",
             "export const x = <typeof .x></typeof .x>;",
         ] {
             assert!(needs_check("/src/a.tsx", source), "{source}");
@@ -917,6 +914,24 @@ mod tests {
         assert!(!needs_check(
             "/src/a.tsx",
             "export type T = Array<import(\"./a\").A>;"
+        ));
+    }
+
+    #[test]
+    fn a_duplicate_proto_attribute_goes_to_the_emitted_check() {
+        // Two `__proto__` attributes lower to an object literal with two
+        // `__proto__` keys, an early error JSX has no rule against; any
+        // other attribute twice is an object literal's ordinary duplicate.
+        let twice = "export const x = <a __proto__=\"1\" __proto__=\"2\" />;";
+        assert!(needs_check("/src/a.tsx", twice));
+        assert!(dev("/src/a.tsx", twice).is_err());
+        assert!(dev("/src/a.jsx", twice).is_err());
+        let once = "export const x = <a __proto__=\"1\" b=\"2\" b=\"3\" />;";
+        assert!(needs_check("/src/a.tsx", once));
+        assert!(dev("/src/a.tsx", once).is_ok());
+        assert!(!needs_check(
+            "/src/a.tsx",
+            "export const x = <a b=\"2\" b=\"3\" />;"
         ));
     }
 

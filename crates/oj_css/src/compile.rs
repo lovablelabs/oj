@@ -127,6 +127,7 @@ pub fn compile_scoped_css_for_build(
     lowered: bool,
 ) -> Result<CssOutput, String> {
     if !resolve.minify && !lowered {
+        check_syntax(&source, url)?;
         return Ok(CssOutput {
             css: source,
             exports: None,
@@ -139,6 +140,14 @@ pub fn compile_scoped_css_for_build(
         ..Mode::default()
     };
     compile_css_depth(url, &source, None, mode, resolve, 0)
+}
+
+/// Parses a scoped module's sheet for its errors alone, where no later pass
+/// parses it (an unminified build's output is the scoped text as it is):
+/// an invalid rule is reported as [`parse_stylesheet`] reports one, as the
+/// scoping's own parse did before it was spared (see [`scope_module`]).
+fn check_syntax(css: &str, url: &str) -> Result<(), String> {
+    parse_stylesheet(css, url, None, ParserFlags::empty()).map(drop)
 }
 
 /// A build compile of a CSS module [`scope_css_module`] already scoped.
@@ -349,6 +358,7 @@ pub(crate) fn compile_css_parts(
         composed = module.composed;
         exports = Some(module.exports);
         if !(mode.minify || mode.rebase || mode.source_map) {
+            check_syntax(&module.css, url)?;
             return Ok((
                 CssOutput {
                     css: module.css,

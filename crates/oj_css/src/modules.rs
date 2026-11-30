@@ -1149,6 +1149,8 @@ pub(crate) fn scope_module(
     // lightningcss's parse serves the class map's `composes` alone (every
     // other value is the local's scoped name, which `module_exports` falls
     // back to), so a sheet without a `composes` / `compose-with` skips it.
+    // Its syntax errors are the compile's to find: the pass after this one
+    // parses the scoped sheet, or `check_syntax` does where none would.
     let map = if contains_ignore_ascii_case(&prepared.css, "compose") {
         lightning_exports(&localized.lightning, url)?
     } else {
@@ -2514,6 +2516,29 @@ mod tests {
         assert_eq!(css_escape_ident("a:b"), "a\\:b");
         assert!(matches!(css_unescape("plain"), Cow::Borrowed(_)));
         assert_eq!(css_unescape("\\31 0\\:x"), "10:x");
+    }
+
+    /// An unminified build's output is the scoped text with no lightningcss
+    /// pass after the scoping, so the build compile parses it where the
+    /// scoping's own parse used to: a module's invalid rule is reported
+    /// (lightningcss recovers from one, as that parse did) and the text is
+    /// emitted as scoped, the rule included. The plain compile of a module
+    /// with nothing to do after the scoping is the same text.
+    #[test]
+    fn an_unminified_build_parses_the_scoped_module_and_keeps_its_text() {
+        let cfg = CssResolveConfig::default();
+        let resolve = cfg.as_ref();
+        let url = "/src/a.module.css";
+        let fine = ".a { color: red; }\n";
+        let broken = ".a { color: red; }\n}\n.b { color: blue; }\n";
+        for src in [fine, broken] {
+            let scoped = scope_css_module(url, src, src, &resolve).unwrap();
+            let out = crate::compile_scoped_css_for_build(url, scoped.css.clone(), &resolve, false)
+                .unwrap();
+            assert_eq!(out.css, scoped.css, "{src:?}");
+            let plain = crate::compile_css(url, src, false).unwrap();
+            assert_eq!(plain.css, scoped.css, "{src:?}");
+        }
     }
 
     /// A module without `composes` takes its class map from the scoped
