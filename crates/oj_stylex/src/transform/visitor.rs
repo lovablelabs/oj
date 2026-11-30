@@ -4183,15 +4183,34 @@ impl<'a> Hooks<'a> for CollectorHooks<'_, '_, 'a, '_> {
         let style_member = member
             .as_ref()
             .filter(|(object, _)| self.s.style_map.contains_key(*object));
+        // A style map's own namespace is the value its member evaluates to
+        // when the name reaches the program-level binding as declared: no
+        // evaluator for those.
+        let known = style_member.and_then(|(object, prop)| {
+            let state = &*self.s.state;
+            let rooted = state.resolves_to_root_binding(info.node_id, object)
+                && state
+                    .root_binding(object)
+                    .is_some_and(|symbol| !state.is_mutated(symbol));
+            if !rooted {
+                return None;
+            }
+            let value = self.s.style_map.get(*object)?.get(prop.as_deref()?)?;
+            Some(match value {
+                EvalValue::Null | EvalValue::Undefined => MemberEval::NonStatic,
+                value => MemberEval::Value(value.clone()),
+            })
+        });
         let member_expr = info.expr;
         let mut eval_error: Option<StylexError> = None;
         let s = &mut *self.s;
         let kept = self.collector.record(
             self.index,
             style_member.map(|(object, prop)| (*object, prop.as_deref())),
-            || match member_expr {
-                None => MemberEval::NonStatic,
-                Some(expr) => match s.eval_member_for_collector(expr) {
+            || match (known, member_expr) {
+                (_, None) => MemberEval::NonStatic,
+                (Some(known), Some(_)) => known,
+                (None, Some(expr)) => match s.eval_member_for_collector(expr) {
                     Ok(result) => result,
                     Err(error) => {
                         eval_error = Some(error);

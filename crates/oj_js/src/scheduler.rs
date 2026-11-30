@@ -34,10 +34,11 @@ use tokio::sync::mpsc;
 use tokio::time::error::Elapsed;
 
 use crate::bridge::EngineHooks;
+use crate::convert::arg_to_v8;
 use crate::convert::js_err;
-use crate::convert::json_to_v8;
 use crate::convert::settled_to_json;
 use crate::convert::v8_to_json;
+use crate::convert::CallArg;
 use crate::convert::SettledResult;
 use crate::engine::Job;
 use crate::engine::Reply;
@@ -268,7 +269,7 @@ impl Scheduler {
         &mut self,
         module: String,
         export: String,
-        args: Vec<serde_json::Value>,
+        args: Vec<CallArg>,
         deadline: Option<Duration>,
         reply: Reply,
     ) {
@@ -462,7 +463,7 @@ impl Scheduler {
         &mut self,
         module: &str,
         export: &str,
-        args: Vec<serde_json::Value>,
+        args: Vec<CallArg>,
     ) -> Result<impl Future<Output = SettledResult> + use<>, EngineError> {
         let worker = &mut self.isolate.worker;
         let url = resolve_module_spec(&self.config, module)?;
@@ -484,7 +485,7 @@ impl Scheduler {
             let function = v8::Global::new(scope, function);
             let mut arg_globals = Vec::with_capacity(args.len());
             for arg in &args {
-                let local = json_to_v8(scope, arg)?;
+                let local = arg_to_v8(scope, arg)?;
                 arg_globals.push(v8::Global::new(scope, local));
             }
             (function, arg_globals)

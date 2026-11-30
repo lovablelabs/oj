@@ -45,7 +45,9 @@ pub(crate) struct Patch {
 #[derive(Debug)]
 pub(crate) struct Frame {
     pub client: Option<String>,
-    pub text: String,
+    /// The frame's text as the socket sends it: every page's socket takes
+    /// its own handle on the one buffer.
+    pub text: axum::extract::ws::Utf8Bytes,
     /// For a patch, its number in its page's sequence.
     pub seq: Option<u32>,
 }
@@ -212,7 +214,7 @@ impl HotUpdates {
         .to_string();
         self.send(Frame {
             client: None,
-            text,
+            text: text.into(),
             seq: None,
         });
     }
@@ -486,7 +488,7 @@ impl HotUpdates {
         .to_string();
         self.send(Frame {
             client: None,
-            text,
+            text: text.into(),
             seq: None,
         });
     }
@@ -508,7 +510,7 @@ impl HotUpdates {
         .to_string();
         self.send(Frame {
             client: None,
-            text,
+            text: text.into(),
             seq: None,
         });
     }
@@ -564,7 +566,7 @@ impl HotUpdates {
         self.stale.send_replace(true);
         self.send(Frame {
             client: Some(patch.client.clone()),
-            text,
+            text: text.into(),
             seq: Some(patch.seq),
         });
     }

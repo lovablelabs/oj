@@ -248,8 +248,8 @@ fn convert_memo_miss(
             let rule = convert_style_to_class_name_uncached(
                 property,
                 value,
-                &pseudos,
-                &at_rules,
+                pseudos,
+                at_rules,
                 &const_rules,
                 options,
                 text,
@@ -276,8 +276,8 @@ fn convert_memo_miss(
 fn convert_style_to_class_name_uncached(
     property: &str,
     value: &PreRuleValue<'_>,
-    pseudos: &[&str],
-    at_rules: &[&str],
+    pseudos: Vec<&str>,
+    at_rules: Vec<&str>,
     const_rules: &[&str],
     options: &ResolvedOptions,
     text: &mut String,
@@ -292,7 +292,7 @@ fn convert_style_to_class_name_uncached(
     } else {
         let mut at_and_const = sorted_at_rules.clone();
         at_and_const.extend(const_rules.iter().copied());
-        Cow::Owned(sort_at_rules(&at_and_const))
+        Cow::Owned(sort_at_rules(at_and_const))
     };
 
     let dashed = dashed_key(property);
@@ -467,20 +467,25 @@ fn write_nested_css_rule(
     decls: impl FnOnce(&mut String),
 ) {
     // Pseudo-classes before pseudo-elements, insertion order within each —
-    // the two-buffer concat of upstream, built as one string in two passes.
-    let mut pseudo = String::new();
-    for p in pseudos {
-        if *p != "::thumb" && !p.starts_with("::") {
-            pseudo.push_str(p);
+    // the two-buffer concat of upstream, written in two passes straight
+    // after the class names. Every pseudo starts with `:` or `[`, so a
+    // `:where(` is one pseudo's and never straddles two.
+    let kept = || pseudos.iter().copied().filter(|p| *p != "::thumb");
+    let push_pseudo = |out: &mut String| {
+        for p in kept() {
+            if !p.starts_with("::") {
+                out.push_str(p);
+            }
         }
-    }
-    for p in pseudos {
-        if *p != "::thumb" && p.starts_with("::") {
-            pseudo.push_str(p);
+        for p in kept() {
+            if p.starts_with("::") {
+                out.push_str(p);
+            }
         }
-    }
+    };
+    let has_where = kept().any(|p| p.contains(":where("));
     let combined_len = at_rules.len() + const_rules.len();
-    let class_copies = 1 + usize::from(pseudo.contains(":where(")) + combined_len;
+    let class_copies = 1 + usize::from(has_where) + combined_len;
 
     // Nesting parity: iterating at_rules then const_rules and wrapping each
     // time leaves the last-iterated outermost; emit them reversed in one pass.
@@ -493,7 +498,7 @@ fn write_nested_css_rule(
             out.push('.');
             out.push_str(class_name);
         }
-        out.push_str(&pseudo);
+        push_pseudo(out);
     };
     if pseudos.contains(&"::thumb") {
         for (i, suffix) in THUMB_VARIANTS.iter().enumerate() {

@@ -1,4 +1,6 @@
 use super::*;
+use axum::http::HeaderValue;
+use std::borrow::Cow;
 
 pub(crate) async fn serve_path(
     State(state): State<Arc<ServerState>>,
@@ -14,7 +16,7 @@ pub(crate) async fn serve_path(
     let rel = if decoded.is_empty() {
         "index.html"
     } else {
-        decoded.as_str()
+        &decoded
     };
 
     let internal = match (path.len() != uri.path().len(), uri.query()) {
@@ -180,19 +182,15 @@ async fn serve_internal_route(
 /// A `/@id/` id with its url query, minus the HMR timestamp and the `import`
 /// flag, which Vite's transform middleware strips before resolving.
 fn at_id_with_query(spec: &str, query: &str) -> String {
-    let joined = strip_hmr_timestamp(&format!("{spec}?{query}"));
-    let Some((id, query)) = joined.split_once('?') else {
-        return joined;
-    };
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|kv| *kv != "import" && *kv != "import=")
-        .collect();
-    if kept.is_empty() {
-        id.to_string()
-    } else {
-        format!("{id}?{}", kept.join("&"))
-    }
+    crate::hmr::joined_without_query_params(spec, query, |kv| {
+        crate::hmr::is_hmr_timestamp(kv) || is_import_flag(kv)
+    })
+}
+
+/// The bare `import` flag Vite's transform middleware strips from a url's
+/// query before the plugins see the id (removeImportQuery).
+fn is_import_flag(kv: &str) -> bool {
+    kv == "import" || kv == "import="
 }
 
 /// Vite's `isHtmlProxyRE` (`/[?&]html-proxy\b/`) over a url or id.
@@ -268,7 +266,7 @@ async fn request_file(
     rel: &str,
 ) -> Result<PathBuf, Box<Response>> {
     if let Some(abs) = crate::fs_url_path(uri.path()) {
-        let abs = PathBuf::from(urldecode(abs));
+        let abs = PathBuf::from(urldecode(abs).into_owned());
         // Only an existing file is refused or served; a miss goes on to the
         // app, as sirv hands it on in Vite's serveRawFsMiddleware.
         if !abs.is_file() {
@@ -326,7 +324,7 @@ async fn serve_rewritten(state: &Arc<ServerState>, headers: &HeaderMap, uri: &Ur
     let rel = if decoded.is_empty() {
         "index.html"
     } else {
-        decoded.as_str()
+        &decoded
     };
     if let Some(file) = locate(&state.root, state.public_dir.as_deref(), rel) {
         if path_is_denied(&file, &state.root, &state.fs_deny) {
@@ -488,7 +486,9 @@ async fn serve_file(
         // and the `import` flag Vite's middleware strips (removeImportQuery).
         let query = without_import_flag(query);
         let id = match &query {
-            Some(q) => strip_hmr_timestamp(&format!("{url}?{q}")),
+            Some(q) => {
+                crate::hmr::joined_without_query_params(&url, q, crate::hmr::is_hmr_timestamp)
+            }
             None => url.clone(),
         };
         if plugin_claims(state, file, &id) {
@@ -677,13 +677,14 @@ fn js_module_response(js: Result<String, String>) -> Response {
 
 /// `query` without the bare `import` flag (`?import`, `?w=72&import`), as
 /// Vite's transform middleware strips it before the plugins see the id;
-/// `None` once nothing else is left.
-fn without_import_flag(query: Option<&str>) -> Option<String> {
-    let kept: Vec<&str> = query?
-        .split('&')
-        .filter(|kv| *kv != "import" && *kv != "import=")
-        .collect();
-    (!kept.is_empty()).then(|| kept.join("&"))
+/// `None` once nothing else is left, the query itself when it has no flag.
+fn without_import_flag(query: Option<&str>) -> Option<Cow<'_, str>> {
+    let query = query?;
+    if !query.split('&').any(is_import_flag) {
+        return Some(Cow::Borrowed(query));
+    }
+    let kept: Vec<&str> = query.split('&').filter(|kv| !is_import_flag(kv)).collect();
+    (!kept.is_empty()).then(|| Cow::Owned(kept.join("&")))
 }
 
 /// Whether the query has the bare `flag` key (`?direct`, `?import`, `?react`).
@@ -715,7 +716,7 @@ async fn serve_compiled_from(
     // variants), but the HMR `t=` buster is stripped: not part of module identity.
     let base_url = url;
     let url_with_query = match query {
-        Some(q) => strip_hmr_timestamp(&format!("{url}?{q}")),
+        Some(q) => crate::hmr::joined_without_query_params(url, q, crate::hmr::is_hmr_timestamp),
         None => url.to_string(),
     };
     let url = url_with_query.as_str();
@@ -727,47 +728,109 @@ async fn serve_compiled_from(
         }
     };
 
+    // The body follows the request as well as the module: a classic script
+    // gets the runtime env's values inline, at their generation of now, and
+    // the HMR glue names the url with the query as it came. The last
+    // request's validator is kept with the module under those inputs, so a
+    // reload, which revalidates every module of the page with the same
+    // inputs, is answered 304 with no body built or hashed. The body itself
+    // is not kept: it is the module's code over again with its map in
+    // base64, and the cache's budget is better spent on modules.
+    let classic = crate::runtime_env::classic_script_request(headers);
+    let env_generation = state.runtime_env.as_ref().map_or(0, |env| env.generation());
+    let served = state
+        .memory
+        .lock()
+        .unwrap()
+        .served(url, &module, query, classic, env_generation);
+    let (etag, body) = match served {
+        Some(etag) => (etag, None),
+        None => {
+            let body = compiled_body(state, &module, base_url, url, query, classic);
+            // The validator is the served body's, as Vite's is of its
+            // transformed code (the transform result's `etag` hashes the
+            // code it serves, the import analysis's HMR glue in it). Not the
+            // compile key's: the key is of the compile's inputs (the source,
+            // the url, the stamps of the imports and the settings), and the
+            // output can change with none of them: an import that resolves
+            // elsewhere once a package's `exports` moved a target (a
+            // dependency of the workspace, after the restart its
+            // package.json makes), or a glob whose matches changed. A
+            // browser holding the old copy sent the key back, was answered
+            // 304, and ran code that imported a path the server no longer
+            // had. The whole body rather than the compiled code alone: the
+            // glue, the env values a classic script gets inline and the map
+            // are in it, so the tag follows each with no stamp of its own,
+            // and an edit that moves only the map (a type annotation, which
+            // the compile drops) reaches the browser, where Vite's `send`,
+            // appending the map after its comparison, answers 304.
+            //
+            // A url with a query is validated too (`?import`, `?react`,
+            // `?worker_file`), as Vite's `send` validates every transform
+            // request. The HMR `t=` buster is a url the browser has no copy
+            // of.
+            let etag = crate::etag::weak_etag(&blake3::hash(body.as_bytes()).to_hex()[..16]);
+            let etag = HeaderValue::from_str(&etag).expect("a weak etag is ASCII");
+            state.memory.lock().unwrap().set_served(
+                url,
+                &module,
+                ServedBody {
+                    fingerprint: ServedFingerprint {
+                        query: query.map(str::to_string),
+                        classic,
+                        env_generation,
+                    },
+                    etag: etag.clone(),
+                },
+            );
+            (etag, Some(body))
+        }
+    };
+    if crate::etag::not_modified(headers, etag.to_str().unwrap_or("")) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            ],
+        )
+            .into_response();
+    }
+    let body = body.unwrap_or_else(|| compiled_body(state, &module, base_url, url, query, classic));
+
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/javascript"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (header::ETAG, etag),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// The body a compiled module is served as: the hot context and refresh
+/// glue around its code, the runtime env's values where a classic script or
+/// worker needs them inline, the worker prelude, and its map as a data url.
+/// `url` is the module's url with the HMR stamp stripped, `query` the
+/// request's own; `classic` whether a classic script asked.
+fn compiled_body(
+    state: &ServerState,
+    module: &CachedModule,
+    base_url: &str,
+    url: &str,
+    query: Option<&str>,
+    classic: bool,
+) -> String {
     // A classic script cannot hold the runtime env module's static import:
     // it gets the values inline.
-    let inline_env = state.runtime_env.as_ref().filter(|env| {
-        crate::runtime_env::classic_script_request(headers) && env.imported_by(&module.code)
-    });
-
-    let mut body = if module.kind == "svelte" {
-        format!("{}{}", svelte_hot_glue(url, &state.oj_paths), module.code)
-    } else {
-        let ctx_predefined = module.hot.is_some();
-        let mut body = if ctx_predefined {
-            // The module reads import.meta.hot itself: define the context before its
-            // body runs; the refresh glue below REUSES it (a re-declare is a SyntaxError).
-            let full = match query {
-                Some(q) if !q.is_empty() => format!("{base_url}?{q}"),
-                _ => base_url.to_string(),
-            };
-            format!(
-                "{}{}",
-                svelte_hot_glue(&strip_hmr_timestamp(&full), &state.oj_paths),
-                module.code
-            )
-        } else {
-            module.code.clone()
-        };
-        body.push_str(&hot_glue(
-            base_url,
-            query,
-            module.is_boundary,
-            ctx_predefined,
-            &state.oj_paths,
-        ));
-        body
-    };
-    // A classic worker cannot hold the runtime env module's static import.
-    if let Some(env) = &state.runtime_env {
-        body = match inline_env {
-            Some(env) => env.inlined(body),
-            None => crate::runtime_env::worker_body(env, url, body),
-        };
-    }
+    let inline_env = state
+        .runtime_env
+        .as_ref()
+        .filter(|env| classic && env.imported_by(&module.code));
     // A `?worker_file&type=<type>` module gets vite:worker's env prelude; its
     // map moves down by the prelude's lines.
     let prelude = worker_file_prelude(
@@ -775,61 +838,73 @@ async fn serve_compiled_from(
         &crate::start_dev_url_base(state.base.as_deref().unwrap_or("/")),
         &state.vite_env_js,
     );
-    let map_json = match (&prelude, &module.map_json) {
-        (Some(p), Some(map)) => Some(shift_map_lines(map, p.matches('\n').count())),
-        _ => module.map_json.clone(),
+    let (banner, glue) = if module.kind == "svelte" {
+        (svelte_hot_glue(url, &state.oj_paths), String::new())
+    } else {
+        let ctx_predefined = module.hot.is_some();
+        let banner = if ctx_predefined {
+            // The module reads import.meta.hot itself: define the context before its
+            // body runs; the refresh glue below REUSES it (a re-declare is a SyntaxError).
+            let stamp = crate::hmr::is_hmr_timestamp;
+            let full = match query {
+                Some(q) if !q.is_empty() => {
+                    crate::hmr::joined_without_query_params(base_url, q, stamp)
+                }
+                _ => base_url.to_string(),
+            };
+            svelte_hot_glue(&full, &state.oj_paths)
+        } else {
+            String::new()
+        };
+        let glue = hot_glue(
+            base_url,
+            query,
+            module.is_boundary,
+            ctx_predefined,
+            &state.oj_paths,
+        );
+        (banner, glue)
     };
-    if let Some(prelude) = prelude {
-        body.insert_str(0, &prelude);
+    let map_json: Option<Cow<'_, str>> = match (&prelude, &module.map_json) {
+        (Some(p), Some(map)) => Some(Cow::Owned(shift_map_lines(map, p.matches('\n').count()))),
+        (None, Some(map)) => Some(Cow::Borrowed(map)),
+        (_, None) => None,
+    };
+    // One allocation for the whole body: the pieces, the prelude moved in
+    // front after the env step, and the map's base64 (4 bytes per 3).
+    let prelude_len = prelude.as_deref().map_or(0, str::len);
+    let map_len = map_json
+        .as_deref()
+        .map_or(0, |map| MAP_COMMENT.len() + map.len().div_ceil(3) * 4 + 1);
+    let capacity = prelude_len + banner.len() + module.code.len() + glue.len() + map_len;
+    let mut body = String::with_capacity(capacity);
+    body.push_str(&banner);
+    body.push_str(&module.code);
+    body.push_str(&glue);
+    // A classic worker cannot hold the runtime env module's static import.
+    if let Some(env) = &state.runtime_env {
+        body = match inline_env {
+            Some(env) => env.inlined(body),
+            None => crate::runtime_env::worker_body(env, url, body),
+        };
+    }
+    if let Some(prelude) = &prelude {
+        body.insert_str(0, prelude);
     }
     if let Some(map) = &map_json {
         // Vite builds the data URL per send (genSourceMapUrl); caches retain
         // the raw JSON, 25% smaller than base64.
-        body.push_str("\n//# sourceMappingURL=");
-        body.push_str(&oj_compiler::map_json_to_data_url(map));
+        use base64::Engine as _;
+        body.push_str(MAP_COMMENT);
+        base64::engine::general_purpose::STANDARD.encode_string(map.as_bytes(), &mut body);
         body.push('\n');
     }
-    // The validator is the served body's, as Vite's is of its transformed
-    // code (the transform result's `etag` hashes the code it serves, the
-    // import analysis's HMR glue in it). Not the compile key's: the key is
-    // of the compile's inputs (the source, the url, the stamps of the
-    // imports and the settings), and the output can change with none of
-    // them: an import that resolves elsewhere once a package's `exports`
-    // moved a target (a dependency of the workspace, after the restart its
-    // package.json makes), or a glob whose matches changed. A browser
-    // holding the old copy sent the key back, was answered 304, and ran
-    // code that imported a path the server no longer had. The whole body
-    // rather than the compiled code alone: the glue, the env values a
-    // classic script gets inline and the map are in it, so the tag follows
-    // each with no stamp of its own, and an edit that moves only the map (a
-    // type annotation, which the compile drops) reaches the browser, where
-    // Vite's `send`, appending the map after its comparison, answers 304.
-    //
-    // A url with a query is validated too (`?import`, `?react`,
-    // `?worker_file`), as Vite's `send` validates every transform request.
-    // The HMR `t=` buster is a url the browser has no copy of.
-    let etag = crate::etag::weak_etag(&blake3::hash(body.as_bytes()).to_hex()[..16]);
-    if crate::etag::not_modified(headers, &etag) {
-        return (
-            StatusCode::NOT_MODIFIED,
-            [
-                (header::ETAG, etag),
-                (header::CACHE_CONTROL, "no-cache".to_string()),
-            ],
-        )
-            .into_response();
-    }
-
-    (
-        [
-            (header::CONTENT_TYPE, "text/javascript".to_string()),
-            (header::CACHE_CONTROL, "no-cache".to_string()),
-            (header::ETAG, etag),
-        ],
-        body,
-    )
-        .into_response()
+    body
 }
+
+/// What precedes a served module's map (`oj_compiler::map_json_to_data_url`'s
+/// prefix, after the comment).
+const MAP_COMMENT: &str = "\n//# sourceMappingURL=data:application/json;base64,";
 
 /// A source map whose generated code moved down `lines` lines.
 pub(crate) fn shift_map_lines(map_json: &str, lines: usize) -> String {

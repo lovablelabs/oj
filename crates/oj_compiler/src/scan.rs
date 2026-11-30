@@ -20,9 +20,53 @@ pub(crate) static F_IMPORT_META_GLOB: LazyLock<Finder<'static>> =
 pub(crate) static F_IMPORT_PAREN: LazyLock<Finder<'static>> =
     LazyLock::new(|| Finder::new("import("));
 
+pub(crate) static F_IMPORT: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new("import"));
+
+pub(crate) static F_EXPORT: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new("export"));
+
 /// True if `source` contains the needle, via the SIMD memmem finder.
 pub(crate) fn scan(finder: &Finder<'static>, source: &str) -> bool {
     finder.find(source.as_bytes()).is_some()
+}
+
+/// Appends `s` as a JSON string literal, escaped as serde_json prints one
+/// (the two delimiters and the control characters, nothing else), without
+/// the `Value` such a print used to go through.
+pub(crate) fn push_json_string(out: &mut String, s: &str) {
+    out.reserve(s.len() + 2);
+    out.push('"');
+    let mut plain = 0;
+    for (i, byte) in s.bytes().enumerate() {
+        let escape: &str = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            0..=0x1f => "",
+            _ => continue,
+        };
+        out.push_str(&s[plain..i]);
+        if escape.is_empty() {
+            out.push_str("\\u00");
+            out.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
+            out.push(char::from(b"0123456789abcdef"[usize::from(byte & 0xf)]));
+        } else {
+            out.push_str(escape);
+        }
+        plain = i + 1;
+    }
+    out.push_str(&s[plain..]);
+    out.push('"');
+}
+
+/// `s` as a JSON string literal (see [`push_json_string`]).
+pub(crate) fn json_string(s: &str) -> String {
+    let mut out = String::new();
+    push_json_string(&mut out, s);
+    out
 }
 
 /// Runs `f` on the parsed module; empty when the path has no JS/TS type or the
@@ -113,7 +157,7 @@ impl SpecifierEdits {
         let mut last = 0;
         for (start, end, spec) in &self.0 {
             out.push_str(&source_text[last..*start as usize]);
-            out.push_str(&serde_json::Value::String(spec.clone()).to_string());
+            push_json_string(&mut out, spec);
             last = *end as usize;
         }
         out.push_str(&source_text[last..]);
@@ -204,6 +248,27 @@ impl<'a> Visit<'a> for EditCollector<'_> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_json_string_is_escaped_as_serde_json_prints_one() {
+        for s in [
+            "",
+            "plain",
+            "quote \" slash \\ tab \t nl \n cr \r bs \u{8} ff \u{c}",
+            "controls \u{0}\u{1}\u{1f} del \u{7f} sep \u{2028} é 日本 \u{1F600}",
+            "/@fs/C:\\path\\to\\x.js?v=1&t=\"2\"",
+        ] {
+            assert_eq!(
+                json_string(s),
+                serde_json::Value::String(s.to_string()).to_string()
+            );
+        }
+        let edits = SpecifierEdits(vec![(14, 19, "a\"\n".to_string())]);
+        assert_eq!(
+            edits.apply("import a from 'dep';"),
+            "import a from \"a\\\"\\n\";"
+        );
+    }
 
     /// A template literal without a substitution is a literal specifier;
     /// one with a substitution is not.

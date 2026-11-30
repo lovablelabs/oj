@@ -3,7 +3,7 @@
 //! dev endpoints. oj claims the plugin by name and runs this in its place.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use memchr::memmem::Finder;
 use oxc_allocator::Allocator;
@@ -368,7 +368,7 @@ impl StylexPlugin {
     }
 
     /// `processStylexRules` over every recorded module, or `None` with none.
-    pub fn stylesheet(&self) -> Result<Option<String>, String> {
+    pub fn stylesheet(&self) -> Result<Option<Arc<str>>, String> {
         let mut registry = self.registry.lock().unwrap();
         if registry.file_count() == 0 {
             return Ok(None);
@@ -870,7 +870,7 @@ mod tests {
         let plain = "export const styles = { root: 'plain' };\n";
         assert!(!p.handles("/app/src/a.ts", plain));
         assert!(p.clear_module_rules("/app/src/a.ts"));
-        assert_eq!(p.stylesheet().unwrap().unwrap(), ".xju2f9n{color:blue}");
+        assert_eq!(&*p.stylesheet().unwrap().unwrap(), ".xju2f9n{color:blue}");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // Nothing recorded, nothing to clear: no change, no notification.
@@ -1129,7 +1129,7 @@ mod tests {
             !p.set_module_rules("/app/src/a.ts", rules),
             "same rules, no change"
         );
-        assert_eq!(p.stylesheet().unwrap().unwrap(), ".x1e2nbdu{color:red}");
+        assert_eq!(&*p.stylesheet().unwrap().unwrap(), ".x1e2nbdu{color:red}");
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = std::sync::Arc::clone(&calls);
         p.set_change_listener(std::sync::Arc::new(move || {

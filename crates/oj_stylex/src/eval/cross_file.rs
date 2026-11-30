@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use crate::hash::hash;
+use crate::hash::{hash, push_hash};
 use crate::module_resolution::gen_file_based_identifier;
 use crate::options::ResolvedOptions;
 
@@ -93,12 +93,16 @@ impl VarGroupProxy {
             return format!("var({key})");
         }
         let group = &*self.group;
-        let hashed = hash(&gen_file_based_identifier(
-            &group.file_name,
-            &group.export_name,
-            Some(key),
-        ));
-        format!("var(--{}{hashed})", group.class_name_prefix)
+        // `var(--` + prefix + a base36 hash of at most 7 digits + `)`.
+        let mut out = String::with_capacity(6 + group.class_name_prefix.len() + 8);
+        out.push_str("var(--");
+        out.push_str(&group.class_name_prefix);
+        push_hash(
+            &mut out,
+            &gen_file_based_identifier(&group.file_name, &group.export_name, Some(key)),
+        );
+        out.push(')');
+        out
     }
 }
 

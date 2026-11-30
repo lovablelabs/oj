@@ -1,5 +1,6 @@
 // parity: stylex-0.19.2 packages/@stylexjs/babel-plugin/src/index.js processStylexRules
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -709,35 +710,83 @@ fn adjust_const_at_rule_priority(ltr: &str, priority: f64, consts: &PreparedCons
     adjusted
 }
 
-// Cache UTF-16 units of the class name (legacy) or const-substituted rule text
-// once. In the latter case, the declaration and property name are subranges of
-// the same buffer, so every string tie-break uses exactly one order.
+// The sort text of a rule, the class name (legacy) or the const-substituted
+// rule text, compared in UTF-16 code-unit order as JS compares strings. The
+// declaration and property name are subranges of the same buffer, so every
+// string tie-break uses exactly one order. ASCII text orders the same by
+// byte, so it is kept as its bytes; only a non-ASCII rule carries code units.
+enum RuleText {
+    Ascii(Box<str>),
+    Utf16(Vec<u16>),
+}
+
+/// A view of one `RuleText` range, comparable across the two encodings.
+enum Units<'a> {
+    Ascii(&'a [u8]),
+    Utf16(&'a [u16]),
+}
+
+impl Units<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Units::Ascii(a), Units::Ascii(b)) => a.cmp(b),
+            (Units::Utf16(a), Units::Utf16(b)) => a.cmp(b),
+            (Units::Ascii(a), Units::Utf16(b)) => {
+                a.iter().map(|&unit| u16::from(unit)).cmp(b.iter().copied())
+            }
+            (Units::Utf16(a), Units::Ascii(b)) => {
+                a.iter().copied().cmp(b.iter().map(|&unit| u16::from(unit)))
+            }
+        }
+    }
+}
+
 struct RuleKey {
-    text: Vec<u16>,
+    text: RuleText,
+    /// Offsets into `text`: bytes for ASCII, code units otherwise.
     declaration_start: usize,
     name: std::ops::Range<usize>,
 }
 
 impl RuleKey {
     fn for_text(class_name: &str, ltr: &str, legacy: bool) -> Self {
-        if legacy {
-            let text: Vec<u16> = class_name.encode_utf16().collect();
+        let text = if legacy { class_name } else { ltr };
+        let (name, declaration_start) = if legacy {
+            (0..0, text.len())
+        } else {
+            let (name_start, name_len) = declared_name_range(ltr);
+            (
+                name_start..name_start + name_len,
+                ltr.len() - decl_slice(ltr).len(),
+            )
+        };
+        if text.is_ascii() {
             return Self {
-                declaration_start: text.len(),
-                text,
-                name: 0..0,
+                text: RuleText::Ascii(Box::from(text)),
+                declaration_start,
+                name,
             };
         }
-        let (name_start, name_len) = declared_name_range(ltr);
-        let declaration_start = ltr.len() - decl_slice(ltr).len();
-        let name_start_units = ltr[..name_start].encode_utf16().count();
-        let name_len_units = ltr[name_start..name_start + name_len]
-            .encode_utf16()
-            .count();
+        let units = |s: &str| s.encode_utf16().count();
+        let name_start_units = units(&text[..name.start]);
         Self {
-            text: ltr.encode_utf16().collect(),
-            declaration_start: ltr[..declaration_start].encode_utf16().count(),
-            name: name_start_units..name_start_units + name_len_units,
+            text: RuleText::Utf16(text.encode_utf16().collect()),
+            declaration_start: units(&text[..declaration_start]),
+            name: name_start_units..name_start_units + units(&text[name.clone()]),
+        }
+    }
+
+    fn units(&self, range: std::ops::Range<usize>) -> Units<'_> {
+        match &self.text {
+            RuleText::Ascii(text) => Units::Ascii(&text.as_bytes()[range]),
+            RuleText::Utf16(text) => Units::Utf16(&text[range]),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.text {
+            RuleText::Ascii(text) => text.len(),
+            RuleText::Utf16(text) => text.len(),
         }
     }
 
@@ -747,13 +796,14 @@ impl RuleKey {
         width: Option<&WidthSortKey>,
         other_width: Option<&WidthSortKey>,
     ) -> Ordering {
-        self.text[self.name.clone()]
-            .cmp(&other.text[other.name.clone()])
+        self.units(self.name.clone())
+            .cmp(&other.units(other.name.clone()))
             .then_with(|| compare_width_sort_keys(width, other_width, default_locale_cmp))
             .then_with(|| {
-                self.text[self.declaration_start..].cmp(&other.text[other.declaration_start..])
+                self.units(self.declaration_start..self.len())
+                    .cmp(&other.units(other.declaration_start..other.len()))
             })
-            .then_with(|| self.text.cmp(&other.text))
+            .then_with(|| self.units(0..self.len()).cmp(&other.units(0..other.len())))
     }
 }
 
@@ -1370,6 +1420,9 @@ struct IncrState {
     pool: Option<PreparedPool>,
     sorted: Vec<(u32, u32)>,
     owners: Option<RuleOwners>,
+    /// The last render's length: the next one, a few rules apart, sizes
+    /// its buffer from it.
+    last_len: Cell<usize>,
 }
 
 const MAX_INCR_STATES: usize = 4;
@@ -1380,7 +1433,7 @@ const MAX_INCR_STATES: usize = 4;
 pub struct RuleRegistry {
     files: BTreeMap<String, Vec<StylexRule>>,
     generation: u64,
-    cache: Option<(u64, AssembleConfig, Result<String, AssembleError>)>,
+    cache: Option<(u64, AssembleConfig, Result<Arc<str>, AssembleError>)>,
     incr: Vec<IncrState>,
 }
 
@@ -1435,7 +1488,9 @@ impl RuleRegistry {
         self.files.values().flatten().cloned().collect()
     }
 
-    pub fn emit(&mut self, cfg: &AssembleConfig) -> Result<String, AssembleError> {
+    /// The sheet, shared with the cache that answers the next call for the
+    /// same generation and config.
+    pub fn emit(&mut self, cfg: &AssembleConfig) -> Result<Arc<str>, AssembleError> {
         if let Some((generation, cached_cfg, result)) = &self.cache
             && *generation == self.generation
             && cached_cfg == cfg
@@ -1462,6 +1517,7 @@ impl RuleRegistry {
             }
             None => assemble(&self.all_rules(), cfg),
         };
+        let result = result.map(Arc::from);
         self.cache = Some((self.generation, cfg.clone(), result.clone()));
         result
     }
@@ -1475,18 +1531,37 @@ impl RuleRegistry {
             return None;
         }
 
-        let mut raw_consts: Vec<(String, ConstVal)> = Vec::new();
+        // The resolved constants are a function of every file's declarations
+        // in rank order: when no dirty file's changed, they stand as they are.
+        let mut decls_changed = false;
         for (rank, path) in state.paths.iter().enumerate() {
-            if state.dirty.contains(path) {
-                let rules = files.get(path)?;
-                raw_consts.extend(rules.iter().filter(|r| is_const_rule(r)).map(const_decl));
-            } else {
-                raw_consts.extend(state.files[rank].const_decls.iter().cloned());
+            if !state.dirty.contains(path) {
+                continue;
+            }
+            let rules = files.get(path)?;
+            let mut fresh = rules.iter().filter(|r| is_const_rule(r)).map(const_decl);
+            let stored = &state.files[rank].const_decls;
+            if fresh.by_ref().take(stored.len()).ne(stored.iter().cloned())
+                || fresh.next().is_some()
+            {
+                decls_changed = true;
+                break;
             }
         }
-        let resolved = collect_resolved_consts(raw_consts.into_iter()).ok()?;
-        if resolved != state.consts {
-            return None;
+        if decls_changed {
+            let mut raw_consts: Vec<(String, ConstVal)> = Vec::new();
+            for (rank, path) in state.paths.iter().enumerate() {
+                if state.dirty.contains(path) {
+                    let rules = files.get(path)?;
+                    raw_consts.extend(rules.iter().filter(|r| is_const_rule(r)).map(const_decl));
+                } else {
+                    raw_consts.extend(state.files[rank].const_decls.iter().cloned());
+                }
+            }
+            let resolved = collect_resolved_consts(raw_consts.into_iter()).ok()?;
+            if resolved != state.consts {
+                return None;
+            }
         }
 
         let dirty = std::mem::take(&mut state.dirty);
@@ -1637,6 +1712,7 @@ impl RuleRegistry {
             pool,
             sorted,
             owners,
+            last_len: Cell::new(0),
         });
     }
 }
@@ -1683,7 +1759,11 @@ type SlotMap = HashMap<u64, (u32, Vec<u32>), BuildHasherDefault<IdentityHasher>>
 
 fn render(state: &IncrState) -> String {
     let IncrState {
-        cfg, files, sorted, ..
+        cfg,
+        files,
+        sorted,
+        last_len,
+        ..
     } = state;
     let (use_layers_on, _, _, layer_prefix) = layer_parts(cfg);
 
@@ -1753,7 +1833,8 @@ fn render(state: &IncrState) -> String {
     };
     let logical = logical_float_block(files.iter().any(|f| f.logical_float));
 
-    let mut out = String::with_capacity(logical.len() + header.len() + 64 * sorted.len().min(8192));
+    let guess = logical.len() + header.len() + 64 * sorted.len().min(8192);
+    let mut out = String::with_capacity(last_len.get().max(guess));
     out.push_str(&logical);
     out.push_str(&header);
     for (index, group) in groups.iter().enumerate() {
@@ -1795,12 +1876,63 @@ fn render(state: &IncrState) -> String {
             }
         }
     }
+    last_len.set(out.len());
     out
 }
 
 #[cfg(test)]
 mod preparation_tests {
     use super::*;
+
+    /// An ASCII key compares as its bytes, any other as UTF-16 code units,
+    /// and a mixed set orders as comparing every key's code units would:
+    /// U+FFFF sorts after an astral character's surrogates, not before it.
+    #[test]
+    fn rule_keys_order_as_utf16_across_encodings() {
+        let rules = [
+            ".xa{color:red}",
+            ".xa{color:\u{e9}}",
+            ".x\u{e9}{color:red}",
+            ".xa{color:\u{1F600}}",
+            ".xa{color:\u{ffff}}",
+            ".xb{color:red}",
+            ".xa{content:\"z\"}",
+        ];
+        let units = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        // The legacy sort reads the class name alone: the whole text here.
+        let mut legacy = rules.to_vec();
+        legacy.sort_by(|a, b| {
+            RuleKey::for_text(a, a, true).cmp(&RuleKey::for_text(b, b, true), None, None)
+        });
+        let mut expected = rules.to_vec();
+        expected.sort_by_key(|r| units(r));
+        assert_eq!(legacy, expected);
+        // The rule sort reads the property name, then the declaration, then
+        // the whole rule.
+        let mut sorted = rules.to_vec();
+        sorted.sort_by(|a, b| {
+            RuleKey::for_text("", a, false).cmp(&RuleKey::for_text("", b, false), None, None)
+        });
+        let mut expected = rules.to_vec();
+        expected.sort_by_key(|r| {
+            let (name_start, name_len) = declared_name_range(r);
+            let declaration_start = r.len() - decl_slice(r).len();
+            (
+                units(&r[name_start..name_start + name_len]),
+                units(&r[declaration_start..]),
+                units(r),
+            )
+        });
+        assert_eq!(sorted, expected);
+        assert!(matches!(
+            RuleKey::for_text("", rules[0], false).text,
+            RuleText::Ascii(_)
+        ));
+        assert!(matches!(
+            RuleKey::for_text("", rules[1], false).text,
+            RuleText::Utf16(_)
+        ));
+    }
 
     #[test]
     fn shared_rule_survives_until_its_last_owner_is_removed() {
@@ -1824,7 +1956,10 @@ mod preparation_tests {
             registry.set_file_rules(&format!("{rank:03}.ts"), vec![]);
             let css = registry.emit(&cfg).unwrap();
             assert_eq!(css.is_empty(), rank == 63);
-            assert_eq!(Ok(css), assemble(&registry.all_rules(), &cfg));
+            assert_eq!(
+                Ok(String::from(&*css)),
+                assemble(&registry.all_rules(), &cfg)
+            );
         }
         assert!(registry.incr[0].owners.as_ref().unwrap().is_empty());
     }
@@ -1924,7 +2059,10 @@ mod preparation_tests {
                 &format!("{i:03}.ts"),
                 (1 + i * 8..1 + (i + 1) * 8).map(rule).collect(),
             );
-            assert_eq!(registry.emit(&cfg), assemble(&registry.all_rules(), &cfg));
+            assert_eq!(
+                registry.emit(&cfg).map(|css| css.to_string()),
+                assemble(&registry.all_rules(), &cfg)
+            );
         }
         assert!(registry.incr[0].pool.is_none());
     }

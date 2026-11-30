@@ -15,35 +15,36 @@ pub enum Kind {
 }
 
 // Flat node shape mirroring the JS objects; unused fields stay at defaults.
+// The texts borrow the parsed input until a normalizer rewrites one.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Node {
+pub struct Node<'a> {
     pub kind: Kind,
-    pub value: String,
+    pub value: Cow<'a, str>,
     pub source_index: usize,
     pub source_end_index: usize,
-    pub before: String,
-    pub after: String,
+    pub before: Cow<'a, str>,
+    pub after: Cow<'a, str>,
     pub quote: u8,
     pub unclosed: bool,
-    pub nodes: Vec<Node>,
+    pub nodes: Vec<Node<'a>>,
 }
 
-impl Node {
+impl<'a> Node<'a> {
     fn new(kind: Kind) -> Self {
         Node {
             kind,
-            value: String::new(),
+            value: Cow::Borrowed(""),
             source_index: 0,
             source_end_index: 0,
-            before: String::new(),
-            after: String::new(),
+            before: Cow::Borrowed(""),
+            after: Cow::Borrowed(""),
             quote: 0,
             unclosed: false,
             nodes: Vec::new(),
         }
     }
 
-    fn leaf(kind: Kind, value: String, source_index: usize, source_end_index: usize) -> Self {
+    fn leaf(kind: Kind, value: Cow<'a, str>, source_index: usize, source_end_index: usize) -> Self {
         Node {
             value,
             source_index,
@@ -53,8 +54,25 @@ impl Node {
     }
 }
 
-fn utf8(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+/// The input's text over `start..end`. Every token is a span of the input:
+/// the closer an unclosed string or `url()` is given sits past the last
+/// token's end. A span off a character boundary (none is: tokens break on
+/// ASCII bytes) would read lossily, as the JS does.
+fn text(input: &str, start: usize, end: usize) -> Cow<'_, str> {
+    match input.get(start..end) {
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Owned(String::from_utf8_lossy(&input.as_bytes()[start..end]).into_owned()),
+    }
+}
+
+/// The one-byte operator or divider `code` spells.
+fn punct(code: u8) -> &'static str {
+    match code {
+        b'/' => "/",
+        b'*' => "*",
+        b',' => ",",
+        _ => ":",
+    }
 }
 
 fn find_byte(haystack: &[u8], needle: u8, from: usize) -> Option<usize> {
@@ -74,7 +92,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|i| i + from)
 }
 
-fn tokens<'a>(stack: &'a mut [Node], root: &'a mut Vec<Node>) -> &'a mut Vec<Node> {
+fn tokens<'s, 'a>(stack: &'s mut [Node<'a>], root: &'s mut Vec<Node<'a>>) -> &'s mut Vec<Node<'a>> {
     match stack.last_mut() {
         Some(top) => &mut top.nodes,
         None => root,
@@ -90,22 +108,22 @@ pub(crate) fn is_unicode_range(token: &[u8]) -> bool {
             .all(|c| c.is_ascii_hexdigit() || *c == b'?' || *c == b'-')
 }
 
-pub fn parse(input: &str) -> Vec<Node> {
+pub fn parse(input: &str) -> Vec<Node<'_>> {
     // The buffer can grow (unclosed string/url get a synthetic closer); `max`
     // stays at the original length, exactly like upstream's captured `value.length`.
     let mut value: Cow<[u8]> = Cow::Borrowed(input.as_bytes());
     let max = value.len();
     let mut pos: usize = 0;
 
-    let mut root: Vec<Node> = Vec::new();
-    let mut stack: Vec<Node> = Vec::new();
+    let mut root: Vec<Node<'_>> = Vec::new();
+    let mut stack: Vec<Node<'_>> = Vec::new();
     // Upstream's `parent` is undefined until the first function opens and stays
     // the root wrapper afterwards; that changes the whitespace-before-'/' rule.
     let mut entered_function = false;
 
-    let mut name = String::new();
-    let mut before_pending = String::new();
-    let mut after_pending = String::new();
+    let mut name: Cow<'_, str> = Cow::Borrowed("");
+    let mut before_pending: Cow<'_, str> = Cow::Borrowed("");
+    let mut after_pending: Cow<'_, str> = Cow::Borrowed("");
 
     while pos < max {
         let code = value[pos];
@@ -117,7 +135,7 @@ pub fn parse(input: &str) -> Vec<Node> {
             while value.get(next).is_some_and(|c| *c <= 32) {
                 next += 1;
             }
-            let token = utf8(&value[pos..next]);
+            let token = text(input, pos, next);
             let next_code = value.get(next).copied();
             let in_function = !stack.is_empty();
             let slash_takes_before = match stack.last() {
@@ -168,7 +186,7 @@ pub fn parse(input: &str) -> Vec<Node> {
             }
             let mut node = Node::leaf(
                 Kind::Str,
-                utf8(&value[pos + 1..next]),
+                text(input, pos + 1, next),
                 pos,
                 if unclosed { next } else { next + 1 },
             );
@@ -191,7 +209,7 @@ pub fn parse(input: &str) -> Vec<Node> {
                 }
             };
             if next > pos + 2 {
-                node.value = utf8(&value[pos + 2..next]);
+                node.value = text(input, pos + 2, next);
             }
             tokens(&mut stack, &mut root).push(node);
             pos = next + 2;
@@ -199,7 +217,7 @@ pub fn parse(input: &str) -> Vec<Node> {
             // operator word directly inside calc()
             let node = Node::leaf(
                 Kind::Word,
-                (code as char).to_string(),
+                Cow::Borrowed(punct(code)),
                 pos - before_pending.len(),
                 pos + 1,
             );
@@ -208,11 +226,11 @@ pub fn parse(input: &str) -> Vec<Node> {
         } else if code == b'/' || code == b',' || code == b':' {
             let mut node = Node::leaf(
                 Kind::Div,
-                (code as char).to_string(),
+                Cow::Borrowed(punct(code)),
                 pos - before_pending.len(),
                 pos + 1,
             );
-            node.before = std::mem::take(&mut before_pending);
+            node.before = std::mem::replace(&mut before_pending, Cow::Borrowed(""));
             tokens(&mut stack, &mut root).push(node);
             pos += 1;
         } else if code == b'(' {
@@ -223,8 +241,8 @@ pub fn parse(input: &str) -> Vec<Node> {
             let paren_open = pos;
             let mut func = Node::new(Kind::Func);
             func.source_index = pos - name.len();
-            func.value = std::mem::take(&mut name);
-            func.before = utf8(&value[paren_open + 1..next]);
+            func.value = std::mem::replace(&mut name, Cow::Borrowed(""));
+            func.before = text(input, paren_open + 1, next);
             let code_at_next = value.get(next).copied();
             pos = next;
 
@@ -263,7 +281,7 @@ pub fn parse(input: &str) -> Vec<Node> {
                     if pos != whitespace_pos + 1 {
                         func.nodes = vec![Node::leaf(
                             Kind::Word,
-                            utf8(&value[pos..whitespace_pos + 1]),
+                            text(input, pos, whitespace_pos + 1),
                             pos,
                             whitespace_pos + 1,
                         )];
@@ -271,12 +289,12 @@ pub fn parse(input: &str) -> Vec<Node> {
                     if func.unclosed && whitespace_pos + 1 != next2 {
                         func.nodes.push(Node::leaf(
                             Kind::Space,
-                            utf8(&value[whitespace_pos + 1..next2]),
+                            text(input, whitespace_pos + 1, next2),
                             whitespace_pos + 1,
                             next2,
                         ));
                     } else {
-                        func.after = utf8(&value[whitespace_pos + 1..next2]);
+                        func.after = text(input, whitespace_pos + 1, next2);
                     }
                 }
                 pos = next2 + 1;
@@ -290,7 +308,7 @@ pub fn parse(input: &str) -> Vec<Node> {
         } else if code == b')' && !stack.is_empty() {
             pos += 1;
             let mut func = stack.pop().expect("checked non-empty");
-            func.after = std::mem::take(&mut after_pending);
+            func.after = std::mem::replace(&mut after_pending, Cow::Borrowed(""));
             func.source_end_index = pos;
             tokens(&mut stack, &mut root).push(func);
         } else {
@@ -320,7 +338,7 @@ pub fn parse(input: &str) -> Vec<Node> {
                 }
                 cur = c;
             }
-            let token = utf8(&value[pos..next.min(value.len())]);
+            let token = text(input, pos, next.min(max));
             if value.get(next) == Some(&b'(') {
                 name = token;
             } else if is_unicode_range(token.as_bytes()) {
@@ -345,7 +363,7 @@ pub fn parse(input: &str) -> Vec<Node> {
     root
 }
 
-pub fn walk<F: FnMut(&mut Node)>(nodes: &mut [Node], f: &mut F) {
+pub fn walk<'a, F: FnMut(&mut Node<'a>)>(nodes: &mut [Node<'a>], f: &mut F) {
     for node in nodes.iter_mut() {
         f(node);
         if node.kind == Kind::Func {
@@ -356,7 +374,7 @@ pub fn walk<F: FnMut(&mut Node)>(nodes: &mut [Node], f: &mut F) {
 
 /// `walk` with postcss-value-parser's early exit: a callback returning
 /// `false` keeps the walk out of that function's arguments.
-pub fn walk_pruned<F: FnMut(&mut Node) -> bool>(nodes: &mut [Node], f: &mut F) {
+pub fn walk_pruned<'a, F: FnMut(&mut Node<'a>) -> bool>(nodes: &mut [Node<'a>], f: &mut F) {
     for node in nodes.iter_mut() {
         if f(node) && node.kind == Kind::Func {
             walk_pruned(&mut node.nodes, f);
@@ -364,13 +382,13 @@ pub fn walk_pruned<F: FnMut(&mut Node) -> bool>(nodes: &mut [Node], f: &mut F) {
     }
 }
 
-pub fn stringify(nodes: &[Node]) -> String {
+pub fn stringify(nodes: &[Node<'_>]) -> String {
     stringify_with_capacity(nodes, 0)
 }
 
 /// `stringify` into a buffer sized up front (the source length is a tight
 /// guess: normalization mostly removes bytes).
-pub fn stringify_with_capacity(nodes: &[Node], capacity: usize) -> String {
+pub fn stringify_with_capacity(nodes: &[Node<'_>], capacity: usize) -> String {
     let mut out = String::with_capacity(capacity);
     for node in nodes {
         stringify_node(node, &mut out);
@@ -378,7 +396,7 @@ pub fn stringify_with_capacity(nodes: &[Node], capacity: usize) -> String {
     out
 }
 
-fn stringify_node(node: &Node, out: &mut String) {
+fn stringify_node(node: &Node<'_>, out: &mut String) {
     match node.kind {
         Kind::Word | Kind::Space | Kind::UnicodeRange => out.push_str(&node.value),
         Kind::Str => {

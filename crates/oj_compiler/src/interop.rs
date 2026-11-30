@@ -21,6 +21,34 @@ use oxc_span::{SourceType, Span};
 /// Over-collection is harmless (the probe returns None).
 pub fn bare_import_specifiers(source: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    each_import_literal(source, |found| {
+        if let Found::Literal(spec) = found {
+            if !spec.is_empty()
+                && !spec.starts_with('.')
+                && !spec.starts_with('/')
+                && !out.iter().any(|o| o == spec)
+            {
+                out.push(spec.to_string());
+            }
+        }
+        false
+    });
+    out
+}
+
+/// A quoted specifier the scan found after `from` or `import`.
+enum Found<'s> {
+    /// The literal as written, which is its value: no escape in it.
+    Literal(&'s str),
+    /// A literal with an escape, whose value only the parser knows.
+    Escaped,
+}
+
+/// Calls `f` with every quoted specifier after a `from` or `import` keyword
+/// (a static import, a re-export, `import()`), bare or not, until it returns
+/// true. A template literal with a substitution is no specifier and is not
+/// reported.
+fn each_import_literal<'s>(source: &'s str, mut f: impl FnMut(Found<'s>) -> bool) {
     let bytes = source.as_bytes();
     for kw in ["from", "import"] {
         let mut at = 0;
@@ -31,20 +59,29 @@ pub fn bare_import_specifiers(source: &str) -> Vec<String> {
                 continue;
             }
             let s = skip_trivia(source, at, kw == "import");
-            let Some(spec) = quoted_at(source, s) else {
+            let Some(found) = quoted_at(source, s) else {
                 continue;
             };
-            if !spec.is_empty()
-                && !spec.starts_with('.')
-                && !spec.starts_with('/')
-                && !spec.contains('\\')
-                && !out.iter().any(|o| o == spec)
-            {
-                out.push(spec.to_string());
+            if f(found) {
+                return;
             }
         }
     }
-    out
+}
+
+/// Whether an import of this source could need interop, read off the text
+/// without a parse: a specifier `may_need_interop` takes, or one with an
+/// escape in it, which only the parser reads as it is.
+fn may_import_interop(source: &str, may_need_interop: &dyn Fn(&str) -> bool) -> bool {
+    let mut candidate = false;
+    each_import_literal(source, |found| {
+        candidate = match found {
+            Found::Literal(spec) => may_need_interop(spec),
+            Found::Escaped => true,
+        };
+        candidate
+    });
+    candidate
 }
 
 /// A keyword match at `i`, not the tail of an identifier.
@@ -75,10 +112,10 @@ fn skip_trivia(source: &str, mut i: usize, parens: bool) -> usize {
     }
 }
 
-/// The contents of a '...' or "..." string starting at byte offset `s`, or
-/// of a template literal without a substitution or an escape (a literal
-/// specifier to Vite's import analysis too).
-fn quoted_at(source: &str, s: usize) -> Option<&str> {
+/// The '...' or "..." string starting at byte offset `s`, or the template
+/// literal without a substitution (a literal specifier to Vite's import
+/// analysis too).
+fn quoted_at(source: &str, s: usize) -> Option<Found<'_>> {
     let quote = match source.as_bytes().get(s)? {
         b'"' => '"',
         b'\'' => '\'',
@@ -87,7 +124,14 @@ fn quoted_at(source: &str, s: usize) -> Option<&str> {
     };
     let body = &source[s + 1..];
     let text = body.find(quote).map(|end| &body[..end])?;
-    (quote != '`' || !(text.contains("${") || text.contains('\\'))).then_some(text)
+    if quote == '`' && text.contains("${") {
+        return None;
+    }
+    Some(if text.contains('\\') {
+        Found::Escaped
+    } else {
+        Found::Literal(text)
+    })
 }
 
 /// How Node reads the importing file, which decides Vite's interop of a
@@ -192,6 +236,13 @@ pub fn rewrite_cjs_interop_logged(
     interop: &dyn Fn(&str) -> Option<InteropTarget>,
     warn: &mut dyn FnMut(String),
 ) -> Option<String> {
+    // The parse is spared when no specifier the text could import passes
+    // `may_need_interop`: it takes every specifier `interop` answers, so a
+    // re-export or an `import()`, which the passes below ask `interop`
+    // about directly, is covered too.
+    if !may_import_interop(source, may_need_interop) {
+        return None;
+    }
     let source_type = SourceType::from_path(path).unwrap_or_default();
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, source_type).parse();
@@ -1033,6 +1084,79 @@ mod tests {
     /// A pre-bundle imported from an ES module.
     fn run(src: &str) -> String {
         run_as(src, InteropKind::PreBundle, ImporterFormat::ESM).unwrap()
+    }
+
+    /// `rewrite_cjs_interop_logged` with `may_need_interop` recording what it
+    /// is asked, and `interop` mapping `./cjs.js` and `cjs-dep` to `URL`.
+    fn run_gated(src: &str, may_need_interop: &dyn Fn(&str) -> bool) -> Option<String> {
+        rewrite_cjs_interop_logged(
+            src,
+            Path::new("m.js"),
+            ImporterFormat::ESM,
+            &LaterTransforms::default(),
+            may_need_interop,
+            &|spec: &str| {
+                (spec == "./cjs.js" || spec == "cjs-dep")
+                    .then(|| InteropTarget::new(URL, InteropKind::Served))
+            },
+            &mut |_| {},
+        )
+    }
+
+    #[test]
+    fn a_module_with_no_interop_candidate_is_not_parsed() {
+        // The text's specifiers, relative and bare, static, re-exported and
+        // dynamic, are all put to `may_need_interop`; none passing, the
+        // parse never runs: `interop`, which a re-export asks directly off
+        // the parse, is never reached.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let out = rewrite_cjs_interop_logged(
+            "import a from \"./a\";\nexport { b } from \"./b\";\nconst c = import(\"c\");\n",
+            Path::new("m.js"),
+            ImporterFormat::ESM,
+            &LaterTransforms::default(),
+            &|spec: &str| {
+                asked.borrow_mut().push(spec.to_string());
+                false
+            },
+            &|_| panic!("the parse ran"),
+            &mut |_| {},
+        );
+        assert!(out.is_none());
+        assert_eq!(asked.into_inner(), ["./a", "./b", "c"]);
+    }
+
+    #[test]
+    fn a_relative_candidate_still_rewrites() {
+        let out = run_gated("import a from \"./cjs.js\";\na();\n", &|spec| {
+            spec == "./cjs.js"
+        })
+        .expect("rewritten");
+        assert!(out.contains(URL), "{out}");
+        assert!(run_gated("import a from \"./cjs.js\";\na();\n", &|_| false).is_none());
+    }
+
+    #[test]
+    fn a_bare_candidate_still_rewrites() {
+        let out = run_gated("import a from \"cjs-dep\";\na();\n", &|spec| {
+            spec == "cjs-dep"
+        })
+        .expect("rewritten");
+        assert!(out.contains(URL), "{out}");
+    }
+
+    #[test]
+    fn an_escaped_specifier_goes_to_the_parse() {
+        // `"cjs-dep"` is `cjs-dep` to the parser; the scan cannot tell,
+        // so the parse decides and the import is rewritten.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let out = run_gated("import a from \"cjs\\u002ddep\";\na();\n", &|spec| {
+            asked.borrow_mut().push(spec.to_string());
+            spec == "cjs-dep"
+        })
+        .expect("rewritten");
+        assert!(out.contains(URL), "{out}");
+        assert_eq!(asked.into_inner(), ["cjs-dep"]);
     }
 
     fn served(src: &str) -> String {

@@ -373,7 +373,7 @@ struct ServerState {
     /// The ssr environment's aliases: Vite never externalizes an aliased import.
     ssr_aliases: Vec<(String, String)>,
     memory: Mutex<MemoryCache>,
-    mtime_keys: Mutex<HashMap<String, (std::time::SystemTime, u64, String)>>,
+    mtime_keys: Mutex<HashMap<String, (std::time::SystemTime, u64, oj_cache::ModuleKey)>>,
     /// Files' content hashes and the baselines consumers compare them to.
     content: Arc<ContentIndex>,
     /// The Vite-protocol socket's keepalive interval in ms (0: none), from
@@ -399,8 +399,9 @@ struct ServerState {
     tailwind_urls: Mutex<std::collections::HashSet<String>>,
     /// A stylesheet's "post" plugin output by the id they saw, with a hash of
     /// what they were given: they run once per change, as Vite's module
-    /// transform, not per request.
-    css_post: Mutex<HashMap<String, (u64, String)>>,
+    /// transform, not per request. Shared bytes: a response is a reference
+    /// to the entry, not a copy of it.
+    css_post: Mutex<HashMap<String, (u64, Bytes)>>,
     /// The files each sheet's "post" plugins watched, by the sheet's graph
     /// url: its imports like its compile's watch files, kept here because a
     /// cached post output runs no plugin to name them again.
@@ -510,8 +511,9 @@ struct ServerState {
     pre_resolve_id_res: Option<Vec<plugins::HookFilter>>,
     /// [`Self::pre_resolve_id_res`] for the ssr environment.
     ssr_pre_resolve_id_res: Option<Vec<plugins::HookFilter>>,
-    /// (bare specifier, file) pairs oj's resolver gave a plugin's `this.resolve`.
-    resolver_answers: Mutex<std::collections::HashSet<(String, String)>>,
+    /// The files oj's resolver gave a plugin's `this.resolve`, by bare
+    /// specifier.
+    resolver_answers: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     // A dep is transformed only when its source matches one of these (the plugins'
     // own transform `filter.code` patterns); app source always goes through.
     dep_transform_res: Vec<plugins::HookFilter>,
@@ -2637,8 +2639,13 @@ impl DevServer {
                         return OptimizedAnswer::Id(format!("{}?v={version}", resolved.display()));
                     }
                 }
-                let answer = (source.to_string(), resolved.display().to_string());
-                state.resolver_answers.lock().unwrap().insert(answer);
+                state
+                    .resolver_answers
+                    .lock()
+                    .unwrap()
+                    .entry(source.to_string())
+                    .or_default()
+                    .insert(resolved.display().to_string());
                 OptimizedAnswer::File
             }));
         }

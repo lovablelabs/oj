@@ -1606,7 +1606,6 @@ pub(crate) fn write_outputs<'a>(
     let mut files = Vec::with_capacity(outputs.len());
     let mut modules = 0usize;
     let mut entry = None;
-    let mut closure: Vec<String> = Vec::new();
     let mut chunk_of = serde_json::Map::new();
     for out in outputs {
         let (name, bytes): (&str, &[u8]) = match out {
@@ -1615,7 +1614,6 @@ pub(crate) fn write_outputs<'a>(
                 for id in c.modules.keys.iter() {
                     chunk_of.insert(id.as_str().to_string(), c.filename.as_str().into());
                 }
-                closure.extend(c.modules.keys.iter().map(|k| k.as_str().to_string()));
                 if c.is_entry && entry.is_none() {
                     entry = Some(c.filename.to_string());
                 }
@@ -1640,11 +1638,20 @@ pub(crate) fn write_outputs<'a>(
         &cache.join("client-chunks.json"),
         &serde_json::json!({ "entry": entry, "files": files }),
     )?;
-    write_json(&cache.join(CLIENT_MODULES_FILE), &chunk_of.into())?;
+    std::fs::write(
+        cache.join(CLIENT_MODULES_FILE),
+        serde_json::to_string(&chunk_of)?,
+    )?;
     // Module count for the editor's update-progress narration.
     std::fs::write(cache.join("client-entry.modules"), modules.to_string())?;
 
-    closure.extend(module_ids.map(str::to_string));
+    // The bundle's input closure: the chunks' modules (the map's keys, in
+    // the chunks' order), then `module_ids`.
+    let closure: Vec<String> = chunk_of
+        .into_iter()
+        .map(|(id, _)| id)
+        .chain(module_ids.map(str::to_string))
+        .collect();
     write_inputs(start, closure.iter().map(String::as_str), scopes)?;
 
     let manifest = dev_manifest(&start.dev_url_base(), css_urls, hot);

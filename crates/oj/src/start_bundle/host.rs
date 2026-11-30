@@ -196,7 +196,7 @@ pub(crate) struct StartHostPlugin {
     bundler_ctx: BundlerCtx,
     emit: Arc<EmitState>,
     command: Command,
-    root: PathBuf,
+    root: Arc<Path>,
     pre: bool,
     post: bool,
     /// Lowers the TS and JSX plugins read as module code.
@@ -206,6 +206,10 @@ pub(crate) struct StartHostPlugin {
     module_parsed_enabled: Arc<tokio::sync::OnceCell<bool>>,
     render_chunk_enabled: Arc<tokio::sync::OnceCell<bool>>,
     warned_virtual: Mutex<HashSet<String>>,
+    /// The bundled dependencies' ids found on disk (see
+    /// [`StartHostPlugin::is_bundled_dep`]): an importer is asked about once
+    /// per import, and its file does not go away between them.
+    dep_files: Mutex<HashSet<String>>,
     map_warnings: Arc<crate::build::MapWarnings>,
     /// Start's compiler, run in its Vite slot: between the host's
     /// "before-compile" and "after-compile" transforms (`compilePhaseOf`).
@@ -246,13 +250,14 @@ impl StartHostPlugin {
             bundler_ctx,
             emit,
             command,
-            root: root.to_path_buf(),
+            root: Arc::from(root),
             pre: facts.resolve_id_pre > 0,
             post: facts.resolve_id_post > 0,
             module_parsed: false,
             module_parsed_enabled: Arc::new(tokio::sync::OnceCell::new()),
             render_chunk_enabled: Arc::new(tokio::sync::OnceCell::new()),
             warned_virtual: Mutex::new(HashSet::new()),
+            dep_files: Mutex::new(HashSet::new()),
             map_warnings: Arc::default(),
             compile: None,
             sheets: None,
@@ -278,11 +283,28 @@ impl StartHostPlugin {
     }
 
     /// A file on disk only: an id a plugin's `resolveId` made up under
-    /// `node_modules` is the plugin's to load.
+    /// `node_modules` is the plugin's to load. A file once found is not
+    /// asked of the disk again (one still to appear is).
     fn is_bundled_dep(&self, id: &str) -> bool {
-        self.bundled_deps
-            .as_ref()
-            .is_some_and(|deps| is_bundled_dep(deps, id) && Path::new(id).is_file())
+        let Some(deps) = &self.bundled_deps else {
+            return false;
+        };
+        if !is_bundled_dep(deps, id) {
+            return false;
+        }
+        let known = || {
+            self.dep_files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if known().contains(id) {
+            return true;
+        }
+        let on_disk = Path::new(id).is_file();
+        if on_disk {
+            known().insert(id.to_string());
+        }
+        on_disk
     }
 
     /// Runs Vite's vite:oxc slot in the chain, as a build does: the module
@@ -651,20 +673,28 @@ impl Plugin for StartHostPlugin {
         ctx: &PluginContext,
         args: &HookResolveIdArgs<'_>,
     ) -> impl std::future::Future<Output = HookResolveIdReturn> + Send {
-        let spec = args.specifier.to_string();
-        let importer = args.importer.map(str::to_string);
         let is_entry = args.is_entry;
         let kind = args.kind;
         // oj's own module ids are answered by the plugins that minted them.
-        let ours = spec.starts_with("\0oj-");
+        let ours = args.specifier.starts_with("\0oj-");
         // An import inside a pre-bundled dependency is the bundler's to
         // resolve (Vite's optimizer resolves it with no plugin of the app).
-        let in_dep = importer.as_deref().is_some_and(|i| self.is_bundled_dep(i));
-        let wants = !ours && !in_dep && self.host.hook_wants_resolve_id(&spec);
+        let in_dep = args.importer.is_some_and(|i| self.is_bundled_dep(i));
+        let wants = !ours && !in_dep && self.host.hook_wants_resolve_id(args.specifier);
         let (pre, post) = (
             self.pre && wants,
-            self.post && wants && !asset_owned(&self.root, &spec),
+            self.post && wants && !asset_owned(&self.root, args.specifier),
         );
+        // Most specifiers take no hook: the future owns its strings only
+        // when one does.
+        let (spec, importer) = if pre || post {
+            (
+                args.specifier.to_string(),
+                args.importer.map(str::to_string),
+            )
+        } else {
+            (String::new(), None)
+        };
         let host = Arc::clone(&self.host);
         let ctx = ctx.clone();
         async move {
@@ -721,20 +751,26 @@ impl Plugin for StartHostPlugin {
         let wants =
             !id.starts_with("\0oj-") && !self.is_bundled_dep(&id) && self.host.hook_wants_load(&id);
         let dev = self.command == Command::Serve;
-        let root = self.root.clone();
-        let warned = !self
-            .warned_virtual
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.clone());
+        let root = Arc::clone(&self.root);
+        // Whether the empty-module warning below went out for this id
+        // already: only a dev bundle's virtuals (a relative id, never a
+        // file) can reach it, so only those are remembered.
+        let virtual_in_dev =
+            dev && !Path::new(id.split(['?', '#']).next().unwrap_or(&id)).is_absolute();
+        let warned = virtual_in_dev
+            && !self
+                .warned_virtual
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.clone());
         async move {
             if id.starts_with("\0oj-") {
                 return Ok(None);
             }
-            let clean = id.split(['?', '#']).next().unwrap_or(&id).to_string();
+            let clean = id.split(['?', '#']).next().unwrap_or(&id);
             let on_disk = !id.starts_with('\0')
-                && Path::new(&clean).is_absolute()
-                && Path::new(&clean).is_file();
+                && Path::new(clean).is_absolute()
+                && Path::new(clean).is_file();
             let fail = |e: String| {
                 oj_server::load_error::load_failed(plugin.clone(), &id, anyhow::anyhow!(e))
             };
@@ -769,13 +805,13 @@ impl Plugin for StartHostPlugin {
                 // The FULL id first: a plugin's load keys on its own query
                 // (`?tsr-split=...`), Vite's contract; then the file.
                 code = host.load(&id).await.map_err(fail)?;
-                if code.is_none() && on_disk && id != clean && is_app_source(&clean) {
-                    code = host.load(&clean).await.map_err(fail)?;
+                if code.is_none() && on_disk && id != clean && is_app_source(clean) {
+                    code = host.load(clean).await.map_err(fail)?;
                 }
             }
             if let Some(code) = code {
-                let module_type = if on_disk && is_app_source(&clean) {
-                    file_module_type(&clean)
+                let module_type = if on_disk && is_app_source(clean) {
+                    file_module_type(clean)
                 } else {
                     plugin_module_type(&id)
                 };
@@ -787,18 +823,18 @@ impl Plugin for StartHostPlugin {
             }
             // Rollup's contract: a resolved id no load claims is read from
             // disk, the file behind its query (`/abs/route.ts?tsr-split=x`).
-            if on_disk && id != clean && is_script(&clean) {
-                let source = std::fs::read_to_string(&clean).map_err(|e| fail(e.to_string()))?;
+            if on_disk && id != clean && is_script(clean) {
+                let source = std::fs::read_to_string(clean).map_err(|e| fail(e.to_string()))?;
                 return Ok(Some(HookLoadOutput {
                     code: arcstr::ArcStr::from(source),
-                    module_type: Some(file_module_type(&clean)),
+                    module_type: Some(file_module_type(clean)),
                     ..Default::default()
                 }));
             }
             // A plugin virtual nothing loaded. The dev bundle stubs it with
             // an empty module so the page still boots (a virtual that needs
             // the build's full graph); a build fails on it, as Vite's does.
-            if dev && !on_disk && !Path::new(&clean).is_absolute() {
+            if dev && !on_disk && !Path::new(clean).is_absolute() {
                 if !warned {
                     eprintln!(
                         "oj: plugin virtual \"{id}\" produced no content in the dev client bundle; emitting an empty module. This virtual likely needs the full build graph oj does not run in dev."
@@ -889,12 +925,7 @@ impl Plugin for StartHostPlugin {
                                 t.code = out;
                             }
                             if pass || host.hook_wants_transform(id, &t.code) {
-                                let prior = serde_json::json!({
-                                    "original": code,
-                                    "maps": t.maps,
-                                    "broken": t.map_broken.is_some(),
-                                })
-                                .to_string();
+                                let prior = prior_json(code, &t);
                                 let rest = host
                                     .transform_phase_after(&t.code, id, "after-compile-pre", &prior)
                                     .await
@@ -932,12 +963,7 @@ impl Plugin for StartHostPlugin {
                         t.module_type = Some("js".to_string());
                     }
                     if pass || host.hook_wants_transform(id, &t.code) {
-                        let prior = serde_json::json!({
-                            "original": code,
-                            "maps": t.maps,
-                            "broken": t.map_broken.is_some(),
-                        })
-                        .to_string();
+                        let prior = prior_json(code, &t);
                         let rest = host
                             .transform_phase_after(&t.code, id, "normal-post", &prior)
                             .await
@@ -969,12 +995,7 @@ impl Plugin for StartHostPlugin {
                     // it finishes the module's info (moduleParsed), whether or
                     // not a later plugin wants the compiled code.
                     if pass || (eligible && host.hook_wants_transform(id, &t.code)) {
-                        let prior = serde_json::json!({
-                            "original": code,
-                            "maps": t.maps,
-                            "broken": t.map_broken.is_some(),
-                        })
-                        .to_string();
+                        let prior = prior_json(code, &t);
                         let rest = host
                             .transform_phase_after(&t.code, id, "after-compile", &prior)
                             .await
@@ -1309,6 +1330,25 @@ impl Plugin for StartHostPlugin {
 
 /// A module for a plugin virtual nothing loaded in dev: every name the app
 /// imports from it, as `undefined`, so the importers still link.
+/// What the host's later transform phases get of the chain so far (their
+/// `prior` argument): the module as loaded, the maps the phases before made
+/// and whether one of them broke the chain. Serialised straight off the
+/// borrowed source, which is the bulk of it.
+fn prior_json(original: &str, t: &HostTransform) -> String {
+    #[derive(serde::Serialize)]
+    struct Prior<'a> {
+        original: &'a str,
+        maps: &'a [String],
+        broken: bool,
+    }
+    serde_json::to_string(&Prior {
+        original,
+        maps: &t.maps,
+        broken: t.map_broken.is_some(),
+    })
+    .expect("a string, a list of strings and a bool serialise")
+}
+
 pub(crate) fn empty_virtual_stub(root: &Path, id: &str) -> String {
     let original = id.trim_start_matches('\0');
     let pattern = format!(
@@ -1664,6 +1704,33 @@ mod tests {
         // A module that does not lower is reported as loaded too.
         let broken = "const = ;";
         assert_eq!(module_code_as_js("/app/src/c.ts", broken, &jsx), broken);
+    }
+
+    /// The host reads `prior` as the object the chain always sent: the
+    /// three fields in this order, the source verbatim.
+    #[test]
+    fn prior_json_is_the_object_the_host_reads() {
+        let code = "export const a = \"q\u{e9}\\n\";\n// \u{1F600} <\0>\n";
+        let mut t = HostTransform::unchanged(code);
+        t.maps
+            .push("{\"version\":3,\"mappings\":\"AAAA\"}".to_string());
+        t.maps.push("{}".to_string());
+        let expected = serde_json::json!({
+            "original": code,
+            "maps": t.maps,
+            "broken": t.map_broken.is_some(),
+        })
+        .to_string();
+        assert_eq!(prior_json(code, &t), expected);
+        t.map_broken = Some("vite:oxc".to_string());
+        let expected = serde_json::json!({
+            "original": code,
+            "maps": t.maps,
+            "broken": true,
+        })
+        .to_string();
+        assert_eq!(prior_json(code, &t), expected);
+        assert!(expected.starts_with("{\"original\":"), "{expected}");
     }
 
     #[test]

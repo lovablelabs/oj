@@ -979,7 +979,7 @@ impl<'a, 'env> Evaluator<'a, 'env> {
 
     fn eval_named_import(&mut self, symbol: SymbolId, name: &str, span: Span) -> EvalResult {
         if let Some(proxy) = self.state.theme_proxy(symbol) {
-            return self.value(JsValue::proxy(proxy.clone()));
+            return self.value(JsValue::Proxy(Rc::clone(proxy)));
         }
         let Some(record) = self.state.imports.import_record(name).cloned() else {
             return self.deopt(span, errs::UNDEFINED_CONST);
@@ -994,9 +994,9 @@ impl<'a, 'env> Evaluator<'a, 'env> {
                     record.decl_span.start,
                     record.source_span,
                 );
-                let proxy = VarGroupProxy::new(canonical, imported, self.state.options);
-                self.state.record_theme_proxy(symbol, proxy.clone());
-                self.value(JsValue::proxy(proxy))
+                let proxy = Rc::new(VarGroupProxy::new(canonical, imported, self.state.options));
+                self.state.record_theme_proxy(symbol, Rc::clone(&proxy));
+                self.value(JsValue::Proxy(proxy))
             }
             None => self.deopt(span, errs::IMPORT_PATH_RESOLUTION_ERROR),
         }

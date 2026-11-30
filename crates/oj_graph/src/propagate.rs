@@ -107,25 +107,27 @@ impl ModuleGraph {
     /// instances of one module. Vite soft-invalidates them for the same
     /// reason.
     pub fn dirty_closure(&self, changed: &Path) -> Vec<PathBuf> {
-        let mut dirty: Vec<PathBuf> = vec![changed.to_path_buf()];
-        let mut queue = vec![changed.to_path_buf()];
-        let mut seen: HashSet<PathBuf> = queue.iter().cloned().collect();
+        let mut dirty: Vec<&Path> = vec![changed];
+        let mut queue: Vec<&Path> = vec![changed];
+        let mut seen: HashSet<&Path> = HashSet::from([changed]);
         while let Some(current) = queue.pop() {
-            let Some(node) = self.modules.get(&current) else {
+            let Some(node) = self.modules.get(current) else {
                 continue;
             };
             for importer in &node.importers {
+                let importer = importer.as_path();
                 // A dep-accepting importer is not re-fetched: its callback receives
                 // the new dependency module instead.
-                if self.accepts_dep(importer, &current) {
+                if self.accepts_dep(importer, current) {
                     continue;
                 }
-                if seen.insert(importer.clone()) {
-                    dirty.push(importer.clone());
-                    queue.push(importer.clone());
+                if seen.insert(importer) {
+                    dirty.push(importer);
+                    queue.push(importer);
                 }
             }
         }
+        let mut dirty: Vec<PathBuf> = dirty.into_iter().map(Path::to_path_buf).collect();
         dirty.sort();
         dirty
     }

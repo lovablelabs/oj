@@ -45,6 +45,7 @@ pub fn heap_limit_bytes(system_memory: u64, max_old_space_mb: Option<usize>) -> 
 pub use bridge::EngineHooks;
 pub use bridge::RpcHandler;
 pub use code_cache::engine_abi_key;
+pub use convert::CallArg;
 /// Native addons that would re-initialize into dangling process-global state
 /// if a new engine loaded them now (every runtime that registered them is
 /// gone) — a pre-3.10 napi-rs addon can crash the process on that. Embedders

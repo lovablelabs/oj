@@ -141,7 +141,7 @@ pub(crate) fn preview_rel(path: &str, base: &str) -> Option<String> {
     Some(if rel.is_empty() {
         "index.html".to_string()
     } else {
-        rel
+        rel.into_owned()
     })
 }
 

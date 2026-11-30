@@ -41,11 +41,13 @@ pub struct OjResolver {
     native: Resolver,
     /// How the app's Vite applies tsconfig `paths`.
     tsconfig_paths: TsconfigPaths,
-    /// `resolve.alias` as `(find, replacement)`, in the written order. They
-    /// go before tsconfig `paths`: Vite's alias plugin runs ahead of every
-    /// resolver plugin.
-    aliases: Vec<(String, String)>,
+    /// `resolve.alias` in the written order, a RegExp find compiled once.
+    /// They go before tsconfig `paths`: Vite's alias plugin runs ahead of
+    /// every resolver plugin.
+    aliases: Vec<alias::Alias>,
     root: PathBuf,
+    /// `root/tsconfig.json`, which every resolve with `paths` asks after.
+    root_tsconfig: PathBuf,
     /// `resolve.dedupe` package names.
     dedupe: HashSet<String>,
 }
@@ -110,9 +112,13 @@ impl OjResolver {
             no_paths,
             tsconfigs,
             native,
-            aliases: settings::aliases(root, &settings.alias),
+            aliases: settings::aliases(root, &settings.alias)
+                .iter()
+                .map(|(find, replacement)| alias::Alias::new(find, replacement))
+                .collect(),
             tsconfig_paths: settings.tsconfig_paths,
             root: root.to_path_buf(),
+            root_tsconfig: root.join("tsconfig.json"),
             dedupe: settings.dedupe.into_iter().collect(),
         }
     }
@@ -147,6 +153,7 @@ impl OjResolver {
             aliases: self.aliases.clone(),
             tsconfig_paths: self.tsconfig_paths,
             root: self.root.clone(),
+            root_tsconfig: self.root_tsconfig.clone(),
             dedupe: self.dedupe.clone(),
         }
     }
@@ -171,16 +178,16 @@ impl OjResolver {
     /// otherwise turn its `process/browser` into `process/browser/browser`
     /// (Vite's alias plugin resolves its rewrite with `skipSelf`).
     fn alias(&self, specifier: &str) -> Option<String> {
-        self.aliases.iter().find_map(|(find, replacement)| {
+        self.aliases.iter().find_map(|entry| {
             let under = |base: &str| {
                 specifier
                     .strip_prefix(base)
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
             };
-            if alias::regex_parts(find).is_none() && under(replacement.trim_end_matches('/')) {
+            if !entry.is_regex() && under(entry.replacement().trim_end_matches('/')) {
                 return None;
             }
-            alias::rewrite(find, replacement, specifier)
+            entry.rewrite(specifier)
         })
     }
 
@@ -247,10 +254,7 @@ impl OjResolver {
         // oxc's resolver fails with an error that names it, not a guess.
         if self.inner.options().tsconfig.is_some()
             && self.tsconfig_paths != TsconfigPaths::Off
-            && self
-                .inner
-                .resolve_tsconfig(self.root.join("tsconfig.json"))
-                .is_err()
+            && self.inner.resolve_tsconfig(&self.root_tsconfig).is_err()
         {
             return self.resolve_with(&self.inner, importer_dir, specifier);
         }
@@ -291,9 +295,9 @@ impl OjResolver {
         };
         match self.native.resolve_file(file, specifier) {
             Ok(resolution) => {
-                match directory_entry(&self.native, importer_dir, specifier, resolution.path()) {
+                match directory_entry(&self.native, importer_dir, specifier, &resolution) {
                     DirectoryEntry::Resolved(entry) => Ok(entry),
-                    DirectoryEntry::NotApplicable => Ok(resolution.full_path()),
+                    DirectoryEntry::NotApplicable => Ok(resolved_path(resolution)),
                     DirectoryEntry::Unresolvable(_) => {
                         self.resolve_with(&self.native, importer_dir, specifier)
                     }
@@ -410,9 +414,9 @@ impl OjResolver {
         };
         match resolver.resolve(base, specifier) {
             Ok(resolution) => {
-                match directory_entry(resolver, base, specifier, resolution.path()) {
+                match directory_entry(resolver, base, specifier, &resolution) {
                     DirectoryEntry::Resolved(entry) => Ok(entry),
-                    DirectoryEntry::NotApplicable => Ok(resolution.full_path()),
+                    DirectoryEntry::NotApplicable => Ok(resolved_path(resolution)),
                     DirectoryEntry::Unresolvable(dir) => Err(failure(
                         format!(
                             "failed to resolve entry for package '{}': its exports name a missing file and no index exists",
@@ -426,12 +430,22 @@ impl OjResolver {
                 // A deduped package installed only nested: retry from the importer.
                 if deduped {
                     if let Ok(resolution) = resolver.resolve(importer_dir, specifier) {
-                        return Ok(resolution.full_path());
+                        return Ok(resolved_path(resolution));
                     }
                 }
                 Err(failure(err.to_string(), err.is_ignore()))
             }
         }
+    }
+}
+
+/// The resolved path with its query and fragment, which is the path itself
+/// when there are none (the common case takes it over instead of copying).
+fn resolved_path(resolution: oxc_resolver::Resolution) -> PathBuf {
+    if resolution.query().is_none() && resolution.fragment().is_none() {
+        resolution.into_path_buf()
+    } else {
+        resolution.full_path()
     }
 }
 
@@ -1328,6 +1342,58 @@ mod tests {
         assert!(
             hit.ends_with("helpers/m.js"),
             "expected the module entry, got {hit:?}"
+        );
+    }
+
+    #[test]
+    fn app_relative_directory_reads_exports_off_the_manifest_oxc_found() {
+        // Outside node_modules the resolution carries the nearest manifest:
+        // the directory's own when it has one (its exports decide the
+        // entry), the app's when it has none (the index stands, nothing
+        // read), or none at all.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("widget")).unwrap();
+        std::fs::create_dir_all(src.join("plain")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(
+            src.join("widget/package.json"),
+            r#"{"exports":{".":{"import":"./w.mjs","default":"./w.js"}},"main":"./main.js"}"#,
+        )
+        .unwrap();
+        for file in [
+            "widget/w.mjs",
+            "widget/w.js",
+            "widget/main.js",
+            "widget/index.js",
+        ] {
+            std::fs::write(src.join(file), "export {};").unwrap();
+        }
+        std::fs::write(src.join("plain/index.js"), "export {};").unwrap();
+        for resolver in [OjResolver::new(&root), native_resolver(&root)] {
+            assert_eq!(
+                resolver.resolve(&src, "./widget").unwrap(),
+                src.join("widget/w.mjs")
+            );
+            assert_eq!(
+                resolver.resolve(&src, "./plain").unwrap(),
+                src.join("plain/index.js")
+            );
+            assert_eq!(
+                resolver.resolve(&src, "./plain/index").unwrap(),
+                src.join("plain/index.js")
+            );
+        }
+        std::fs::remove_file(root.join("package.json")).unwrap();
+        let resolver = OjResolver::new(&root);
+        assert_eq!(
+            resolver.resolve(&src, "./widget").unwrap(),
+            src.join("widget/w.mjs")
+        );
+        assert_eq!(
+            resolver.resolve(&src, "./plain").unwrap(),
+            src.join("plain/index.js")
         );
     }
 

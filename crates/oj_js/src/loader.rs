@@ -55,10 +55,13 @@ pub(crate) type EngineNodeResolver = node_resolver::NodeResolverRc<
 pub(crate) struct EngineModuleLoader {
     pub node_resolver: EngineNodeResolver,
     pub npm_module_loader: DenoNpmModuleLoaderRc<Sys>,
-    /// The engine root as a URL: the referrer for Node resolution when the
-    /// real referrer is not a file (a host's virtual module importing a bare
-    /// npm specifier resolves from the app root, like the app itself would).
-    pub root: Url,
+    /// A synthetic file identity directly in the root: the referrer for
+    /// Node resolution when the real referrer is not a file (a host's
+    /// virtual module importing a bare npm specifier resolves from the app
+    /// root, like the app itself would). byonm walks up from the referrer
+    /// file's directory, so the app root's own node_modules is the first
+    /// stop.
+    pub virtual_referrer: Url,
     /// When set, the host is consulted before byonm: it sees every import
     /// except absolute `file:`/`node:`/`data:`/`blob:` URLs on resolve, and
     /// every module fetch except `node:` builtins on load.
@@ -71,22 +74,17 @@ pub(crate) struct EngineModuleLoader {
 
 impl EngineModuleLoader {
     fn node_resolve(&self, specifier: &str, referrer: &str) -> Result<ModuleSpecifier, JsErrorBox> {
-        let referrer_url = Url::parse(referrer)
+        let parsed = Url::parse(referrer)
             .map_err(|e| JsErrorBox::type_error(format!("invalid referrer \"{referrer}\": {e}")))?;
-        let referrer_url = if referrer_url.scheme() == "file" {
-            referrer_url
+        let referrer_url = if parsed.scheme() == "file" {
+            &parsed
         } else {
-            // A synthetic file identity directly in the root: byonm walks up
-            // from the referrer file's directory, so the app root's own
-            // node_modules is the first stop.
-            self.root
-                .join("__oj_virtual__.mjs")
-                .unwrap_or_else(|_| self.root.clone())
+            &self.virtual_referrer
         };
         self.node_resolver
             .resolve(
                 specifier,
-                &referrer_url,
+                referrer_url,
                 ResolutionMode::Import,
                 NodeResolutionKind::Execution,
             )

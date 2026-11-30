@@ -245,9 +245,12 @@ fn compile_namespaces_core(
             )
         };
 
-        let mut namespace_obj = JsObjectMap::with_capacity(entries.len() + 2);
+        // The namespace's entries in insertion order, made a map at the end:
+        // the keys are the deduped style keys after the dev class, with
+        // `$$css` last.
+        let mut namespace_entries: Vec<(String, EvalValue)> = Vec::with_capacity(entries.len() + 2);
         if let Some(dev_class) = shape.dev_class(namespace_name) {
-            namespace_obj.insert(dev_class.clone(), EvalValue::Str(dev_class));
+            namespace_entries.push((dev_class.clone(), EvalValue::Str(dev_class)));
         }
         let mut paths_in_namespace: Vec<(String, Vec<String>)> = Vec::new();
         for (key, pre_rule) in entries {
@@ -312,9 +315,27 @@ fn compile_namespaces_core(
                     class_names_value(joined)
                 }
             };
-            namespace_obj.insert(display_key, class_names);
+            namespace_entries.push((display_key, class_names));
         }
-        namespace_obj.insert("$$css", shape.css_marker(namespace_name));
+        namespace_entries.push(("$$css".to_string(), shape.css_marker(namespace_name)));
+        // A key repeats only when a minified display key collides with
+        // another (or with the dev class): then the sequential insert's
+        // overwrite stands.
+        let unique = {
+            let mut seen: FxHashSet<&str> = FxHashSet::default();
+            namespace_entries
+                .iter()
+                .all(|(key, _)| seen.insert(key.as_str()))
+        };
+        let namespace_obj = if unique {
+            JsObjectMap::from_unique_entries(namespace_entries)
+        } else {
+            let mut namespace_obj = JsObjectMap::with_capacity(namespace_entries.len());
+            for (key, value) in namespace_entries {
+                namespace_obj.insert(key, value);
+            }
+            namespace_obj
+        };
         resolved_namespaces.insert(
             namespace_name.to_string(),
             EvalValue::Obj(Arc::new(namespace_obj)),

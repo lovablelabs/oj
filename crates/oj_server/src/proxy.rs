@@ -281,16 +281,18 @@ pub(crate) async fn follow_redirects(
 pub(crate) fn add_forwarded_headers(headers: &mut HeaderMap, websocket: bool) {
     let conn = crate::tls::client_conn();
     let encrypted = conn.is_some_and(|c| c.encrypted);
+    // The Host as text (empty when it is none), the value itself kept for
+    // `x-forwarded-host` below.
     let host = headers
         .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+        .filter(|v| v.to_str().is_ok())
+        .cloned()
+        .unwrap_or_else(|| header::HeaderValue::from_static(""));
     // common.getPort: the first `:<digits>` of the Host.
     static PORT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let port = PORT
         .get_or_init(|| regex::Regex::new(r":(\d+)").expect("port regex"))
-        .captures(&host)
+        .captures(host.to_str().unwrap_or(""))
         .map(|c| c[1].to_string())
         .unwrap_or_else(|| if encrypted { "443" } else { "80" }.to_string());
     let proto = match (websocket, encrypted) {
@@ -322,9 +324,7 @@ pub(crate) fn add_forwarded_headers(headers: &mut HeaderMap, websocket: bool) {
         }
     }
     if !websocket && !headers.contains_key("x-forwarded-host") {
-        if let Ok(v) = header::HeaderValue::from_str(&host) {
-            headers.insert("x-forwarded-host", v);
-        }
+        headers.insert("x-forwarded-host", host);
     }
 }
 
@@ -440,7 +440,16 @@ fn rewrite_cookie_property(
     config: &std::collections::BTreeMap<String, String>,
     property: &str,
 ) -> String {
-    let re = regex::Regex::new(&format!(r"(?i)(;\s*{property}=)([^;]+)")).expect("cookie regex");
+    // The two properties http-proxy rewrites, each compiled once.
+    static DOMAIN: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| cookie_property_regex("domain"));
+    static PATH: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| cookie_property_regex("path"));
+    let re = match property {
+        "domain" => &*DOMAIN,
+        "path" => &*PATH,
+        other => unreachable!("no cookie rewrite for {other}"),
+    };
     let Some(caps) = re.captures(cookie) else {
         return cookie.to_string();
     };
@@ -459,6 +468,10 @@ fn rewrite_cookie_property(
         &cookie[..whole.start()],
         &cookie[whole.end()..]
     )
+}
+
+fn cookie_property_regex(property: &str) -> regex::Regex {
+    regex::Regex::new(&format!(r"(?i)(;\s*{property}=)([^;]+)")).expect("cookie regex")
 }
 
 /// Compiled `^` proxy context (Vite: `new RegExp(context)`); `None` for prefixes.
