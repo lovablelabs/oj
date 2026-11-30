@@ -7,7 +7,9 @@ import { defineConfig } from "vite";
 // a large app builds when the upload is a separate step: the plugin prepends
 // a debug id to every chunk, injects no release, uploads nothing (no auth
 // token, no cli) and sends no telemetry; hidden maps on both environments,
-// esbuild minify on the client, a manifest. The plugin writes `//# debugId=`
+// rolldown's minify on the client (esbuild names identifiers by the text's
+// character frequencies, and the id the plugin prepends hashes the chunk's
+// module paths, so such a chunk would differ by machine), a manifest. The plugin writes `//# debugId=`
 // trailers only into its upload folder, so the bundler's own debug ids are
 // turned on for the client to have the trailer and the map's `debugId` in
 // the output as well.
@@ -18,7 +20,6 @@ export default defineConfig({
     client: {
       build: {
         sourcemap: "hidden",
-        minify: "esbuild",
         rolldownOptions: { output: { sourcemapDebugIds: true } },
       },
     },

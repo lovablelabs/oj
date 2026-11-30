@@ -411,10 +411,12 @@ fn tree(dir: &Path, root: &Path) -> BTreeMap<String, Vec<u8>> {
         .into_iter()
         .map(|(rel, bytes)| {
             let content = match String::from_utf8(bytes) {
-                Ok(text) => Ok(normalize_module_paths(&normalize_root_climbs(
-                    &text
-                        .replace(&root_text, "/ROOT")
-                        .replace(&root_hex, &hex("/ROOT")),
+                Ok(text) => Ok(normalize_debug_ids(&normalize_module_paths(
+                    &normalize_root_climbs(
+                        &text
+                            .replace(&root_text, "/ROOT")
+                            .replace(&root_hex, &hex("/ROOT")),
+                    ),
                 ))),
                 Err(err) => Err(err.into_bytes()),
             };
@@ -470,6 +472,41 @@ fn tree(dir: &Path, root: &Path) -> BTreeMap<String, Vec<u8>> {
             Err(bytes) => bytes,
         };
         out.insert(normalize_hashes(&renumber(&rel)), bytes);
+    }
+    out
+}
+
+/// A debug id, levelled to `UUID`: rolldown's (`//# debugId=`, a map's
+/// `debugId`) derives from the chunk's hash, which covers the module paths
+/// in its comments, and Sentry's (`_sentryDebugIds`, `sentry-dbid-`) from
+/// the text it hashes, those comments included; a path into the fixture's
+/// install climbs to the checkout, so neither holds across machines. Every
+/// UUID-shaped token standing on its own (no letter or digit against it).
+fn normalize_debug_ids(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let uuid_at = |i: usize| -> bool {
+        if i + 36 > bytes.len()
+            || (i > 0 && bytes[i - 1].is_ascii_alphanumeric())
+            || (i + 36 < bytes.len() && bytes[i + 36].is_ascii_alphanumeric())
+        {
+            return false;
+        }
+        bytes[i..i + 36].iter().enumerate().all(|(k, c)| match k {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if uuid_at(i) {
+            out.push_str("UUID");
+            i += 36;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -1160,6 +1197,25 @@ fn a_vite_patch_whose_text_is_not_found_once_fails_the_case() {
     )
     .unwrap();
     patched_modules(&patch, &modules, dir.path());
+}
+
+#[test]
+fn debug_ids_level_to_a_placeholder() {
+    assert_eq!(
+        normalize_debug_ids("//# debugId=7b7dfd85-b711-48c7-a15a-d841246b3a9f\n"),
+        "//# debugId=UUID\n"
+    );
+    assert_eq!(
+        normalize_debug_ids(
+            "a._sentryDebugIds[i]=\"e5527776-beda-44f9-acad-bdd680b18004\",x=\"sentry-dbid-e5527776-beda-44f9-acad-bdd680b18004\""
+        ),
+        "a._sentryDebugIds[i]=\"UUID\",x=\"sentry-dbid-UUID\""
+    );
+    // A uuid-shaped run inside a longer token is not one.
+    assert_eq!(
+        normalize_debug_ids("0123456789abcdef-0123-4567-89ab-cdef01234567"),
+        "0123456789abcdef-0123-4567-89ab-cdef01234567"
+    );
 }
 
 #[test]
