@@ -368,6 +368,27 @@ pub fn transform_for_bundle(
     jsx: &JsxConfig,
     dev: bool,
 ) -> Result<(String, Option<String>), CompileError> {
+    let (code, map) = transform_for_bundle_map(path, source_text, jsx, dev)?;
+    Ok((
+        code,
+        map.map(|map| {
+            let mut json = map.to_json_string();
+            json.shrink_to_fit();
+            json
+        }),
+    ))
+}
+
+/// `transform_for_bundle` with the map as oxc's own value: a bundler plugin
+/// hands rolldown a `SourceMap`, so the JSON print and its re-parse are
+/// skipped (the owned map copies the source text once, where the JSON copied
+/// and escaped it and the parse copied it back).
+pub fn transform_for_bundle_map(
+    path: &Path,
+    source_text: &str,
+    jsx: &JsxConfig,
+    dev: bool,
+) -> Result<(String, Option<oxc_sourcemap::SourceMap<'static>>), CompileError> {
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
     let opts = CompileOptions {
         dev,
@@ -379,9 +400,14 @@ pub fn transform_for_bundle(
     let allocator = Allocator::default();
     let mut program = parse(&allocator, path, source_text, source_type)?;
     transform(&allocator, path, source_text, &opts, &mut program)?;
-    let (code, map) = codegen(&program, path, &opts, false, &[]);
+    let codegen_options = CodegenOptions {
+        source_map_path: Some(path.to_path_buf()),
+        ..CodegenOptions::default()
+    };
+    let CodegenReturn { code, map, .. } =
+        Codegen::new().with_options(codegen_options).build(&program);
     validate_emitted(path, &code, source_type)?;
-    Ok((code, map))
+    Ok((code, map.map(oxc_sourcemap::SourceMap::into_owned)))
 }
 
 /// TypeScript strip, JSX and (dev) React Refresh instrumentation.
