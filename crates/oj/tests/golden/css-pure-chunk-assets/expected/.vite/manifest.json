@@ -1,0 +1,44 @@
+{
+  "_accent-HASH.css": {
+    "file": "assets/accent-HASH.css",
+    "src": "_accent-HASH.css"
+  },
+  "index.html": {
+    "file": "assets/index-HASH.js",
+    "name": "index",
+    "src": "index.html",
+    "isEntry": true,
+    "dynamicImports": [
+      "src/a.js",
+      "src/b.js"
+    ]
+  },
+  "src/a.js": {
+    "file": "assets/a-HASH.js",
+    "name": "a",
+    "src": "src/a.js",
+    "isDynamicEntry": true,
+    "css": [
+      "assets/accent-HASH.css"
+    ],
+    "assets": [
+      "assets/dot-HASH.svg"
+    ]
+  },
+  "src/b.js": {
+    "file": "assets/b-HASH.js",
+    "name": "b",
+    "src": "src/b.js",
+    "isDynamicEntry": true,
+    "css": [
+      "assets/accent-HASH.css"
+    ],
+    "assets": [
+      "assets/dot-HASH.svg"
+    ]
+  },
+  "src/dot.svg": {
+    "file": "assets/dot-HASH.svg",
+    "src": "src/dot.svg"
+  }
+}
