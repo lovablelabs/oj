@@ -3365,6 +3365,9 @@ fn scan_lines(reads: &str) -> impl Iterator<Item = ScanLine<'_>> {
 /// kept under, or one whose own reads file gives other inputs.
 fn server_fn_inputs(root: &Path, reads_file: &Path) -> Vec<PathBuf> {
     let mut inputs = list_src_ts_files(root);
+    // Start's resolver template decides the resolver's form: a Start
+    // upgrade that changes it (or a first run that reads it) regenerates.
+    inputs.extend(crate::start_bundle::start_resolver_template(root));
     let reads = std::fs::read_to_string(reads_file).unwrap_or_default();
     // Built for an unresolved import alone.
     let modules = oj_compiler::server_fns::FsModules::new(root);
@@ -9386,6 +9389,57 @@ mod tests {
         );
         assert_eq!(trigger(&["share"]), None);
         assert!(refresh_server_fn_resolver(&root, &cache, Scan, false));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Start's resolver template decides the resolver's form (`??=` under
+    // `memoizeModules`), so it keys the cached resolver: a Start upgrade that
+    // brings the option, or a first run that reads it, regenerates where the
+    // cached resolver came back as it was.
+    #[test]
+    fn the_resolver_is_keyed_on_starts_template() {
+        let root = tmp("resolver-start-template");
+        let cache = root.join(".oj-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        write_app(
+            &root,
+            &[
+                ("package.json", "{ \"name\": \"app\", \"type\": \"module\" }\n"),
+                ("src/lib/authed.ts", BUILDER),
+                (
+                    "src/lib/fns.ts",
+                    "import { authedFn } from \"./authed\";\nexport const first = authedFn.handler(async () => 1);\n",
+                ),
+            ],
+        );
+        let reads = cache.join(crate::start_bundle::server_fn_reads_file(true));
+        assert!(!server_fn_resolver(&root, &cache, true).unwrap());
+        assert!(resolver_text(&cache).contains("module ?? (await"));
+        assert!(server_fn_resolver(&root, &cache, true).unwrap(), "restored");
+        // Start upgraded to a template with the option: no app file changed.
+        let template = root.join(
+            "node_modules/@tanstack/react-start/node_modules/@tanstack/start-plugin-core/dist/esm/start-compiler/server-fn-resolver-module.js",
+        );
+        write_app(
+            &root,
+            &[
+                ("node_modules/@tanstack/react-start/package.json", "{}"),
+                (
+                    template.strip_prefix(&root).unwrap().to_str().unwrap(),
+                    "const resolveModule = opts.memoizeModules ? \"a\" : \"b\";\n",
+                ),
+            ],
+        );
+        assert!(server_fn_inputs(&root, &reads).contains(&template));
+        assert!(
+            !server_fn_resolver(&root, &cache, true).unwrap(),
+            "regenerated"
+        );
+        assert!(resolver_text(&cache).contains("module ??= await"));
+        assert!(
+            server_fn_resolver(&root, &cache, true).unwrap(),
+            "restored again"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

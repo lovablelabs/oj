@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- StyleX: a namespace read by a `stylex.props` call the compiler cannot flatten (one with a dynamic argument beside it) keeps its null properties (a shorthand's longhand resets, `gap` beside `rowGap: null, columnGap: null` under `application-order`) when its `stylex.create` sits below the component that reads it, as StyleX's plugin keeps them: Babel's evaluate refuses a binding read before its declaration ends, so the call's member counts as non-static. 0.5.1 read the style map directly for such a member and pruned the resets of every namespace declared below its use (a large app lost them in 6 chunks, and the chunks' identifiers moved with them).
+- `oj build` and `oj dev` of a TanStack Start app: the server-function resolver memoizes a function's module (`serverFnInfo.module ??= await serverFnInfo.importer()`) when the app's start-plugin-core template takes `memoizeModules`, which Start's Vite plugin always passes (from 1.171.4x); oj wrote the earlier template's `module ?? (await importer())` whatever the Start, so the resolver chunk differed from Vite's and awaited the function's import again on every call. The installed template is read off `@tanstack/react-start`'s nested start-plugin-core (else a hoisted one) and keys the resolver's cache.
+
 ## [0.5.1] - 2026-11-30
 
 ### Changed
