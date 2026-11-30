@@ -1,0 +1,20 @@
+[
+  ".dev.vars",
+  "assets/Match-HASH.js",
+  "assets/__23tanstack-start-server-fn-resolver-HASH.js",
+  "assets/_tanstack-start-manifest_v-HASH.js",
+  "assets/about-HASH.js",
+  "assets/createServerFn-HASH.js",
+  "assets/empty-plugin-adapters-HASH.js",
+  "assets/format-HASH.js",
+  "assets/heavy-HASH.js",
+  "assets/jsx-runtime-HASH.js",
+  "assets/router-HASH.css",
+  "assets/router-HASH.js",
+  "assets/routes-HASH2.js",
+  "assets/routes-HASH1.js",
+  "assets/start-HASH.js",
+  "assets/w-HASH.js",
+  "index.js",
+  "wrangler.json"
+]

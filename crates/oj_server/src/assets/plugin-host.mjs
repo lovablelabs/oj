@@ -7960,6 +7960,20 @@ async function generateBundle(c, bundleJson, isWrite) {
     c.emitted.push(...kept);
   };
   const lazy = installLazyOutputText(c, bundle);
+  // Vite's manifest plugin is a build post plugin (resolveBuildPlugins),
+  // after the app's: its unordered generateBundle emits `.vite/manifest.json`
+  // once every unordered hook of the app's plugins has run, so only their
+  // `order: "post"` hooks find the manifest in the bundle. oj hands the
+  // manifest in with the bundle; it joins the bundle the hooks see there.
+  const manifestKey = ".vite/manifest.json";
+  const manifest = bundle[manifestKey];
+  if (manifest) delete bundle[manifestKey];
+  let manifestStep = false;
+  const viteManifest = () => {
+    if (manifestStep || !manifest) return;
+    manifestStep = true;
+    bundle[manifestKey] ??= manifest;
+  };
   // An asset a hook emits by name joins this bundle under rolldown's name
   // for it (see emitFile).
   c.liveBundle = bundle;
@@ -7967,9 +7981,11 @@ async function generateBundle(c, bundleJson, isWrite) {
   try {
     for (const { p, fn, rank } of pluginsWithHook(c, "generateBundle")) {
       if (rank > 0 || (rank === 0 && enforceRank(p) >= 0)) viteAsset();
+      if (rank > 0) viteManifest();
       await runHookOrThrow(c, p, fn, [outputOptions, bundle, isWrite]);
     }
     viteAsset();
+    viteManifest();
   } finally {
     c.liveBundle = null;
   }

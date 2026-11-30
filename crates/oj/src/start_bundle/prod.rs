@@ -973,6 +973,13 @@ pub(crate) async fn build(
                         start.jsx_config(),
                     )
                     .with_module_parsed()
+                    // An environment that emits assets carries its sheets
+                    // and the worker files it took over in the bundle its
+                    // generateBundle hooks read, as Vite's does; the Node
+                    // server's bundle has none (Vite's asset plugin drops
+                    // them where `build.emitAssets` is off, before the
+                    // app's plugins see the bundle).
+                    .with_sheets(server_emits_assets.then(|| Arc::clone(&server_emitter)))
                     .compiling(
                         StartCodePlugin::new(&start.root, CodeTarget::Server)
                             .with_route_tree(start.route_tree())

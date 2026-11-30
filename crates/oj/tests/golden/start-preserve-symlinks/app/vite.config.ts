@@ -1,7 +1,7 @@
 import { cloudflare } from "@cloudflare/vite-plugin";
 import { tanstackStart } from "@tanstack/react-start/plugin/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 
 // A Cloudflare Start app built with `resolve.preserveSymlinks: true`, the
 // one top-level resolve option Vite copies into every environment's resolve
@@ -13,6 +13,30 @@ import { defineConfig } from "vite";
 // A manifest and hidden maps in both environments, a web worker, a server
 // function, a dynamic import, a `?url` asset and a tsconfig path: the
 // facts a Start build reads from its environments, pinned under the option.
+// A plugin of the app records what the Worker environment's generateBundle
+// sees in its bundle (the files, maps aside), as an asset of that bundle:
+// the Worker's chunks, its sheets and the web worker's bundle, which
+// Vite's worker plugin emits in every environment whose bundle keeps the
+// module referencing it.
+
+function serverBundleReport(): Plugin {
+  return {
+    name: "app:server-bundle-report",
+    apply: "build",
+    applyToEnvironment: (environment) => environment.name === "ssr",
+    generateBundle(_options, bundle) {
+      const files = Object.keys(bundle)
+        .filter((file) => !file.endsWith(".map"))
+        .sort();
+      this.emitFile({
+        type: "asset",
+        fileName: "bundle-report.json",
+        source: `${JSON.stringify(files, null, 2)}\n`,
+      });
+    },
+  };
+}
+
 export default defineConfig({
   resolve: { tsconfigPaths: true, preserveSymlinks: true },
   build: { sourcemap: "hidden" },
@@ -23,6 +47,7 @@ export default defineConfig({
   },
   plugins: [
     cloudflare({ viteEnvironment: { name: "ssr" } }),
+    serverBundleReport(),
     tanstackStart({
       srcDirectory: "src",
       prerender: { enabled: false },
