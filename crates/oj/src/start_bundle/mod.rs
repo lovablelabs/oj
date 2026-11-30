@@ -563,12 +563,17 @@ pub(crate) fn write_server_fn_resolver(
     // when SSR provides the functions (`includeClientReferencedCheck:
     // !ssrIsProvider`), which React Start always does; the parameter stays,
     // as in Start's signature.
-    // Start's resolver memoizes a function's module from start-plugin-core
-    // 1.171.4x on (its Vite plugin passes `memoizeModules: true`; the
-    // template wrote `module ?? (await importer())` before the option), so
-    // the form is the installed template's.
+    // Start's build resolver memoizes a function's module from
+    // start-plugin-core 1.171.4x on (its Vite plugin passes
+    // `memoizeModules: true` for a build; the template wrote
+    // `module ?? (await importer())` before the option), so the build's form
+    // is the installed template's. The dev resolver imports the module on
+    // every call: a function's module reloads under an edit that leaves the
+    // manifest as it is, and a memoized reference would serve the old one
+    // (Start's dev server runs a validator module in the resolver's place,
+    // memoizing nothing).
     let (memoize, template) = start_resolver_memoizes(root);
-    let resolve_module = if memoize {
+    let resolve_module = if memoize && !dev {
         "serverFnInfo.module ??= await serverFnInfo.importer()"
     } else {
         "serverFnInfo.module ?? (await serverFnInfo.importer())"
@@ -1179,28 +1184,19 @@ mod tests {
             reads(&cache)
         );
 
-        // A hoisted start-plugin-core with the option.
+        // A hoisted start-plugin-core with the option: the build resolver
+        // memoizes; the dev one, which Start never memoizes, imports on
+        // every call still.
         std::fs::create_dir_all(hoisted.join(template).parent().unwrap()).unwrap();
         std::fs::write(hoisted.join(template), memoized).unwrap();
-        write_server_fn_resolver(&root, &cache, true).unwrap();
+        write_server_fn_resolver(&root, &cache, false).unwrap();
+        let built = std::fs::read_to_string(cache.join("server-fn-resolver.build.mjs")).unwrap();
         assert!(
-            resolver(&cache).contains(
+            built.contains(
                 "const fnModule = serverFnInfo.module ??= await serverFnInfo.importer();"
             ),
-            "{}",
-            resolver(&cache)
+            "{built}"
         );
-        assert!(reads(&cache).contains("node_modules/@tanstack/start-plugin-core/dist/esm/start-compiler/server-fn-resolver-module.js"), "{}", reads(&cache));
-
-        // The copy react-start nests wins, whatever the hoisted one says
-        // (react-start resolved by its package.json, as Node resolves it).
-        std::fs::create_dir_all(nested.join(template).parent().unwrap()).unwrap();
-        std::fs::write(
-            root.join("node_modules/@tanstack/react-start/package.json"),
-            "{}",
-        )
-        .unwrap();
-        std::fs::write(nested.join(template), plain).unwrap();
         write_server_fn_resolver(&root, &cache, true).unwrap();
         assert!(
             resolver(&cache).contains(
@@ -1209,6 +1205,27 @@ mod tests {
             "{}",
             resolver(&cache)
         );
+        assert!(reads(&cache).contains("node_modules/@tanstack/start-plugin-core/dist/esm/start-compiler/server-fn-resolver-module.js"), "{}", reads(&cache));
+
+        // The copy react-start nests wins, whatever the hoisted one says
+        // (react-start resolved by its package.json, as Node resolves it):
+        // a plain template there, the build resolver is plain.
+        std::fs::create_dir_all(nested.join(template).parent().unwrap()).unwrap();
+        std::fs::write(
+            root.join("node_modules/@tanstack/react-start/package.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(nested.join(template), plain).unwrap();
+        write_server_fn_resolver(&root, &cache, false).unwrap();
+        let built = std::fs::read_to_string(cache.join("server-fn-resolver.build.mjs")).unwrap();
+        assert!(
+            built.contains(
+                "const fnModule = serverFnInfo.module ?? (await serverFnInfo.importer());"
+            ),
+            "{built}"
+        );
+        write_server_fn_resolver(&root, &cache, true).unwrap();
         assert!(
             reads(&cache).contains(
                 "node_modules/@tanstack/react-start/node_modules/@tanstack/start-plugin-core/"
@@ -1255,12 +1272,10 @@ mod tests {
                     .canonicalize()
                     .ok()
             );
-            write_server_fn_resolver(&root, &cache, true).unwrap();
-            assert!(
-                resolver(&cache).contains("??= await"),
-                "{}",
-                resolver(&cache)
-            );
+            write_server_fn_resolver(&root, &cache, false).unwrap();
+            let built =
+                std::fs::read_to_string(cache.join("server-fn-resolver.build.mjs")).unwrap();
+            assert!(built.contains("??= await"), "{built}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -9435,11 +9435,18 @@ mod tests {
             !server_fn_resolver(&root, &cache, true).unwrap(),
             "regenerated"
         );
-        assert!(resolver_text(&cache).contains("module ??= await"));
+        // The dev resolver never memoizes; the build one takes the template's form.
+        assert!(resolver_text(&cache).contains("module ?? (await"));
         assert!(
             server_fn_resolver(&root, &cache, true).unwrap(),
             "restored again"
         );
+        assert!(!server_fn_resolver(&root, &cache, false).unwrap());
+        let built = std::fs::read_to_string(
+            cache.join(crate::start_bundle::server_fn_resolver_file(false)),
+        )
+        .unwrap();
+        assert!(built.contains("module ??= await"), "{built}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
