@@ -26,6 +26,10 @@
     margin: 0;
   }
 
+  .uic7ga6q {
+    padding: 12px;
+  }
+
   .ui1tamke2 {
     padding: 16px;
   }
@@ -134,6 +138,10 @@
 
   .uiif65rj {
     font-size: 14px;
+  }
+
+  .ui1j61zf2 {
+    font-size: 16px;
   }
 
   .uiosj86m {
@@ -250,6 +258,10 @@
 }
 
 @layer components.stylex.app.priority2 {
+  .x1ghz6dp {
+    margin: 0;
+  }
+
   .x1tamke2 {
     padding: 16px;
   }
@@ -380,6 +392,10 @@
 
   .xogrr9c {
     grid-template-rows: auto 1fr;
+  }
+
+  .x106a9eq {
+    padding-inline-start: 20px;
   }
 
   .xsqj5wx {

@@ -1,6 +1,7 @@
 import * as stylex from "@stylexjs/stylex";
 import type { ReactNode } from "react";
 
+import "@app/lib/accent";
 import { breakpoints } from "./consts.stylex";
 import { colors, shape } from "./tokens.stylex";
 

@@ -1,6 +1,6 @@
 import { n as props, t as Button } from "./Button-HASH.js";
 import { n as Route } from "./router-HASH.js";
-import { l as require_jsx_runtime } from "./__23tanstack-start-server-fn-resolver-HASH.js";
+import { t as require_jsx_runtime } from "./jsx-runtime-HASH.js";
 // src/routes/about.tsx?tsr-split=component
 var import_jsx_runtime = require_jsx_runtime();
 var _temp = {

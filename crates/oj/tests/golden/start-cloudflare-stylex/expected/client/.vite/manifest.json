@@ -28,7 +28,24 @@
     "name": "Button",
     "imports": [
       "src/client.tsx"
+    ],
+    "css": [
+      "assets/accent-HASH.css"
     ]
+  },
+  "_Panel-HASH.js": {
+    "file": "assets/Panel-HASH.js",
+    "name": "Panel",
+    "imports": [
+      "src/client.tsx"
+    ],
+    "css": [
+      "assets/accent-HASH.css"
+    ]
+  },
+  "_accent-HASH.css": {
+    "file": "assets/accent-HASH.css",
+    "src": "_accent-HASH.css"
   },
   "_globals-HASH.css": {
     "file": "assets/globals-HASH.css",
@@ -41,7 +58,8 @@
     "isEntry": true,
     "dynamicImports": [
       "src/routes/index.tsx?tsr-split=component",
-      "src/routes/about.tsx?tsr-split=component"
+      "src/routes/about.tsx?tsr-split=component",
+      "src/routes/notes.tsx?tsr-split=component"
     ],
     "css": [
       "assets/index-HASH.css"
@@ -73,6 +91,17 @@
     "isDynamicEntry": true,
     "imports": [
       "_Button-HASH.js",
+      "src/client.tsx",
+      "_Panel-HASH.js"
+    ]
+  },
+  "src/routes/notes.tsx?tsr-split=component": {
+    "file": "assets/notes-HASH.js",
+    "name": "notes",
+    "src": "src/routes/notes.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_Panel-HASH.js",
       "src/client.tsx"
     ]
   }

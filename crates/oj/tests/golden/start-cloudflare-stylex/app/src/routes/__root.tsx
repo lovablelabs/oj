@@ -52,6 +52,7 @@ function Root() {
           <nav {...stylex.props(styles.nav)}>
             <Link to="/">home</Link>
             <Link to="/about">about</Link>
+            <Link to="/notes">notes</Link>
           </nav>
           <main {...stylex.props(styles.main)}>
             <Outlet />

@@ -13,8 +13,10 @@ import { defineConfig } from "vite";
 // environment's sheets, its manifest and its server-function resolver are
 // pinned too. Beside StyleX: a dependency's stylesheet whose `url()`s
 // name files outside the root (the manifest keys them relative to the
-// root, climbing), and five server functions in two modules (the resolver
-// lists them by id, not by file).
+// root, climbing), five server functions in two modules (the resolver
+// lists them by id, not by file), and a stylesheet-only module two library
+// components share (a pure CSS chunk, dropped, whose sheet the chunks that
+// imported it list in the manifest beside what their hooks left).
 //
 // A Start app styled with StyleX as a large app compiles it: a UI library
 // (`ui/`, class names prefixed `ui`) and the app (`src/`) as two instances

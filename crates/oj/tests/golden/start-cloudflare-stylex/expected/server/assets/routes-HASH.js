@@ -1,5 +1,7 @@
 import { n as props, t as Button } from "./Button-HASH.js";
-import { K as require_react, Y as __toESM, l as require_jsx_runtime } from "./__23tanstack-start-server-fn-resolver-HASH.js";
+import { G as require_react } from "./__23tanstack-start-server-fn-resolver-HASH.js";
+import { i as __toESM, t as require_jsx_runtime } from "./jsx-runtime-HASH.js";
+import { t as Panel } from "./Panel-HASH.js";
 import { r as Route } from "./router-HASH.js";
 // src/theme.ts
 var import_react = /* @__PURE__ */ __toESM(require_react());
@@ -126,6 +128,15 @@ function Index() {
 					onClick: () => setThemed((t) => !t),
 					children: themed ? "Light" : "Dark"
 				})
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Panel, {
+				title: "Counts",
+				children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", { children: [
+					counts.letters,
+					" letters, ",
+					counts.vowels,
+					" of them vowels."
+				] })
 			})
 		]
 	});

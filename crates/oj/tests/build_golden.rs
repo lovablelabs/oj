@@ -908,6 +908,16 @@ const MAP_SOURCE_GAPS: &[(&str, &str, &str)] = &[
         "server/assets/routes-HASH.js.map",
         "a StyleX-compiled module's text is the compiled code in Vite's map",
     ),
+    (
+        "start-cloudflare-stylex",
+        "server/assets/Panel-HASH.js.map",
+        "a StyleX-compiled module's text is the compiled code in Vite's map",
+    ),
+    (
+        "start-cloudflare-stylex",
+        "server/assets/notes-HASH.js.map",
+        "a StyleX-compiled module's text is the compiled code in Vite's map",
+    ),
 ];
 
 /// How closely one source map follows another: for every mapping of the

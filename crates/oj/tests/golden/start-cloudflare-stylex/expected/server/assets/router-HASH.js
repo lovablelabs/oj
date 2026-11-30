@@ -1,6 +1,7 @@
 import { b as createNonReactiveReadonlyStore, g as RouterCore, l as getAssetCrossOrigin, m as _getAssetMatches, n as Outlet, o as appendUniqueUserTags, p as resolveManifestCssLink, u as getScriptPreloadAttrs, y as createNonReactiveMutableStore } from "./Match-HASH.js";
 import { a as Link, i as createRootRoute, n as lazyRouteComponent, r as createFileRoute, t as createSsrRpc } from "./createSsrRpc-HASH.js";
-import { J as __exportAll, K as require_react, L as escapeHtml, Y as __toESM, a as useRouter, c as useHydrated, l as require_jsx_runtime } from "./__23tanstack-start-server-fn-resolver-HASH.js";
+import { G as require_react, I as escapeHtml, a as useRouter, c as useHydrated } from "./__23tanstack-start-server-fn-resolver-HASH.js";
+import { i as __toESM, r as __exportAll, t as require_jsx_runtime } from "./jsx-runtime-HASH.js";
 import { t as createServerFn } from "./createServerFn-HASH.js";
 // /node_modules/@tanstack/store/dist/esm/alien.js
 var ReactiveFlags = /* @__PURE__ */ ((ReactiveFlags2) => {
@@ -528,7 +529,7 @@ function renderScripts(router, scripts) {
 // src/globals.css?url
 var globals_default = "/assets/globals-HASH.css";
 // src/routes/__root.tsx
-var Route$2 = createRootRoute({
+var Route$3 = createRootRoute({
 	head: () => ({
 		meta: [{ title: "golden stylex" }],
 		links: [{
@@ -545,13 +546,20 @@ function Root() {
 			className: "x1wjobn4 xrvj5dj xogrr9c",
 			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("nav", {
 				className: "x78zum5 xou54vl x10dr8xq x4l9tsp xso031l x1q0q8m5 xpr5h5p",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Link, {
-					to: "/",
-					children: "home"
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Link, {
-					to: "/about",
-					children: "about"
-				})]
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Link, {
+						to: "/",
+						children: "home"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Link, {
+						to: "/about",
+						children: "about"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Link, {
+						to: "/notes",
+						children: "notes"
+					})
+				]
 			}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("main", {
 				className: "xh8yej3 x1hjo4ff xvueqy4 xggk2y7 x9f619",
 				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Outlet, {})
@@ -563,42 +571,50 @@ function Root() {
 var countLetters = createServerFn({ method: "GET" }).inputValidator((word) => word).handler(createSsrRpc("c4322671fc26cea944d9f6e402ff8ad796cff93362f04b11ed9d87c91a9be300"));
 var countVowels = createServerFn({ method: "GET" }).inputValidator((word) => word).handler(createSsrRpc("b8a963f6d40cd03af8c0f8270264d67aea5ec0f95358f2fe7a7363308d353a84"));
 // src/routes/index.tsx
-var $$splitComponentImporter$1 = () => import("./routes-HASH.js");
-var Route$1 = createFileRoute("/")({
+var $$splitComponentImporter$2 = () => import("./routes-HASH.js");
+var Route$2 = createFileRoute("/")({
 	loader: async () => ({
 		letters: await countLetters({ data: "components" }),
 		vowels: await countVowels({ data: "components" })
 	}),
-	component: lazyRouteComponent($$splitComponentImporter$1, "component")
+	component: lazyRouteComponent($$splitComponentImporter$2, "component")
 });
 // src/lib/greet.functions.ts
 var greet = createServerFn({ method: "GET" }).inputValidator((name) => name).handler(createSsrRpc("c0b910c79275d761463332a541504e097df280032f902fa149f52501a2649831"));
 var shout = createServerFn({ method: "GET" }).inputValidator((name) => name).handler(createSsrRpc("83f4cd857df7841e482897ae283ffc057b429ff3189426cb21c50fb03150f98f"));
 var whisper = createServerFn({ method: "GET" }).inputValidator((name) => name).handler(createSsrRpc("a85a13453996dec086ed51e25d2ec14b49478fa0b689e1ffa08966c3d5c116ba"));
 // src/routes/about.tsx
-var $$splitComponentImporter = () => import("./about-HASH.js");
-var Route = createFileRoute("/about")({
+var $$splitComponentImporter$1 = () => import("./about-HASH.js");
+var Route$1 = createFileRoute("/about")({
 	loader: async () => ({
 		greeting: await greet({ data: "reader" }),
 		shouted: await shout({ data: "about" }),
 		whispered: await whisper({ data: "About" })
 	}),
-	component: lazyRouteComponent($$splitComponentImporter, "component")
+	component: lazyRouteComponent($$splitComponentImporter$1, "component")
 });
+// src/routes/notes.tsx
+var $$splitComponentImporter = () => import("./notes-HASH.js");
+var Route = createFileRoute("/notes")({ component: lazyRouteComponent($$splitComponentImporter, "component") });
 // src/routeTree.gen.ts
 var rootRouteChildren = {
-	IndexRoute: Route$1.update({
+	IndexRoute: Route$2.update({
 		id: "/",
 		path: "/",
-		getParentRoute: () => Route$2
+		getParentRoute: () => Route$3
 	}),
-	AboutRoute: Route.update({
+	AboutRoute: Route$1.update({
 		id: "/about",
 		path: "/about",
-		getParentRoute: () => Route$2
+		getParentRoute: () => Route$3
+	}),
+	NotesRoute: Route.update({
+		id: "/notes",
+		path: "/notes",
+		getParentRoute: () => Route$3
 	})
 };
-var routeTree = Route$2._addFileChildren(rootRouteChildren)._addFileTypes();
+var routeTree = Route$3._addFileChildren(rootRouteChildren)._addFileTypes();
 // src/router.tsx
 var router_exports = /* @__PURE__ */ __exportAll({ getRouter: () => getRouter });
 function getRouter() {
@@ -607,6 +623,6 @@ function getRouter() {
 		scrollRestoration: true
 	});
 }
-export { getRouter, Route as n, Route$1 as r, router_exports as t };
+export { getRouter, Route$1 as n, Route$2 as r, router_exports as t };
 
 //# sourceMappingURL=router-HASH.js.map

@@ -1,4 +1,5 @@
-import { l as require_jsx_runtime } from "./__23tanstack-start-server-fn-resolver-HASH.js";
+/* empty css                */
+import { t as require_jsx_runtime } from "./jsx-runtime-HASH.js";
 // /node_modules/@stylexjs/stylex/lib/es/stylex.mjs
 var styleq = {};
 var hasRequiredStyleq;

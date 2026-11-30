@@ -7,6 +7,7 @@ import { dark } from "@app/theme";
 import { Button } from "@ui/Button";
 import { Card } from "@ui/Card";
 import { breakpoints } from "@ui/consts.stylex";
+import { Panel } from "@ui/Panel";
 import { Stack } from "@ui/Stack";
 import { colors } from "@ui/tokens.stylex";
 
@@ -73,6 +74,11 @@ function Index() {
       <Button block style={styles.wide}>
         <span onClick={() => setThemed((t) => !t)}>{themed ? "Light" : "Dark"}</span>
       </Button>
+      <Panel title="Counts">
+        <p>
+          {counts.letters} letters, {counts.vowels} of them vowels.
+        </p>
+      </Panel>
     </Stack>
   );
 }

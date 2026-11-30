@@ -6876,7 +6876,10 @@ impl ChunkSheets {
     /// of a sheet it re-emitted lists the sheet last. The manifest written
     /// after the hooks lists what they left; a Set a hook emptied leaves the
     /// row as the native plugin wrote it (`if (importedAssets?.size)`),
-    /// here the records' own.
+    /// here the records' own. The sheets a chunk takes over from the pure
+    /// CSS chunks it imports follow its own (`of`): css-post's generateBundle
+    /// adds them to the importer's Set before the manifest plugin reads it,
+    /// and oj drops the pure chunks after the hooks.
     pub fn with_chunk_metadata(mut self, metadata: ChunkMetadata) -> Self {
         self.chunk_metadata = metadata;
         self
@@ -7004,32 +7007,35 @@ impl ChunkSheets {
     /// The sheets of `chunk`'s modules, in module order, each once, then
     /// those it took over from pure CSS chunks.
     pub fn of(&self, chunk: &rolldown_common::OutputChunk) -> Vec<String> {
-        if let Some((css, _)) = self
+        let mut files: Vec<String> = Vec::new();
+        let hooks_left = self
             .chunk_metadata
             .get(chunk.filename.as_str())
-            .filter(|(css, _)| !css.is_empty())
-        {
-            return css.clone();
-        }
-        let mut files: Vec<String> = Vec::new();
-        if self.by_module.is_empty() && self.inherited.is_empty() {
+            .filter(|(css, _)| !css.is_empty());
+        if let Some((css, _)) = hooks_left {
+            // The hooks' own list; what the chunk takes over from the pure
+            // CSS chunks it imports follows (see `with_chunk_metadata`).
+            files.clone_from(css);
+        } else if self.by_module.is_empty() && self.inherited.is_empty() {
             return files;
-        }
-        for id in &chunk.module_ids {
-            let id: &str = id.as_ref();
-            // A `?url`, `?inline`, `?raw` or `?transform-only` module of a
-            // sheet brings the chunk no sheet (see the emitter's chunk_sheet).
-            let query = id.split_once('?').map(|(_, q)| q).unwrap_or("");
-            if query
-                .split('&')
-                .any(|p| matches!(p, "url" | "inline" | "raw" | "transform-only"))
-            {
-                continue;
-            }
-            let path = Path::new(id.split(['?', '#']).next().unwrap_or(id));
-            if let Some(file) = self.by_module.get(path) {
-                if !files.contains(file) {
-                    files.push(file.clone());
+        } else {
+            for id in &chunk.module_ids {
+                let id: &str = id.as_ref();
+                // A `?url`, `?inline`, `?raw` or `?transform-only` module of
+                // a sheet brings the chunk no sheet (see the emitter's
+                // chunk_sheet).
+                let query = id.split_once('?').map(|(_, q)| q).unwrap_or("");
+                if query
+                    .split('&')
+                    .any(|p| matches!(p, "url" | "inline" | "raw" | "transform-only"))
+                {
+                    continue;
+                }
+                let path = Path::new(id.split(['?', '#']).next().unwrap_or(id));
+                if let Some(file) = self.by_module.get(path) {
+                    if !files.contains(file) {
+                        files.push(file.clone());
+                    }
                 }
             }
         }
@@ -16073,6 +16079,77 @@ mod tests {
         assert!(m["_vendor-def456.js"].get("src").is_none());
         // Dynamic entry is flagged.
         assert_eq!(m["_lazy-xyz.js"]["isDynamicEntry"], true);
+    }
+
+    /// A chunk's manifest `css` and `assets` are what the generateBundle
+    /// hooks left in its Sets, when they left any; the sheets it takes over
+    /// from a pure CSS chunk it imports follow, as css-post adds them to the
+    /// importer's Set before the manifest plugin reads it.
+    #[test]
+    fn chunk_sheets_list_what_the_hooks_left_then_the_inherited_sheets() {
+        let chunk = rolldown_common::OutputChunk {
+            name: "about".into(),
+            is_entry: false,
+            is_dynamic_entry: true,
+            facade_module_id: None,
+            module_ids: vec!["/app/src/routes/about.tsx".into()],
+            exports: vec![],
+            filename: "assets/about-abc12345.js".into(),
+            modules: rolldown_common::Modules {
+                keys: vec![],
+                values: vec![],
+            },
+            imports: vec![],
+            dynamic_imports: vec![],
+            code: String::new(),
+            map: None,
+            sourcemap_filename: None,
+            preliminary_filename: "assets/about-!~{001}~.js".into(),
+        };
+        let inherited = std::collections::HashMap::from([(
+            "assets/about-!~{001}~.js".to_string(),
+            vec!["assets/accent-abc12345.css".to_string()],
+        )]);
+        let own = ChunkSheets::new(vec![(
+            PathBuf::from("/app/src/routes/about.tsx"),
+            "assets/about-abc12345.css".to_string(),
+        )])
+        .with_inherited(inherited.clone())
+        .with_assets(
+            std::collections::HashMap::from([(
+                "/app/src/routes/about.tsx".to_string(),
+                vec!["assets/a.png".to_string(), "assets/b.png".to_string()],
+            )]),
+            vec![],
+        );
+        assert_eq!(
+            own.of(&chunk),
+            vec!["assets/about-abc12345.css", "assets/accent-abc12345.css"]
+        );
+        assert_eq!(own.assets_of(&chunk), vec!["assets/a.png", "assets/b.png"]);
+        // The hooks re-emitted the sheet under a new name (delete + add) and
+        // swapped the assets' order.
+        let left = own.with_chunk_metadata(std::collections::HashMap::from([(
+            "assets/about-abc12345.js".to_string(),
+            (
+                vec!["assets/about-renamed.css".to_string()],
+                vec!["assets/b.png".to_string(), "assets/a.png".to_string()],
+            ),
+        )]));
+        assert_eq!(
+            left.of(&chunk),
+            vec!["assets/about-renamed.css", "assets/accent-abc12345.css"]
+        );
+        assert_eq!(left.assets_of(&chunk), vec!["assets/b.png", "assets/a.png"]);
+        // Sets the hooks emptied leave the records' own.
+        let emptied = ChunkSheets::new(vec![])
+            .with_inherited(inherited)
+            .with_chunk_metadata(std::collections::HashMap::from([(
+                "assets/about-abc12345.js".to_string(),
+                (vec![], vec![]),
+            )]));
+        assert_eq!(emptied.of(&chunk), vec!["assets/accent-abc12345.css"]);
+        assert!(emptied.assets_of(&chunk).is_empty());
     }
 
     /// Vite names an emitted asset's original file `path.relative(root,
