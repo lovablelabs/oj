@@ -91,6 +91,15 @@ pub(crate) fn rewrite_specifier(
                     url_of(root, &p)
                 })
             })?;
+            // `?no-inline` is the one query the exported url keeps (Vite's
+            // fileToDevUrl), so the import takes importAnalysis's `?import`
+            // mark too (isExplicitImportRequired): the server tells it from
+            // the `<img src>` fetch of that url by the mark alone where the
+            // browser sends no fetch metadata. The other queries are marks
+            // already, as the server reads them.
+            if query == "no-inline" {
+                return Some(format!("{resolved}?{query}&import"));
+            }
             return Some(format!("{resolved}?{query}"));
         }
     }

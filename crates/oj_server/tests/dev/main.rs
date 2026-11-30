@@ -9,6 +9,7 @@
 //! napi addons a plugin host loads.
 
 mod alias_order;
+mod asset_no_inline;
 mod assets;
 mod assets_include;
 mod at_paths;

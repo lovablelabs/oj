@@ -403,7 +403,32 @@ async fn serve_file(
     let asset_query = query_asset_kind(query)
         .filter(|kind| *kind != "inline" || is_style_ext(ext) || is_asset_path(&state.root, file));
     if let Some(kind) = asset_query {
-        return serve_asset_query(state, file, ext, kind, query, public_url).await;
+        // An asset under `?no-inline` alone keeps that query on the url its
+        // module exports (fileToDevUrl), so the page's `<img src>` fetches
+        // the very url its import named. Vite's transformMiddleware takes
+        // that request as a module only when it is an import (`?import`,
+        // `Sec-Fetch-Dest: script`; isTransformRequest), and its static
+        // middleware serves the file to anything else, under the clean url.
+        // `?url`, `?raw`, `?inline` and the worker queries never reach the
+        // page as a url, so they stay the module whoever asks.
+        let no_inline_only =
+            explicit_asset_kind(query).is_none() && is_asset_path(&state.root, file);
+        if !no_inline_only {
+            return serve_asset_query(state, file, ext, kind, query, public_url).await;
+        }
+        if wants_module_import(headers, query) {
+            return vary_on_fetch_dest(
+                serve_asset_query(state, file, ext, kind, query, public_url).await,
+            );
+        }
+        // The file, as Vite's static middleware serves it; a public file's
+        // route below does the same with sirv's validators. Never the bare
+        // asset route: an svg's would answer the url module without the
+        // query, which a small svg inlines, the one thing `?no-inline` says
+        // not to do.
+        if !in_public {
+            return vary_on_fetch_dest(serve_raw_file(state, file, ext).await);
+        }
     }
     if is_style_ext(ext) && !in_public {
         let mut response = vary_on_fetch_dest(serve_style(state, headers, file, query).await);
