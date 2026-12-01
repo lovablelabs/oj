@@ -3013,8 +3013,8 @@ fn preload_hints_name_the_exact_import_url() {
     );
     assert_eq!(
         preload_href(Path::new("/app"), "/src/logo.svg", &entries, true),
-        "/src/logo.svg",
-        "a transform plugin may componentize a bare svg import"
+        "/src/logo.svg?import",
+        "a transform plugin may componentize a bare svg import, marked `?import` as Vite marks it"
     );
     assert_eq!(
         preload_href(
