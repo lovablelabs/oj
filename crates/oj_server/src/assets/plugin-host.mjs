@@ -7019,7 +7019,8 @@ async function startFacts(c) {
     // extraction, with no host, saw a hookless stand-in; a config that
     // probes the instance for hooks and lists a compiler of its own instead
     // (fru's plugin over `oj stylex serve`) lists none here, and oj's
-    // native StyleX stands down for that too.
+    // native StyleX stands down for that too. A worker's container lists
+    // the config's `worker.plugins` alone, as Vite runs a worker's build.
     stylexListed: c.rawPlugins.some((p) => p && p.__ojStylexOptions),
     // vite:oxc's filters as the environment's `oxc` resolved them: the
     // app's `include`/`exclude`, and the Fast Refresh include/exclude a

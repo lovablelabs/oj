@@ -73,11 +73,14 @@ pub(crate) struct Facts {
     /// and all, so oj's native StyleX stands down for the bundle.
     pub stylex_host_driven: bool,
     /// Whether the environment's config, as the host evaluated it, lists
-    /// oj's stand-in for @stylexjs/unplugin at all. The config extraction,
-    /// with no host, saw a hookless stand-in; a config that probes the
-    /// instance for hooks and lists a compiler of its own instead (fru's
-    /// plugin over `oj stylex serve`) lists none in the build.
-    pub stylex_listed: bool,
+    /// no instance of oj's stand-in for @stylexjs/unplugin. The config
+    /// extraction, with no host, saw a hookless stand-in; a config that
+    /// probes the instance for hooks and lists a compiler of its own instead
+    /// (fru's plugin over `oj stylex serve`) lists none in the build. A
+    /// `?worker` bundle's host lists the config's `worker.plugins` alone,
+    /// as Vite runs a worker's build. `false` (listed) when the host said
+    /// nothing, as `Default` has it.
+    pub stylex_unlisted: bool,
     /// vite:oxc's filters as the environment's `oxc` resolved them
     /// (`include`, `exclude`, `jsxRefreshInclude`, `jsxRefreshExclude`, each
     /// a pattern or list of patterns, a regex as `{ $regex, flags }`);
@@ -93,7 +96,7 @@ impl Facts {
     /// runs it (a plugin the app made of the stand-in), or the config the
     /// host evaluated lists no stand-in to run it from.
     pub fn stylex_stands_down(&self) -> bool {
-        self.stylex_host_driven || !self.stylex_listed
+        self.stylex_host_driven || self.stylex_unlisted
     }
 
     pub fn from_json(v: &Value) -> Facts {
@@ -144,10 +147,7 @@ impl Facts {
                 .get("stylexHostDriven")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            stylex_listed: v
-                .get("stylexListed")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
+            stylex_unlisted: v.get("stylexListed").and_then(Value::as_bool) == Some(false),
             oxc_filters: v.get("oxc").cloned(),
             resolve_id_pre: v["resolveIdPhases"]["pre"].as_u64().unwrap_or(0),
             resolve_id_post: v["resolveIdPhases"]["post"].as_u64().unwrap_or(0),

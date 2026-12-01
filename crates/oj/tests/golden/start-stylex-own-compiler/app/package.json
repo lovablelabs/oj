@@ -11,6 +11,8 @@
     "react-dom": "*"
   },
   "devDependencies": {
+    "@babel/core": "*",
+    "@stylexjs/babel-plugin": "*",
     "@stylexjs/unplugin": "*",
     "@vitejs/plugin-react": "*",
     "vite": "*"

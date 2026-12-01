@@ -1313,7 +1313,10 @@ pub(crate) async fn build(
         // environment whose bundle holds the target (the Worker's copy of the
         // `?url` sheet, emitted as compiled), and the sheet ends under the
         // client's name when the rules are the same.
-        if server_emits_assets && !host_stylex {
+        let server_host_stylex = server_host
+            .as_ref()
+            .is_some_and(|h| h.facts.stylex_stands_down());
+        if server_emits_assets && !server_host_stylex {
             append_stylex_sheet(&start, server_host.as_ref(), &server_emitter).await?;
         }
         if let Some(h) = &server_host {
