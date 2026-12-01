@@ -55,6 +55,25 @@ is the request-path pair: filenames that need percent-encoding must be served,
 and every spelling of a traversal (raw, `%2e%2e`, `%2f`, `/@fs`) must not reach
 a file outside the app, in both `oj dev` and `oj preview`.
 
+### App parity (`e2e/app-parity/`)
+
+A golden models one mechanism of a large app's build; the app parity run builds the
+app itself, from one checkout, under its own Vite and under oj, and compares the two
+dists file for file with the app's own parity script. It is the check that found every
+regression the first three 0.5.x releases shipped (a StyleX namespace declared below its
+use, a Start resolver template, a compiler plugin spawning oj, a config probing oj's
+stand-in for a plugin, a PostCSS config's own plugin), each in a config and dependency
+tree the goldens did not model. `e2e/app-parity/run.sh` takes the app's installed
+checkout (`APP_ROOT`, `APP_DIR`), the oj binary (`OJ`), the app's parity script
+(`CHECK`) and the builds' environment (`BUILD_ENV`), exports `OJ_BINARY` to both
+builds (an app whose StyleX compiler runs `oj stylex serve` compiles with the same
+pass on both sides) and puts `pnpm` on PATH through corepack for a plugin that spawns
+it. The `app-parity` workflow runs it nightly against the app's main branch, on a
+pull request labeled `app-parity`, and by hand (`workflow_dispatch`, with the app
+ref to build); it needs `vars.APP_PARITY_REPO` and a read token in
+`secrets.APP_PARITY_TOKEN`. A release candidate runs it before its tag: a difference
+is a bug in oj's build, never a baseline to move (the app's script says so too).
+
 ### Fuzzing (`fuzz/`)
 
 cargo-fuzz targets over the untrusted-input surfaces, asserting the invariants
