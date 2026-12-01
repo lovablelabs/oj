@@ -1,0 +1,6 @@
+*.map
+.vite/
+modules.json
+manifest-shape.json
+wrangler.json
+.dev.vars

@@ -1,0 +1,216 @@
+{
+  "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-cyrillic-ext-wght-normal.woff2": {
+    "file": "assets/roboto-mono-cyrillic-ext-wght-normal-HASH.woff2",
+    "src": "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-cyrillic-ext-wght-normal.woff2"
+  },
+  "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-cyrillic-wght-normal.woff2": {
+    "file": "assets/roboto-mono-cyrillic-wght-normal-HASH.woff2",
+    "src": "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-cyrillic-wght-normal.woff2"
+  },
+  "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-greek-wght-normal.woff2": {
+    "file": "assets/roboto-mono-greek-wght-normal-HASH.woff2",
+    "src": "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-greek-wght-normal.woff2"
+  },
+  "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-latin-ext-wght-normal.woff2": {
+    "file": "assets/roboto-mono-latin-ext-wght-normal-HASH.woff2",
+    "src": "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-latin-ext-wght-normal.woff2"
+  },
+  "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-latin-wght-normal.woff2": {
+    "file": "assets/roboto-mono-latin-wght-normal-HASH.woff2",
+    "src": "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-latin-wght-normal.woff2"
+  },
+  "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-vietnamese-wght-normal.woff2": {
+    "file": "assets/roboto-mono-vietnamese-wght-normal-HASH.woff2",
+    "src": "/node_modules/@fontsource-variable/roboto-mono/files/roboto-mono-vietnamese-wght-normal.woff2"
+  },
+  "_Button-HASH.js": {
+    "file": "assets/Button-HASH.js",
+    "name": "Button",
+    "imports": [
+      "_vendor-HASH.js"
+    ],
+    "css": [
+      "assets/accent-HASH.css"
+    ],
+    "assets": [
+      "assets/accent-dots-HASH.svg"
+    ]
+  },
+  "_Panel-HASH.js": {
+    "file": "assets/Panel-HASH.js",
+    "name": "Panel",
+    "imports": [
+      "_vendor-HASH.js"
+    ],
+    "css": [
+      "assets/accent-HASH.css"
+    ],
+    "assets": [
+      "assets/accent-dots-HASH.svg"
+    ]
+  },
+  "_accent-HASH.css": {
+    "file": "assets/accent-HASH.css",
+    "src": "_accent-HASH.css"
+  },
+  "_app-shared-HASH.js": {
+    "file": "assets/app-shared-HASH.js",
+    "name": "app-shared",
+    "imports": [
+      "_rolldown-runtime-HASH.js",
+      "_vendor-HASH.js"
+    ]
+  },
+  "_dates-HASH.js": {
+    "file": "assets/data-fn/dates-HASH.js",
+    "name": "data-fn/dates"
+  },
+  "_globals-HASH.css": {
+    "file": "assets/globals-HASH.css",
+    "src": "_globals-HASH.css"
+  },
+  "_rolldown-runtime-HASH.js": {
+    "file": "assets/rolldown-runtime-HASH.js",
+    "name": "rolldown-runtime"
+  },
+  "_strings-HASH.js": {
+    "file": "assets/data-fn/strings-HASH.js",
+    "name": "data-fn/strings"
+  },
+  "_vendor-HASH.css": {
+    "file": "assets/vendor-HASH.css",
+    "src": "_vendor-HASH.css"
+  },
+  "_vendor-HASH.js": {
+    "file": "assets/vendor-HASH.js",
+    "name": "vendor",
+    "imports": [
+      "_rolldown-runtime-HASH.js"
+    ],
+    "css": [
+      "assets/vendor-HASH.css"
+    ],
+    "assets": [
+      "assets/roboto-mono-cyrillic-ext-wght-normal-HASH.woff2",
+      "assets/roboto-mono-cyrillic-wght-normal-HASH.woff2",
+      "assets/roboto-mono-greek-wght-normal-HASH.woff2",
+      "assets/roboto-mono-vietnamese-wght-normal-HASH.woff2",
+      "assets/roboto-mono-latin-ext-wght-normal-HASH.woff2",
+      "assets/roboto-mono-latin-wght-normal-HASH.woff2"
+    ]
+  },
+  "_vendor-ui-eager-HASH.js": {
+    "file": "assets/vendor-ui-eager-HASH.js",
+    "name": "vendor-ui-eager"
+  },
+  "_vendor-ui-lazy-HASH.js": {
+    "file": "assets/vendor-ui-lazy-HASH.js",
+    "name": "vendor-ui-lazy"
+  },
+  "src/client.tsx": {
+    "file": "assets/index-HASH.js",
+    "name": "index",
+    "src": "src/client.tsx",
+    "isEntry": true,
+    "imports": [
+      "_rolldown-runtime-HASH.js",
+      "_app-shared-HASH.js",
+      "_vendor-HASH.js",
+      "_vendor-ui-eager-HASH.js"
+    ],
+    "dynamicImports": [
+      "src/routes/index.tsx?tsr-split=component",
+      "src/routes/about.tsx?tsr-split=component",
+      "src/routes/docs.tsx?tsr-split=component",
+      "src/routes/notes.tsx?tsr-split=component",
+      "src/routes/widget.tsx?tsr-split=component"
+    ],
+    "css": [
+      "assets/index-HASH.css"
+    ],
+    "assets": [
+      "assets/globals-HASH.css"
+    ]
+  },
+  "src/icons/spark.svg": {
+    "file": "assets/spark-HASH.svg",
+    "src": "src/icons/spark.svg"
+  },
+  "src/lib/accent-dots.svg": {
+    "file": "assets/accent-dots-HASH.svg",
+    "src": "src/lib/accent-dots.svg"
+  },
+  "src/routes/about.tsx?tsr-split=component": {
+    "file": "assets/about-HASH.js",
+    "name": "about",
+    "src": "src/routes/about.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_vendor-HASH.js",
+      "_Button-HASH.js",
+      "src/client.tsx"
+    ]
+  },
+  "src/routes/docs.tsx?tsr-split=component": {
+    "file": "assets/docs-HASH.js",
+    "name": "docs",
+    "src": "src/routes/docs.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_rolldown-runtime-HASH.js",
+      "_vendor-HASH.js"
+    ],
+    "assets": [
+      "assets/spark-HASH.svg"
+    ]
+  },
+  "src/routes/index.tsx?tsr-split=component": {
+    "file": "assets/routes-HASH.js",
+    "name": "routes",
+    "src": "src/routes/index.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_rolldown-runtime-HASH.js",
+      "_vendor-HASH.js",
+      "_Button-HASH.js",
+      "_Panel-HASH.js",
+      "src/client.tsx"
+    ]
+  },
+  "src/routes/notes.tsx?tsr-split=component": {
+    "file": "assets/notes-HASH.js",
+    "name": "notes",
+    "src": "src/routes/notes.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_rolldown-runtime-HASH.js",
+      "_vendor-HASH.js",
+      "_Panel-HASH.js",
+      "_strings-HASH.js",
+      "_app-shared-HASH.js"
+    ],
+    "dynamicImports": [
+      "vendor/ui/lazy.ts"
+    ]
+  },
+  "src/routes/widget.tsx?tsr-split=component": {
+    "file": "assets/widget-HASH.js",
+    "name": "widget",
+    "src": "src/routes/widget.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_rolldown-runtime-HASH.js",
+      "_vendor-HASH.js",
+      "_dates-HASH.js"
+    ]
+  },
+  "vendor/ui/lazy.ts": {
+    "file": "assets/lazy-HASH.js",
+    "name": "lazy",
+    "src": "vendor/ui/lazy.ts",
+    "isDynamicEntry": true,
+    "imports": [
+      "_vendor-ui-lazy-HASH.js"
+    ]
+  }
+}

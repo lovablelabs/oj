@@ -1,0 +1,48 @@
+{
+  "__root__": {
+    "preloads": [
+      "/assets/app-shared-HASH.js",
+      "/assets/index-HASH.js",
+      "/assets/rolldown-runtime-HASH.js",
+      "/assets/vendor-HASH.js",
+      "/assets/vendor-ui-eager-HASH.js"
+    ],
+    "assets": 0
+  },
+  "/": {
+    "preloads": [
+      "/assets/Button-HASH.js",
+      "/assets/Panel-HASH.js",
+      "/assets/routes-HASH.js"
+    ],
+    "assets": 0
+  },
+  "/about": {
+    "preloads": [
+      "/assets/Button-HASH.js",
+      "/assets/about-HASH.js"
+    ],
+    "assets": 0
+  },
+  "/docs": {
+    "preloads": [
+      "/assets/docs-HASH.js"
+    ],
+    "assets": 0
+  },
+  "/notes": {
+    "preloads": [
+      "/assets/Panel-HASH.js",
+      "/assets/data-fn/strings-HASH.js",
+      "/assets/notes-HASH.js"
+    ],
+    "assets": 0
+  },
+  "/widget": {
+    "preloads": [
+      "/assets/data-fn/dates-HASH.js",
+      "/assets/widget-HASH.js"
+    ],
+    "assets": 0
+  }
+}

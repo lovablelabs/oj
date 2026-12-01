@@ -1,0 +1,12 @@
+{
+  // The shape of a large app's Worker: its own server entry as `main`, the
+  // assets binding, a service binding and a var the build must carry into
+  // the written wrangler.json (the config's guard reads it at writeBundle).
+  "name": "golden-start-cloudflare-composite",
+  "main": "./server-entry.ts",
+  "compatibility_date": "2025-09-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": { "binding": "ASSETS" },
+  "services": [{ "binding": "PRIMARY", "service": "golden-primary" }],
+  "vars": { "EDITION": "golden" }
+}

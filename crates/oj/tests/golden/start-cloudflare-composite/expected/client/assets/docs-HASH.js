@@ -1,0 +1,8 @@
+import"./rolldown-runtime-HASH.js";import{o as e,s as t}from"./vendor-HASH.js";var n=e(),r={side:`client`,words:27};function i(e){let t={h1:`h1`,li:`li`,p:`p`,strong:`strong`,ul:`ul`,...e.components};return(0,n.jsxs)(n.Fragment,{children:[(0,n.jsx)(t.h1,{children:`Intro`}),`
+`,(0,n.jsxs)(t.p,{children:[`A paragraph of `,(0,n.jsx)(t.strong,{children:`content`}),`, compiled by the MDX plugin after a transform of
+the config's own appended what each environment needs.`]}),`
+`,(0,n.jsxs)(t.ul,{children:[`
+`,(0,n.jsx)(t.li,{children:`one`}),`
+`,(0,n.jsx)(t.li,{children:`two`}),`
+`]})]})}function a(e={}){let{wrapper:t}=e.components||{};return t?(0,n.jsx)(t,{...e,children:(0,n.jsx)(i,{...e})}):i(e)}t();var o=e=>(0,n.jsx)(`svg`,{xmlns:`http://www.w3.org/2000/svg`,viewBox:`0 0 24 24`,width:24,height:24,...e,children:(0,n.jsx)(`path`,{d:`M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4z`,fill:`currentColor`})}),s=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4z" fill="currentColor"/></svg>
+`,c=`/assets/spark-HASH.svg`,l=`.prose :where(strong),.prose :where(em){font-weight:600}.prose-inline :where(small),.prose-inline :where(sub){font-size:.8em}`;function u(){return(0,n.jsxs)(`section`,{className:`prose`,children:[(0,n.jsx)(`style`,{dangerouslySetInnerHTML:{__html:l}}),(0,n.jsxs)(`h2`,{children:[(0,n.jsx)(o,{}),` docs`]}),(0,n.jsx)(a,{}),(0,n.jsxs)(`p`,{className:`prose-inline`,children:[(0,n.jsx)(`small`,{children:r.side}),` `,(0,n.jsx)(`img`,{src:c,alt:``,width:16,height:16}),` `,s.length,` bytes`]})]})}export{u as component};

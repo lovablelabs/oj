@@ -1,0 +1,1 @@
+export{t as lazyBadge}from"./vendor-ui-lazy-HASH.js";
