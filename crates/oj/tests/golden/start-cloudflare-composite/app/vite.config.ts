@@ -138,7 +138,8 @@ function ownCompiler(): Plugin {
       const undeclared = [...new Set([...source.matchAll(/var\((--[\w-]+)/g)].map((m) => m[1]))]
         .filter((name) => !declared.has(name))
         .sort();
-      if (undeclared.length > 0) throw new Error(`the sheet reads undeclared custom properties: ${undeclared.join(", ")}`);
+      if (undeclared.length > 0)
+        throw new Error(`the sheet reads undeclared custom properties: ${undeclared.join(", ")}`);
       const next = this.getFileName(this.emitFile({ type: "asset", name: "globals.css", source }));
       for (const output of Object.values(bundle)) {
         if (output.type === "chunk") {
@@ -281,7 +282,8 @@ function ssrStubScopes(): Plugin {
     },
     generateBundle(_options, bundle) {
       for (const [fileName, output] of Object.entries(bundle)) {
-        if (output.type === "asset" && (fileName.endsWith(".js") || fileName.endsWith(".js.map"))) delete bundle[fileName];
+        if (output.type === "asset" && (fileName.endsWith(".js") || fileName.endsWith(".js.map")))
+          delete bundle[fileName];
       }
     },
   };
@@ -458,7 +460,9 @@ function catalogPlugin(): Plugin {
       await new Promise<void>((resolve, reject) => {
         const child = spawn("node", ["-e", script, file], { stdio: "inherit" });
         child.once("error", reject);
-        child.once("close", (code) => (code === 0 ? resolve() : reject(new Error(`the catalog's child exited ${code}`))));
+        child.once("close", (code) =>
+          code === 0 ? resolve() : reject(new Error(`the catalog's child exited ${code}`)),
+        );
       });
     },
   };
