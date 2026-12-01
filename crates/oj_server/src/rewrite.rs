@@ -79,8 +79,21 @@ pub(crate) fn rewrite_specifier(
     match rewritten {
         Some(url) => Some(mark_no_inline_import(url)),
         // A root-relative url is servable as written and stays so, unless
-        // it takes the mark.
+        // it takes a mark: the one a relative import of the same file takes
+        // (`?import` on a stylesheet, `?url` on an asset) when it names a
+        // file under the root, as Vite's resolver finds it there and its
+        // import analysis marks the import like any other; else the
+        // `?no-inline` mark alone.
         None if spec.starts_with('/') && !spec.starts_with("//") => {
+            if !spec.contains(['?', '#']) {
+                let file = root.join(&spec[1..]);
+                if is_file_cached(dir_cache, &file) {
+                    let marked = mark_css_import(root, spec.to_string(), &file, css_import_marker);
+                    if marked != spec {
+                        return Some(marked);
+                    }
+                }
+            }
             let marked = mark_no_inline_import(spec.to_string());
             (marked != spec).then_some(marked)
         }
@@ -168,7 +181,17 @@ fn rewrite_specifier_inner(
         ),
         Ok(resolved) => {
             allow_package(fs_allow, &resolved);
-            Some(url_of(root, &resolved))
+            let url = url_of(root, &resolved);
+            // An asset in a package, or outside the root (`/@fs`), takes the
+            // `?url` mark an asset under the root takes: Vite's import
+            // analysis marks every import that is neither JS nor CSS
+            // `?import` wherever it resolved, so the module url is never
+            // the bare url the file is fetched at.
+            Some(if css_import_marker && is_asset_path(root, &resolved) {
+                format!("{url}?url")
+            } else {
+                url
+            })
         }
         Err(err) if err.ignored => {
             // The package's `browser` field maps this specifier to false: serve an

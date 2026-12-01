@@ -728,12 +728,15 @@ async fn non_js_resolutions_and_vites_asset_list_stay_external() {
         code.contains("import \"/node_modules/theme/theme.css\""),
         "{code}"
     );
+    // An asset (Vite's KNOWN_ASSET_TYPES has `vtt` and `txt`) is its url
+    // module, under the mark the dev server's rewrite gives an asset import,
+    // the bare url being the file; a stylesheet keeps its bare url.
     assert!(
-        code.contains("from \"/node_modules/widget/captions.vtt\""),
+        code.contains("from \"/node_modules/widget/captions.vtt?url\""),
         "{code}"
     );
     assert!(
-        code.contains("from \"/node_modules/widget/notes.txt\""),
+        code.contains("from \"/node_modules/widget/notes.txt?url\""),
         "{code}"
     );
 }
