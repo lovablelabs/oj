@@ -1,7 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 
-import { logClient } from "@app/lib/log";
 import { classes } from "@app/lib/classes";
 import dates from "virtual:data/dates/fr";
 
@@ -16,7 +15,6 @@ export const Route = createFileRoute("/widget")({
 function Widget() {
   const [tag, setTag] = useState("pending");
   useEffect(() => {
-    logClient();
     setTag(__BUILD_TAG__);
   }, []);
   return (

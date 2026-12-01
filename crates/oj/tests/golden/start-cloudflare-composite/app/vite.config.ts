@@ -33,19 +33,21 @@ import svgr from "vite-plugin-svgr";
 //   dependency (resolved in buildStart with skipSelf) and a browser-only
 //   module by stubs built from `this.parse`, and an `ssr: false` route's split
 //   payload (`?tsr-split`) by a throwing stub, with a buildEnd tripwire; a
-//   generateBundle pruning orphan `.js` assets from the Worker.
+//   generateBundle pruning the Worker's orphan `.js` assets (a worker bundle
+//   emitted as an asset) with their maps, and nothing else.
 // - Serve-only plugins (by `apply: "serve"`, by a function of the command,
 //   by a preview hook alone) that must not run, a `false` entry and a nested
 //   plugin array the config lists unspread.
 // - Virtual data modules a name function groups, twin chunk groups over one
 //   directory where the first carries the `$initial` tag, and the data
-//   plugin's outputOptions wrapper naming its chunks.
+//   plugin's outputOptions wrapper naming the chunks that hold its modules.
 // - A pre transform whose output differs per environment (MDX frontmatter),
 //   a client generateBundle listing every chunk's module ids, and the server's
 //   transform of Start's manifest module writing the routes' preloads and
 //   asset counts beside the client output: the manifest module's content,
 //   otherwise compared by presence.
-// - A child process of buildStart writing a module the routes import, a
+// - A child process of buildStart (`node` on PATH, as the e2e jobs have it)
+//   writing a module the routes import, a
 //   PostCSS config with a plugin of its own and no Tailwind, an `?inline`
 //   sheet with an `@import`, an SVG as a component (svgr over a directory),
 //   a URL and text, a renamed public directory with an `.assetsignore`, a
@@ -82,8 +84,6 @@ function layers(side: Side) {
 }
 
 const isConstant = ([, rule]: Rule) => rule?.constKey != null && rule?.constVal != null;
-
-const lifecycle: string[] = [];
 
 function ownCompiler(): Plugin {
   const compiled = new Map<string, { side: Side; rules: Rule[] }>();
@@ -163,15 +163,11 @@ function ownCompiler(): Plugin {
       }
       delete bundle[old];
     },
-    buildEnd(error) {
-      lifecycle.push(error ? "buildEnd:error" : "buildEnd");
-    },
-    closeBundle() {
-      lifecycle.push("closeBundle");
-    },
-    closeWatcher() {
-      lifecycle.push("closeWatcher");
-    },
+    // The hooks a compiler plugin over an external process has for its
+    // lifetime, here with nothing to end.
+    buildEnd() {},
+    closeBundle() {},
+    closeWatcher() {},
   };
 }
 
@@ -271,7 +267,7 @@ function ssrStubScopes(): Plugin {
     enforce: "post",
     applyToEnvironment: (environment) => environment.name === "ssr",
     async buildStart() {
-      const resolved = await this.resolve("isbot", undefined, { skipSelf: true });
+      const resolved = await this.resolve("zod", undefined, { skipSelf: true });
       if (resolved) files.add(resolved.id.split("?")[0]);
     },
     transform(code, id) {
@@ -280,10 +276,14 @@ function ssrStubScopes(): Plugin {
       const { names, hasDefault } = exportNames(this.parse(code));
       return { code: stubModule(path.basename(file), names, hasDefault), map: null };
     },
+    // A worker bundle an asset-emitting server environment holds as an
+    // asset (a `.js` file, with its map) has no use in the Worker; a chunk's
+    // own map is a chunk's, not an asset's, and stays.
     generateBundle(_options, bundle) {
       for (const [fileName, output] of Object.entries(bundle)) {
-        if (output.type === "asset" && (fileName.endsWith(".js") || fileName.endsWith(".js.map")))
-          delete bundle[fileName];
+        if (output.type !== "asset" || !fileName.endsWith(".js")) continue;
+        delete bundle[fileName];
+        delete bundle[`${fileName}.map`];
       }
     },
   };
@@ -373,12 +373,13 @@ function dataPlugin(): Plugin {
       const inner = options.chunkFileNames ?? "assets/[name]-[hash].js";
       return {
         ...options,
+        // The chunks holding its modules (a group's chunk has no facade),
+        // named under `assets/data/` after the groups they hold.
         chunkFileNames: (chunk) => {
-          const facade = chunk.facadeModuleId ?? "";
-          if (facade.startsWith(`\0${prefix}`)) {
-            const [group, locale] = facade.slice(prefix.length + 1).split("/");
-            return `assets/data/${group}.${locale}-[hash].js`;
-          }
+          const groups = chunk.moduleIds
+            .filter((id) => id.startsWith(`\0${prefix}`))
+            .map((id) => id.slice(prefix.length + 1).split("/")[0]);
+          if (groups.length > 0) return `assets/data/${[...new Set(groups)].sort().join("+")}-[hash].js`;
           return typeof inner === "function" ? inner(chunk) : inner;
         },
       };

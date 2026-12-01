@@ -62,7 +62,7 @@
     ]
   },
   "_dates-HASH.js": {
-    "file": "assets/data-fn/dates-HASH.js",
+    "file": "assets/data/dates-HASH.js",
     "name": "data-fn/dates"
   },
   "_globals-HASH.css": {
@@ -74,7 +74,7 @@
     "name": "rolldown-runtime"
   },
   "_strings-HASH.js": {
-    "file": "assets/data-fn/strings-HASH.js",
+    "file": "assets/data/strings-HASH.js",
     "name": "data-fn/strings"
   },
   "_vendor-HASH.css": {

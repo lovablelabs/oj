@@ -178,7 +178,6 @@ const CASES: &[&str] = &[
     "start-stylex",
     "start-stylex-own-compiler",
     "start-postcss-plugins",
-    "start-cloudflare-composite",
     "start-cloudflare-wasm",
     "start-preserve-symlinks",
     "start-cloudflare-stylex",
@@ -232,6 +231,7 @@ const MAPS_BY_PRESENCE: &[&str] = &[
     "start-cloudflare-wasm",
     "start-preserve-symlinks",
     "start-cloudflare-stylex",
+    "start-cloudflare-composite",
 ];
 
 /// Files of a Cloudflare case's server (the one server a case compares, see

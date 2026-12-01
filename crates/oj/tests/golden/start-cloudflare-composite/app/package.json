@@ -10,9 +10,9 @@
     "@tanstack/react-start": "*",
     "clsx": "*",
     "debug": "*",
-    "isbot": "*",
     "react": "*",
-    "react-dom": "*"
+    "react-dom": "*",
+    "zod": "*"
   },
   "devDependencies": {
     "@babel/core": "*",

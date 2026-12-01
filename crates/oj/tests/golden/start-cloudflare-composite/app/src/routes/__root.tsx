@@ -1,5 +1,6 @@
 import * as stylex from "@stylexjs/stylex";
 import { createRootRoute, HeadContent, Link, Outlet, Scripts } from "@tanstack/react-router";
+import { useEffect } from "react";
 
 import "@fontsource-variable/roboto-mono";
 import "../globals.css";
@@ -7,6 +8,7 @@ import globalsUrl from "../globals.css?url";
 import "../prose.css";
 import "../styles.css";
 import { eagerBadge } from "../../vendor/ui/eager";
+import { logClient } from "../lib/log";
 
 // The globals sheet is both imported (so it is part of the entry's
 // stylesheet, with the entry's own) and linked by its URL from `head()`;
@@ -44,6 +46,9 @@ const styles = stylex.create({
 });
 
 function Root() {
+  useEffect(() => {
+    logClient();
+  }, []);
   return (
     <html lang="en">
       <head>

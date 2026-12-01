@@ -67,13 +67,13 @@
     ]
   },
   {
-    "file": "assets/data-fn/dates-HASH.js",
+    "file": "assets/data/dates-HASH.js",
     "modules": [
       "\u0000virtual:data/dates/fr"
     ]
   },
   {
-    "file": "assets/data-fn/strings-HASH.js",
+    "file": "assets/data/strings-HASH.js",
     "modules": [
       "\u0000virtual:data/strings/en"
     ]
@@ -130,8 +130,10 @@
       "/ROOT/src/globals.css",
       "/ROOT/src/globals.css?transform-only",
       "/ROOT/src/globals.css?url",
+      "/ROOT/src/lib/browser-only/chart.ts",
       "/ROOT/src/lib/count.functions.ts",
       "/ROOT/src/lib/greet.functions.ts",
+      "/ROOT/src/lib/log.ts",
       "/ROOT/src/prose.css",
       "/ROOT/src/routeTree.gen.ts",
       "/ROOT/src/router.tsx",
@@ -184,7 +186,6 @@
       "/node_modules/cookie-es/dist/index.mjs",
       "/node_modules/debug/src/browser.js",
       "/node_modules/debug/src/common.js",
-      "/node_modules/isbot/index.mjs",
       "/node_modules/ms/index.js",
       "/node_modules/react-dom/cjs/react-dom-client.production.js",
       "/node_modules/react-dom/cjs/react-dom.production.js",
@@ -202,7 +203,24 @@
       "/node_modules/use-sync-external-store/cjs/use-sync-external-store-shim.production.js",
       "/node_modules/use-sync-external-store/cjs/use-sync-external-store-shim/with-selector.production.js",
       "/node_modules/use-sync-external-store/shim/index.js",
-      "/node_modules/use-sync-external-store/shim/with-HASH.js"
+      "/node_modules/use-sync-external-store/shim/with-HASH.js",
+      "/node_modules/zod/v4/classic/errors.js",
+      "/node_modules/zod/v4/classic/parse.js",
+      "/node_modules/zod/v4/classic/schemas.js",
+      "/node_modules/zod/v4/core/api.js",
+      "/node_modules/zod/v4/core/checks.js",
+      "/node_modules/zod/v4/core/core.js",
+      "/node_modules/zod/v4/core/errors.js",
+      "/node_modules/zod/v4/core/json-schema-processors.js",
+      "/node_modules/zod/v4/core/memoizer.js",
+      "/node_modules/zod/v4/core/parse.js",
+      "/node_modules/zod/v4/core/regexes.js",
+      "/node_modules/zod/v4/core/registries.js",
+      "/node_modules/zod/v4/core/schemas.js",
+      "/node_modules/zod/v4/core/to-json-schema.js",
+      "/node_modules/zod/v4/core/util.js",
+      "/node_modules/zod/v4/core/versions.js",
+      "/node_modules/zod/v4/locales/en.js"
     ]
   },
   {
@@ -221,9 +239,7 @@
     "file": "assets/widget-HASH.js",
     "modules": [
       "\u0000clsx-stub",
-      "/ROOT/src/lib/browser-only/chart.ts",
       "/ROOT/src/lib/classes.ts",
-      "/ROOT/src/lib/log.ts",
       "/ROOT/src/routes/widget.tsx?tsr-split=component"
     ]
   }

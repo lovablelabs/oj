@@ -33,14 +33,14 @@
   "/notes": {
     "preloads": [
       "/assets/Panel-HASH.js",
-      "/assets/data-fn/strings-HASH.js",
+      "/assets/data/strings-HASH.js",
       "/assets/notes-HASH.js"
     ],
     "assets": 0
   },
   "/widget": {
     "preloads": [
-      "/assets/data-fn/dates-HASH.js",
+      "/assets/data/dates-HASH.js",
       "/assets/widget-HASH.js"
     ],
     "assets": 0

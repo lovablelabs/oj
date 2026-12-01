@@ -1,13 +1,15 @@
 import debug from "debug";
-import { isbot } from "isbot";
+import { z } from "zod";
 
 import { chartWidth } from "./browser-only/chart";
 
 // `debug` resolves to its browser build in both environments (a regex alias
-// to a file inside the package); `isbot` and the browser-only module are
-// stubbed in the server build and real in the client's.
+// to a file inside the package); `zod` and the browser-only module are
+// stubbed in the server build and real in the client's: the root route
+// reaches this module on both sides and calls it in an effect alone.
 const log = debug("app");
+const width = z.number().int().positive();
 
 export function logClient(): void {
-  log("bot=%s width=%d", isbot(navigator.userAgent), chartWidth(3));
+  log("width=%d", width.parse(chartWidth(3)));
 }

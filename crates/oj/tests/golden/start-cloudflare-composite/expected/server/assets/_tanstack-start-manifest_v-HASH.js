@@ -51,13 +51,13 @@ var tsrStartManifest = () => ({ routes: {
 		preloads: [
 			"/assets/notes-HASH.js",
 			"/assets/Panel-HASH.js",
-			"/assets/data-fn/strings-HASH.js"
+			"/assets/data/strings-HASH.js"
 		]
 	},
 	"/widget": {
 		filePath: "/ROOT/src/routes/widget.tsx",
 		children: void 0,
-		preloads: ["/assets/widget-HASH.js", "/assets/data-fn/dates-HASH.js"]
+		preloads: ["/assets/widget-HASH.js", "/assets/data/dates-HASH.js"]
 	}
 } });
 export { tsrStartManifest };

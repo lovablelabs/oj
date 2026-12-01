@@ -1,0 +1,1 @@
+{"version":3,"file":"lazy-HASH.js","names":[],"sources":["../../../vendor/ui/lazy.ts"],"sourcesContent":["// Reached by a dynamic import alone: the same test's second group, without\n// the `$initial` tag, takes it.\nexport const lazyBadge = \"lazy\";\n"],"mappings":";AAEA,IAAa,YAAY"}
