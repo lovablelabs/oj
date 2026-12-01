@@ -1,0 +1,96 @@
+# App parity: a large app's own build under its Vite and under oj, from one checkout, compared file for
+# file by the app's parity script (e2e/app-parity/run.sh, docs/development/testing.md § App parity). The
+# goldens model one mechanism each; this runs the app's config, plugins and dependency tree as they are on
+# its main branch, so a change to oj the goldens do not model fails before a release, not after a pin bump.
+#
+# Setup: `vars.APP_PARITY_REPO` (owner/name of the app's repository), `secrets.APP_PARITY_TOKEN` (a token
+# that reads it), and optionally `vars.APP_PARITY_DIR` (the app under the repository; `web`),
+# `vars.APP_PARITY_CHECK` (its parity script; `web/scripts/check-dist-parity.mjs`) and
+# `vars.APP_PARITY_PREPARE` (commands run in the installed checkout before the builds, one per line: a
+# catalog compile the build expects staged). The two builds take about 13 GB and 10 GB of memory in turn.
+name: app-parity
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      app_ref:
+        description: "The app's ref to build (default: its default branch)"
+        required: false
+        default: ""
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  parity:
+    name: app parity
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'app-parity')
+    runs-on: ubuntu-latest-m-public
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-oj
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'schedule' }}
+      - name: build oj
+        run: cargo build --release --bin oj
+      - name: check out the app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.APP_PARITY_REPO }}
+          ref: ${{ inputs.app_ref }}
+          token: ${{ secrets.APP_PARITY_TOKEN }}
+          path: app
+          fetch-depth: 1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: app/.nvmrc
+      - name: install the app
+        working-directory: app
+        run: |
+          corepack enable
+          corepack pnpm install --frozen-lockfile
+      - name: prepare the app
+        if: vars.APP_PARITY_PREPARE != ''
+        working-directory: app
+        run: |
+          corepack enable
+          while IFS= read -r line; do
+            [ -n "$line" ] && (set -x; eval "$line")
+          done <<<"${{ vars.APP_PARITY_PREPARE }}"
+      - name: build under Vite and under oj, compare
+        env:
+          APP_ROOT: ${{ github.workspace }}/app
+          APP_DIR: ${{ vars.APP_PARITY_DIR || 'web' }}
+          CHECK: ${{ vars.APP_PARITY_CHECK || 'web/scripts/check-dist-parity.mjs' }}
+          OUT: ${{ github.workspace }}/app-parity
+        run: e2e/app-parity/run.sh
+      - name: report
+        if: always()
+        run: |
+          {
+            echo '### App parity'
+            echo
+            echo '```'
+            cat app-parity/report.txt 2>/dev/null || echo "no report: a build failed (see the logs artifact)"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+      - name: upload logs and report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-parity
+          path: |
+            app-parity/report.txt
+            app-parity/status
+            app-parity/vite.log
+            app-parity/oj.log
+          if-no-files-found: ignore
