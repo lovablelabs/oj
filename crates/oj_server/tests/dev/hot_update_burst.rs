@@ -17,10 +17,18 @@ use crate::plugin_middleware::middleware_ready;
 use crate::{require_fixture, App, INDEX_HTML};
 
 const FILES: usize = 40;
+/// The plugin's debounce window, in milliseconds (see [`DEBOUNCED`]).
+const DEBOUNCE_MS: u64 = 1000;
 
 /// A plugin that debounces a burst the way translation plugins do. Each line
 /// of the log is `call <tag>` or `rebuild <tag>`; the tag names the plugin
-/// instance and the environment, which each keep their own ticket.
+/// instance and the environment, which each keep their own ticket. The
+/// timer is long for a test: a burst is the 40 writes below, normally over
+/// in a few milliseconds, but a loaded CI runner can stall the writing
+/// thread (or the watcher's 10 ms quiet window) mid-burst, and a gap longer
+/// than the timer is two bursts to the plugin, two rebuilds by its own
+/// rule. Serial calls still show: each would wait the whole timer before
+/// the next arrives, and `settle` sees the rebuilds pile up.
 const DEBOUNCED: &str = r#"
 const instance = Math.random().toString(36).slice(2);
 const tickets = new Map();
@@ -32,13 +40,20 @@ const debounced = {
     const ticket = (tickets.get(tag) ?? 0) + 1;
     tickets.set(tag, ticket);
     fs.appendFileSync(__LOG__, "call " + tag + "\n");
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, __DEBOUNCE_MS__));
     if (tickets.get(tag) !== ticket) return [];
     fs.appendFileSync(__LOG__, "rebuild " + tag + "\n");
     return [];
   },
 };
 "#;
+
+/// [`DEBOUNCED`] with its log path and timer filled in.
+fn debounced(log_literal: &str) -> String {
+    DEBOUNCED
+        .replace("__LOG__", log_literal)
+        .replace("__DEBOUNCE_MS__", &DEBOUNCE_MS.to_string())
+}
 
 fn message_files() -> Vec<(String, String)> {
     (0..FILES)
@@ -52,23 +67,32 @@ fn message_files() -> Vec<(String, String)> {
 }
 
 /// `(calls, rebuilds)` per tag, once every tag with calls has seen `calls`
-/// of them and the last call's timer had time to fire.
+/// of them and nothing has moved for a whole timer and a half: a timer that
+/// fires only once the window is quiet, and an environment whose hooks run
+/// after another's (the ssr environment's, after the client's resolve) is
+/// first heard from a timer later. Serial calls keep the log moving, a
+/// rebuild per timer, until the deadline hands back their count.
 async fn settle(log: &Path, calls: usize) -> HashMap<String, (usize, usize)> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
-        let counts = counts(log);
-        if !counts.is_empty() && counts.values().all(|(c, _)| *c >= calls) {
-            break;
+        loop {
+            let counts = counts(log);
+            if !counts.is_empty() && counts.values().all(|(c, _)| *c >= calls) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "hotUpdate calls never all arrived: {counts:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "hotUpdate calls never all arrived: {counts:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let before = counts(log);
+        tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS + 500)).await;
+        let after = counts(log);
+        if after == before || tokio::time::Instant::now() >= deadline {
+            return after;
+        }
     }
-    // Serial calls would still be rebuilding one by one, 200 ms each.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    counts(log)
 }
 
 fn counts(log: &Path) -> HashMap<String, (usize, usize)> {
@@ -106,7 +130,7 @@ async fn a_burst_of_edits_runs_hot_update_hooks_concurrently() {
     let (log, literal) = log_path(&log_dir);
     let plugins = format!(
         "import fs from \"node:fs\";\n{}\nexport default [debounced];\n",
-        DEBOUNCED.replace("__LOG__", &literal)
+        debounced(&literal)
     );
     let mut files: Vec<(String, String)> = vec![
         (
@@ -172,7 +196,7 @@ const runner = {{
 }};
 export default {{ plugins: [runner, debounced] }};
 "#,
-        DEBOUNCED.replace("__LOG__", &literal)
+        debounced(&literal)
     );
     let mut files: Vec<(String, String)> = vec![
         (
@@ -221,8 +245,7 @@ export default {{ plugins: [runner, debounced] }};
 async fn a_burst_runs_watch_change_hooks_concurrently() {
     let log_dir = tempfile::tempdir().unwrap();
     let (log, literal) = log_path(&log_dir);
-    let plugin = DEBOUNCED
-        .replace("__LOG__", &literal)
+    let plugin = debounced(&literal)
         .replace("async hotUpdate({ file })", "async watchChange(file)")
         .replace(
             "((this && this.environment && this.environment.name) || \"default\")",

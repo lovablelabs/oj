@@ -1570,17 +1570,25 @@ impl ImportRewrite<'_> {
             spec,
             true,
         ) {
-            // An `.svg` a load or transform plugin may componentize stays
-            // unmarked (not `?url`), so it routes through the compile path
-            // where svgr can claim it (Vite parity). Only the mark oj added
-            // comes off: an import that asked for the URL itself
-            // (`./logo.svg?url`) keeps it, as under Vite, where the plugin's
-            // filter does not match the query form and vite:asset answers.
+            // An `.svg` a load or transform plugin may componentize is not
+            // marked `?url`: it routes through the compile path where svgr
+            // can claim it (Vite parity). It carries Vite's `?import` mark
+            // instead (importAnalysis's isExplicitImportRequired, on every
+            // import that is neither JS nor CSS), so the url the page
+            // imports is never the bare url its `<img src>` fetches. One
+            // url with two bodies told apart by `Sec-Fetch-Dest` alone is
+            // one a cache between the browser and the server, keying on the
+            // url, can answer with the other body: the image to the module
+            // script, which the browser refuses for its MIME type. Only the
+            // mark oj added comes off: an import that asked for the URL
+            // itself (`./logo.svg?url`) keeps it, as under Vite, where the
+            // plugin's filter does not match the query form and vite:asset
+            // answers.
             let url = match url.strip_suffix(".svg?url") {
                 Some(base) if !spec.contains('?') => {
                     let plain = format!("{base}.svg");
                     if state.svg_url_may_be_componentized(&plain) {
-                        plain
+                        format!("{plain}?import")
                     } else {
                         url
                     }
@@ -2175,9 +2183,17 @@ pub(crate) fn path_is_denied(file: &Path, root: &Path, deny: &[(glob::Pattern, b
 
 /// A url requested by a module import (Vite's `?import` marker, or the browser's
 /// `sec-fetch-dest: script`) gets the JS-module form; anything else gets raw bytes.
+/// The mark is read as Vite's `importQueryRE` reads it (`import` or `import=`),
+/// the spelling the server strips before the hooks see the id.
 pub(crate) fn wants_module_import(headers: &HeaderMap, query: Option<&str>) -> bool {
-    query.is_some_and(|q| q.split('&').any(|kv| kv == "import"))
+    query.is_some_and(|q| q.split('&').any(is_import_flag))
         || headers.get("sec-fetch-dest").and_then(|v| v.to_str().ok()) == Some("script")
+}
+
+/// Vite's `importQueryRE` on one `key=value` of a query: the bare `import`
+/// flag, with or without its `=`.
+pub(crate) fn is_import_flag(kv: &str) -> bool {
+    kv == "import" || kv == "import="
 }
 
 pub(crate) fn wants_raw_resource(headers: &HeaderMap) -> bool {
