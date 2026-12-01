@@ -1,0 +1,15 @@
+.card {
+  color: rgb(10 20 30 / 50%);
+
+  & .title {
+    font-weight: bold;
+  }
+}
+.lazy {
+  inset: 0;
+
+  &:hover {
+    inset: 1px;
+  }
+}
+/*$vite$:1*/

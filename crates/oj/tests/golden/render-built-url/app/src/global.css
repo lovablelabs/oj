@@ -1,0 +1,8 @@
+body {
+  background: url(./big.png) no-repeat;
+  cursor: url(/pub.png), auto;
+}
+@font-face {
+  font-family: Golden;
+  src: url(./font.woff2) format("woff2");
+}

@@ -686,6 +686,10 @@ struct OjCssPlugin {
     worker_chain: Arc<Vec<String>>,
     /// The normalized `base` a public-file import's URL is built on.
     base: String,
+    /// How this bundle writes an output file's URL into a chunk: under the
+    /// base, or as `experimental.renderBuiltUrl` answers (see
+    /// [`BuiltUrls`]).
+    urls: Arc<BuiltUrls>,
     /// Each HTML page input (its absolute path) to the module it loads as:
     /// Vite's html proxy, importing the modulepreload polyfill and then the
     /// page's module scripts in order.
@@ -874,8 +878,10 @@ fn css_resolve_of(
         public_dir: oj_config::public_dir(config, root).unwrap_or_default(),
         alias: oj_config::resolve_alias(config, env),
         dedupe: oj_config::environment_dedupe(config, env),
-        targets: oj_config::build_css_targets(config),
-        minify: oj_config::build_css_minify(config, env == "ssr"),
+        // The environment's own `build.cssTarget` and `build.cssMinify`
+        // (`environments.<name>.build`), else the top level's.
+        targets: oj_config::environment_css_targets(config, env),
+        minify: oj_config::environment_css_minify(config, env, env == "ssr"),
         production,
         modules: oj_server::css_modules_options(config),
         lightning: oj_server::css_lightning_options(config),
@@ -890,13 +896,10 @@ fn assets_inline_limit_of(config: &oj_config::OjConfig) -> u64 {
         .unwrap_or(4096)
 }
 
-/// Vite's `build.cssCodeSplit` defaults to true: each chunk gets its own CSS.
-fn css_code_split_of(config: &oj_config::OjConfig) -> bool {
-    config
-        .build
-        .as_ref()
-        .and_then(|b| b.css_code_split)
-        .unwrap_or(true)
+/// Vite's `build.cssCodeSplit` of the `env` environment (its own, else the
+/// top level's) defaults to true: each chunk gets its own CSS.
+fn css_code_split_of(config: &oj_config::OjConfig, env: &str) -> bool {
+    oj_config::environment_css_code_split(config, env)
 }
 
 fn re_escape(s: &str) -> String {
@@ -1094,13 +1097,16 @@ fn advanced_chunks(adv: &serde_json::Value) -> Option<rolldown_common::CodeSplit
 fn transform_options(
     config: &oj_config::OjConfig,
     is_production: bool,
+    env: &str,
 ) -> Option<rolldown_common::BundlerTransformOptions> {
     let jsx = oj_config::jsx_settings(config);
     let classic = jsx.runtime.as_deref() == Some("classic");
     Some(rolldown_common::BundlerTransformOptions {
-        // `build.target: false` hands rolldown no target (build.ts), so
-        // nothing is lowered.
-        target: oj_config::build_targets_opt(config).map(rolldown_common::Either::Right),
+        // The `env` environment's `build.target` (its own, else the top
+        // level's); `false` hands rolldown no target (build.ts), so nothing
+        // is lowered.
+        target: oj_config::environment_build_targets_opt(config, env)
+            .map(rolldown_common::Either::Right),
         // `runtime` stays None unless configured: rolldown only merges the
         // tsconfig `compilerOptions.jsx`/`jsxFactory`/`jsxImportSource` into the
         // transform when no runtime is set, and a project configured that way
@@ -1437,22 +1443,26 @@ pub(crate) fn public_file_module(
     id: &str,
     base: &str,
     client: bool,
+    rendered: bool,
 ) -> anyhow::Result<String> {
     Ok(format!(
         "export default {}",
-        public_url_expr(public_dir, id, base, client)?
+        public_url_expr(public_dir, id, base, client, rendered)?
     ))
 }
 
 /// The JavaScript expression a public file's URL is in a module (what
 /// [`public_file_module`] exports and a `new URL("/pub.png",
 /// import.meta.url)` is rewritten to): a string under the base, or the
-/// marker a relative base's chunk resolves when it renders.
+/// marker the chunk resolves when it renders (a relative base's client,
+/// and every bundle under `experimental.renderBuiltUrl`, `rendered`, which
+/// is asked with the chunk as the host).
 fn public_url_expr(
     public_dir: &Path,
     id: &str,
     base: &str,
     client: bool,
+    rendered: bool,
 ) -> anyhow::Result<String> {
     let (rest, query) = id.split_once('?').unwrap_or((id, ""));
     let file = || {
@@ -1484,13 +1494,13 @@ fn public_url_expr(
     // (removeUrlQuery): `/pub.png?foo=1` is `/base/pub.png?foo=1`, and a
     // `no-inline` stays, as only the emitted-asset branch drops it.
     let postfix = public_file_postfix(query);
-    if !is_relative_base(base) {
+    if !rendered && !is_relative_base(base) {
         return Ok(json_str(&encode_uri_path(&format!(
             "{}{postfix}",
             with_base(rest, base)
         ))));
     }
-    if !client {
+    if !rendered && !client {
         return Ok(json_str(&encode_uri_path(&format!(
             "{}{postfix}",
             with_base(rest, "/")
@@ -1574,7 +1584,7 @@ fn file_url_placeholder(reference: &str, postfix: &str) -> String {
 /// An asset's URL as Vite's toOutputFilePathInJS gives it for a chunk: a
 /// string under the base, or (a client under a relative base) the runtime
 /// expression resolving it from the chunk (`new URL('x', import.meta.url).href`).
-enum BuiltUrl {
+pub(crate) enum BuiltUrl {
     Text(String),
     Runtime(String),
 }
@@ -1597,12 +1607,6 @@ impl BuiltUrl {
 }
 
 impl OjCssPlugin {
-    /// Whether this bundle's URLs resolve from the chunk at runtime: a
-    /// client build under a relative base (`./` or `''`).
-    fn relative_urls(&self) -> bool {
-        self.client && (self.base.is_empty() || self.base == "./")
-    }
-
     /// Whether this is a worker's own bundle (Vite's `config.isWorker`),
     /// whose iife runtime resolves from `self.location.href`.
     fn is_worker(&self) -> bool {
@@ -1610,17 +1614,17 @@ impl OjCssPlugin {
     }
 
     /// vite:asset's toOutputFilePathInJS for `path` (an outDir-relative file
-    /// with its postfix) read from `chunk_id`.
-    fn built_url(&self, path: &str, chunk_id: &str, format: OutputFormat) -> BuiltUrl {
-        if self.relative_urls() {
-            BuiltUrl::Runtime(relative_url_mechanism(
-                format,
-                self.is_worker(),
-                &relative_to_chunk(chunk_id, path),
-            ))
-        } else {
-            BuiltUrl::Text(encode_uri_path(&join_url_segments(&self.base, path)))
-        }
+    /// with its postfix, or a public file's path for [`UrlKind::Public`])
+    /// read from `chunk_id`.
+    fn built_url(
+        &self,
+        path: &str,
+        kind: UrlKind,
+        chunk_id: &str,
+        format: OutputFormat,
+    ) -> BuiltUrl {
+        self.urls
+            .in_js(path, kind, chunk_id, format, self.is_worker())
     }
 
     /// Vite's renderAssetUrlInJS (and css-post's `__VITE_CSS_URL__`
@@ -1655,7 +1659,7 @@ impl OjCssPlugin {
                     let Some(rest) = from_hex(first) else {
                         continue;
                     };
-                    self.built_url(&rest, chunk_file, format)
+                    self.built_url(&rest, UrlKind::Public, chunk_file, format)
                 } else {
                     let Some(len2) = code[end..].find("__") else {
                         break;
@@ -1674,7 +1678,12 @@ impl OjCssPlugin {
                         .lock()
                         .unwrap()
                         .push((chunk_file.to_string(), file.to_string()));
-                    self.built_url(&format!("{file}{postfix}"), chunk_file, format)
+                    self.built_url(
+                        &format!("{file}{postfix}"),
+                        UrlKind::Asset,
+                        chunk_file,
+                        format,
+                    )
                 };
                 edits.push((at, end, replacement.in_string()));
             }
@@ -2638,7 +2647,7 @@ fn worker_bundler_options(
             .then_some(rolldown_common::CodeSplittingMode::Bool(false)),
         platform: Some(rolldown::Platform::Browser),
         resolve: opts.and_then(|o| rolldown_resolve(root, &o.config, "client")),
-        transform: opts.and_then(|o| transform_options(&o.config, o.is_production)),
+        transform: opts.and_then(|o| transform_options(&o.config, o.is_production, "client")),
         define: opts.map(|o| o.define.iter().cloned().collect()),
         minify: Some(worker_minify(
             opts.map_or(oj_config::Minifier::Oxc, |o| o.minifier),
@@ -3464,7 +3473,7 @@ async fn bundle_worker_with(
                 crate::start_bundle::vite_transform::ViteTransform::new(
                     root.to_path_buf(),
                     false,
-                    transform_options(&o.config, o.is_production).unwrap_or_default(),
+                    transform_options(&o.config, o.is_production, "client").unwrap_or_default(),
                 )
                 .with_jsx_inject(o.config.jsx_inject())
                 .with_filters(o.oxc_filters.as_ref()),
@@ -3759,6 +3768,7 @@ impl OjCssPlugin {
             worker_bundles: Arc::clone(&self.worker_bundles),
             worker_chain: chain,
             base: self.base.clone(),
+            urls: Arc::clone(&self.urls),
             pages: Default::default(),
             chunk_css_hashing: sheet_names.clone(),
             url_sheets: sheet_names,
@@ -4094,6 +4104,7 @@ impl OjCssPlugin {
                                 &format!("{rest}{postfix}"),
                                 &self.base,
                                 true,
+                                self.urls.renders(),
                             )?)
                         }
                     } else {
@@ -4177,6 +4188,8 @@ impl OjCssPlugin {
             resolve: self.resolve.as_ref(),
             known_assets: None,
             url_base: None,
+            urls: Some(&self.urls),
+            host: None,
             emitter: None,
         };
         let mut sheet = chunk_stylesheet(
@@ -4290,6 +4303,7 @@ impl Plugin for OjCssPlugin {
         } else {
             match self.built_url(
                 &format!("{}{}", args.file_name, metadata.postfix),
+                UrlKind::Asset,
                 args.chunk_id,
                 args.format,
             ) {
@@ -4631,16 +4645,21 @@ impl Plugin for OjCssPlugin {
                     )?;
                     return js(format!("export default {expr}"));
                 }
-                return public_file_module(&css_resolve.public_dir, rest, base, client).map(
-                    |code| {
-                        Some(rolldown_plugin::HookLoadOutput {
-                            code: arcstr::ArcStr::from(code),
-                            module_type: Some(rolldown_common::ModuleType::Js),
-                            map: None,
-                            ..Default::default()
-                        })
-                    },
-                );
+                return public_file_module(
+                    &css_resolve.public_dir,
+                    rest,
+                    base,
+                    client,
+                    self.urls.renders(),
+                )
+                .map(|code| {
+                    Some(rolldown_plugin::HookLoadOutput {
+                        code: arcstr::ArcStr::from(code),
+                        module_type: Some(rolldown_common::ModuleType::Js),
+                        map: None,
+                        ..Default::default()
+                    })
+                });
             }
             if id.contains("?html-proxy&index=") {
                 if let Some(body) = html_inline.lock().unwrap().get(id).cloned() {
@@ -4704,6 +4723,8 @@ impl Plugin for OjCssPlugin {
                                 resolve: css_resolve.as_ref(),
                                 known_assets: None,
                                 url_base: None,
+                                urls: Some(&self.urls),
+                                host: None,
                                 emitter: None,
                             },
                             &mut Vec::new(),
@@ -4982,6 +5003,10 @@ impl Plugin for OjCssPlugin {
                                 resolve: css_resolve.as_ref(),
                                 known_assets: None,
                                 url_base: None,
+                                // Every url() becomes a marker the chunk
+                                // renders, where the function is asked.
+                                urls: None,
+                                host: None,
                                 emitter: Some(&emitter),
                             },
                             &mut Vec::new(),
@@ -8177,6 +8202,14 @@ pub async fn build(
     )
     .await?;
     install_build_resolvers(&plugin_host, &root, &config, "client");
+    // How the client's output URLs are written: under the base, or as the
+    // config's `experimental.renderBuiltUrl` answers, per file and host.
+    let built_urls = BuiltUrls::new(
+        &base,
+        plugin_host.as_ref(),
+        oj_config::render_built_url_fn(&config),
+        false,
+    );
     // The client environment's output options as the plugin host resolved
     // them, the plugins' `outputOptions` hooks run: a chunk name pattern or
     // a chunk group's name that is a function runs in the host, as the
@@ -8455,7 +8488,7 @@ pub async fn build(
     }
 
     let collected_css: CollectedCss = Arc::new(Mutex::new(Vec::new()));
-    let css_split = css_code_split_of(&config);
+    let css_split = css_code_split_of(&config, "client");
     let sheets_record: SheetRecord = Arc::new(Mutex::new(Vec::new()));
     let sheet_registry: SharedSheetRegistry = Arc::default();
     let file_url_assets: FileUrlAssets = Arc::default();
@@ -8477,14 +8510,18 @@ pub async fn build(
     let es_output = out_ov.format.is_none();
     if es_output {
         let relative = is_relative_base(&base);
+        // Under `experimental.renderBuiltUrl` the helper resolves each
+        // dependency against the importer too, as under a relative base
+        // (getPreloadCode: the deps might be relative to the chunk).
+        let from_importer = relative || built_urls.renders();
         oj_plugins.push(Pluginable::new_shared(
             vite_preload::BuildImportAnalysisPlugin {
                 preload_code: arcstr::ArcStr::from(vite_preload::preload_code(
                     &base,
                     oj_config::module_preload_polyfill(&config),
-                    relative,
+                    from_importer,
                 )),
-                is_relative_base: relative,
+                is_relative_base: from_importer,
                 host: plugin_host.clone(),
                 host_renders: Default::default(),
             },
@@ -8567,7 +8604,7 @@ pub async fn build(
             crate::start_bundle::vite_transform::ViteTransform::new(
                 root.to_path_buf(),
                 false,
-                transform_options(&config, is_production).unwrap_or_default(),
+                transform_options(&config, is_production, "client").unwrap_or_default(),
             )
             .with_jsx_inject(config.jsx_inject())
             // vite:oxc's filters as the environment resolved them (`oxc`,
@@ -8586,6 +8623,7 @@ pub async fn build(
         client: true,
         resolve: css_resolve_of(&root, &config, "client", is_production),
         base: decoded_base(config.base.as_deref().unwrap_or("/"))?,
+        urls: Arc::clone(&built_urls),
         host: plugin_host.clone(),
         css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
         css: Arc::new(css_only_config(config.css.clone())),
@@ -8629,7 +8667,7 @@ pub async fn build(
                     .and_then(preserve_entry_signatures_of)
                     .unwrap_or(rolldown_common::PreserveEntrySignatures::False),
             ),
-            transform: transform_options(&config, is_production),
+            transform: transform_options(&config, is_production, "client"),
             code_splitting: if out_ov.inline_dynamic_imports {
                 Some(rolldown_common::CodeSplittingMode::Bool(false))
             } else {
@@ -8844,6 +8882,8 @@ pub async fn build(
         resolve: link_css_resolve.as_ref(),
         known_assets: Some(&known_assets),
         url_base: None,
+        urls: Some(&built_urls),
+        host: None,
         emitter: None,
     };
     let mut manifest_entries: Vec<ManifestEntry> = Vec::new();
@@ -8927,7 +8967,15 @@ pub async fn build(
                         &dir,
                         &out_dir,
                         &base,
-                        css_asset_opts,
+                        // css-post's generateBundle resolves the one sheet's
+                        // urls as `style.css` (its cssBundleName).
+                        CssAssetOpts {
+                            host: Some(UrlHost {
+                                id: "style.css",
+                                kind: HostKind::Css,
+                            }),
+                            ..css_asset_opts
+                        },
                         &mut emitted,
                         &mut seen_assets,
                     )
@@ -9054,6 +9102,11 @@ pub async fn build(
             oj_env::replace_html_env(&doc.src_html, &html_env)
         };
         let page_base = page_base(&base, &doc.out_rel);
+        let page_urls = PageUrls {
+            urls: &built_urls,
+            page: &doc.out_rel,
+            page_base: &page_base,
+        };
         let html_dir = &doc.dir;
         let mut html_assets: HtmlAssets = Vec::new();
         // Rewrite the page's module scripts to its hashed entry chunk and
@@ -9077,33 +9130,33 @@ pub async fn build(
                     // An external import is loaded by its own URL.
                     entry_tags.extend(imports.iter().map(|c| {
                         let src = match chunk_code.contains_key(c) {
-                            true => with_base(c, &page_base),
+                            true => page_urls.asset(c),
                             false => c.clone(),
                         };
                         Tag::script(src, is_async)
                     }));
                 } else {
-                    entry_tags.push(Tag::script(with_base(file, &page_base), is_async));
+                    entry_tags.push(Tag::script(page_urls.asset(file), is_async));
                     if oj_config::module_preload_links(&config) {
                         entry_tags.extend(
                             imports
                                 .iter()
                                 .filter(|c| chunk_code.contains_key(*c))
-                                .map(|c| Tag::modulepreload(with_base(c, &page_base))),
+                                .map(|c| Tag::modulepreload(page_urls.asset(c))),
                         );
                     }
                 }
                 entry_tags.extend(
                     page_css_files(&chunk_css, file, &imports_map)
                         .into_iter()
-                        .map(|css| Tag::stylesheet(with_base(css, &page_base))),
+                        .map(|css| Tag::stylesheet(page_urls.asset(css))),
                 );
                 doc_entry_files.push(file.clone());
             }
             None => {
                 for s in &doc.scripts {
                     if let Some(file) = facade_to_file.get(&s.abs) {
-                        let out_src = with_base(file, &page_base);
+                        let out_src = page_urls.asset(file);
                         rewritten_html = rewritten_html.replace(&s.src, &out_src);
                         rewritten_html = add_script_crossorigin(&rewritten_html, &out_src);
                         doc_entry_files.push(file.clone());
@@ -9118,14 +9171,14 @@ pub async fn build(
                     entry_tags.extend(
                         preloads
                             .iter()
-                            .map(|f| Tag::modulepreload(with_base(f, &page_base))),
+                            .map(|f| Tag::modulepreload(page_urls.asset(f))),
                     );
                 }
                 for entry in &doc_entry_files {
                     entry_tags.extend(
                         page_css_files(&chunk_css, entry, &imports_map)
                             .into_iter()
-                            .map(|css| Tag::stylesheet(with_base(css, &page_base))),
+                            .map(|css| Tag::stylesheet(page_urls.asset(css))),
                     );
                 }
             }
@@ -9171,12 +9224,22 @@ pub async fn build(
                     .parent()
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| root.clone());
+                let link_host = format!(
+                    "{}.css",
+                    src.file_stem().and_then(|s| s.to_str()).unwrap_or("style")
+                );
                 let css = rebase_css_urls(
                     &out.css,
                     &dir,
                     &out_dir,
                     &base,
-                    css_asset_opts,
+                    CssAssetOpts {
+                        host: Some(UrlHost {
+                            id: &link_host,
+                            kind: HostKind::Css,
+                        }),
+                        ..css_asset_opts
+                    },
                     &mut emitted,
                     &mut seen_link_assets,
                 )
@@ -9196,8 +9259,14 @@ pub async fn build(
                 fs::write(&dest, &css)?;
                 emitted.push((name.clone(), css.len()));
                 push_css_manifest_row(&mut manifest_assets, &root, &src_str, &name);
-                rewritten_html =
-                    rewrite_link_hrefs(&rewritten_html, &href, &with_base(&name, &base));
+                let href_url = built_urls.as_text(
+                    &name,
+                    UrlKind::Asset,
+                    page_urls.host(),
+                    || with_base(&name, &base),
+                    || with_base(&name, &base),
+                );
+                rewritten_html = rewrite_link_hrefs(&rewritten_html, &href, &href_url);
             }
         }
 
@@ -9211,7 +9280,7 @@ pub async fn build(
             public_file(public_dir.as_deref()?, rest)?;
             Some(partial_encode_uri_path(&format!(
                 "{}{query}",
-                with_base(clean, &page_base)
+                page_urls.public(clean)
             )))
         });
         // The `vite-ignore` marker leaves the page's scripts (the element
@@ -9236,7 +9305,7 @@ pub async fn build(
                         public_dir.as_deref(),
                         &named_output,
                         &out_dir,
-                        &page_base,
+                        page_urls,
                         css_asset_opts,
                         &mut emitted,
                         &mut seen_html_assets,
@@ -9262,7 +9331,7 @@ pub async fn build(
                 {
                     return Some(partial_encode_uri_path(&format!(
                         "{}{query}",
-                        with_base(clean, &page_base)
+                        page_urls.public(clean)
                     )));
                 }
             }
@@ -9280,7 +9349,7 @@ pub async fn build(
                 query,
                 &root,
                 &out_dir,
-                &page_base,
+                page_urls,
                 css_asset_opts,
                 false,
                 &mut emitted,
@@ -9300,7 +9369,7 @@ pub async fn build(
             &config.css,
             &link_css_resolve,
             &out_dir,
-            &page_base,
+            page_urls,
             css_asset_opts,
             &mut emitted,
             &mut seen_html_assets,
@@ -9319,7 +9388,7 @@ pub async fn build(
 
         rewritten_html = html_tags::inject_to_head(&rewritten_html, &entry_tags);
         if let Some(css_name) = &combined_css_name {
-            let link = Tag::stylesheet(with_base(css_name, &page_base));
+            let link = Tag::stylesheet(page_urls.asset(css_name));
             rewritten_html = html_tags::inject_to_head(&rewritten_html, &[link]);
         }
 
@@ -9401,12 +9470,18 @@ pub async fn build(
         apply_preload_helper(
             &output,
             &out_dir,
-            &base,
+            &built_urls,
             &imports_map,
             &chunk_css,
             &removed_pure,
             oj_config::module_preload_links(&config),
         )?;
+    }
+    // A `renderBuiltUrl` that threw, or answered a runtime expression for a
+    // sheet or a page, fails the build as under Vite (the sites that asked
+    // could only record it).
+    if let Some(failure) = built_urls.failure() {
+        bail!("{failure}");
     }
 
     // Vite writes the manifest only when `build.manifest` is set (a name or `true`).
@@ -10479,7 +10554,7 @@ fn emit_html_asset(
     suffix: &str,
     root: &Path,
     out_dir: &Path,
-    page_base: &str,
+    page: PageUrls<'_>,
     opts: CssAssetOpts<'_>,
     no_inline: bool,
     emitted: &mut Vec<(String, usize)>,
@@ -10494,7 +10569,7 @@ fn emit_html_asset(
     // `seen` maps a source to its emitted file.
     if let Some(file) = seen.get(&abs) {
         html_assets.push((source, file.clone()));
-        let url = encode_uri_path(&with_base(file, page_base));
+        let url = encode_uri_path(&page.asset(file));
         return Some(format!("{url}{suffix}"));
     }
     let data = std::fs::read(&abs).ok()?;
@@ -10528,7 +10603,7 @@ fn emit_html_asset(
         }
     };
     html_assets.push((source, name.clone()));
-    let url = encode_uri_path(&with_base(&name, page_base));
+    let url = encode_uri_path(&page.asset(&name));
     seen.insert(abs, name);
     Some(format!("{url}{suffix}"))
 }
@@ -10553,7 +10628,7 @@ fn html_asset_url(
     public_dir: Option<&Path>,
     named_output: &[String],
     out_dir: &Path,
-    page_base: &str,
+    page: PageUrls<'_>,
     opts: CssAssetOpts<'_>,
     emitted: &mut Vec<(String, usize)>,
     seen: &mut std::collections::HashMap<PathBuf, String>,
@@ -10568,7 +10643,7 @@ fn html_asset_url(
     let (clean, query) = value.split_at(cut);
     if let (Some(rest), Some(public_dir)) = (clean.strip_prefix('/'), public_dir) {
         if public_dir.join(rest).is_file() {
-            let url = format!("{}{query}", with_base(clean, page_base));
+            let url = format!("{}{query}", page.public(clean));
             // html.ts: a srcset candidate the base left as it was keeps its
             // own text (`result !== decodedUrl ? encodeURIPath(result) : url`),
             // so `/pub%20name.png 1x` is not re-encoded under `base: "/"`; a
@@ -10610,7 +10685,7 @@ fn html_asset_url(
         query,
         root,
         out_dir,
-        page_base,
+        page,
         opts,
         no_inline,
         emitted,
@@ -10637,7 +10712,7 @@ async fn transform_inline_styles(
     css_cfg: &Option<oj_config::CssConfig>,
     resolve: &oj_css::CssResolveConfig,
     out_dir: &Path,
-    page_base: &str,
+    page: PageUrls<'_>,
     opts: CssAssetOpts<'_>,
     emitted: &mut Vec<(String, usize)>,
     seen: &mut std::collections::HashMap<PathBuf, String>,
@@ -10651,9 +10726,12 @@ async fn transform_inline_styles(
     // The page's attribute assets map a source to its emitted file too, so
     // one file referenced both ways is written once.
     let page_opts = CssAssetOpts {
-        url_base: Some(page_base),
+        url_base: Some(page.page_base),
+        urls: Some(page.urls),
+        host: Some(page.host()),
         ..opts
     };
+    let page_base = page.page_base;
     // The proxy module's imports and urls resolve against the page's
     // directory, as Vite's `index.html?html-proxy&inline-css` id does.
     let proxy = html_dir.join("__html_inline_css__.css");
@@ -10975,10 +11053,18 @@ pub(crate) async fn build_ssr(
     let assets_dir = oj_config::build_assets_dir(config);
     let asset_names_pattern = ro_output_str(ro_opts, "assetFileNames")
         .unwrap_or_else(|| oj_config::assets_dir_path(&assets_dir, "[name]-[hash][extname]"));
-    let css_split = css_code_split_of(config);
+    let css_split = css_code_split_of(config, "ssr");
     let sheet_registry: SharedSheetRegistry = Arc::default();
     let file_url_assets: FileUrlAssets = Arc::default();
     let base = decoded_base(config.base.as_deref().unwrap_or("/"))?;
+    // How the server's output URLs are written: `ssr: true` to the config's
+    // `experimental.renderBuiltUrl`, never relative.
+    let built_urls = BuiltUrls::new(
+        &base,
+        plugin_host.as_ref(),
+        oj_config::render_built_url_fn(config),
+        true,
+    );
     oj_plugins.push(Pluginable::new_shared(OjCssPlugin {
         collected: Arc::clone(&collected_css),
         root: root.to_path_buf(),
@@ -10988,6 +11074,7 @@ pub(crate) async fn build_ssr(
         client: false,
         resolve: css_resolve_of(root, config, "ssr", is_production),
         base: base.clone(),
+        urls: Arc::clone(&built_urls),
         host: plugin_host.clone(),
         css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
         css: Arc::new(css_only_config(config.css.clone())),
@@ -11078,7 +11165,7 @@ pub(crate) async fn build_ssr(
             dir: Some(out_dir.display().to_string()),
             resolve: rolldown_resolve_for(root, config, "ssr", is_production),
             tsconfig: build_tsconfig(config),
-            transform: transform_options(config, is_production),
+            transform: transform_options(config, is_production, "ssr"),
             platform: Some(if externals.webworker() {
                 Platform::Browser
             } else {
@@ -11228,6 +11315,8 @@ pub(crate) async fn build_ssr(
             resolve: css_resolve.as_ref(),
             known_assets: None,
             url_base: None,
+            urls: Some(&built_urls),
+            host: None,
             emitter: None,
         };
         if css_split {
@@ -11304,6 +11393,9 @@ pub(crate) async fn build_ssr(
         },
         &mut emitted,
     );
+    if let Some(failure) = built_urls.failure() {
+        bail!("{failure}");
+    }
     Ok(ssr_entry_file)
 }
 
@@ -11394,6 +11486,7 @@ async fn build_server_fns(
             client: false,
             resolve: css_resolve_of(root, config, "ssr", is_production),
             base: decoded_base(config.base.as_deref().unwrap_or("/"))?,
+            urls: BuiltUrls::plain(&decoded_base(config.base.as_deref().unwrap_or("/"))?, true),
             host: None,
             css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
             css: Arc::new(css_only_config(config.css.clone())),
@@ -11429,7 +11522,7 @@ async fn build_server_fns(
                 chunk_filenames: Some("_oj_server_fns-[hash].mjs".to_string().into()),
                 top_level_var: Some(true),
                 minify: Some(RawMinifyOptions::Bool(false)),
-                transform: transform_options(config, is_production),
+                transform: transform_options(config, is_production, "ssr"),
                 define: Some({
                     let mut pairs = node_env_defines(&node_env);
                     pairs.push(import_meta_hot_define());
@@ -11839,6 +11932,12 @@ async fn build_client_entry(
         client: true,
         resolve: css_resolve_of(root, config, "client", is_production),
         base: decoded_base(config.base.as_deref().unwrap_or("/"))?,
+        urls: BuiltUrls::new(
+            &decoded_base(config.base.as_deref().unwrap_or("/"))?,
+            plugin_host.as_ref(),
+            oj_config::render_built_url_fn(config),
+            false,
+        ),
         host: plugin_host.clone(),
         css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
         css: Arc::new(css_only_config(config.css.clone())),
@@ -11872,7 +11971,7 @@ async fn build_client_entry(
             dir: Some(out_dir.display().to_string()),
             resolve: rolldown_resolve_for(root, config, "client", is_production),
             tsconfig: build_tsconfig(config),
-            transform: transform_options(config, is_production),
+            transform: transform_options(config, is_production, "client"),
             entry_filenames: Some(
                 oj_config::assets_dir_path(&assets_dir, "[name]-[hash].js").into(),
             ),
@@ -12192,6 +12291,12 @@ async fn build_library(
                 client: true,
                 resolve: css_resolve_of(root, config, "client", is_production),
                 base: decoded_base(config.base.as_deref().unwrap_or("/"))?,
+                urls: BuiltUrls::new(
+                    &decoded_base(config.base.as_deref().unwrap_or("/"))?,
+                    plugin_host.as_ref(),
+                    oj_config::render_built_url_fn(config),
+                    false,
+                ),
                 host: plugin_host.clone(),
                 css_transform_enabled: Arc::new(tokio::sync::OnceCell::new()),
                 css: Arc::new(css_only_config(config.css.clone())),
@@ -12268,7 +12373,7 @@ async fn build_library(
                     sourcemap_debug_ids: sourcemap_ov.debug_ids,
                     sourcemap_base_url: sourcemap_ov.base_url.clone(),
                     sourcemap_exclude_sources: sourcemap_ov.exclude_sources,
-                    transform: transform_options(config, is_production),
+                    transform: transform_options(config, is_production, "client"),
                     // Vite's define plugin adds no `process.env` defines for a library
                     // (define.ts: `if (!isBuildLib)`), and its identity define holds
                     // rolldown's own NODE_ENV replacement off (build.ts ~683), so
@@ -12537,10 +12642,35 @@ fn page_base(base: &str, out_rel: &str) -> String {
 /// `assetFileNames` directory, `assets/` by default), absolute bases the public path.
 fn css_asset_url(name: &str, base: &str, asset_names: Option<&str>) -> String {
     if is_relative_base(base) {
-        let css_file = render_asset_name(asset_names, "style", "00000000", "css");
-        relative_chunk_path(&css_file, name)
+        css_relative_url(name, asset_names)
     } else {
         with_base(name, base)
+    }
+}
+
+/// An emitted asset's path from where the stylesheets land (css-post's
+/// `toRelative`: from the `assetFileNames` directory, `assets/` by default).
+fn css_relative_url(name: &str, asset_names: Option<&str>) -> String {
+    let css_file = render_asset_name(asset_names, "style", "00000000", "css");
+    relative_chunk_path(&css_file, name)
+}
+
+/// A sheet's `url()` as `experimental.renderBuiltUrl` may decide it (css-post's
+/// toOutputFilePathInCss, build-html's toOutputFilePathInHtml for a page's
+/// inline CSS), given the URL under the base alone (`plain`) and the two
+/// the function picks between: from the host (`relative`) and under the
+/// base (`under_base`). Without a host to ask, `plain`.
+fn css_built_url(
+    opts: CssAssetOpts<'_>,
+    filename: &str,
+    kind: UrlKind,
+    plain: impl FnOnce() -> String,
+    relative: impl FnOnce() -> String,
+    under_base: impl FnOnce() -> String,
+) -> String {
+    match (opts.urls, opts.host) {
+        (Some(urls), Some(host)) => urls.as_text(filename, kind, host, relative, under_base),
+        _ => plain(),
     }
 }
 
@@ -12719,6 +12849,14 @@ struct CssAssetOpts<'a> {
     /// The base a `url()` is written under instead of the sheet's own: a
     /// page's inline CSS takes the page's (`./`, `../` or the absolute base).
     url_base: Option<&'a str>,
+    /// How the sheet's URLs are written when `experimental.renderBuiltUrl`
+    /// may decide (see [`BuiltUrls::as_text`]); None writes them under the
+    /// base alone.
+    urls: Option<&'a BuiltUrls>,
+    /// The sheet as the function's host: a chunk's or `?url` sheet by Vite's
+    /// `cssAssetName` (set by [`chunk_stylesheet`]), a page's inline CSS by
+    /// the page.
+    host: Option<UrlHost<'a>>,
     /// Emits a `url()` file through the bundler instead of writing it
     /// (an `?inline` sheet's, resolved when its chunk renders): the file,
     /// its bytes and the postfix its url carries, to the marker text that
@@ -12818,11 +12956,30 @@ fn emit_css_url(
     // sheet's directory under a relative base: `../icon.png`).
     if let Some(rest) = clean.strip_prefix('/') {
         if !rest.is_empty() && opts.resolve.public_file(clean).is_some() {
-            let public = match opts.url_base {
-                Some(url_base) => with_base(clean, url_base),
-                None if is_relative_base(base) => css_asset_url(rest, base, opts.asset_names),
-                None => with_base(clean, base),
-            };
+            // An `?inline` sheet's url resolves when its chunk renders, as
+            // its emitted files do (css-post's publicFileToBuiltUrl marker,
+            // rendered by renderAssetUrlInJS with the chunk as the host).
+            if opts.emitter.is_some() {
+                return Some(public_asset_placeholder(&format!("{rest}{postfix}")));
+            }
+            // The function sees the path without its slash, as Vite's
+            // `publicUrl.slice(1)`, and picks between the url from the host
+            // and the one under the base.
+            let public = css_built_url(
+                opts,
+                rest,
+                UrlKind::Public,
+                || match opts.url_base {
+                    Some(url_base) => with_base(clean, url_base),
+                    None if is_relative_base(base) => css_asset_url(rest, base, opts.asset_names),
+                    None => with_base(clean, base),
+                },
+                || match opts.url_base {
+                    Some(url_base) => with_base(clean, url_base),
+                    None => css_relative_url(rest, opts.asset_names),
+                },
+                || with_base(clean, opts.urls.map_or(base, BuiltUrls::base)),
+            );
             return Some(encode_uri_path(&format!("{public}{postfix}")));
         }
     }
@@ -12905,10 +13062,20 @@ fn emit_css_url(
         postfix.push('#');
         postfix.push_str(fragment);
     }
-    let url = match opts.url_base {
-        Some(url_base) => with_base(&name, url_base),
-        None => css_asset_url(&name, base, opts.asset_names),
-    };
+    let url = css_built_url(
+        opts,
+        &name,
+        UrlKind::Asset,
+        || match opts.url_base {
+            Some(url_base) => with_base(&name, url_base),
+            None => css_asset_url(&name, base, opts.asset_names),
+        },
+        || match opts.url_base {
+            Some(url_base) => with_base(&name, url_base),
+            None => css_relative_url(&name, opts.asset_names),
+        },
+        || with_base(&name, opts.urls.map_or(base, BuiltUrls::base)),
+    );
     Some(encode_uri_path(&format!("{url}{postfix}")))
 }
 
@@ -13519,6 +13686,16 @@ fn chunk_stylesheet<'m>(
 ) -> anyhow::Result<Option<ChunkStylesheet>> {
     let mut css = String::new();
     let mut sources: Vec<String> = Vec::new();
+    // The sheet as `renderBuiltUrl`'s host: Vite's `cssAssetName`, the
+    // chunk's name with `.css` (a `?url` sheet's own name).
+    let host_id = format!("{chunk_name}.css");
+    let opts = CssAssetOpts {
+        host: Some(UrlHost {
+            id: &host_id,
+            kind: HostKind::Css,
+        }),
+        ..opts
+    };
     for mid in module_ids {
         if let Some(src) = css_map.get(mid) {
             sources.push(mid.to_string());
@@ -13580,7 +13757,7 @@ const MODULEPRELOAD_POLYFILL_ID: &str = "\0vite/modulepreload-polyfill.js";
 pub(crate) fn apply_preload_helper(
     output: &rolldown::BundleOutput,
     out_dir: &Path,
-    base: &str,
+    urls: &BuiltUrls,
     imports_map: &std::collections::HashMap<String, Vec<String>>,
     chunk_css: &[(String, String)],
     removed_pure: &std::collections::HashMap<String, Vec<String>>,
@@ -13596,12 +13773,12 @@ pub(crate) fn apply_preload_helper(
         .iter()
         .map(|(file, css)| (file.as_str(), css.iter().map(String::as_str).collect()))
         .collect();
-    let relative = is_relative_base(base);
     for asset in &output.assets {
         let rolldown_common::Output::Chunk(chunk) = asset else {
             continue;
         };
         let file = chunk.filename.to_string();
+        let dep_url = |dep: &str| urls.preload_dep(dep, &file);
         let path = out_dir.join(&file);
         let Ok(code) = fs::read_to_string(&path) else {
             continue;
@@ -13626,7 +13803,7 @@ pub(crate) fn apply_preload_helper(
             table,
             spans,
         }) =
-            vite_preload::fill_preload_markers(&code, &file, relative, module_preload, &dependency)
+            vite_preload::fill_preload_markers(&code, &file, &dep_url, module_preload, &dependency)
         else {
             continue;
         };
@@ -14477,9 +14654,12 @@ fn build_manifest_with_workers(
     serde_json::Value::Object(map)
 }
 
+pub(crate) mod built_url;
 pub(crate) mod bundle_graph;
 mod html_tags;
 pub(crate) mod vite_preload;
+
+use built_url::{BuiltUrls, HostKind, PageUrls, UrlHost, UrlKind};
 
 // The plugin-API build contract (emitFile, generateBundle, hook gating, ...)
 // end to end through `build`: real plugins in the in-process host, assertions
@@ -17993,6 +18173,8 @@ mod tests {
             resolve: resolve.as_ref(),
             known_assets: None,
             url_base: None,
+            urls: None,
+            host: None,
             emitter: None,
         };
         let mut emitted = Vec::new();

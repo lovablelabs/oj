@@ -1,0 +1,7 @@
+.lazy {
+  inset: 0;
+
+  &:hover {
+    inset: 1px;
+  }
+}

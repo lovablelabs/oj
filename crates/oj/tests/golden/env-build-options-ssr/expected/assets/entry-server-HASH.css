@@ -1,0 +1,7 @@
+.card {
+  color: rgb(10 20 30 / 50%);
+
+  & .title {
+    font-weight: bold;
+  }
+}

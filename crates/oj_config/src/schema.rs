@@ -42,6 +42,8 @@ pub struct OjConfig {
     /// `envDir: false` (config.ts maps one to the other). See `env_dir`.
     pub env_file: Option<bool>,
     pub build: Option<BuildConfig>,
+    /// Vite's `experimental` block, the parts a build honors.
+    pub experimental: Option<ExperimentalConfig>,
     pub preview: Option<PreviewConfig>,
     /// Vite's `appType`: `spa` (default, html fallback to index.html), `mpa`
     /// (no SPA fallback) or `custom`.
@@ -225,6 +227,17 @@ impl<'de> Deserialize<'de> for BuildTarget {
                 .map_err(serde::de::Error::custom),
         }
     }
+}
+
+/// Vite's `experimental` block, the parts a build honors.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExperimentalConfig {
+    /// `experimental.renderBuiltUrl` is a function, which the plugin host
+    /// keeps: a build asks it for each output file's URL as Vite's
+    /// toOutputFilePathInJS and toOutputFilePathWithoutRuntime do (see
+    /// `render_built_url_fn`).
+    pub render_built_url_fn: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]

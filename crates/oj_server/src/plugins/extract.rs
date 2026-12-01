@@ -36,6 +36,8 @@ pub struct ViteValues {
     pub assets_inline_limit: Option<u64>,
     /// `build.assetsInlineLimit` is a function (kept in the plugin host).
     pub assets_inline_limit_fn: bool,
+    /// `experimental.renderBuiltUrl` is a function (kept in the plugin host).
+    pub render_built_url_fn: bool,
     /// Each environment's own `build.assetsInlineLimit`: a number, or "fn".
     pub assets_inline_limit_envs: Option<serde_json::Map<String, serde_json::Value>>,
     pub proxy: Option<serde_json::Value>,
@@ -1296,6 +1298,11 @@ pub(crate) fn parse_vite_values(json: &serde_json::Value) -> ViteValues {
         assets_inline_limit: json.get("assetsInlineLimit").and_then(|v| v.as_u64()),
         assets_inline_limit_fn: json.get("assetsInlineLimitFn").and_then(|v| v.as_bool())
             == Some(true),
+        render_built_url_fn: json
+            .get("experimental")
+            .and_then(|e| e.get("renderBuiltUrlFn"))
+            .and_then(|v| v.as_bool())
+            == Some(true),
         assets_inline_limit_envs: json
             .get("assetsInlineLimitEnvs")
             .and_then(|v| v.as_object())
@@ -1577,6 +1584,10 @@ pub(crate) fn merge_vite_values(config: &mut oj_config::OjConfig, v: ViteValues)
     if v.assets_inline_limit_fn {
         let build = config.build.get_or_insert_with(Default::default);
         build.assets_inline_limit_fn.get_or_insert(true);
+    }
+    if v.render_built_url_fn {
+        let experimental = config.experimental.get_or_insert_with(Default::default);
+        experimental.render_built_url_fn.get_or_insert(true);
     }
     if let Some(envs) = v.assets_inline_limit_envs.filter(|e| !e.is_empty()) {
         let build = config.build.get_or_insert_with(Default::default);

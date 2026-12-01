@@ -354,7 +354,7 @@ fn client_plugins(
                 super::vite_transform::ViteTransform::new(
                     start.root.clone(),
                     false,
-                    start.transform_options(),
+                    start.transform_options("client"),
                 )
                 .with_jsx_inject(start.config.jsx_inject())
                 .with_filters(h.facts.oxc_filters.as_ref()),
@@ -520,6 +520,14 @@ pub(crate) async fn build(
         .as_ref()
         .map_or("ssr", |e| e.name.as_str())
         .to_string();
+    // A Start build forms its asset URLs as it loads each asset (the
+    // emitter), not from markers a chunk renders, so the function has no
+    // host to be asked from here yet: the URLs are written under `base`.
+    if oj_config::render_built_url_fn(&start.config) {
+        eprintln!(
+            "oj build warning: experimental.renderBuiltUrl is not applied to a Start build; its asset URLs are written under `base`"
+        );
+    }
     let server_entry = start
         .server_entry()
         .unwrap_or_else(|| start.cache.join("server-entry.tsx"));
@@ -709,7 +717,7 @@ pub(crate) async fn build(
                 input: Some(vec![input("index", &start.client_entry())]),
                 cwd: Some(start.root.clone()),
                 platform: Some(Platform::Browser),
-                transform: Some(start.transform_options()),
+                transform: Some(start.transform_options("client")),
                 define: Some(client_defines.iter().cloned().collect()),
                 tsconfig: oj_server::tsconfig_file(&start.config)
                     .map(rolldown_common::TsConfig::Manual),
@@ -804,7 +812,7 @@ pub(crate) async fn build(
             crate::build::apply_preload_helper(
                 &output,
                 &client_dir,
-                &start.base,
+                &crate::build::built_url::BuiltUrls::plain(&start.base, false),
                 &imports_map,
                 &emitter.chunk_css(&output.assets),
                 &emitter.removed_pure_css(),
@@ -1002,7 +1010,7 @@ pub(crate) async fn build(
                         super::vite_transform::ViteTransform::new(
                             start.root.clone(),
                             true,
-                            start.transform_options(),
+                            start.transform_options(&server_env_name),
                         )
                         .with_jsx_inject(start.config.jsx_inject())
                         .with_filters(h.facts.oxc_filters.as_ref()),
@@ -1087,7 +1095,7 @@ pub(crate) async fn build(
                 );
                 plugins.extend(server_plugins(Some(conditions.clone())));
                 plugins.extend(cloudflare::builtin_plugins(env));
-                let mut transform = start.transform_options();
+                let mut transform = start.transform_options(&env.name);
                 if let Some(target) = &env.target {
                     transform.target = Some(rolldown_common::Either::Left(target.clone()));
                 }
@@ -1244,7 +1252,7 @@ pub(crate) async fn build(
                         cwd: Some(start.root.clone()),
                         platform: Some(Platform::Node),
                         external: ssr_external(&start),
-                        transform: Some(start.transform_options()),
+                        transform: Some(start.transform_options(&server_env_name)),
                         define: Some(server_defines.iter().cloned().collect()),
                         tsconfig: oj_server::tsconfig_file(&start.config).map(rolldown_common::TsConfig::Manual),
                         // Vite's server conditions (`module`, `node`,
@@ -1488,7 +1496,7 @@ async fn bundle_worker(
             )]),
             cwd: Some(start.root.clone()),
             platform: Some(Platform::Browser),
-            transform: Some(start.transform_options()),
+            transform: Some(start.transform_options("client")),
             define: Some(options.defines.into_iter().collect()),
             tsconfig: oj_server::tsconfig_file(&start.config)
                 .map(rolldown_common::TsConfig::Manual),

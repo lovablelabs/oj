@@ -1595,9 +1595,10 @@ function extractEnvironmentBuild(b, own) {
   if (own && typeof own.emitAssets === "boolean") out.emitAssets = own.emitAssets;
   const target = extractTarget(b.target);
   if (target !== undefined) out.target = target;
-  // The resolved cssTarget defaults to the target: only a choice travels.
+  // The resolved cssTarget (the environment's own, the top level's, else
+  // its target) travels whole: oj reads it before the environment's target.
   const cssTarget = extractTarget(b.cssTarget);
-  if (cssTarget !== undefined && JSON.stringify(cssTarget) !== JSON.stringify(target)) out.cssTarget = cssTarget;
+  if (cssTarget !== undefined) out.cssTarget = cssTarget;
   if (typeof b.cssMinify === "boolean" || typeof b.cssMinify === "string") out.cssMinify = b.cssMinify;
   if (typeof b.assetsInlineLimit === "number") out.assetsInlineLimit = b.assetsInlineLimit;
   return Object.keys(out).length ? out : null;
@@ -2352,6 +2353,9 @@ async function extractValues(input) {
         assetsInlineLimit: typeof c.build?.assetsInlineLimit === "number" ? c.build.assetsInlineLimit : null,
         // The function itself stays in the plugin host, which dev asks per file.
         assetsInlineLimitFn: typeof c.build?.assetsInlineLimit === "function" ? true : null,
+        // `experimental.renderBuiltUrl` stays in the plugin host too, which
+        // a build asks for each output file's URL.
+        experimental: typeof c.experimental?.renderBuiltUrl === "function" ? { renderBuiltUrlFn: true } : null,
         // Each environment's own resolved value: a number, or "fn" for a function.
         assetsInlineLimitEnvs: Object.fromEntries(
           Object.entries(c.environments ?? {}).flatMap(([name, env]) => {

@@ -8256,6 +8256,26 @@ function assetContentOf(c, file, size) {
   return Buffer.alloc(Math.max(0, Math.floor(Number(size)) || 0));
 }
 
+// Vite's toOutputFilePathInJS / toOutputFilePathWithoutRuntime: the config's
+// `experimental.renderBuiltUrl`, asked for `filename` (an outDir-relative
+// output file, or a public file's path) as `hostId` (a `hostType` file: js,
+// css, html) writes it, `type` an asset or a public file, `ssr` the server
+// consumer's build. The answer is `{ url }` for a string, `{ runtime }` for
+// a runtime expression, `{ relative }` for a relative override, and `null`
+// where the function answered nothing (the base decides). A throw fails
+// the build, as under Vite.
+function renderBuiltUrl(c, filename, type, hostId, hostType, ssr) {
+  const fn = (c.resolvedConfig ?? main.resolvedConfig)?.experimental?.renderBuiltUrl;
+  if (typeof fn !== "function") return "null";
+  const result = fn(filename, { hostId, hostType, type, ssr: ssr === "true" });
+  if (typeof result === "object" && result !== null) {
+    if (result.runtime) return JSON.stringify({ runtime: String(result.runtime) });
+    if (typeof result.relative === "boolean") return JSON.stringify({ relative: result.relative });
+    return "null";
+  }
+  return result ? JSON.stringify({ url: String(result) }) : "null";
+}
+
 async function run(hook, args, c) {
   if (hook === "watcherEvents") return watcherEvents(JSON.parse(args[0] || "[]"));
   if (hook === "serverListening") {
@@ -8311,6 +8331,7 @@ async function run(hook, args, c) {
     return JSON.stringify(c.emitted.filter((e) => !e.inBundle).map(({ fileName, source }) => ({ fileName, source })));
   }
   if (hook === "getPluginCss") return JSON.stringify(c.pluginCss);
+  if (hook === "renderBuiltUrl") return renderBuiltUrl(c, args[0], args[1], args[2], args[3], args[4]);
   if (hook === "assetsInlineLimit") {
     // A build asks `[file, size]` for the function's own answer (the file is
     // a path or the public `/x` URL, never an environment name); dev asks
