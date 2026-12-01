@@ -6288,6 +6288,21 @@ async function transform(c, code, id, resolvedJson, phase, priorJson) {
       resolveMap = new Map(Object.entries(JSON.parse(resolvedJson)));
     } catch {}
   }
+  // A plugin's map as rolldown's binding takes it from the plugin itself
+  // (normalizeTransformHookSourcemap): a map with no sourcesContent gets the
+  // code the plugin received, one with no sources, or one source that is not
+  // the id, gets the id. The chain runs here in one transform of oj's, so
+  // rolldown would fill a bare map with the chain's input instead; a map
+  // after a transform that changed the code under `map: null` (nothing for
+  // the chain) then names that transform's output as its source, as Vite's
+  // build does.
+  const normalizedPluginMap = (map, input) => {
+    const parsed = typeof map === "string" ? JSON.parse(map) : { ...map };
+    const empty = (list) => !list || list.length === 0 || !list[0];
+    if (empty(parsed.sourcesContent)) parsed.sourcesContent = [input];
+    if (id && (empty(parsed.sources) || (parsed.sources.length === 1 && parsed.sources[0] !== id))) parsed.sources = [id];
+    return JSON.stringify(parsed);
+  };
   const runLoop = async () => {
     if (id) c.seenIds.add(id);
     let current = code;
@@ -6321,6 +6336,7 @@ async function transform(c, code, id, resolvedJson, phase, priorJson) {
         stripped = true;
         const opts = oxcStripOptions(c);
         if (opts) {
+          const input = current;
           let r;
           try {
             r = await viteTransformWithOxc(current, id, opts);
@@ -6330,7 +6346,7 @@ async function transform(c, code, id, resolvedJson, phase, priorJson) {
           current = r.code;
           lowered = true;
           if (r.map != null) {
-            maps.push(typeof r.map === "string" ? r.map : JSON.stringify(r.map));
+            maps.push(normalizedPluginMap(r.map, input));
             mapPlugins.push("vite:oxc");
           }
         }
@@ -6347,6 +6363,7 @@ async function transform(c, code, id, resolvedJson, phase, priorJson) {
       ctx.getCombinedSourcemap = () =>
         combineSourcemaps(id, chainStart, chainSoFar, brokenSoFar && command === "build");
       const outerPlugin = enterPlugin(p);
+      const input = current;
       try {
         r = await handler.call(ctx, current, id, transformOptions);
       } catch (e) {
@@ -6362,7 +6379,7 @@ async function transform(c, code, id, resolvedJson, phase, priorJson) {
       }
       if (r.code != null) current = r.code;
       if (r.map != null) {
-        maps.push(typeof r.map === "string" ? r.map : JSON.stringify(r.map));
+        maps.push(normalizedPluginMap(r.map, input));
         mapPlugins.push(p.name ?? "?");
       } else if (r.code != null && r.map === undefined) mapBroken ??= p.name ?? "?";
       updateModuleInfo(c, id, r);
