@@ -1330,7 +1330,7 @@ impl DevBundler {
             }]),
             cwd: Some(start.root.clone()),
             platform: Some(Platform::Browser),
-            transform: Some(start.transform_options()),
+            transform: Some(start.transform_options("client")),
             define: Some(defines.into_iter().collect()),
             tsconfig: oj_server::tsconfig_file(&start.config)
                 .map(rolldown_common::TsConfig::Manual),

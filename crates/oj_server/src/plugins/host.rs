@@ -41,6 +41,17 @@ const ENVIRONMENT_CONTAINERS: u32 = 1 << 20;
 /// A handle on one plugin container of a plugin host: the host's own
 /// (MAIN_CONTAINER), or a worker bundle's ([`PluginHost::open_worker_container`]).
 /// Every container lives in the one engine and realm the host runs.
+/// What `experimental.renderBuiltUrl` answered for one output file (see
+/// [`PluginHost::render_built_url`]): the URL as a string, a runtime
+/// expression that evaluates to it in a chunk, or an override of whether
+/// the URL is written relative to its host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderedUrl {
+    Url(String),
+    Runtime(String),
+    Relative(bool),
+}
+
 pub struct PluginHost {
     pub(crate) core: std::sync::Arc<HostCore>,
     /// The container this handle's hook calls address.
@@ -1637,6 +1648,51 @@ impl PluginHost {
             (None, Some(limit)) => Ok(Err(limit)),
             _ => Err(format!("assetsInlineLimit: unexpected answer {answer}")),
         }
+    }
+
+    /// The config's `experimental.renderBuiltUrl` asked for `filename` (an
+    /// output file relative to the outDir, or a public file's path) as
+    /// `host_id` (a `host_type` file: `js`, `css` or `html`) writes it:
+    /// Vite's toOutputFilePathInJS and toOutputFilePathWithoutRuntime hand
+    /// it `kind` (`asset` or `public`) and whether this is a server
+    /// consumer's build. Ok(None) where the function answered nothing (the
+    /// base decides), Err when it threw.
+    pub async fn render_built_url(
+        &self,
+        filename: &str,
+        kind: &str,
+        host_id: &str,
+        host_type: &str,
+        ssr: bool,
+    ) -> Result<Option<RenderedUrl>, String> {
+        let answer = self
+            .call(
+                "renderBuiltUrl",
+                &[
+                    filename,
+                    kind,
+                    host_id,
+                    host_type,
+                    if ssr { "true" } else { "false" },
+                ],
+            )
+            .await?
+            .ok_or_else(|| "renderBuiltUrl: no answer from the plugin host".to_string())?;
+        let v: serde_json::Value =
+            serde_json::from_str(&answer).map_err(|e| format!("renderBuiltUrl: {e}"))?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        if let Some(url) = v.get("url").and_then(|u| u.as_str()) {
+            return Ok(Some(RenderedUrl::Url(url.to_string())));
+        }
+        if let Some(runtime) = v.get("runtime").and_then(|r| r.as_str()) {
+            return Ok(Some(RenderedUrl::Runtime(runtime.to_string())));
+        }
+        if let Some(relative) = v.get("relative").and_then(|r| r.as_bool()) {
+            return Ok(Some(RenderedUrl::Relative(relative)));
+        }
+        Err(format!("renderBuiltUrl: unexpected answer {answer}"))
     }
 
     /// The load hooks Vite runs before its core plugins (`enforce: "pre"`,

@@ -1,0 +1,1 @@
+import{t as e}from"./shared-HASH.js";function t(){return`other ${e()}`}export{t as other};

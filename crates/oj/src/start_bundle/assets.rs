@@ -226,7 +226,14 @@ pub(crate) struct Styles {
     inline_limit: u64,
     modules: oj_css::CssModulesOptions,
     engines: StyleEngines,
-    /// `build.cssMinify` per environment and `build.cssTarget`.
+    /// `build.cssMinify` per environment and `build.cssTarget`, read at the
+    /// top level: a Start build runs under Vite's builder with
+    /// `builder.sharedPlugins`, whose core plugins are the ones the first
+    /// config resolved (its `build` the top level's, every environment's
+    /// own `cssMinify`/`cssTarget` aside), so css-post's finalizeCss
+    /// minifies every environment's sheets by that; a plain `vite build`
+    /// patches `config.build` with the built environment's own (build.ts
+    /// `createBuilder`), which `crate::build` reads per environment.
     minify_client: bool,
     minify_ssr: bool,
     /// A development app (`oj dev`, or a build in a development mode): the
@@ -3367,7 +3374,7 @@ impl Plugin for StartAssetsPlugin {
                 AssetMode::Dev { url_base, .. } => url_base.clone(),
             };
             let public_dir = self.public_dir.clone().unwrap_or_default();
-            let code = crate::build::public_file_module(&public_dir, rest, &base, false)
+            let code = crate::build::public_file_module(&public_dir, rest, &base, false, false)
                 .map_err(|e| oj_server::load_error::load_failed(self.name(), id, e))?;
             return Ok(Some(HookLoadOutput {
                 code: arcstr::ArcStr::from(code),

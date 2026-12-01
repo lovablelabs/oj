@@ -1,0 +1,4 @@
+.inline {
+  background: url(./big.png);
+  list-style-image: url(/pub.png);
+}

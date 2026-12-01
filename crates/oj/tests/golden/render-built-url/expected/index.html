@@ -1,0 +1,16 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>render-built-url</title>
+    <link rel="icon" href="/app/assets/favicon-HASH.ico" />
+    <style>.hero{background:url(https://cdn.example.com/assets/big-HASH.png?host=html:index.html&ssr=false)}</style>
+    <script type="module" crossorigin src="https://cdn.example.com/assets/index-HASH.js?host=html:index.html&amp;ssr=false"></script>
+    <link rel="stylesheet" crossorigin href="https://cdn.example.com/assets/index-HASH.css?host=html:index.html&amp;ssr=false">
+  </head>
+  <body>
+    <img src="https://cdn.example.com/assets/big-HASH.png?host=html:index.html&ssr=false" alt="big" />
+    <img src="https://cdn.example.com/public/pub.png?host=html:index.html" alt="pub" />
+    <div id="app"></div>
+  </body>
+</html>

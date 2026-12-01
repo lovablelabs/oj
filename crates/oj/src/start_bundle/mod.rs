@@ -358,12 +358,14 @@ impl StartConfig {
     /// `marked`'s `!!new RegExp("(?<=1)(?<!1)")` is `true` under Vite); the
     /// JSX transform is automatic by default, the config's runtime, import
     /// source and pragmas, `development` following NODE_ENV.
-    pub fn transform_options(&self) -> rolldown_common::BundlerTransformOptions {
+    pub fn transform_options(&self, env: &str) -> rolldown_common::BundlerTransformOptions {
         let jsx = oj_config::jsx_settings(&self.config);
         let classic = jsx.runtime.as_deref() == Some("classic");
         rolldown_common::BundlerTransformOptions {
-            // `build.target: false` hands rolldown no target, as Vite does.
-            target: oj_config::build_targets_opt(&self.config).map(rolldown_common::Either::Right),
+            // The `env` environment's own `build.target`, else the top
+            // level's; `false` hands rolldown no target, as Vite does.
+            target: oj_config::environment_build_targets_opt(&self.config, env)
+                .map(rolldown_common::Either::Right),
             jsx: Some(rolldown_common::Either::Right(
                 rolldown_common::JsxOptions {
                     runtime: Some(if classic { "classic" } else { "automatic" }.to_string()),

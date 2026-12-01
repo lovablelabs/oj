@@ -182,6 +182,10 @@ const CASES: &[&str] = &[
     "start-preserve-symlinks",
     "start-cloudflare-stylex",
     "start-cloudflare-composite",
+    "render-built-url",
+    "render-built-url-ssr",
+    "env-build-options",
+    "env-build-options-ssr",
 ];
 
 /// Start cases whose build prerenders pages (`tanstackStart({ pages,
@@ -1142,6 +1146,10 @@ golden! {
     start_stylex_compiled_by_a_plugin_of_the_configs_own_which_lists_no_instance_of_the_package => "start-stylex-own-compiler",
     start_a_postcss_configs_own_plugin_rewrites_the_plain_sheets_too => "start-postcss-plugins",
     a_large_apps_build_shape_in_one_cloudflare_start_app => "start-cloudflare-composite",
+    render_built_url_decides_every_output_url_from_a_chunk_a_sheet_and_a_page => "render-built-url",
+    render_built_url_is_told_ssr_true_by_a_server_build_whose_urls_are_never_relative => "render-built-url-ssr",
+    the_client_environments_own_target_css_target_css_minify_and_css_code_split_win => "env-build-options",
+    the_ssr_environments_own_target_and_css_minify_win_over_the_top_levels => "env-build-options-ssr",
     a_cloudflare_start_apps_dependency_imports_wasm_under_the_workerd_condition_beside_init_and_url => "start-cloudflare-wasm",
     a_cloudflare_start_app_under_preserve_symlinks_keeps_every_id_under_its_root_in_each_environment => "start-preserve-symlinks",
     a_cloudflare_start_app_with_stylex_a_dependencys_fonts_and_five_server_functions => "start-cloudflare-stylex",

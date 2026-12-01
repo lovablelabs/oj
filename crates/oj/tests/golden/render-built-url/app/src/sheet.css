@@ -1,0 +1,4 @@
+.sheet {
+  background: url(./big.png);
+  mask: url(/pub.png);
+}

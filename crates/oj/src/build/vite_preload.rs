@@ -16,6 +16,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arcstr::ArcStr;
+
+use super::built_url::DepUrl;
 use oxc_allocator::{Allocator, CloneIn as _, GetAllocator, TakeIn as _};
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, BindingIdentifier, BindingPattern, BindingProperty, Expression,
@@ -55,7 +57,9 @@ const IS_MODERN_FLAG: &str = "__VITE_IS_MODERN__";
 
 /// Vite's getPreloadCode: the `\0vite/preload-helper.js` module. With the
 /// polyfill on, `scriptRel` is `'modulepreload'`; deps resolve against the
-/// importer under a relative base, else against `base`.
+/// importer under a relative base and under `experimental.renderBuiltUrl`
+/// (`relative_base`: the deps might be relative to the chunk), else
+/// against `base`.
 pub(crate) fn preload_code(base: &str, polyfill: bool, relative_base: bool) -> String {
     let script_rel = if polyfill {
         "'modulepreload'".to_string()
@@ -80,6 +84,9 @@ pub(crate) fn preload_code(base: &str, polyfill: bool, relative_base: bool) -> S
 #[derive(Debug)]
 pub(crate) struct BuildImportAnalysisPlugin {
     pub preload_code: ArcStr,
+    /// Whether each preload call passes `import.meta.url` for the helper
+    /// to resolve the deps against: under a relative base, and under
+    /// `experimental.renderBuiltUrl` (Vite: `renderBuiltUrl || isRelativeBase`).
     pub is_relative_base: bool,
     /// The build's plugin host, when it has one. A host that hosts a
     /// renderChunk (a plugin's own, esbuild's minify) sets the modern flag
@@ -636,16 +643,6 @@ fn normalize_posix(path: &Path) -> String {
     out.join("/")
 }
 
-/// A `./`-led path from the importer's directory (Vite's toRelativePath).
-fn relative_to(file: &str, importer: &str) -> String {
-    let rel = super::relative_chunk_path(importer, file);
-    if rel.starts_with('.') {
-        rel
-    } else {
-        format!("./{rel}")
-    }
-}
-
 /// An edit to the finished chunk: `[start, end)` replaced by `with`.
 struct Edit {
     start: usize,
@@ -663,11 +660,13 @@ pub(crate) struct FilledChunk {
 }
 
 /// The written chunk `code` with its markers filled as Vite's generateBundle
-/// fills them; None when the chunk has no marker.
+/// fills them; None when the chunk has no marker. `dep_url` writes a
+/// dependency's entry for the `__vite__mapDeps` table (see
+/// [`BuiltUrls::preload_dep`](super::built_url::BuiltUrls::preload_dep)).
 pub(crate) fn fill_preload_markers<'d>(
     code: &str,
     file: &str,
-    relative_base: bool,
+    dep_url: &dyn Fn(&str) -> DepUrl,
     module_preload: bool,
     dependency: &dyn Fn(&str) -> Option<Dependency<'d>>,
 ) -> Option<FilledChunk> {
@@ -676,7 +675,7 @@ pub(crate) fn fill_preload_markers<'d>(
     }
     let imports = dynamic_imports(code).unwrap_or_default();
     let markers = match_markers(code, &imports);
-    let mut file_deps: Vec<String> = Vec::new();
+    let mut file_deps: Vec<DepUrl> = Vec::new();
     let mut edits: Vec<Edit> = Vec::new();
     let mut rewrote: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let dir = Path::new(file).parent().unwrap_or(Path::new(""));
@@ -729,12 +728,8 @@ pub(crate) fn fill_preload_markers<'d>(
         let rendered: Vec<String> = deps
             .into_iter()
             .map(|d| {
-                let url = if relative_base {
-                    relative_to(&d, file)
-                } else {
-                    d
-                };
-                match file_deps.iter().position(|x| *x == url) {
+                let url = dep_url(&d);
+                match file_deps.iter().position(|x| x.url == url.url) {
                     Some(i) => i,
                     None => {
                         file_deps.push(url);
@@ -778,9 +773,17 @@ pub(crate) fn fill_preload_markers<'d>(
     }
     out.push_str(&code[last..]);
     let map_deps = (!file_deps.is_empty()).then(|| {
+        // A runtime expression stands as is, a URL quoted (Vite:
+        // `fileDep.runtime ? fileDep.url : JSON.stringify(fileDep.url)`).
         let list: Vec<String> = file_deps
             .iter()
-            .map(|d| serde_json::Value::String(d.clone()).to_string())
+            .map(|d| {
+                if d.runtime {
+                    d.url.clone()
+                } else {
+                    serde_json::Value::String(d.url.clone()).to_string()
+                }
+            })
             .collect();
         format!(
             "const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=[{}])))=>i.map(i=>d[i]);\n",
@@ -1035,6 +1038,14 @@ mod tests {
 
     #[test]
     fn markers_fill_with_vites_preload_lists() {
+        let bare = |d: &str| DepUrl {
+            url: d.to_string(),
+            runtime: false,
+        };
+        let from_chunk = |d: &str| DepUrl {
+            url: super::super::built_url::relative_to(d, "assets/index-i.js"),
+            runtime: false,
+        };
         let none: Vec<String> = Vec::new();
         let util = vec!["assets/util-x.js".to_string()];
         let graph = [
@@ -1050,7 +1061,7 @@ mod tests {
         let code = "e(()=>import(`./lazy-a.js`),__VITE_PRELOAD__);e(()=>import(`./solo-b.js`),__VITE_PRELOAD__);e(__VITE_PRELOAD__)";
         let FilledChunk {
             code: out, table, ..
-        } = fill_preload_markers(code, "assets/index-i.js", false, true, &dependency).unwrap();
+        } = fill_preload_markers(code, "assets/index-i.js", &bare, true, &dependency).unwrap();
         assert_eq!(
             out,
             "e(()=>import(`./lazy-a.js`),__vite__mapDeps([0,1,2]));e(()=>import(`./solo-b.js`),[]);e(void 0)"
@@ -1063,7 +1074,8 @@ mod tests {
         // keeps only the stylesheets.
         let FilledChunk {
             code: out, table, ..
-        } = fill_preload_markers(code, "assets/index-i.js", true, false, &dependency).unwrap();
+        } = fill_preload_markers(code, "assets/index-i.js", &from_chunk, false, &dependency)
+            .unwrap();
         assert!(
             out.starts_with("e(()=>import(`./lazy-a.js`),__vite__mapDeps([0]))"),
             "{out}"

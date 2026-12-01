@@ -526,13 +526,117 @@ pub fn environment_manifest_name(config: &OjConfig, env_name: &str) -> Option<St
 
 /// `environments.<env_name>.build.<field>` as a bool.
 pub fn environment_build_bool(config: &OjConfig, env_name: &str, field: &str) -> Option<bool> {
+    environment_build_field(config, env_name, field).and_then(|v| v.as_bool())
+}
+
+/// `environments.<env_name>.build.<field>` as written, or as the resolved
+/// value the extraction carries.
+fn environment_build_field<'a>(
+    config: &'a OjConfig,
+    env_name: &str,
+    field: &str,
+) -> Option<&'a serde_json::Value> {
     config
         .environments
         .as_ref()
         .and_then(|e| e.get(env_name))
         .and_then(|e| e.get("build"))
         .and_then(|b| b.get(field))
-        .and_then(|v| v.as_bool())
+}
+
+/// `environments.<env_name>.build.<field>` as a `true`/`false`/name flag
+/// (`minify`, `cssMinify`).
+fn environment_build_flag(config: &OjConfig, env_name: &str, field: &str) -> Option<BoolOrString> {
+    match environment_build_field(config, env_name, field)? {
+        serde_json::Value::Bool(b) => Some(BoolOrString::Bool(*b)),
+        serde_json::Value::String(s) => Some(BoolOrString::Str(s.clone())),
+        _ => None,
+    }
+}
+
+/// `environments.<env_name>.build.target` / `cssTarget`: an engine string, a
+/// list of them, or `false`; anything else is unset.
+fn environment_build_target(config: &OjConfig, env_name: &str, field: &str) -> Option<BuildTarget> {
+    let value = environment_build_field(config, env_name, field)?;
+    serde_json::from_value(value.clone()).ok()
+}
+
+/// `build.target` of the `env_name` environment: its own
+/// (`environments.<name>.build.target`), else the top level's, as the
+/// engine list oxc lowers to (see [`build_targets_opt`]); `false` is None.
+/// Vite resolves each environment's build options over the top level's
+/// (config.ts), so an environment lowers to its own target where it names
+/// one.
+pub fn environment_build_targets_opt(config: &OjConfig, env_name: &str) -> Option<Vec<String>> {
+    match environment_build_target(config, env_name, "target") {
+        Some(target) => Some(expand_targets(target.to_vec()?)),
+        None => build_targets_opt(config),
+    }
+}
+
+/// `build.cssTarget` of the `env_name` environment: its own, else the top
+/// level's; unset follows the environment's `build.target` (Vite build.ts
+/// `cssTarget ?? target`, per environment). `false` is None.
+pub fn environment_css_targets_opt(config: &OjConfig, env_name: &str) -> Option<Vec<String>> {
+    let own = environment_build_target(config, env_name, "cssTarget")
+        .or_else(|| build_opt(config, |b| b.css_target.clone()));
+    match own {
+        Some(target) => Some(expand_targets(target.to_vec()?)),
+        None => environment_build_targets_opt(config, env_name),
+    }
+}
+
+/// [`environment_css_targets_opt`] with `false` flattened to an empty list;
+/// see [`build_targets`].
+pub fn environment_css_targets(config: &OjConfig, env_name: &str) -> Vec<String> {
+    environment_css_targets_opt(config, env_name).unwrap_or_default()
+}
+
+/// Whether the `env_name` environment's `build.minify` is on: its own, else
+/// the top level's, else Vite's default (on).
+pub fn environment_build_minify(config: &OjConfig, env_name: &str) -> bool {
+    match environment_build_flag(config, env_name, "minify") {
+        Some(v) => flag_on(&v),
+        None => build_minify(config),
+    }
+}
+
+/// `build.cssMinify` of the `env_name` environment: its own, else the top
+/// level's; unset is on for a server environment (`server`) and follows the
+/// environment's `build.minify` otherwise (Vite build.ts, per environment).
+pub fn environment_css_minify(config: &OjConfig, env_name: &str, server: bool) -> bool {
+    let own = environment_build_flag(config, env_name, "cssMinify")
+        .or_else(|| build_opt(config, |b| b.css_minify.clone()));
+    match own {
+        Some(v) => flag_on(&v),
+        None => server || environment_build_minify(config, env_name),
+    }
+}
+
+/// `build.cssCodeSplit` of the `env_name` environment: its own, else the
+/// top level's, else Vite's default (true: each chunk gets its own CSS).
+pub fn environment_css_code_split(config: &OjConfig, env_name: &str) -> bool {
+    environment_build_bool(config, env_name, "cssCodeSplit")
+        .or_else(|| build_opt(config, |b| b.css_code_split))
+        .unwrap_or(true)
+}
+
+/// `build.emptyOutDir` of the `env_name` environment: its own, else the top
+/// level's; None is Vite's "empty an outDir inside the root".
+pub fn environment_empty_out_dir(config: &OjConfig, env_name: &str) -> Option<bool> {
+    environment_build_bool(config, env_name, "emptyOutDir")
+        .or_else(|| build_opt(config, |b| b.empty_out_dir))
+}
+
+/// Whether `experimental.renderBuiltUrl` is a function the plugin host
+/// holds: a build then asks it for every output file's URL (Vite's
+/// toOutputFilePathInJS and toOutputFilePathWithoutRuntime).
+pub fn render_built_url_fn(config: &OjConfig) -> bool {
+    config
+        .experimental
+        .as_ref()
+        .and_then(|e| e.render_built_url_fn)
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -1015,5 +1119,104 @@ mod build_manifest_css_minify_tests {
         // manifest.ts: `typeof manifest === 'string' ? manifest : default`,
         // so the string `"true"` names the file (Vite writes `dist/true`).
         assert_eq!(ssr_manifest_name(&cfg).as_deref(), Some("true"));
+    }
+}
+#[cfg(test)]
+mod environment_build_option_tests {
+    use super::*;
+
+    fn cfg(json: &str) -> OjConfig {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn an_environments_own_target_css_target_and_css_minify_win_over_the_top_levels() {
+        let c = cfg(
+            r#"{"build":{"target":"es2018","cssTarget":"chrome100","minify":false},
+                "environments":{"ssr":{"build":{"target":"esnext","cssTarget":false,"cssMinify":false}},
+                                "client":{"build":{"minify":true}}}}"#,
+        );
+        assert_eq!(
+            environment_build_targets_opt(&c, "ssr"),
+            Some(vec!["esnext".to_string()])
+        );
+        assert_eq!(
+            environment_build_targets_opt(&c, "client"),
+            Some(vec!["es2018".to_string()])
+        );
+        assert_eq!(
+            environment_css_targets_opt(&c, "ssr"),
+            None,
+            "cssTarget: false lowers nothing"
+        );
+        assert_eq!(
+            environment_css_targets(&c, "client"),
+            vec!["chrome100".to_string()]
+        );
+        assert!(
+            !environment_css_minify(&c, "ssr", true),
+            "the ssr environment's own cssMinify"
+        );
+        assert!(
+            environment_css_minify(&c, "client", false),
+            "follows the client's own minify"
+        );
+        assert!(
+            !environment_css_minify(&c, "worker", false),
+            "follows the top level's minify"
+        );
+        assert!(
+            environment_css_minify(&c, "worker", true),
+            "a server environment minifies by default"
+        );
+    }
+
+    #[test]
+    fn an_environments_css_target_follows_its_own_target_before_the_top_levels() {
+        let c = cfg(
+            r#"{"build":{"target":"es2018"},"environments":{"ssr":{"build":{"target":"node22"}}}}"#,
+        );
+        assert_eq!(
+            environment_css_targets(&c, "ssr"),
+            vec!["node22".to_string()]
+        );
+        assert_eq!(
+            environment_css_targets(&c, "client"),
+            vec!["es2018".to_string()]
+        );
+        let top = cfg(
+            r#"{"build":{"cssTarget":"chrome120"},"environments":{"ssr":{"build":{"target":"node22"}}}}"#,
+        );
+        assert_eq!(
+            environment_css_targets(&top, "ssr"),
+            vec!["chrome120".to_string()],
+            "the top level's cssTarget is every environment's default"
+        );
+        assert_eq!(
+            environment_build_targets_opt(&cfg("{}"), "ssr"),
+            build_targets_opt(&cfg("{}")),
+            "the baseline otherwise"
+        );
+    }
+
+    #[test]
+    fn css_code_split_and_empty_out_dir_read_the_environment_first() {
+        let c = cfg(r#"{"build":{"cssCodeSplit":true,"emptyOutDir":true},
+                "environments":{"ssr":{"build":{"cssCodeSplit":false,"emptyOutDir":false}}}}"#);
+        assert!(!environment_css_code_split(&c, "ssr"));
+        assert!(environment_css_code_split(&c, "client"));
+        assert_eq!(environment_empty_out_dir(&c, "ssr"), Some(false));
+        assert_eq!(environment_empty_out_dir(&c, "client"), Some(true));
+        assert_eq!(environment_empty_out_dir(&cfg("{}"), "client"), None);
+        assert!(environment_css_code_split(&cfg("{}"), "client"));
+    }
+
+    #[test]
+    fn render_built_url_is_a_function_only_when_the_extraction_says_so() {
+        assert!(!render_built_url_fn(&cfg("{}")));
+        assert!(!render_built_url_fn(&cfg(r#"{"experimental":{}}"#)));
+        assert!(render_built_url_fn(&cfg(
+            r#"{"experimental":{"renderBuiltUrlFn":true}}"#
+        )));
     }
 }
