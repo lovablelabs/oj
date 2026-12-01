@@ -1,0 +1,1 @@
+var e=`eager`;export{e as t};

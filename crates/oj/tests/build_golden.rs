@@ -176,9 +176,12 @@ const CASES: &[&str] = &[
     "start-vite-patched",
     "start-sentry-inject",
     "start-stylex",
+    "start-stylex-own-compiler",
+    "start-postcss-plugins",
     "start-cloudflare-wasm",
     "start-preserve-symlinks",
     "start-cloudflare-stylex",
+    "start-cloudflare-composite",
 ];
 
 /// Start cases whose build prerenders pages (`tanstackStart({ pages,
@@ -228,6 +231,7 @@ const MAPS_BY_PRESENCE: &[&str] = &[
     "start-cloudflare-wasm",
     "start-preserve-symlinks",
     "start-cloudflare-stylex",
+    "start-cloudflare-composite",
 ];
 
 /// Files of a Cloudflare case's server (the one server a case compares, see
@@ -1135,6 +1139,9 @@ golden! {
     start_a_patched_vites_preload_helper_lands_in_the_entry_chunk => "start-vite-patched",
     start_sentry_debug_id_in_every_chunk_hidden_maps_a_worker_and_no_release_injection => "start-sentry-inject",
     start_stylex_as_a_library_and_an_app_two_plugin_instances_appending_layers_to_one_linked_sheet => "start-stylex",
+    start_stylex_compiled_by_a_plugin_of_the_configs_own_which_lists_no_instance_of_the_package => "start-stylex-own-compiler",
+    start_a_postcss_configs_own_plugin_rewrites_the_plain_sheets_too => "start-postcss-plugins",
+    a_large_apps_build_shape_in_one_cloudflare_start_app => "start-cloudflare-composite",
     a_cloudflare_start_apps_dependency_imports_wasm_under_the_workerd_condition_beside_init_and_url => "start-cloudflare-wasm",
     a_cloudflare_start_app_under_preserve_symlinks_keeps_every_id_under_its_root_in_each_environment => "start-preserve-symlinks",
     a_cloudflare_start_app_with_stylex_a_dependencys_fonts_and_five_server_functions => "start-cloudflare-stylex",

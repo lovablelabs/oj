@@ -1,0 +1,5 @@
+@import "./prose-base.css";
+
+.prose-inline :where(small, sub) {
+  font-size: 0.8em;
+}

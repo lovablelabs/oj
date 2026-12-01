@@ -217,9 +217,13 @@ pub fn start_dev_file_url(url_base: &str, file: &Path) -> String {
 /// export is the compiled sheet (css.ts: preprocessor, CSS-module scoping,
 /// then the app's postcss plugins, here Tailwind), its relative urls pointed
 /// at the files' dev URLs. SSR and the dev client bundle both build it here,
-/// so a rendered `<style>` hydrates as is. `tailwind` is asked for only when
-/// the sheet needs it. `slots`: the environment's "pre" and "normal" plugin
-/// transforms, around that compile (the url rewrite is vite:css's too).
+/// so a rendered `<style>` hydrates as is. A plain sheet's `@import`s are
+/// inlined first, as postcss-import runs ahead of the chain on a sheet that
+/// has one; `tailwind` (the PostCSS engine) is asked for when the sheet uses
+/// Tailwind, or for every sheet when `postcss` says the root has a PostCSS
+/// config, as Vite runs the config on every sheet. `slots`: the
+/// environment's "pre" and "normal" plugin transforms, around that compile
+/// (the url rewrite is vite:css's too).
 #[allow(clippy::too_many_arguments)]
 pub async fn start_dev_inline_style(
     inputs: &StyleInputs<'_>,
@@ -227,6 +231,7 @@ pub async fn start_dev_inline_style(
     source: String,
     preprocess: Option<&CssEngine>,
     tailwind: impl AsyncFnOnce() -> Result<Arc<CssEngine>, String>,
+    postcss: bool,
     url_base: &str,
     slots: Option<StyleSlots<'_>>,
 ) -> Result<String, String> {
@@ -234,7 +239,11 @@ pub async fn start_dev_inline_style(
     let mut css = compile_style_file(inputs, path, source, preprocess)
         .await?
         .css;
-    if needs_css_compile(&css) {
+    let tailwind_sheet = needs_css_compile(&css);
+    if !tailwind_sheet {
+        css = oj_css::inline_imports_with(&css, path, &inputs.resolve)?.into_owned();
+    }
+    if tailwind_sheet || postcss {
         css = tailwind()
             .await?
             .compile_path(&css, path, serde_json::Value::Null, true)

@@ -936,3 +936,31 @@ fn registry_gc_counts_only_live_engines() {
         "a dropped engine must be pruned, not counted"
     );
 }
+
+/// A plugin that spawns oj itself (Lovable's StyleX compiler runs
+/// `oj stylex serve` from `OJ_BINARY`, the binary hosting the build) must
+/// have its arguments reach the child as given. Deno's node compat rewrites a
+/// spawn of its own executable into a `deno run` of the first argument unless
+/// the runtime is a standalone binary, which oj's is: here the executable is
+/// this test binary, whose `--list` prints its tests only when untouched.
+#[tokio::test]
+async fn a_spawn_of_the_own_executable_keeps_its_arguments() {
+    let root = app_root();
+    let engine = engine(root.path());
+    let value = engine
+        .eval(
+            EvalInput::Source(
+                r#"
+            import { spawnSync } from "node:child_process";
+            const child = spawnSync(process.execPath, ["--list", "--format", "terse"], { encoding: "utf8" });
+            export default { status: child.status, listed: child.stdout.includes("own_executable_keeps_its_arguments"), stderr: child.stderr.slice(0, 200) };
+            "#
+                .into(),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(value["listed"], serde_json::json!(true), "{value}");
+    assert_eq!(value["status"], serde_json::json!(0), "{value}");
+}

@@ -235,6 +235,11 @@ pub(crate) struct Styles {
     /// so a production setting from here would reach the SSR engine too,
     /// and React's production jsx-dev-runtime has no `jsxDEV`.
     dev: bool,
+    /// Whether the root has a PostCSS config: Vite runs it on every sheet,
+    /// Tailwind's plugin and the app's own alike, so every sheet goes
+    /// through the engine; without one, the Tailwind engine runs on the
+    /// sheets that use Tailwind alone.
+    postcss: bool,
     targets: Vec<String>,
     /// The dev urls' prefix under `base`.
     url_base: String,
@@ -281,6 +286,7 @@ impl Styles {
             minify_client: client_css_minify(&start.config),
             minify_ssr: oj_config::build_css_minify(&start.config, true),
             dev: !start.is_production(),
+            postcss: oj_server::has_postcss_config(&start.root),
             targets: oj_config::build_css_targets(&start.config),
             url_base: start.dev_url_base(),
             dev_sheets: Mutex::new(HashMap::new()),
@@ -404,16 +410,30 @@ impl Styles {
             source,
             engine.as_deref(),
             async || engines.tailwind(&root).await,
+            self.postcss,
             &self.url_base,
             slots,
         )
         .await
     }
 
-    /// Tailwind on a sheet that uses it (the substring rule the Start build
-    /// always applied), else the sheet as is.
+    /// A sheet through Vite's PostCSS chain: a plain sheet's `@import`s
+    /// inlined first, as postcss-import runs ahead of everything else on a
+    /// sheet that has one (an emitted sheet then carries no import that 404s
+    /// from `assets/`, and Tailwind's plugin, which does not bail on an
+    /// `@import`, sees none); then the app's PostCSS config when the root
+    /// has one (Vite runs it on every sheet: a plugin of the app's own
+    /// rewrites the plain sheets too), else Tailwind on a sheet that uses it
+    /// (the substring rule the Start build always applied), else the sheet
+    /// as is. A Tailwind sheet resolves its own imports in the engine.
     async fn tailwind(&self, path: &Path, css: String) -> Result<String, String> {
-        if !needs_css_compile(&css) {
+        let tailwind = needs_css_compile(&css);
+        let css = if tailwind {
+            css
+        } else {
+            oj_css::inline_imports_with(&css, path, &self.inputs().resolve)?.into_owned()
+        };
+        if !tailwind && !self.postcss {
             return Ok(css);
         }
         self.engines
@@ -2075,17 +2095,9 @@ impl Emitter {
     ) -> Result<String, String> {
         self.emitting.lock().unwrap().insert(path.to_path_buf());
         let result = async {
-            // Plain `@import`s are inlined, as Vite's postcss-import step
-            // inlines them before anything else runs on a sheet, so the
-            // emitted sheet carries no import that 404s from `assets/` (a
+            // Plain `@import`s are inlined ahead of the PostCSS chain (a
             // `?url` sheet of fonts importing a package's `@font-face`
-            // sheet shipped the bare `@import` itself). A Tailwind sheet
-            // resolves its own imports in the tailwind engine.
-            let css = if needs_css_compile(&css) {
-                css
-            } else {
-                oj_css::inline_imports_with(&css, path, &self.styles.inputs().resolve)?.into_owned()
-            };
+            // sheet once shipped the bare `@import` itself).
             let css = self.styles.tailwind(path, css).await?;
             let css = oj_server::style_slot(slots, css, "normal").await?;
             // A linked sheet's `url()` files are its module's assets; a

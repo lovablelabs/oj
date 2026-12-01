@@ -198,6 +198,12 @@ pub(crate) fn build_worker(
         bootstrap: BootstrapOptions {
             mode: WorkerExecutionMode::Run,
             has_node_modules_dir: true,
+            // oj is the executable, not the Deno CLI: a spawn of
+            // process.execPath (Lovable's StyleX compiler runs `oj stylex
+            // serve` from OJ_BINARY, the binary hosting the build) must reach
+            // the child with its arguments as given. Deno's node compat
+            // otherwise rewrites them into a `deno run` of the first one.
+            is_standalone: true,
             ..Default::default()
         },
         startup_snapshot: deno_snapshots::CLI_SNAPSHOT,
@@ -301,6 +307,8 @@ fn create_web_worker_cb(
                 // without one, bootstrap's setLocationHref(null) throws
                 // `Invalid URL: 'null'` before any user code runs.
                 location: Some(args.main_module.clone()),
+                // As the main worker: a spawn of the executable keeps its arguments.
+                is_standalone: true,
                 ..Default::default()
             },
             extensions: vec![],

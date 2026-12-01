@@ -283,8 +283,9 @@ fn client_plugins(
         stub: start.cache.join("empty-plugin-adapters.ts"),
     }));
     // The config's StyleX, unless the host runs it (an app's own plugin made
-    // of oj's stand-in for the package).
-    let host_stylex = host.is_some_and(|h| h.facts.stylex_host_driven);
+    // of oj's stand-in for the package) or the config the host evaluated
+    // lists no stand-in (a compiler of the app's own in its place).
+    let host_stylex = host.is_some_and(|h| h.facts.stylex_stands_down());
     if let Some(plugin) = start.stylex.as_ref().filter(|_| !host_stylex) {
         plugins.push(crate::stylex_plugin::transform_for_build(plugin));
     }
@@ -843,7 +844,7 @@ pub(crate) async fn build(
         // With the host running StyleX, its generateBundle appended the sheet.
         let host_stylex = client_host
             .as_ref()
-            .is_some_and(|h| h.facts.stylex_host_driven);
+            .is_some_and(|h| h.facts.stylex_stands_down());
         if !host_stylex {
             append_stylex_sheet(&start, client_host.as_ref(), &emitter).await?;
         }
@@ -960,7 +961,7 @@ pub(crate) async fn build(
             }));
             let host_stylex = server_host
                 .as_ref()
-                .is_some_and(|h| h.facts.stylex_host_driven);
+                .is_some_and(|h| h.facts.stylex_stands_down());
             if let Some(plugin) = start.stylex.as_ref().filter(|_| !host_stylex) {
                 plugins.push(crate::stylex_plugin::transform_for_build(plugin));
             }
@@ -1312,7 +1313,10 @@ pub(crate) async fn build(
         // environment whose bundle holds the target (the Worker's copy of the
         // `?url` sheet, emitted as compiled), and the sheet ends under the
         // client's name when the rules are the same.
-        if server_emits_assets && !host_stylex {
+        let server_host_stylex = server_host
+            .as_ref()
+            .is_some_and(|h| h.facts.stylex_stands_down());
+        if server_emits_assets && !server_host_stylex {
             append_stylex_sheet(&start, server_host.as_ref(), &server_emitter).await?;
         }
         if let Some(h) = &server_host {

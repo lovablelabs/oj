@@ -1,0 +1,37 @@
+/* The app's cascade: the layers the two compiled StyleX sheets slot their
+   priority sublayers into (`components.stylex.ui.*` before
+   `components.stylex.app.*`), with the base rules reading the tokens the
+   library declares and a custom property of the sheet's own. */
+@layer theme, base, components, utilities;
+
+@layer theme {
+  :root {
+    --page-max: 72rem;
+  }
+}
+
+@layer base {
+  html {
+    background: var(--ui-bg);
+    color: var(--ui-fg);
+    font-family: system-ui, sans-serif;
+  }
+
+  body {
+    margin: 0;
+  }
+
+  a {
+    color: var(--ui-accent);
+  }
+}
+
+@layer utilities {
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}

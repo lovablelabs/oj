@@ -1,0 +1,246 @@
+[
+  {
+    "file": "assets/about-HASH.js",
+    "modules": [
+      "/ROOT/src/routes/about.tsx?tsr-split=component"
+    ]
+  },
+  {
+    "file": "assets/accent-HASH.js",
+    "modules": [
+      "/ROOT/src/lib/accent.css",
+      "/ROOT/src/lib/accent.ts"
+    ]
+  },
+  {
+    "file": "assets/app-shared-HASH.js",
+    "modules": [
+      "\u0000vite/preload-helper.js",
+      "/node_modules/@tanstack/react-router/dist/esm/ClientOnly.js",
+      "/node_modules/@tanstack/react-router/dist/esm/fileRoute.js",
+      "/node_modules/@tanstack/react-router/dist/esm/lazyRouteComponent.js",
+      "/node_modules/@tanstack/react-router/dist/esm/link.js",
+      "/node_modules/@tanstack/react-router/dist/esm/matchContext.js",
+      "/node_modules/@tanstack/react-router/dist/esm/route.js",
+      "/node_modules/@tanstack/react-router/dist/esm/routerContext.js",
+      "/node_modules/@tanstack/react-router/dist/esm/useLoaderData.js",
+      "/node_modules/@tanstack/react-router/dist/esm/useLoaderDeps.js",
+      "/node_modules/@tanstack/react-router/dist/esm/useMatch.js",
+      "/node_modules/@tanstack/react-router/dist/esm/useNavigate.js",
+      "/node_modules/@tanstack/react-router/dist/esm/useParams.js",
+      "/node_modules/@tanstack/react-router/dist/esm/useRouteContext.js",
+      "/node_modules/@tanstack/react-router/dist/esm/useRouter.js",
+      "/node_modules/@tanstack/react-router/dist/esm/useSearch.js",
+      "/node_modules/@tanstack/react-router/dist/esm/utils.js",
+      "/node_modules/@tanstack/react-store/dist/esm/useStore.js",
+      "/node_modules/@tanstack/router-core/dist/esm/invariant.js",
+      "/node_modules/@tanstack/router-core/dist/esm/link.js",
+      "/node_modules/@tanstack/router-core/dist/esm/lru-cache.js",
+      "/node_modules/@tanstack/router-core/dist/esm/new-process-route-tree.js",
+      "/node_modules/@tanstack/router-core/dist/esm/not-found.js",
+      "/node_modules/@tanstack/router-core/dist/esm/path.js",
+      "/node_modules/@tanstack/router-core/dist/esm/qss.js",
+      "/node_modules/@tanstack/router-core/dist/esm/redirect.js",
+      "/node_modules/@tanstack/router-core/dist/esm/root.js",
+      "/node_modules/@tanstack/router-core/dist/esm/route.js",
+      "/node_modules/@tanstack/router-core/dist/esm/ssr/headers.js",
+      "/node_modules/@tanstack/router-core/dist/esm/ssr/serializer/RawStream.js",
+      "/node_modules/@tanstack/router-core/dist/esm/ssr/serializer/ShallowErrorPlugin.js",
+      "/node_modules/@tanstack/router-core/dist/esm/ssr/serializer/seroval-plugins.js",
+      "/node_modules/@tanstack/router-core/dist/esm/ssr/serializer/transformer.js",
+      "/node_modules/@tanstack/router-core/dist/esm/utils.js",
+      "/node_modules/@tanstack/start-client-core/dist/esm/client-rpc/createClientRpc.js",
+      "/node_modules/@tanstack/start-client-core/dist/esm/client-rpc/frame-decoder.js",
+      "/node_modules/@tanstack/start-client-core/dist/esm/client-rpc/serverFnFetcher.js",
+      "/node_modules/@tanstack/start-client-core/dist/esm/constants.js",
+      "/node_modules/@tanstack/start-client-core/dist/esm/createServerFn.js",
+      "/node_modules/@tanstack/start-client-core/dist/esm/getDefaultSerovalPlugins.js",
+      "/node_modules/@tanstack/start-client-core/dist/esm/getStartContextServerOnly.js",
+      "/node_modules/@tanstack/start-client-core/dist/esm/getStartOptions.js",
+      "/node_modules/@tanstack/start-client-core/dist/esm/safeObjectMerge.js"
+    ]
+  },
+  {
+    "file": "assets/Button-HASH.js",
+    "modules": [
+      "/ROOT/ui/Button.tsx"
+    ]
+  },
+  {
+    "file": "assets/data/dates-HASH.js",
+    "modules": [
+      "\u0000virtual:data/dates/fr"
+    ]
+  },
+  {
+    "file": "assets/data/strings-HASH.js",
+    "modules": [
+      "\u0000virtual:data/strings/en"
+    ]
+  },
+  {
+    "file": "assets/docs-HASH.js",
+    "modules": [
+      "/ROOT/src/content/intro.mdx",
+      "/ROOT/src/icons/spark.svg",
+      "/ROOT/src/icons/spark.svg?raw",
+      "/ROOT/src/icons/spark.svg?url",
+      "/ROOT/src/prose-inline.css?inline",
+      "/ROOT/src/routes/docs.tsx?tsr-split=component"
+    ]
+  },
+  {
+    "file": "assets/index-HASH.js",
+    "modules": [
+      "/node_modules/@tanstack/history/dist/esm/index.js",
+      "/node_modules/@tanstack/react-router/dist/esm/Asset.js",
+      "/node_modules/@tanstack/react-router/dist/esm/CatchBoundary.js",
+      "/node_modules/@tanstack/react-router/dist/esm/HeadContent.js",
+      "/node_modules/@tanstack/react-router/dist/esm/Match.js",
+      "/node_modules/@tanstack/react-router/dist/esm/Matches.js",
+      "/node_modules/@tanstack/react-router/dist/esm/RouterProvider.js",
+      "/node_modules/@tanstack/react-router/dist/esm/SafeFragment.js",
+      "/node_modules/@tanstack/react-router/dist/esm/ScriptOnce.js",
+      "/node_modules/@tanstack/react-router/dist/esm/Scripts.js",
+      "/node_modules/@tanstack/react-router/dist/esm/Transitioner.js",
+      "/node_modules/@tanstack/react-router/dist/esm/awaited.js",
+      "/node_modules/@tanstack/react-router/dist/esm/headContentUtils.js",
+      "/node_modules/@tanstack/react-router/dist/esm/not-found.js",
+      "/node_modules/@tanstack/react-router/dist/esm/renderRouteNotFound.js",
+      "/node_modules/@tanstack/react-router/dist/esm/router.js",
+      "/node_modules/@tanstack/react-router/dist/esm/routerStores.js",
+      "/node_modules/@tanstack/react-router/dist/esm/scroll-restoration.js",
+      "/node_modules/@tanstack/react-start-client/dist/esm/StartClient.js",
+      "/node_modules/@tanstack/react-start-client/dist/esm/hydrateStart.js",
+      "/node_modules/@tanstack/router-core/dist/esm/defer.js",
+      "/node_modules/@tanstack/router-core/dist/esm/load-client.js",
+      "/node_modules/@tanstack/router-core/dist/esm/manifest.js",
+      "/node_modules/@tanstack/router-core/dist/esm/rewrite.js",
+      "/node_modules/@tanstack/router-core/dist/esm/router.js",
+      "/node_modules/@tanstack/router-core/dist/esm/scroll-restoration-script/client.js",
+      "/node_modules/@tanstack/router-core/dist/esm/scroll-restoration.js",
+      "/node_modules/@tanstack/router-core/dist/esm/searchParams.js",
+      "/node_modules/@tanstack/router-core/dist/esm/ssr/ssr-HASH.js",
+      "/node_modules/@tanstack/router-core/dist/esm/stores.js",
+      "/node_modules/@tanstack/start-client-core/dist/esm/client/ServerFunctionSerializationAdapter.js",
+      "/node_modules/@tanstack/start-client-core/dist/esm/client/hydrateStart.js",
+      "/node_modules/@tanstack/store/dist/esm/alien.js",
+      "/node_modules/@tanstack/store/dist/esm/atom.js",
+      "/ROOT/src/client.tsx",
+      "/ROOT/src/globals.css",
+      "/ROOT/src/globals.css?transform-only",
+      "/ROOT/src/globals.css?url",
+      "/ROOT/src/lib/browser-only/chart.ts",
+      "/ROOT/src/lib/count.functions.ts",
+      "/ROOT/src/lib/greet.functions.ts",
+      "/ROOT/src/lib/log.ts",
+      "/ROOT/src/prose.css",
+      "/ROOT/src/routeTree.gen.ts",
+      "/ROOT/src/router.tsx",
+      "/ROOT/src/routes/__root.tsx",
+      "/ROOT/src/routes/about.tsx",
+      "/ROOT/src/routes/docs.tsx",
+      "/ROOT/src/routes/index.tsx",
+      "/ROOT/src/routes/notes.tsx",
+      "/ROOT/src/routes/widget.tsx",
+      "/ROOT/src/styles.css"
+    ]
+  },
+  {
+    "file": "assets/lazy-HASH.js",
+    "modules": []
+  },
+  {
+    "file": "assets/notes-HASH.js",
+    "modules": [
+      "/ROOT/src/generated/catalog.json",
+      "/ROOT/src/routes/notes.tsx?tsr-split=component"
+    ]
+  },
+  {
+    "file": "assets/Panel-HASH.js",
+    "modules": [
+      "/ROOT/ui/Panel.tsx"
+    ]
+  },
+  {
+    "file": "assets/rolldown-runtime-HASH.js",
+    "modules": [
+      "\u0000rolldown/runtime.js"
+    ]
+  },
+  {
+    "file": "assets/routes-HASH.js",
+    "modules": [
+      "/ROOT/src/routes/index.tsx?tsr-split=component",
+      "/ROOT/src/theme.ts",
+      "/ROOT/ui/Card.tsx",
+      "/ROOT/ui/Stack.tsx"
+    ]
+  },
+  {
+    "file": "assets/vendor-HASH.js",
+    "modules": [
+      "/node_modules/@fontsource-variable/roboto-mono/index.css",
+      "/node_modules/@stylexjs/stylex/lib/es/stylex.mjs",
+      "/node_modules/cookie-es/dist/index.mjs",
+      "/node_modules/debug/src/browser.js",
+      "/node_modules/debug/src/common.js",
+      "/node_modules/ms/index.js",
+      "/node_modules/react-dom/cjs/react-dom-client.production.js",
+      "/node_modules/react-dom/cjs/react-dom.production.js",
+      "/node_modules/react-dom/client.js",
+      "/node_modules/react-dom/index.js",
+      "/node_modules/react/cjs/react-jsx-runtime.production.js",
+      "/node_modules/react/cjs/react.production.js",
+      "/node_modules/react/index.js",
+      "/node_modules/react/jsx-runtime.js",
+      "/node_modules/scheduler/cjs/scheduler.production.js",
+      "/node_modules/scheduler/index.js",
+      "/node_modules/seroval-plugins/dist/web-HASH.js",
+      "/node_modules/seroval-plugins/dist/web.js",
+      "/node_modules/seroval/dist/index.js",
+      "/node_modules/use-sync-external-store/cjs/use-sync-external-store-shim.production.js",
+      "/node_modules/use-sync-external-store/cjs/use-sync-external-store-shim/with-selector.production.js",
+      "/node_modules/use-sync-external-store/shim/index.js",
+      "/node_modules/use-sync-external-store/shim/with-HASH.js",
+      "/node_modules/zod/v4/classic/errors.js",
+      "/node_modules/zod/v4/classic/parse.js",
+      "/node_modules/zod/v4/classic/schemas.js",
+      "/node_modules/zod/v4/core/api.js",
+      "/node_modules/zod/v4/core/checks.js",
+      "/node_modules/zod/v4/core/core.js",
+      "/node_modules/zod/v4/core/errors.js",
+      "/node_modules/zod/v4/core/json-schema-processors.js",
+      "/node_modules/zod/v4/core/memoizer.js",
+      "/node_modules/zod/v4/core/parse.js",
+      "/node_modules/zod/v4/core/regexes.js",
+      "/node_modules/zod/v4/core/registries.js",
+      "/node_modules/zod/v4/core/schemas.js",
+      "/node_modules/zod/v4/core/to-json-schema.js",
+      "/node_modules/zod/v4/core/util.js",
+      "/node_modules/zod/v4/core/versions.js",
+      "/node_modules/zod/v4/locales/en.js"
+    ]
+  },
+  {
+    "file": "assets/vendor-ui-eager-HASH.js",
+    "modules": [
+      "/ROOT/vendor/ui/eager.ts"
+    ]
+  },
+  {
+    "file": "assets/vendor-ui-lazy-HASH.js",
+    "modules": [
+      "/ROOT/vendor/ui/lazy.ts"
+    ]
+  },
+  {
+    "file": "assets/widget-HASH.js",
+    "modules": [
+      "\u0000clsx-stub",
+      "/ROOT/src/lib/classes.ts",
+      "/ROOT/src/routes/widget.tsx?tsr-split=component"
+    ]
+  }
+]

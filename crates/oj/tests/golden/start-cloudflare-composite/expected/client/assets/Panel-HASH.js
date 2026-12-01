@@ -1,0 +1,1 @@
+/* empty css               */import{o as e}from"./vendor-HASH.js";var t=e();function n({title:e,children:n}){return(0,t.jsxs)(`section`,{className:`uirvj5dj ui167g77z uic7ga6q uif5ycc uitrwjk8 ui197erah`,children:[(0,t.jsx)(`h2`,{className:`ui1ghz6dp ui1j61zf2`,className:`accent`,children:e}),n]})}export{n as t};

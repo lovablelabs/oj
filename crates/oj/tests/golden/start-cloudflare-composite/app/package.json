@@ -1,0 +1,27 @@
+{
+  "name": "golden-start-cloudflare-composite",
+  "private": true,
+  "type": "module",
+  "browserslist": ["chrome >= 120", "firefox >= 120", "safari >= 17"],
+  "dependencies": {
+    "@fontsource-variable/roboto-mono": "*",
+    "@stylexjs/stylex": "*",
+    "@tanstack/react-router": "*",
+    "@tanstack/react-start": "*",
+    "clsx": "*",
+    "debug": "*",
+    "react": "*",
+    "react-dom": "*",
+    "zod": "*"
+  },
+  "devDependencies": {
+    "@babel/core": "*",
+    "@mdx-js/rollup": "*",
+    "@stylexjs/babel-plugin": "*",
+    "@stylexjs/unplugin": "*",
+    "@vitejs/plugin-react": "*",
+    "postcss": "*",
+    "vite": "*",
+    "vite-plugin-svgr": "*"
+  }
+}

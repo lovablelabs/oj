@@ -230,3 +230,76 @@ fn a_render_chunk_chain_skips_only_its_unmapped_steps() {
         "{printed:?}"
     );
 }
+
+/// A plugin's map joins the chain as rolldown's binding takes it from the
+/// plugin itself: a map with no `sourcesContent` names the code that plugin
+/// received, not the chain's input. A transform before it that changed the
+/// code under `map: null` adds nothing to the chain (rolldown's `Null`
+/// element), so the bundle's map then holds that transform's output as the
+/// module's source, as `vite build` writes it. oj ran the chain in one
+/// transform of its own, and rolldown filled the bare map with the file as
+/// loaded.
+#[tokio::test]
+async fn a_bare_map_after_a_null_map_transform_names_that_transforms_output() {
+    let root = scratch("smap-null-then-bare");
+    let plugins = r#"export default [
+  {
+    name: "inject",
+    transform(code, id) {
+      if (!id.endsWith("/src/main.js")) return null;
+      return { code: code + "\nexport const injected = 1;\n", map: null };
+    },
+  },
+  {
+    name: "bare-map",
+    transform(code, id) {
+      if (!id.endsWith("/src/main.js")) return null;
+      const lines = code.split("\n").length - 1;
+      // An identity map over the code it received, with no sourcesContent.
+      return { code, map: { version: 3, sources: ["in.js"], names: [], mappings: "AAAA" + ";AACA".repeat(lines) } };
+    },
+  },
+];
+"#;
+    write_files(
+        &root,
+        &[
+            (
+                "package.json",
+                r#"{"name":"smap","version":"1.0.0","type":"module"}"#,
+            ),
+            (
+                "oj.config.json",
+                r#"{"build":{"sourcemap":true,"minify":false}}"#,
+            ),
+            ("src/main.js", MAIN),
+            (
+                "index.html",
+                r#"<!doctype html><html><head><title>t</title></head><body><script type="module" src="/src/main.js"></script></body></html>"#,
+            ),
+            ("oj.plugins.mjs", plugins),
+        ],
+    );
+    build_app(&root).await.expect("build");
+    let assets = root.join("dist/assets");
+    let map_file = fs::read_dir(&assets)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.to_string_lossy().ends_with(".js.map"))
+        .expect("the entry chunk's map");
+    let map: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&map_file).unwrap()).unwrap();
+    let sources = map["sources"].as_array().expect("sources");
+    let at = sources
+        .iter()
+        .position(|s| s.as_str().is_some_and(|s| s.ends_with("src/main.js")))
+        .expect("main.js among the sources");
+    let content = map["sourcesContent"][at]
+        .as_str()
+        .expect("main.js's content");
+    assert_eq!(
+        content,
+        format!("{MAIN}\nexport const injected = 1;\n"),
+        "the source is the inject transform's output, as the bare map's own input"
+    );
+}
