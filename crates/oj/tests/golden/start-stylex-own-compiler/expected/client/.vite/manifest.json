@@ -1,0 +1,49 @@
+{
+  "/ROOT/src/globals.css": {
+    "file": "assets/globals-HASH.css",
+    "src": "/ROOT/src/globals.css"
+  },
+  "_Button-HASH.js": {
+    "file": "assets/Button-HASH.js",
+    "name": "Button",
+    "imports": [
+      "src/client.tsx"
+    ]
+  },
+  "src/client.tsx": {
+    "file": "assets/index-HASH.js",
+    "name": "index",
+    "src": "src/client.tsx",
+    "isEntry": true,
+    "dynamicImports": [
+      "src/routes/index.tsx?tsr-split=component",
+      "src/routes/about.tsx?tsr-split=component"
+    ],
+    "css": [
+      "assets/index-HASH.css"
+    ],
+    "assets": [
+      "assets/globals-HASH.css"
+    ]
+  },
+  "src/routes/about.tsx?tsr-split=component": {
+    "file": "assets/about-HASH.js",
+    "name": "about",
+    "src": "src/routes/about.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_Button-HASH.js",
+      "src/client.tsx"
+    ]
+  },
+  "src/routes/index.tsx?tsr-split=component": {
+    "file": "assets/routes-HASH.js",
+    "name": "routes",
+    "src": "src/routes/index.tsx?tsr-split=component",
+    "isDynamicEntry": true,
+    "imports": [
+      "_Button-HASH.js",
+      "src/client.tsx"
+    ]
+  }
+}

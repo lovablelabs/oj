@@ -7014,6 +7014,13 @@ async function startFacts(c) {
     // app made of the stand-in, hooks and all (see nativeStylexStandIn), so
     // oj's native StyleX stands down for the bundle.
     stylexHostDriven: c.rawPlugins.some((p) => p && p.__ojStylexOptions && typeof p.transform === "function"),
+    // Whether the config, as this host evaluated it, lists the stand-in at
+    // all (as it is, or made into a plugin of the app's). The config
+    // extraction, with no host, saw a hookless stand-in; a config that
+    // probes the instance for hooks and lists a compiler of its own instead
+    // (fru's plugin over `oj stylex serve`) lists none here, and oj's
+    // native StyleX stands down for that too.
+    stylexListed: c.rawPlugins.some((p) => p && p.__ojStylexOptions),
     // vite:oxc's filters as the environment's `oxc` resolved them: the
     // app's `include`/`exclude`, and the Fast Refresh include/exclude a
     // plugin's config hook adds (plugin-react names every `.[tj]sx?`
