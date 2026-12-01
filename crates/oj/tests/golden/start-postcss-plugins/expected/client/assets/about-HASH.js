@@ -1,0 +1,1 @@
+import{t as e}from"./index-HASH.js";var t=e(),n=()=>(0,t.jsxs)(`section`,{className:`about`,children:[(0,t.jsx)(`h1`,{className:`about__title mt-2`,children:`about`}),(0,t.jsxs)(`div`,{className:`prose`,children:[(0,t.jsx)(`p`,{children:`a paragraph`}),(0,t.jsx)(`blockquote`,{children:`a quote`})]})]});export{n as component};

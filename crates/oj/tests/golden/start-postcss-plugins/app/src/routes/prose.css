@@ -1,0 +1,11 @@
+.prose :where(p, li, blockquote) {
+  text-wrap: pretty;
+}
+
+.prose :where(h1, h2) {
+  margin-block: 0.5em 0.25em;
+}
+
+.prose code {
+  font-family: monospace;
+}

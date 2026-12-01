@@ -235,6 +235,11 @@ pub(crate) struct Styles {
     /// so a production setting from here would reach the SSR engine too,
     /// and React's production jsx-dev-runtime has no `jsxDEV`.
     dev: bool,
+    /// Whether the root has a PostCSS config: Vite runs it on every sheet,
+    /// Tailwind's plugin and the app's own alike, so every sheet goes
+    /// through the engine; without one, the Tailwind engine runs on the
+    /// sheets that use Tailwind alone.
+    postcss: bool,
     targets: Vec<String>,
     /// The dev urls' prefix under `base`.
     url_base: String,
@@ -281,6 +286,7 @@ impl Styles {
             minify_client: client_css_minify(&start.config),
             minify_ssr: oj_config::build_css_minify(&start.config, true),
             dev: !start.is_production(),
+            postcss: oj_server::has_postcss_config(&start.root),
             targets: oj_config::build_css_targets(&start.config),
             url_base: start.dev_url_base(),
             dev_sheets: Mutex::new(HashMap::new()),
@@ -410,10 +416,12 @@ impl Styles {
         .await
     }
 
-    /// Tailwind on a sheet that uses it (the substring rule the Start build
-    /// always applied), else the sheet as is.
+    /// The app's PostCSS config on a sheet when the root has one (Vite runs
+    /// it on every sheet: a plugin of the app's own rewrites the plain
+    /// sheets too), else Tailwind on a sheet that uses it (the substring
+    /// rule the Start build always applied), else the sheet as is.
     async fn tailwind(&self, path: &Path, css: String) -> Result<String, String> {
-        if !needs_css_compile(&css) {
+        if !self.postcss && !needs_css_compile(&css) {
             return Ok(css);
         }
         self.engines
