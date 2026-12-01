@@ -1570,17 +1570,25 @@ impl ImportRewrite<'_> {
             spec,
             true,
         ) {
-            // An `.svg` a load or transform plugin may componentize stays
-            // unmarked (not `?url`), so it routes through the compile path
-            // where svgr can claim it (Vite parity). Only the mark oj added
-            // comes off: an import that asked for the URL itself
-            // (`./logo.svg?url`) keeps it, as under Vite, where the plugin's
-            // filter does not match the query form and vite:asset answers.
+            // An `.svg` a load or transform plugin may componentize is not
+            // marked `?url`: it routes through the compile path where svgr
+            // can claim it (Vite parity). It carries Vite's `?import` mark
+            // instead (importAnalysis's isExplicitImportRequired, on every
+            // import that is neither JS nor CSS), so the url the page
+            // imports is never the bare url its `<img src>` fetches. One
+            // url with two bodies told apart by `Sec-Fetch-Dest` alone is
+            // one a cache between the browser and the server, keying on the
+            // url, can answer with the other body: the image to the module
+            // script, which the browser refuses for its MIME type. Only the
+            // mark oj added comes off: an import that asked for the URL
+            // itself (`./logo.svg?url`) keeps it, as under Vite, where the
+            // plugin's filter does not match the query form and vite:asset
+            // answers.
             let url = match url.strip_suffix(".svg?url") {
                 Some(base) if !spec.contains('?') => {
                     let plain = format!("{base}.svg");
                     if state.svg_url_may_be_componentized(&plain) {
-                        plain
+                        format!("{plain}?import")
                     } else {
                         url
                     }

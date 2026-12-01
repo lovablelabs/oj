@@ -132,8 +132,8 @@ async fn svgr_plugin_configured_for_plain_svgs_serves_named_components() {
     let server = app.serve().await;
     let main = server.text("/src/main.tsx").await;
     assert!(
-        main.contains("\"/src/logo.svg\""),
-        "the importer keeps the plain svg import (no ?url):\n{main}"
+        main.contains("\"/src/logo.svg?import\""),
+        "the importer marks the plain svg import `?import`, not `?url`:\n{main}"
     );
     let logo = imported(&server, "/src/logo.svg").await;
     assert_eq!(logo.status, 200, "{}", logo.body);
@@ -189,7 +189,7 @@ async fn an_explicit_url_import_stays_the_url_beside_the_component() {
     let server = app.serve().await;
     let main = server.text("/src/main.tsx").await;
     assert!(
-        main.contains("\"/src/logo.svg\"") && main.contains("\"/src/logo.svg?url\""),
+        main.contains("\"/src/logo.svg?import\"") && main.contains("\"/src/logo.svg?url\""),
         "the plain import stays plain, the ?url import keeps its query:\n{main}"
     );
     let url = imported(&server, "/src/logo.svg?url").await;
@@ -352,8 +352,8 @@ async fn an_unfiltered_load_hook_is_asked_once_and_the_plain_svg_stays_the_url()
 
     let main = server.text("/src/main.tsx").await;
     assert!(
-        main.contains("\"/src/logo.svg\""),
-        "the import stays plain for the hooks to see:\n{main}"
+        main.contains("\"/src/logo.svg?import\""),
+        "the import is marked `?import`, not `?url`, for the hooks to see the plain id:\n{main}"
     );
     let first = imported(&server, "/src/logo.svg").await;
     assert_eq!(first.status, 200, "{}", first.body);
@@ -414,7 +414,7 @@ async fn an_unfiltered_load_hook_is_asked_once_and_the_plain_svg_stays_the_url()
     );
     close(socket).await;
     let importer = server.text("/src/main.tsx").await;
-    let stamped = stamped_import(&importer, "/src/logo.svg?t=");
+    let stamped = stamped_import(&importer, "/src/logo.svg?import&t=");
     let edited = imported(&server, &stamped).await;
     assert_eq!(edited.status, 200, "{}", edited.body);
     assert!(
@@ -501,8 +501,8 @@ async fn only_a_load_hook_vite_runs_before_vite_asset_claims_a_plain_svg() {
         let asked = svg_loads(&server.text("/__loads").await);
         if claims {
             assert!(
-                importer.contains("\"/src/logo.svg\""),
-                "{shape}: the import stays plain for the plugin to claim:\n{importer}"
+                importer.contains("\"/src/logo.svg?import\""),
+                "{shape}: the import is marked `?import`, not `?url`, for the plugin to claim:\n{importer}"
             );
             assert!(
                 module.body.contains("claimed"),

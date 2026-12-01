@@ -501,7 +501,7 @@ async fn serve_file(
     {
         return vary_on_fetch_dest(serve_bare_asset(state, headers, file, ext, query).await);
     }
-    serve_raw_file(state, file, ext).await
+    serve_raw_file(state, headers, file, ext).await
 }
 
 /// A bare asset url is the file for an `<img src>` and its URL module for an
@@ -514,17 +514,29 @@ async fn serve_bare_asset(
     query: Option<&str>,
 ) -> Response {
     // A plain `.svg` import goes through the compile path so a configured svgr can
-    // componentize it; unmatched svgs fall back to a URL asset there.
-    if ext.eq_ignore_ascii_case("svg") && !wants_raw_resource(headers) {
-        let url = url_of(&state.root, file);
-        if state.svg_may_be_componentized(file) {
-            return serve_compiled(state, file, &url, query, headers).await;
+    // componentize it; unmatched svgs fall back to a URL asset there. The
+    // import is known as Vite's transformMiddleware knows one
+    // (isTransformRequest): by the `?import` mark the rewriter put on it or
+    // by the browser's `Sec-Fetch-Dest: script`, and the mark comes off
+    // before the hooks see the id (removeImportQuery). Anything else asking
+    // for the bare url (`<img src>`, a fetch, a request with no fetch
+    // metadata) gets the file, as Vite's static middleware serves it: the
+    // `?import` url is the module's own, so the two bodies never share a
+    // cache key.
+    if ext.eq_ignore_ascii_case("svg") {
+        if wants_module_import(headers, query) {
+            let url = url_of(&state.root, file);
+            let query = without_import_flag(query);
+            if state.svg_may_be_componentized(file) {
+                return serve_compiled(state, file, &url, query.as_deref(), headers).await;
+            }
+            // No plugin can componentize it: a module import of an svg (relative,
+            // aliased or root-absolute) is its URL, like any other asset in Vite.
+            return js_module_response(
+                asset_module(file, &url, "url", &state.asset_urls, "client").await,
+            );
         }
-        // No plugin can componentize it: a module import of an svg (relative,
-        // aliased or root-absolute) is its URL, like any other asset in Vite.
-        return js_module_response(
-            asset_module(file, &url, "url", &state.asset_urls, "client").await,
-        );
+        return serve_raw_file(state, headers, file, ext).await;
     }
     if is_importable_asset(&state.root, &file.to_string_lossy())
         && wants_module_import(headers, query)
@@ -534,7 +546,7 @@ async fn serve_bare_asset(
             asset_module(file, &url, "url", &state.asset_urls, "client").await,
         );
     }
-    serve_raw_file(state, file, ext).await
+    serve_raw_file(state, headers, file, ext).await
 }
 
 /// `?url`, `?raw`, `?inline`, `?worker`...: the file as a JS module.
@@ -592,8 +604,24 @@ async fn serve_style(
 }
 
 /// A file with no module treatment: html through the html pipeline, a
-/// Tailwind entry compiled, anything else as-is.
-async fn serve_raw_file(state: &Arc<ServerState>, file: &Path, ext: &str) -> Response {
+/// Tailwind entry compiled, anything else as-is, with sirv's validators and
+/// byte ranges (`Cache-Control: no-cache`, a weak ETag, `Last-Modified`), as
+/// Vite's serveStaticMiddleware serves a file under the root: a cache
+/// between the browser and the server revalidates it instead of keeping a
+/// copy on its own terms (a CDN keeps an image by its extension when the
+/// response names no policy), and an unchanged file is a 304.
+async fn serve_raw_file(
+    state: &Arc<ServerState>,
+    headers: &HeaderMap,
+    file: &Path,
+    ext: &str,
+) -> Response {
+    if ext != "html" && ext != "css" {
+        return match tokio::fs::metadata(file).await {
+            Ok(meta) => crate::public_file_response(file, &meta, &Method::GET, headers).await,
+            Err(err) => read_error(err),
+        };
+    }
     let bytes = match tokio::fs::read(file).await {
         Ok(bytes) => bytes,
         Err(err) => return read_error(err),
@@ -624,16 +652,8 @@ async fn serve_raw_file(state: &Arc<ServerState>, file: &Path, ext: &str) -> Res
                 }
             }
         }
-        _ => bytes_response(bytes, ext),
+        _ => unreachable!("serve_raw_file reads html and css only"),
     }
-}
-
-fn bytes_response(bytes: Vec<u8>, ext: &str) -> Response {
-    let mut response = Response::new(Body::from(bytes));
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, content_type(ext).parse().unwrap());
-    response
 }
 
 fn read_error(err: std::io::Error) -> Response {

@@ -273,9 +273,10 @@ pub(crate) async fn serve_fallback(
 /// keeps without its version: a pre-bundled entry's current URL from
 /// `entries` (file name to URL), whose version moves with every rerun;
 /// anything else under `/@oj-deps/` bare, as dep files import their chunks.
-/// The sheet and asset rules for a bare path (`?import`; `?url`, an `.svg`
-/// staying bare when `svg_compiled`, for svgr, never the url its `<img src>`
-/// fetches) are what the graph's own urls say, for a list without them.
+/// The sheet and asset rules for a bare path (`?import`; `?url`, or `?import`
+/// on an `.svg` a plugin may componentize (`svg_compiled`), for svgr; never
+/// the bare url its `<img src>` fetches) are what the graph's own urls say,
+/// for a list without them.
 pub(crate) fn preload_href(
     root: &Path,
     path: &str,
@@ -289,9 +290,12 @@ pub(crate) fn preload_href(
     } else if !crate::is_dev_server_path(path)
         && !path.contains("/node_modules/")
         && is_asset_path(root, Path::new(path))
-        && !(svg_compiled && path.ends_with(".svg"))
     {
-        format!("{path}?url")
+        if svg_compiled && path.ends_with(".svg") {
+            format!("{path}?import")
+        } else {
+            format!("{path}?url")
+        }
     } else if let Some(url) = path
         .strip_prefix("/@oj-deps/")
         .and_then(|file| entries.get(file))

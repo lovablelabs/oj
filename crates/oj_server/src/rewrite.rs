@@ -79,8 +79,21 @@ pub(crate) fn rewrite_specifier(
     match rewritten {
         Some(url) => Some(mark_no_inline_import(url)),
         // A root-relative url is servable as written and stays so, unless
-        // it takes the mark.
+        // it takes a mark: the one a relative import of the same file takes
+        // (`?import` on a stylesheet, `?url` on an asset) when it names a
+        // file under the root, as Vite's resolver finds it there and its
+        // import analysis marks the import like any other; else the
+        // `?no-inline` mark alone.
         None if spec.starts_with('/') && !spec.starts_with("//") => {
+            if !spec.contains(['?', '#']) {
+                let file = root.join(&spec[1..]);
+                if is_file_cached(dir_cache, &file) {
+                    let marked = mark_css_import(root, spec.to_string(), &file, css_import_marker);
+                    if marked != spec {
+                        return Some(marked);
+                    }
+                }
+            }
             let marked = mark_no_inline_import(spec.to_string());
             (marked != spec).then_some(marked)
         }

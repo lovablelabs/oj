@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `oj dev`: a plain `.svg` import under a plugin that may componentize it (one with a transform hook, lovable-tagger's shape) was served under its bare url: the page imported `/src/assets/logo.svg` and its `<img src>` fetched the same url, the module and the image told apart by the request's `Sec-Fetch-Dest` alone, with `Vary` on it. A cache between the browser and the server that keys on the url (a CDN keeps an svg by its extension when the response names no cache policy, and the image answer named none) could hand the module script the image, which the browser refuses for its MIME type (`image/svg+xml`), and the page went blank. The import is now marked `?import`, as Vite's import analysis marks every import that is neither JS nor CSS (`isExplicitImportRequired`), and the page preloads that url. The `?import` url is the module whoever asks, the mark taken off before the plugins see the id (`removeImportQuery`); the bare url is the file to anything but a `Sec-Fetch-Dest: script` request (Vite's `isTransformRequest`), with sirv's `Cache-Control: no-cache`, weak ETag and `Last-Modified`, as Vite's static middleware serves it, so a shared cache revalidates instead of keeping it. Every file oj serves as-is (an image, a font, wasm) carries the same validators and answers byte ranges and `If-None-Match` with a 304.
+
 ## [0.5.2] - 2026-11-30
 
 ### Fixed
