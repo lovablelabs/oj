@@ -356,11 +356,11 @@ struct Prepped<'a> {
 
 impl<'a> Prepped<'a> {
     fn new(rule: &'a StylexRule, legacy: bool, consts: &PreparedConsts) -> Self {
-        let ltr = substitute_consts(&rule.ltr, &consts.list);
+        let ltr = substitute_consts(&rule.ltr, consts);
         let rtl = rule
             .rtl
             .as_deref()
-            .and_then(|text| substitute_consts(text, &consts.list));
+            .and_then(|text| substitute_consts(text, consts));
         // The legacy class-name sort never reads the width key.
         let width = if legacy {
             None
@@ -980,6 +980,52 @@ struct PreparedConsts {
     // For string constants that are at-rules: placeholder -> (placeholder share,
     // at-rule share) for O(1) priority re-pricing.
     at_rule_shares: FxHashMap<Box<str>, (f64, f64)>,
+    /// Each constant's `--name` (its reference without `var(` and `)`); `None` when one holds
+    /// a `:` or `)`, which [`PreparedConsts::may_name_one`] reads as a name's end.
+    names: Option<FxHashSet<String>>,
+    /// The names' lengths: a run of another length is no name.
+    lengths: FxHashSet<usize>,
+}
+
+fn const_names(list: &[PreparedConst]) -> Option<FxHashSet<String>> {
+    list.iter()
+        .map(|c| {
+            let name = c.var_ref.strip_prefix("var(")?.strip_suffix(')')?;
+            (name.starts_with("--") && !name.contains([':', ')'])).then(|| name.to_owned())
+        })
+        .collect()
+}
+
+impl PreparedConsts {
+    /// Whether `text` may hold a constant's reference (`var(--name)`) or its key-rewrite
+    /// needle (`--name:`), so [`substitute_consts`] may change it. Both start with a name and
+    /// end in `)` or `:`, which no name holds, so the name at a `--` runs to the next of those:
+    /// a text whose every such run is no name holds neither. `true` when unsure.
+    fn may_name_one(&self, text: &str) -> bool {
+        let Some(names) = &self.names else {
+            return true;
+        };
+        let bytes = text.as_bytes();
+        // The end the last run reached: a run starting before it ends there too, so a long
+        // stretch of dashes is searched once, and only a run of a name's length is hashed.
+        let mut end = 0;
+        for at in memchr::memchr_iter(b'-', bytes) {
+            if bytes.get(at + 1) != Some(&b'-') {
+                continue;
+            }
+            if end < at + 2 {
+                match memchr::memchr2(b':', b')', &bytes[at + 2..]) {
+                    Some(offset) => end = at + 2 + offset,
+                    // No later `--` reaches an end either.
+                    None => return false,
+                }
+            }
+            if self.lengths.contains(&(end - at)) && names.contains(&text[at..end]) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 fn prepare_consts(consts: &[(String, ConstVal)]) -> PreparedConsts {
@@ -1013,9 +1059,13 @@ fn prepare_consts(consts: &[(String, ConstVal)]) -> PreparedConsts {
             key_rewrite,
         });
     }
+    let names = const_names(&list);
+    let lengths = names.iter().flatten().map(String::len).collect();
     PreparedConsts {
         list,
         at_rule_shares,
+        names,
+        lengths,
     }
 }
 
@@ -1023,10 +1073,15 @@ fn prepare_consts(consts: &[(String, ConstVal)]) -> PreparedConsts {
 // hit re-probes for var(-- because replacements can add/remove refs.
 /// `None` when no const reference matched: callers keep sharing the rule's
 /// Arc'd text instead of materializing an identical String.
-fn substitute_consts(text: &str, consts: &[PreparedConst]) -> Option<String> {
-    if consts.is_empty() {
+fn substitute_consts(text: &str, consts: &PreparedConsts) -> Option<String> {
+    if consts.list.is_empty() || !consts.may_name_one(text) {
         return None;
     }
+    substitute_each(text, &consts.list)
+}
+
+/// [`substitute_consts`] trying every constant in turn, whatever `text` names.
+fn substitute_each(text: &str, consts: &[PreparedConst]) -> Option<String> {
     let mut out: Option<String> = None;
     let mut has_ref = text.contains("var(--");
     for c in consts {
@@ -1326,11 +1381,11 @@ fn prefer_shared_preparation(files: &BTreeMap<String, Vec<StylexRule>>) -> bool 
 }
 
 fn prepare_rule(r: &StylexRule, legacy: bool, consts: &PreparedConsts) -> PreparedRule {
-    let ltr = substitute_consts(&r.ltr, &consts.list)
+    let ltr = substitute_consts(&r.ltr, consts)
         .map(Arc::from)
         .unwrap_or_else(|| r.ltr.clone());
     let rtl = r.rtl.as_ref().map(|t| {
-        substitute_consts(t, &consts.list)
+        substitute_consts(t, consts)
             .map(Arc::from)
             .unwrap_or_else(|| t.clone())
     });
@@ -2096,6 +2151,199 @@ mod preparation_tests {
                 assemble(&rules, &cfg),
                 assemble_with_comparator(&rules, &cfg, default_locale_cmp),
                 "legacy={legacy}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod substitution_tests {
+    use super::*;
+
+    fn rule(class_name: &str, ltr: &str, rtl: Option<&str>, priority: f64) -> StylexRule {
+        StylexRule {
+            class_name: class_name.into(),
+            ltr: ltr.into(),
+            rtl: rtl.map(Into::into),
+            const_key: None,
+            const_val: None,
+            priority,
+        }
+    }
+
+    fn constant(key: &str, value: &str) -> StylexRule {
+        StylexRule {
+            class_name: key.into(),
+            ltr: "".into(),
+            rtl: None,
+            const_key: Some(key.into()),
+            const_val: Some(Box::new(serde_json::Value::String(value.to_string()))),
+            priority: 0.0,
+        }
+    }
+
+    /// The texts substitution meets: a constant's reference and its key-rewrite needle,
+    /// alone, in longer names, after extra dashes, beside other variables, or with neither.
+    fn substitution_texts(names: &[&str]) -> Vec<String> {
+        let mut texts = vec![
+            String::new(),
+            "-".to_owned(),
+            "--".to_owned(),
+            "---".to_owned(),
+            ".x{color:red}".to_owned(),
+            ".x{margin:-1px}".to_owned(),
+            ".x{color:var(--other)}".to_owned(),
+            ".x{--other:1px}".to_owned(),
+            ".x{width:calc(100% - var(--other))}".to_owned(),
+            ".x{content:\"--\"}".to_owned(),
+            format!(".x{{content:\"{}\"}}", "-".repeat(5_000)),
+        ];
+        for name in names {
+            for text in [
+                format!(".x{{color:var(--{name})}}"),
+                format!(".x{{color:var(--{name}x)}}"),
+                format!(".x{{color:var(-{name})}}"),
+                format!(".x{{color:var(---{name})}}"),
+                format!(".x{{--{name}:1px}}"),
+                format!(".x{{---{name}:1px}}"),
+                format!(".x{{--{name}x:1px}}"),
+                format!(".x{{--{name} :1px}}"),
+                format!(".x{{x--{name}:1px}}"),
+                format!(".x{{--{name}"),
+                format!(".x{{margin:var(--other) var(--{name}) var(--{name})}}"),
+                format!(".x{{--{name}:var(--{name})}}"),
+                format!(".x{{{}{name}:1px}}", "-".repeat(5_000)),
+                format!(
+                    ".x{{content:\"{}\";color:var(--{name})}}",
+                    "-".repeat(5_000)
+                ),
+            ] {
+                texts.push(text);
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn substitution_skips_only_texts_that_name_no_constant() {
+        let long = "n".repeat(5_000);
+        let names = ["a", "ab", "a-b", "x1abc", long.as_str()];
+        let mut decls: Vec<(String, ConstVal)> = names
+            .iter()
+            .map(|name| {
+                (
+                    format!("var(--{name})"),
+                    ConstVal::from_json(&serde_json::json!("var(--target, 1px)")),
+                )
+            })
+            .collect();
+        decls.push((
+            "var(--plain)".to_owned(),
+            ConstVal::from_json(&serde_json::json!("12px")),
+        ));
+        let prepared = prepare_consts(&decls);
+        assert!(prepared.names.is_some());
+        let texts = substitution_texts(&[names.as_slice(), &["plain"]].concat());
+        let mut changed = 0;
+        for text in &texts {
+            let expected = substitute_each(text, &prepared.list);
+            changed += usize::from(expected.is_some());
+            assert_eq!(substitute_consts(text, &prepared), expected, "{text:?}");
+        }
+        assert!(
+            changed > names.len() * 4,
+            "the texts reach every substitution"
+        );
+        // The skip does skip: a text naming only other variables is never tried.
+        for text in [".x{color:red}", ".x{color:var(--other)}", ".x{--ax:1px}"] {
+            assert!(!prepared.may_name_one(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_constant_name_that_could_end_early_turns_the_skip_off() {
+        for var_ref in ["var(--a:b)", "var(--a)b)", "--a", "var(-a)"] {
+            let prepared = prepare_consts(&[(
+                var_ref.to_owned(),
+                ConstVal::from_json(&serde_json::json!("1px")),
+            )]);
+            assert!(prepared.names.is_none(), "{var_ref}");
+            assert!(prepared.may_name_one(".x{color:red}"));
+        }
+    }
+
+    #[test]
+    fn a_large_sheet_substitutes_rule_by_rule_and_assembles_like_the_registry() {
+        // A seeded corpus shaped like an app's: most rules name no constant, some name
+        // one by reference or as a declared key, some carry rtl, across priority bands.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut rules: Vec<StylexRule> = (0..300)
+            .map(|i| {
+                let value = match i % 3 {
+                    0 => format!("var(--target{i}, {i}px)"),
+                    1 => format!("{i}px"),
+                    _ => format!("var(--k{})", (i + 1) % 300),
+                };
+                constant(&format!("k{i}"), &value)
+            })
+            .collect();
+        for i in 0..20_000 {
+            let class = format!("x{i}");
+            let k = next(300);
+            let body = match next(8) {
+                0 => format!("color:var(--k{k})"),
+                1 => format!("--k{k}:{i}px"),
+                2 => format!("margin:var(--other{k}) var(--k{k}x)"),
+                3 => format!("width:calc(100% - var(--k{k}))"),
+                _ => format!("padding:{}px", next(64)),
+            };
+            let rtl = (next(10) == 0).then(|| format!(".{class}{{{body};direction:rtl}}"));
+            let priority = [1000.0, 3000.0, 3000.5, 4000.0][next(4) as usize];
+            rules.push(rule(
+                &class,
+                &format!(".{class}{{{body}}}"),
+                rtl.as_deref(),
+                priority,
+            ));
+        }
+        let consts =
+            collect_resolved_consts(rules.iter().filter(|r| is_const_rule(r)).map(const_decl))
+                .unwrap();
+        let prepared = prepare_consts(&consts);
+        let mut named = 0;
+        for text in rules
+            .iter()
+            .flat_map(|r| std::iter::once(&*r.ltr).chain(r.rtl.as_deref()))
+        {
+            let expected = substitute_each(text, &prepared.list);
+            named += usize::from(expected.is_some());
+            assert_eq!(substitute_consts(text, &prepared), expected, "{text:?}");
+        }
+        assert!(named > 5_000, "{named} texts name a constant");
+        for cfg in [
+            AssembleConfig::default(),
+            AssembleConfig {
+                use_layers: LayersConfig::On {
+                    before: Vec::new(),
+                    after: Vec::new(),
+                    prefix: None,
+                },
+                ..AssembleConfig::default()
+            },
+        ] {
+            let mut registry = RuleRegistry::new();
+            for (at, chunk) in rules.chunks(500).enumerate() {
+                registry.set_file_rules(&format!("{at:03}.ts"), chunk.to_vec());
+            }
+            assert_eq!(
+                registry.emit(&cfg).map(|css| css.to_string()),
+                assemble(&rules, &cfg)
             );
         }
     }
