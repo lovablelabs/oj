@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-01
+
+### Fixed
+
+- A plugin's spawn of `process.execPath`, oj itself (an app's StyleX compiler runs `oj stylex serve` from `OJ_BINARY`, the binary hosting the build), reaches the child with its arguments as given: the plugin host's runtime is a standalone binary to Deno's node compat, as a `deno compile` output is. Deno rewrote such a spawn into a `deno run` of its first argument (`oj run -A … stylex serve --stdio`), which oj's command line refused, so a Start build whose StyleX plugin drives the compiler itself (oj's stand-in for `@stylexjs/unplugin` carries hooks there, so the plugin takes its Vite path) failed every StyleX transform with `fru exited: 2`; `oj dev` hands such a plugin a hookless stand-in and compiles natively, so it never spawned.
+- `oj build` of a TanStack Start app whose config compiles StyleX with a plugin of its own (a large app's compiler plugin over `oj stylex serve`) in place of `@stylexjs/unplugin`: oj's native StyleX stands down. Such a config probes an instance of the package for hooks and lists its own compiler when it has them, which under `oj build` it does (oj's stand-in composes the real plugin), and lists the instance as it is when it has none (`oj dev`, and the config extraction that switches oj's native StyleX on). oj compiled every module natively with the probe's options (the default class-name prefix, the sheet appended to whichever stylesheet it picked) before the config's compiler saw it, which then found nothing to compile; a large app's build lost its library prefix and layers in 269 files. The plugin host now says whether the config it evaluated lists the stand-in at all, and the build takes its word, as it already did for a plugin made of the stand-in.
+
 ## [0.5.2] - 2026-11-30
 
 ### Fixed
