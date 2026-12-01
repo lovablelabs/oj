@@ -166,11 +166,25 @@ fn asset_or_module(pre: &Prebundle, r: ResolvedId, kind: ImportKind) -> HookReso
     if !matches!(r.external, ResolvedExternal::Bool(false)) || !is_external_type(&r.id) {
         return Ok(Some(HookResolveIdOutput::from_resolved_id(r)));
     }
-    let url = pre.url_of(Path::new(r.id.as_str()));
+    let url = asset_marked(
+        Path::new(r.id.as_str()),
+        pre.url_of(Path::new(r.id.as_str())),
+    );
     if matches!(kind, ImportKind::Require) {
         return virtual_id(format!("{CONVERT_EXTERNAL}{url}"));
     }
     external_url(url)
+}
+
+/// An asset's import is its url module, under the `?url` mark the dev
+/// server's own rewrite puts on one (Vite's import analysis marks every
+/// import that is neither JS nor CSS `?import` as it serves the optimized
+/// chunk): the bare url is the file, to the `<img src>` that names it.
+fn asset_marked(file: &Path, mut url: String) -> String {
+    if oj_compiler::assets::is_asset_url(&file.to_string_lossy()) {
+        url.push_str("?url");
+    }
+    url
 }
 
 /// Vite's non-JS externals: a style, asset or wasm import inside a dep stays
@@ -217,7 +231,7 @@ impl Plugin for DepAssetsPlugin {
         if file.is_none() && id.starts_with('.') {
             file = Path::new(importer).parent().map(|d| normalize(&d.join(id)));
         }
-        let url = file.map_or_else(|| id.to_string(), |f| self.0.url_of(&f));
+        let url = file.map_or_else(|| id.to_string(), |f| asset_marked(&f, self.0.url_of(&f)));
         // require() of an external stays a runtime require in rolldown's
         // output; Vite converts it to an import through a facade module.
         if matches!(args.kind, ImportKind::Require) {

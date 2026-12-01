@@ -2183,9 +2183,17 @@ pub(crate) fn path_is_denied(file: &Path, root: &Path, deny: &[(glob::Pattern, b
 
 /// A url requested by a module import (Vite's `?import` marker, or the browser's
 /// `sec-fetch-dest: script`) gets the JS-module form; anything else gets raw bytes.
+/// The mark is read as Vite's `importQueryRE` reads it (`import` or `import=`),
+/// the spelling the server strips before the hooks see the id.
 pub(crate) fn wants_module_import(headers: &HeaderMap, query: Option<&str>) -> bool {
-    query.is_some_and(|q| q.split('&').any(|kv| kv == "import"))
+    query.is_some_and(|q| q.split('&').any(is_import_flag))
         || headers.get("sec-fetch-dest").and_then(|v| v.to_str().ok()) == Some("script")
+}
+
+/// Vite's `importQueryRE` on one `key=value` of a query: the bare `import`
+/// flag, with or without its `=`.
+pub(crate) fn is_import_flag(kv: &str) -> bool {
+    kv == "import" || kv == "import="
 }
 
 pub(crate) fn wants_raw_resource(headers: &HeaderMap) -> bool {

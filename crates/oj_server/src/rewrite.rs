@@ -181,7 +181,17 @@ fn rewrite_specifier_inner(
         ),
         Ok(resolved) => {
             allow_package(fs_allow, &resolved);
-            Some(url_of(root, &resolved))
+            let url = url_of(root, &resolved);
+            // An asset in a package, or outside the root (`/@fs`), takes the
+            // `?url` mark an asset under the root takes: Vite's import
+            // analysis marks every import that is neither JS nor CSS
+            // `?import` wherever it resolved, so the module url is never
+            // the bare url the file is fetched at.
+            Some(if css_import_marker && is_asset_path(root, &resolved) {
+                format!("{url}?url")
+            } else {
+                url
+            })
         }
         Err(err) if err.ignored => {
             // The package's `browser` field maps this specifier to false: serve an

@@ -187,12 +187,6 @@ fn at_id_with_query(spec: &str, query: &str) -> String {
     })
 }
 
-/// The bare `import` flag Vite's transform middleware strips from a url's
-/// query before the plugins see the id (removeImportQuery).
-fn is_import_flag(kv: &str) -> bool {
-    kv == "import" || kv == "import="
-}
-
 /// Vite's `isHtmlProxyRE` (`/[?&]html-proxy\b/`) over a url or id.
 fn is_html_proxy(id: &str) -> bool {
     id.match_indices("html-proxy").any(|(at, m)| {
