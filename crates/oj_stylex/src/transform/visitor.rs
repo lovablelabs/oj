@@ -4185,13 +4185,20 @@ impl<'a> Hooks<'a> for CollectorHooks<'_, '_, 'a, '_> {
             .filter(|(object, _)| self.s.style_map.contains_key(*object));
         // A style map's own namespace is the value its member evaluates to
         // when the name reaches the program-level binding as declared: no
-        // evaluator for those.
+        // evaluator for those. The evaluator's own refusals still hold
+        // (babel's _evaluate on the identifier): a binding written again or
+        // not a constant, and one read before its declaration ends (a
+        // `stylex.create` below the component that reads it), which upstream
+        // cannot evaluate, so the member counts as non-static and the
+        // namespace keeps its null properties.
         let known = style_member.and_then(|(object, prop)| {
             let state = &*self.s.state;
             let rooted = state.resolves_to_root_binding(info.node_id, object)
-                && state
-                    .root_binding(object)
-                    .is_some_and(|symbol| !state.is_mutated(symbol));
+                && state.root_binding(object).is_some_and(|symbol| {
+                    !state.is_mutated(symbol)
+                        && !state.is_non_constant(symbol)
+                        && info.span.start >= state.binding_info(symbol).span.end
+                });
             if !rooted {
                 return None;
             }
