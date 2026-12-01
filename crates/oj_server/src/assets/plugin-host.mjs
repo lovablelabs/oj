@@ -6300,7 +6300,8 @@ async function transform(c, code, id, resolvedJson, phase, priorJson) {
     const parsed = typeof map === "string" ? JSON.parse(map) : { ...map };
     const empty = (list) => !list || list.length === 0 || !list[0];
     if (empty(parsed.sourcesContent)) parsed.sourcesContent = [input];
-    if (id && (empty(parsed.sources) || (parsed.sources.length === 1 && parsed.sources[0] !== id))) parsed.sources = [id];
+    if (id && (empty(parsed.sources) || (parsed.sources.length === 1 && parsed.sources[0] !== id)))
+      parsed.sources = [id];
     return JSON.stringify(parsed);
   };
   const runLoop = async () => {
