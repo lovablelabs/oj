@@ -2570,3 +2570,66 @@ async fn a_server_function_outside_the_root_takes_the_relative_path_in_its_id() 
         "the id hashes ../shared/fns.ts:\n{code}"
     );
 }
+
+/// The start-app fixture's `node_modules` (its Vite, with the `postcss` the
+/// PostCSS engine runs); None, after saying why, without it.
+fn fixture_modules() -> Option<PathBuf> {
+    let modules = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../e2e/fixtures/start-app/node_modules")
+        .canonicalize()
+        .ok()
+        .filter(|m| m.join("vite").is_dir());
+    if modules.is_none() {
+        assert!(
+            std::env::var_os("OJ_REQUIRE_FIXTURES").is_none(),
+            "OJ_REQUIRE_FIXTURES is set but the start-app fixture is not installed"
+        );
+        eprintln!("skipping: npm ci --prefix e2e/fixtures/start-app");
+    }
+    modules
+}
+
+/// Start dev's `?inline` sheet goes through the app's PostCSS config, as
+/// Vite's dev compiles it (vite:css transforms `?inline`: `inline` is no
+/// special query), with the sheet's plain `@import`s inlined ahead of the
+/// config's plugins, as postcss-import runs. The dev path gated the engine
+/// on Tailwind's directives alone, so a plugin of the app's own missed the
+/// sheet and its `@import` stayed in the rendered `<style>`.
+#[tokio::test]
+async fn a_dev_inline_sheet_runs_the_apps_postcss_config_over_its_inlined_imports() {
+    let Some(modules) = fixture_modules() else {
+        return;
+    };
+    let app = App::new(&[
+        ("package.json", r#"{"name":"inline-postcss","type":"module"}"#),
+        (
+            "postcss.config.js",
+            "export default { plugins: [{ postcssPlugin: \"mark\", Once(root) { \
+             root.walkRules((rule) => { rule.append({ prop: \"--postcss\", value: \"ran\" }); }); } }] };\n",
+        ),
+        ("src/base.css", ".base {\n  color: red;\n}\n"),
+        ("src/inline.css", "@import \"./base.css\";\n\n.inline {\n  color: blue;\n}\n"),
+    ]);
+    std::os::unix::fs::symlink(modules, app.dir.join("node_modules")).unwrap();
+    let styles = Styles::new(&app.start());
+    let module = styles
+        .dev_inline(&app.dir.join("src/inline.css"), None)
+        .await
+        .unwrap();
+    assert!(module.starts_with("export default \""), "{module}");
+    assert!(
+        !module.contains("@import"),
+        "the import was not inlined:\n{module}"
+    );
+    let base = module.find(".base").expect("the imported sheet's rule");
+    let inline = module.find(".inline").expect("the sheet's own rule");
+    assert!(
+        base < inline,
+        "the import is inlined in place, first:\n{module}"
+    );
+    assert_eq!(
+        module.matches("--postcss").count(),
+        2,
+        "the config's plugin marks both rules:\n{module}"
+    );
+}

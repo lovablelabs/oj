@@ -89,9 +89,17 @@ impl SsrBridge {
         };
         let tailwind = async || lazy_engine(state, EngineKind::Tailwind).await.cloned();
         let url_base = crate::start_dev_url_base(state.base.as_deref().unwrap_or("/"));
-        let code =
-            start_dev_inline_style(&inputs, path, source, engine, tailwind, &url_base, slots)
-                .await?;
+        let code = start_dev_inline_style(
+            &inputs,
+            path,
+            source,
+            engine,
+            tailwind,
+            state.has_postcss,
+            &url_base,
+            slots,
+        )
+        .await?;
         style_slot(slots, code, "post").await
     }
 

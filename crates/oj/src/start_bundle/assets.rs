@@ -410,18 +410,30 @@ impl Styles {
             source,
             engine.as_deref(),
             async || engines.tailwind(&root).await,
+            self.postcss,
             &self.url_base,
             slots,
         )
         .await
     }
 
-    /// The app's PostCSS config on a sheet when the root has one (Vite runs
-    /// it on every sheet: a plugin of the app's own rewrites the plain
-    /// sheets too), else Tailwind on a sheet that uses it (the substring
-    /// rule the Start build always applied), else the sheet as is.
+    /// A sheet through Vite's PostCSS chain: a plain sheet's `@import`s
+    /// inlined first, as postcss-import runs ahead of everything else on a
+    /// sheet that has one (an emitted sheet then carries no import that 404s
+    /// from `assets/`, and Tailwind's plugin, which does not bail on an
+    /// `@import`, sees none); then the app's PostCSS config when the root
+    /// has one (Vite runs it on every sheet: a plugin of the app's own
+    /// rewrites the plain sheets too), else Tailwind on a sheet that uses it
+    /// (the substring rule the Start build always applied), else the sheet
+    /// as is. A Tailwind sheet resolves its own imports in the engine.
     async fn tailwind(&self, path: &Path, css: String) -> Result<String, String> {
-        if !self.postcss && !needs_css_compile(&css) {
+        let tailwind = needs_css_compile(&css);
+        let css = if tailwind {
+            css
+        } else {
+            oj_css::inline_imports_with(&css, path, &self.inputs().resolve)?.into_owned()
+        };
+        if !tailwind && !self.postcss {
             return Ok(css);
         }
         self.engines
@@ -2083,17 +2095,9 @@ impl Emitter {
     ) -> Result<String, String> {
         self.emitting.lock().unwrap().insert(path.to_path_buf());
         let result = async {
-            // Plain `@import`s are inlined, as Vite's postcss-import step
-            // inlines them before anything else runs on a sheet, so the
-            // emitted sheet carries no import that 404s from `assets/` (a
+            // Plain `@import`s are inlined ahead of the PostCSS chain (a
             // `?url` sheet of fonts importing a package's `@font-face`
-            // sheet shipped the bare `@import` itself). A Tailwind sheet
-            // resolves its own imports in the tailwind engine.
-            let css = if needs_css_compile(&css) {
-                css
-            } else {
-                oj_css::inline_imports_with(&css, path, &self.styles.inputs().resolve)?.into_owned()
-            };
+            // sheet once shipped the bare `@import` itself).
             let css = self.styles.tailwind(path, css).await?;
             let css = oj_server::style_slot(slots, css, "normal").await?;
             // A linked sheet's `url()` files are its module's assets; a
