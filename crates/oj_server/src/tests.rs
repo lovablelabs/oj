@@ -3418,3 +3418,593 @@ fn a_page_navigation_to_a_vite_url_is_not_the_dev_servers() {
         assert!(is_dev_server_request(own, &dest("document")), "{own}");
     }
 }
+
+// ---- pulp: the oj store ----
+
+#[test]
+fn engine_code_cache_dir_is_root_independent_under_a_shared_store() {
+    let store = Some(Path::new("/shared/oj-store"));
+    let a = engine_code_cache_dir_in(Path::new("/work/wt-a"), store);
+    let b = engine_code_cache_dir_in(Path::new("/work/wt-b"), store);
+    assert_eq!(a, b, "two worktrees must share one bytecode directory");
+    assert!(a.starts_with("/shared/oj-store"));
+    let a = engine_code_cache_dir_in(Path::new("/work/wt-a"), None);
+    let b = engine_code_cache_dir_in(Path::new("/work/wt-b"), None);
+    assert_ne!(a, b, "without a store each app keeps its own");
+}
+
+fn salt_fixture(label: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("oj-salt-{}-{label}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("package.json"), br#"{"name":"app"}"#).unwrap();
+    std::fs::write(root.join("package-lock.json"), br#"{"lockfileVersion":3}"#).unwrap();
+    std::fs::write(root.join("tsconfig.json"), br#"{"compilerOptions":{}}"#).unwrap();
+    std::fs::write(root.join("vite.config.ts"), b"export default {}").unwrap();
+    root
+}
+
+fn salt_settings(root: &Path) -> oj_resolver::ResolveSettings {
+    oj_resolver::ResolveSettings {
+        conditions: vec!["import".into()],
+        alias: vec![("@".into(), root.join("src").to_string_lossy().into_owned())],
+        dedupe: vec![],
+        extensions: None,
+        main_fields: None,
+        preserve_symlinks: false,
+        server: false,
+        tsconfig_paths: oj_resolver::TsconfigPaths::Neither,
+        tsconfig_file: None,
+    }
+}
+
+#[test]
+fn module_cache_salt_is_worktree_independent() {
+    let a = salt_fixture("wt-a");
+    let b = salt_fixture("wt-b");
+    assert_eq!(
+        module_cache_config_salt(&a, &salt_settings(&a), Some(&a.join("vite.config.ts"))),
+        module_cache_config_salt(&b, &salt_settings(&b), Some(&b.join("vite.config.ts"))),
+        "same content in two worktrees must salt identically"
+    );
+}
+
+#[test]
+fn module_cache_salt_moves_with_every_input_it_claims_to_cover() {
+    let root = salt_fixture("inputs");
+    let cfg = root.join("vite.config.ts");
+    let base = module_cache_config_salt(&root, &salt_settings(&root), Some(&cfg));
+    std::fs::write(
+        root.join("tsconfig.json"),
+        br#"{"compilerOptions":{"paths":{}}}"#,
+    )
+    .unwrap();
+    let after_ts = module_cache_config_salt(&root, &salt_settings(&root), Some(&cfg));
+    assert_ne!(base, after_ts, "tsconfig edit must invalidate");
+    std::fs::write(&cfg, b"export default { plugins: [] }").unwrap();
+    let after_cfg = module_cache_config_salt(&root, &salt_settings(&root), Some(&cfg));
+    assert_ne!(after_ts, after_cfg, "vite.config edit must invalidate");
+    std::fs::write(
+        root.join("package-lock.json"),
+        br#"{"lockfileVersion":3,"x":1}"#,
+    )
+    .unwrap();
+    let after_lock = module_cache_config_salt(&root, &salt_settings(&root), Some(&cfg));
+    assert_ne!(after_cfg, after_lock, "lockfile change must invalidate");
+    let mut settings = salt_settings(&root);
+    settings.alias = vec![("@".into(), root.join("lib").to_string_lossy().into_owned())];
+    assert_ne!(
+        after_lock,
+        module_cache_config_salt(&root, &settings, Some(&cfg)),
+        "alias retarget must invalidate"
+    );
+}
+
+#[test]
+fn monorepo_alias_targets_do_not_poison_the_salt() {
+    fn mono_fixture(label: &str) -> (PathBuf, PathBuf) {
+        let mono =
+            std::env::temp_dir().join(format!("oj-salt-mono-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&mono);
+        let app = mono.join("app");
+        std::fs::create_dir_all(mono.join("node_modules")).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("package.json"), br#"{"name":"app"}"#).unwrap();
+        std::fs::write(app.join("package-lock.json"), br#"{"lockfileVersion":3}"#).unwrap();
+        (mono, app)
+    }
+    let (mono_a, app_a) = mono_fixture("wt-a");
+    let (mono_b, app_b) = mono_fixture("wt-b");
+    let settings = |mono: &Path| oj_resolver::ResolveSettings {
+        conditions: vec!["import".into()],
+        alias: vec![(
+            "^@x/common$".into(),
+            mono.join("packages/common/src/index.ts")
+                .to_string_lossy()
+                .into_owned(),
+        )],
+        dedupe: vec![],
+        extensions: None,
+        main_fields: None,
+        preserve_symlinks: false,
+        server: false,
+        tsconfig_paths: oj_resolver::TsconfigPaths::Neither,
+        tsconfig_file: None,
+    };
+    assert_eq!(
+        module_cache_config_salt(&app_a, &settings(&mono_a), None),
+        module_cache_config_salt(&app_b, &settings(&mono_b), None),
+        "out-of-root alias targets must hash workspace-relative"
+    );
+}
+
+#[test]
+fn fs_urls_key_workspace_relative_without_touching_other_urls() {
+    let ws = Path::new("/work/wt-a/mono");
+    assert_eq!(
+        rewrite::key_url(ws, "/@fs//work/wt-a/mono/node_modules/react/index.js?v=abc"),
+        "/@fs/@mono/node_modules/react/index.js?v=abc"
+    );
+    assert_eq!(
+        rewrite::key_url(ws, "/@fs//work/wt-a/mono/node_modules/x.js"),
+        rewrite::key_url(
+            Path::new("/elsewhere/b/mono"),
+            "/@fs//elsewhere/b/mono/node_modules/x.js"
+        ),
+    );
+    assert_eq!(
+        rewrite::key_url(ws, "/@fs//opt/external/x.js"),
+        "/@fs//opt/external/x.js"
+    );
+    assert_eq!(rewrite::key_url(ws, "/src/App.tsx"), "/src/App.tsx");
+}
+
+#[test]
+fn fs_url_paths_expand_mono_against_the_serving_workspace() {
+    let ws = Path::new("/elsewhere/b/mono");
+    assert_eq!(
+        rewrite::fs_url_to_path(ws, "/@mono/node_modules/react/index.js"),
+        Path::new("/elsewhere/b/mono/node_modules/react/index.js")
+    );
+    assert_eq!(
+        rewrite::fs_url_to_path(ws, "/opt/external/x.js"),
+        Path::new("/opt/external/x.js")
+    );
+}
+
+#[test]
+fn importer_params_are_worktree_independent_and_decode_against_the_serving_root() {
+    let a = Path::new("/work/wt-a");
+    let b = Path::new("/work/wt-b");
+    let enc_a = rewrite::encode_importer(a, "/work/wt-a/src/App.tsx");
+    let enc_b = rewrite::encode_importer(b, "/work/wt-b/src/App.tsx");
+    assert_eq!(enc_a, enc_b);
+    assert_eq!(
+        rewrite::decode_importer(b, &decode_at_id(&enc_a)),
+        "/work/wt-b/src/App.tsx"
+    );
+    let virt = rewrite::encode_importer(a, "virtual:oj-routes");
+    assert_eq!(
+        rewrite::decode_importer(b, &decode_at_id(&virt)),
+        "virtual:oj-routes"
+    );
+    let legacy = hex_encode("/work/wt-a/src/App.tsx");
+    assert_eq!(
+        rewrite::decode_importer(b, &decode_at_id(&legacy)),
+        "/work/wt-a/src/App.tsx"
+    );
+}
+
+#[test]
+fn mono_importers_encode_workspace_relative_and_decode_against_the_serving_workspace() {
+    let base = std::env::temp_dir().join(format!("oj-mono-imp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mk = |wt: &str| {
+        let mono = base.join(wt).join("mono");
+        std::fs::create_dir_all(mono.join("node_modules")).unwrap();
+        std::fs::create_dir_all(mono.join("app")).unwrap();
+        std::fs::create_dir_all(mono.join("packages/ui")).unwrap();
+        std::fs::write(mono.join("packages/ui/Button.tsx"), b"export {}").unwrap();
+        mono
+    };
+    let mono_a = mk("wt-a");
+    let mono_b = mk("wt-b");
+    let enc_a = rewrite::encode_importer(
+        &mono_a.join("app"),
+        &mono_a.join("packages/ui/Button.tsx").to_string_lossy(),
+    );
+    let enc_b = rewrite::encode_importer(
+        &mono_b.join("app"),
+        &mono_b.join("packages/ui/Button.tsx").to_string_lossy(),
+    );
+    assert_eq!(
+        enc_a, enc_b,
+        "monorepo importers must encode worktree-independent"
+    );
+    let decoded = rewrite::decode_importer(&mono_b.join("app"), &decode_at_id(&enc_a));
+    let expected = std::fs::canonicalize(&mono_b)
+        .unwrap()
+        .join("packages/ui/Button.tsx");
+    assert_eq!(PathBuf::from(decoded), expected);
+}
+
+// A trace row must name what the glob expansion read: an aliased pattern
+// resolves through resolve.alias like the compile's, or the row lists
+// nothing and a file added under the alias never invalidates the entry.
+#[test]
+fn glob_trace_rows_resolve_aliased_patterns() {
+    let root = Path::new("/work/app");
+    let alias = [("@".to_string(), "/work/app/src".to_string())];
+    let source = "const pages = import.meta.glob(\"@/pages/*.tsx\");\n";
+    let patterns = crate::module_pipeline::glob_trace_patterns(
+        source,
+        &root.join("src/main.tsx"),
+        root,
+        &alias,
+    );
+    assert_eq!(patterns, ["/work/app/src/pages/*.tsx"]);
+}
+
+// An earlier transform's map (StyleX's, a plugin's) names the module by its
+// served path once it joins the chain, as the compile names it, so a shared
+// cache entry's sourcemap carries no checkout's path.
+#[test]
+fn chained_maps_name_in_root_sources_by_served_path() {
+    let root = Path::new("/work/wt-a/app");
+    let map = r#"{"version":3,"sources":["/work/wt-a/app/src/main.ts","/opt/lib/x.js"],"sourcesContent":["a","b"],"mappings":""}"#;
+    let out: serde_json::Value = serde_json::from_str(&crate::module_pipeline::served_map_sources(
+        root,
+        map.to_string(),
+    ))
+    .unwrap();
+    assert_eq!(
+        out["sources"],
+        serde_json::json!(["/src/main.ts", "/opt/lib/x.js"])
+    );
+    assert_eq!(out["sourcesContent"], serde_json::json!(["a", "b"]));
+    let not_a_map = "not json".to_string();
+    assert_eq!(
+        crate::module_pipeline::served_map_sources(root, not_a_map.clone()),
+        not_a_map
+    );
+}
+
+#[test]
+fn imports_a_plugin_virtual_flags_only_missing_fs_paths() {
+    // A cached module is re-transformed on a warm start only if it imports a
+    // plugin-served virtual: a filesystem-path import with no file on disk.
+    // Real files (source, svgr's .svg) and oj-internal /@ routes keep the
+    // fast persistent cache.
+    let root = std::env::temp_dir().join(format!("oj-ipv-test-{}", std::process::id()));
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("real.ts"), "export {}\n").unwrap();
+    let dc = Mutex::new(DirCache::new());
+    let r = root.as_path();
+    assert!(!imports_a_plugin_virtual(
+        &["/src/real.ts".to_string()],
+        r,
+        &dc
+    ));
+    assert!(!imports_a_plugin_virtual(
+        &[
+            "/@id/abc".to_string(),
+            "/@virtual/x".to_string(),
+            "https://cdn/x.js".to_string()
+        ],
+        r,
+        &dc,
+    ));
+    assert!(imports_a_plugin_virtual(
+        &[
+            "/src/real.ts".to_string(),
+            "/Users/nope/x.wyw-in-js.css".to_string()
+        ],
+        r,
+        &dc,
+    ));
+    assert!(imports_a_plugin_virtual(
+        &["/src/gone.css".to_string()],
+        r,
+        &dc
+    ));
+    assert!(!imports_a_plugin_virtual(
+        &["/src/real.ts?import".to_string()],
+        r,
+        &dc
+    ));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+// A map's source that is no path under the root (a `file://` URL, a relative
+// name, a virtual id) is left as written: only an absolute in-root path is
+// renamed to its served form.
+#[test]
+fn chained_maps_leave_sources_that_are_no_root_path_alone() {
+    let root = Path::new("/work/wt-a/app");
+    let map = r#"{"version":3,"sources":["file:///work/wt-a/app/src/x.ts","src/rel.ts","\u0000virtual:x","/work/wt-a/app/src/y.ts"],"mappings":""}"#;
+    let out: serde_json::Value = serde_json::from_str(&crate::module_pipeline::served_map_sources(
+        root,
+        map.to_string(),
+    ))
+    .unwrap();
+    assert_eq!(
+        out["sources"],
+        serde_json::json!([
+            "file:///work/wt-a/app/src/x.ts",
+            "src/rel.ts",
+            "\u{0}virtual:x",
+            "/src/y.ts"
+        ])
+    );
+    // A map with no sources array, and one that is not JSON, pass through.
+    for map in [r#"{"version":3}"#, "nope"] {
+        assert_eq!(
+            crate::module_pipeline::served_map_sources(root, map.to_string()),
+            map
+        );
+    }
+}
+
+// Vite's TypeScript template keeps `paths` in tsconfig.app.json behind a
+// `references` entry, and a config may name its tsconfig: every tsconfig at
+// the root and the named one are the salt's, by content.
+#[test]
+fn module_cache_salt_covers_every_tsconfig_at_the_root_and_the_named_one() {
+    let root = salt_fixture("tsconfigs");
+    let cfg = root.join("vite.config.ts");
+    let settings = salt_settings(&root);
+    let base = module_cache_config_salt(&root, &settings, Some(&cfg));
+    std::fs::write(
+        root.join("tsconfig.app.json"),
+        br#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    )
+    .unwrap();
+    let with_app = module_cache_config_salt(&root, &settings, Some(&cfg));
+    assert_ne!(base, with_app, "a new tsconfig.app.json re-salts");
+    std::fs::write(
+        root.join("tsconfig.app.json"),
+        br#"{"compilerOptions":{"paths":{"@/*":["./lib/*"]}}}"#,
+    )
+    .unwrap();
+    let retargeted = module_cache_config_salt(&root, &settings, Some(&cfg));
+    assert_ne!(with_app, retargeted, "retargeted paths re-salt");
+    let named = root.join("config/tsconfig.custom.json");
+    std::fs::create_dir_all(named.parent().unwrap()).unwrap();
+    std::fs::write(&named, br#"{"compilerOptions":{}}"#).unwrap();
+    let mut by_name = salt_settings(&root);
+    by_name.tsconfig_file = Some(named.clone());
+    let with_named = module_cache_config_salt(&root, &by_name, Some(&cfg));
+    std::fs::write(&named, br#"{"compilerOptions":{"paths":{}}}"#).unwrap();
+    assert_ne!(
+        with_named,
+        module_cache_config_salt(&root, &by_name, Some(&cfg)),
+        "the named tsconfig is hashed by content, not by path"
+    );
+    // The salt itself names no checkout: two roots with the same files agree.
+    let twin = salt_fixture("tsconfigs-twin");
+    std::fs::write(
+        twin.join("tsconfig.app.json"),
+        br#"{"compilerOptions":{"paths":{"@/*":["./lib/*"]}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        retargeted,
+        module_cache_config_salt(
+            &twin,
+            &salt_settings(&twin),
+            Some(&twin.join("vite.config.ts"))
+        )
+    );
+}
+
+// Every resolver setting is a field of the salt of its own: two lists whose
+// entries concatenate alike (`extensions: [".x"]` against `mainFields:
+// [".x"]`, `["ab","c"]` against `["a","bc"]`) salt apart, and each setting
+// moves the salt by itself.
+#[test]
+fn module_cache_salt_keeps_every_resolver_setting_apart() {
+    let root = salt_fixture("resolver-settings");
+    let salt =
+        |settings: &oj_resolver::ResolveSettings| module_cache_config_salt(&root, settings, None);
+    let mut salts = vec![salt(&salt_settings(&root))];
+    let mut variant = |edit: &dyn Fn(&mut oj_resolver::ResolveSettings), what: &str| {
+        let mut settings = salt_settings(&root);
+        edit(&mut settings);
+        let salted = salt(&settings);
+        assert!(!salts.contains(&salted), "{what}: the salt did not move");
+        salts.push(salted);
+    };
+    variant(
+        &|s| s.conditions = vec!["import".into(), "browser".into()],
+        "conditions",
+    );
+    variant(&|s| s.dedupe = vec!["react".into()], "dedupe");
+    variant(&|s| s.extensions = Some(vec![".x".into()]), "extensions");
+    variant(&|s| s.main_fields = Some(vec![".x".into()]), "mainFields");
+    variant(
+        &|s| s.extensions = Some(vec!["ab".into(), "c".into()]),
+        "extensions ab|c",
+    );
+    variant(
+        &|s| s.extensions = Some(vec!["a".into(), "bc".into()]),
+        "extensions a|bc",
+    );
+    variant(
+        &|s| {
+            s.conditions = vec![];
+            s.dedupe = vec!["import".into()];
+        },
+        "a condition moved to dedupe",
+    );
+    variant(&|s| s.preserve_symlinks = true, "preserveSymlinks");
+    variant(
+        &|s| s.tsconfig_paths = oj_resolver::TsconfigPaths::Off,
+        "tsconfigPaths",
+    );
+    variant(&|s| s.alias = vec![], "alias removed");
+    variant(
+        &|s| s.alias = vec![("@".into(), root.join("lib").to_string_lossy().into_owned())],
+        "alias retargeted",
+    );
+    variant(
+        &|s| s.tsconfig_file = Some(root.join("tsconfig.json")),
+        "a named tsconfig",
+    );
+    assert_eq!(
+        salt(&salt_settings(&root)),
+        salts[0],
+        "the salt is a function of its inputs alone"
+    );
+}
+
+// The tsconfig files at the root salt by name and content in no particular
+// order: two roots that gained the same files in another order agree, a
+// file renamed with its content kept re-salts (the resolver follows
+// `references` by name), and one in a subdirectory is not the root's unless
+// the config names it.
+#[test]
+fn module_cache_salt_names_each_tsconfig_whatever_the_listing_order() {
+    let a = salt_fixture("tsconfig-order-a");
+    let b = salt_fixture("tsconfig-order-b");
+    let app = br#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#;
+    let node = br#"{"compilerOptions":{"composite":true}}"#;
+    std::fs::write(a.join("tsconfig.app.json"), app).unwrap();
+    std::fs::write(a.join("tsconfig.node.json"), node).unwrap();
+    std::fs::write(b.join("tsconfig.node.json"), node).unwrap();
+    std::fs::write(b.join("tsconfig.app.json"), app).unwrap();
+    let salt = |root: &Path| module_cache_config_salt(root, &salt_settings(root), None);
+    assert_eq!(salt(&a), salt(&b));
+    std::fs::rename(b.join("tsconfig.app.json"), b.join("tsconfig.web.json")).unwrap();
+    assert_ne!(salt(&a), salt(&b), "the file's name is an input");
+    std::fs::rename(b.join("tsconfig.web.json"), b.join("tsconfig.app.json")).unwrap();
+    assert_eq!(salt(&a), salt(&b));
+    std::fs::create_dir_all(b.join("packages/x")).unwrap();
+    std::fs::write(b.join("packages/x/tsconfig.json"), app).unwrap();
+    assert_eq!(salt(&a), salt(&b), "a nested tsconfig is not the root's");
+    let mut named = salt_settings(&b);
+    named.tsconfig_file = Some(b.join("packages/x/tsconfig.json"));
+    assert_ne!(salt(&a), module_cache_config_salt(&b, &named, None));
+}
+
+// The plugin chain is in the salt whichever file carries it: an
+// `oj.plugins.mjs` (run in a vite config's place) by content, next to the
+// vite config and the files it imports; so are the PostCSS config a plain
+// stylesheet compiles through and the browserslist file its targets come
+// from. All by content, and the same in another checkout.
+#[test]
+fn module_cache_salt_covers_the_plugin_file_the_postcss_config_and_browserslist() {
+    let root = salt_fixture("plugin-postcss");
+    let salt = |root: &Path| {
+        module_cache_config_salt(
+            root,
+            &salt_settings(root),
+            Some(&root.join("vite.config.ts")),
+        )
+    };
+    let mut last = salt(&root);
+    let mut moved_by = |what: &str, file: &str, bytes: &[u8]| {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let now = salt(&root);
+        assert_ne!(last, now, "{what} left the salt alone");
+        last = now;
+    };
+    moved_by(
+        "a new oj.plugins.mjs",
+        "oj.plugins.mjs",
+        b"export default [];",
+    );
+    moved_by(
+        "an oj.plugins.mjs edit",
+        "oj.plugins.mjs",
+        b"export default [{ name: \"x\" }];",
+    );
+    moved_by(
+        "a new postcss config",
+        "postcss.config.js",
+        b"module.exports = { plugins: [] };",
+    );
+    moved_by(
+        "a postcss config edit",
+        "postcss.config.js",
+        b"module.exports = { plugins: [require('postcss-nesting')] };",
+    );
+    moved_by("a new .browserslistrc", ".browserslistrc", b"defaults\n");
+    moved_by(
+        "a .browserslistrc edit",
+        ".browserslistrc",
+        b"last 1 chrome version\n",
+    );
+    // The config's imports, recorded per config file.
+    let dep = root.join("plugins/local.ts");
+    std::fs::create_dir_all(dep.parent().unwrap()).unwrap();
+    std::fs::write(&dep, b"export const v = 1;").unwrap();
+    plugins::record_config_dependencies(&root.join("vite.config.ts"), vec![dep.clone()]);
+    moved_by(
+        "a config import edit",
+        "plugins/local.ts",
+        b"export const v = 2;",
+    );
+    // The same files in another checkout salt the same.
+    let twin = salt_fixture("plugin-postcss-twin");
+    for name in [
+        "oj.plugins.mjs",
+        "postcss.config.js",
+        ".browserslistrc",
+        "plugins/local.ts",
+    ] {
+        let to = twin.join(name);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(root.join(name), to).unwrap();
+    }
+    plugins::record_config_dependencies(
+        &twin.join("vite.config.ts"),
+        vec![twin.join("plugins/local.ts")],
+    );
+    assert_eq!(salt(&root), salt(&twin));
+}
+
+// An entry names a checkout only where its code or map holds the directory
+// as a path: a root `/work/app` is not in `"/work/app-settings"`, and a
+// directory with no name of its own (`/`, the workspace of an image with a
+// top-level `node_modules`) names nothing, or every entry would stay local.
+#[test]
+fn names_checkout_matches_a_directory_as_a_path_and_never_the_root_dir() {
+    let module = |code: &str, map: Option<&str>| oj_cache::CachedModule {
+        code: code.into(),
+        map_json: map.map(str::to_string),
+        ..Default::default()
+    };
+    let app = Path::new("/work/app");
+    assert!(names_checkout(
+        &module("import x from \"/work/app/src/x.js\";", None),
+        &[app]
+    ));
+    assert!(names_checkout(
+        &module("export {};", Some("{\"sources\":[\"/work/app/src/x.ts\"]}")),
+        &[app]
+    ));
+    assert!(!names_checkout(
+        &module("const route = \"/work/app-settings\";", None),
+        &[app]
+    ));
+    assert!(!names_checkout(
+        &module("const route = \"/work/application/x\";", None),
+        &[app]
+    ));
+    assert!(!names_checkout(
+        &module("const home = \"/\"; const abs = \"/etc/hosts\";", None),
+        &[Path::new("/")]
+    ));
+    assert!(names_checkout(
+        &module("\"/work/app/\"", None),
+        &[Path::new("/"), app]
+    ));
+    // A root spelled with a trailing separator is the same directory.
+    assert!(names_checkout(
+        &module("\"/work/app/x\"", None),
+        &[Path::new("/work/app/")]
+    ));
+}

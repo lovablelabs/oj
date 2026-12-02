@@ -71,6 +71,8 @@ struct StartState {
     /// How often a page socket sends [`PING_FRAME`] (`OJ_HMR_PING_MS`); none
     /// turns the keepalive and the client's watchdog off.
     hmr_ping: Option<Duration>,
+    /// The app root: `/@oj-start/fs/@ws/<rel>` asset URLs resolve against it.
+    root: PathBuf,
     workspace_root: PathBuf,
     /// Vite's `publicDir` (`None` when disabled): its files answer ahead of
     /// the router and the SSR handler, see [`public_file`].
@@ -328,6 +330,7 @@ async fn watcher_covers(timing: &crate::start_reloads::FlushTiming) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn start_dev(
     root: PathBuf,
     port: Option<u16>,
@@ -335,6 +338,7 @@ pub async fn start_dev(
     config: Option<PathBuf>,
     mode: Option<String>,
     typecheck: bool,
+    store: bool,
     rolldown: tokio::runtime::Handle,
 ) -> anyhow::Result<()> {
     let root = root
@@ -374,6 +378,7 @@ pub async fn start_dev(
             lazy: false,
             typecheck,
             mode: Some(mode.clone()),
+            store,
             runtime_env: None,
             rolldown: rolldown.clone(),
         };
@@ -762,6 +767,7 @@ pub async fn start_dev(
         hmr_overlay,
         csp_nonce,
         hmr_ping: hmr_ping(oj_env::get().knobs.hmr_ping_ms),
+        root: root.clone(),
         workspace_root: workspace_root(&root),
         public_dir,
         dev_headers: Arc::clone(&built.dev_headers),
@@ -1205,15 +1211,7 @@ fn list_files_under(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn workspace_root(app: &Path) -> PathBuf {
-    let mut best = app.to_path_buf();
-    let mut cur = app;
-    while let Some(parent) = cur.parent() {
-        if parent.join("node_modules").is_dir() {
-            best = parent.to_path_buf();
-        }
-        cur = parent;
-    }
-    best
+    oj_cache::store::workspace_root(app)
 }
 
 /// The content type of a served file: the kinds this server serves that
@@ -1505,10 +1503,11 @@ fn load_client_glob_importers(cache: &Path) -> Vec<(PathBuf, oj_compiler::glob::
 /// the closure check still rebundles for every known input, and the
 /// bundle-ok flag for every failed one.
 fn load_glob_calls(file: &Path) -> Vec<oj_compiler::glob::GlobCall> {
-    let Some(entries) = std::fs::read_to_string(file)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
-    else {
+    std::fs::read_to_string(file).map_or_else(|_| Vec::new(), |s| parse_glob_calls(&s))
+}
+
+fn parse_glob_calls(json: &str) -> Vec<oj_compiler::glob::GlobCall> {
+    let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
         return Vec::new();
     };
     entries
@@ -1636,13 +1635,13 @@ impl KnownFiles {
     }
 }
 
-/// The files a stored generation's globs expand to today that its closure
-/// could hold: the client bundle leaves the generated route tree and its own
-/// directory (`cache`) out of closure.json, so a glob reaching them has not
-/// grown, or every restore of such an app would miss.
-fn restorable_glob_members(scopes: &Path, cache: &Path) -> Vec<PathBuf> {
+/// The files a stored generation's globs (its glob-scopes.json) expand to
+/// today that its closure could hold: the client bundle leaves the generated
+/// route tree and its own directory (`cache`) out of closure.json, so a glob
+/// reaching them has not grown, or every restore of such an app would miss.
+fn restorable_glob_members(scopes: &str, cache: &Path) -> Vec<PathBuf> {
     let left_out = crate::start_bundle::dev::left_out_of_closure(cache);
-    load_glob_calls(scopes)
+    parse_glob_calls(scopes)
         .iter()
         .flat_map(oj_compiler::glob::GlobCall::files)
         .filter(|f| !left_out(f))
@@ -1681,7 +1680,8 @@ fn boot_changes(
         .client_glob_scopes
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let added = restorable_glob_members(&cache.join("glob-scopes.json"), cache)
+    let stored_scopes = std::fs::read_to_string(cache.join("glob-scopes.json")).unwrap_or_default();
+    let added = restorable_glob_members(&stored_scopes, cache)
         .into_iter()
         .filter(|f| added_to_glob(&scopes, &inputs, f))
         .collect();
@@ -1814,11 +1814,7 @@ fn spawn_start_watcher(
     // module changes and never flip this.
     let watch_root = root.clone();
     let boot_entry = crate::start_host::app_start_entry(&watch_root);
-    rt.spawn(refresh_worker(
-        root.clone(),
-        cache.clone(),
-        Arc::clone(&state),
-    ));
+    rt.spawn(refresh_worker(cache.clone(), Arc::clone(&state)));
     rt.spawn(rebundle_worker(
         root,
         cache,
@@ -2208,7 +2204,7 @@ async fn rebundle_worker(
                 let outcome = match bundling.then(|| bundler.bundle(&inputs, false)) {
                     None => ClientRun::Skipped,
                     Some(Ok(true)) => ClientRun::Hot,
-                    Some(Ok(false)) => match pinned_output(&bundler, &r, &c, &m) {
+                    Some(Ok(false)) => match pinned_output(&bundler, &c, &m) {
                         Some(pinned) => ClientRun::Fresh(pinned),
                         None => ClientRun::Failed("the bundle left no output to serve".into()),
                     },
@@ -2577,53 +2573,63 @@ enum ClientRun {
 /// The output a successful bundle wrote, cached for the next boot.
 fn pinned_output(
     bundler: &ClientBundler,
-    root: &Path,
     cache: &Path,
     mode: &str,
 ) -> Option<oj_cache::start_bundle::PinnedBundle> {
     if !bundler.cacheable() {
         return oj_cache::start_bundle::PinnedBundle::from_build_dir(cache);
     }
-    match persist_as_built(bundler, &keyed_bundle_store(bundler, root, mode), cache) {
+    let store = keyed_bundle_store(bundler, bundler.root(), mode);
+    match persist_as_built(bundler, &store, cache) {
         Some((key, pinned)) => {
-            save_stylex_rules(bundler, cache, &key);
-            save_generated_sheets(bundler, cache, &key);
+            save_stylex_rules(bundler, &store, &key);
+            save_generated_sheets(bundler, &store, &key);
             Some(pinned)
         }
         None => oj_cache::start_bundle::PinnedBundle::from_build_dir(cache),
     }
 }
 
-/// The StyleX rules of the bundle just cached under `key`, saved beside it
-/// so a restore of it serves a complete sheet.
 /// Marks the bundle cached under `key` as holding a stylesheet a plugin
 /// serves (UnoCSS's): its CSS comes from what the plugin collects as modules
 /// transform, which a restored bundle never does, so it is rebuilt instead.
+/// Kept with the generation, so a worktree that restores it knows too; the
+/// key names one bundle, so the mark never needs taking back.
 const GENERATED_SHEETS: &str = "client-generated-sheets.json";
 
-fn save_generated_sheets(bundler: &ClientBundler, cache: &Path, key: &str) {
-    let file = cache.join(GENERATED_SHEETS);
+fn save_generated_sheets(
+    bundler: &ClientBundler,
+    store: &oj_cache::start_bundle::StartBundleStore,
+    key: &str,
+) {
     let generated = bundler
         .bundle_modules()
         .iter()
         .any(|id| crate::start_bundle::host::is_served_stylesheet(id));
     if generated {
-        let _ = std::fs::write(file, serde_json::json!({ "key": key }).to_string());
-    } else {
-        let _ = std::fs::remove_file(file);
+        store.attach(key, GENERATED_SHEETS, b"{}");
     }
 }
 
-fn has_generated_sheets(cache: &Path, key: &str) -> bool {
-    std::fs::read(cache.join(GENERATED_SHEETS))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .is_some_and(|v| v["key"] == key)
+fn has_generated_sheets(store: &oj_cache::start_bundle::StartBundleStore, key: &str) -> bool {
+    store.attachment(key, GENERATED_SHEETS).is_some()
 }
 
-fn save_stylex_rules(bundler: &ClientBundler, cache: &Path, key: &str) {
+/// The StyleX rules of the bundle just cached under `key`, kept with its
+/// generation so a restore of it (in any worktree) serves a complete sheet.
+fn save_stylex_rules(
+    bundler: &ClientBundler,
+    store: &oj_cache::start_bundle::StartBundleStore,
+    key: &str,
+) {
     if let Some(plugin) = bundler.stylex() {
-        crate::stylex_plugin::save_rules(plugin, cache, key, &bundler.bundle_modules());
+        crate::stylex_plugin::save_rules(
+            plugin,
+            store,
+            bundler.root(),
+            key,
+            &bundler.bundle_modules(),
+        );
     }
 }
 
@@ -2700,7 +2706,7 @@ async fn refresh_pause<Due: std::future::Future<Output = bool>>(
 
 /// Brings the client output current after hot updates, once edits pause or
 /// as soon as a document or a page's reload needs it.
-async fn refresh_worker(root: PathBuf, cache: PathBuf, state: Arc<StartState>) {
+async fn refresh_worker(cache: PathBuf, state: Arc<StartState>) {
     use std::sync::atomic::Ordering::SeqCst;
     loop {
         state.refresh_wake.notified().await;
@@ -2716,12 +2722,11 @@ async fn refresh_worker(root: PathBuf, cache: PathBuf, state: Arc<StartState>) {
         }
         let generation = state.bundler.hot.generation();
         let started = state.refreshes.fetch_add(1, SeqCst) + 1;
-        let (r, c, m) = (root.clone(), cache.clone(), state.mode.clone());
+        let (c, m) = (cache.clone(), state.mode.clone());
         let bundler = Arc::clone(&state.bundler);
         let pinned = tokio::task::spawn_blocking(move || {
             bundler.bundle(&[], true)?;
-            pinned_output(&bundler, &r, &c, &m)
-                .ok_or_else(|| anyhow::anyhow!("no client chunk index"))
+            pinned_output(&bundler, &c, &m).ok_or_else(|| anyhow::anyhow!("no client chunk index"))
         })
         .await
         .map_err(anyhow::Error::from)
@@ -2971,7 +2976,10 @@ fn codegen_store(
     // resolves keys the output; its content does not.
     if kind == "route-tree" {
         if let Some(entry) = crate::start_host::app_start_entry(root) {
-            extra.extend_from_slice(entry.to_string_lossy().as_bytes());
+            // Root-relative, so worktrees share the tree.
+            let rel = oj_cache::store::rel_key(root, &entry)
+                .unwrap_or_else(|| entry.to_string_lossy().into_owned());
+            extra.extend_from_slice(rel.as_bytes());
         }
         extra.push(0);
     }
@@ -3997,12 +4005,13 @@ fn bundle_client_entry_cached(
         // A restored bundle never ran the StyleX transform: its modules'
         // rules come from the sidecar saved with it, or it is rebuilt.
         Ok((stats, _))
-            if stylex
-                .is_some_and(|p| !crate::stylex_plugin::restore_rules(p, cache, &stats.key)) =>
+            if stylex.is_some_and(|p| {
+                !crate::stylex_plugin::restore_rules(p, &store, root, &stats.key)
+            }) =>
         {
             println!("  oj start: client bundle cache miss (no StyleX rules saved for it)")
         }
-        Ok((stats, _)) if has_generated_sheets(cache, &stats.key) => println!(
+        Ok((stats, _)) if has_generated_sheets(&store, &stats.key) => println!(
             "  oj start: client bundle cache miss (a plugin generates a stylesheet from its modules)"
         ),
         Ok((stats, pinned)) => {
@@ -4026,8 +4035,8 @@ fn bundle_client_entry_cached(
     if !bundler.cacheable() {
         println!("  oj start: client bundle not cached (built without the app's plugin host)");
     } else if let Some((key, pinned)) = persist_as_built(bundler, &store, cache) {
-        save_stylex_rules(bundler, cache, &key);
-        save_generated_sheets(bundler, cache, &key);
+        save_stylex_rules(bundler, &store, &key);
+        save_generated_sheets(bundler, &store, &key);
         println!(
             "  oj start: client bundle cached (key {}…, {} chunks)",
             key.get(..8).unwrap_or(&key),
@@ -5584,7 +5593,13 @@ fn css_response(body: Result<String, String>) -> Response {
 
 async fn serve_fs_asset(state: &StartState, abs: &str) -> Response {
     let decoded = percent_decode(abs);
-    let path = PathBuf::from(&decoded);
+    // `@ws/<rel>` is the worktree-independent form the bundle emits for
+    // in-root assets: resolve it against THIS server's root, so a restored
+    // bundle can never point into another checkout.
+    let path = match decoded.strip_prefix("/@ws/") {
+        Some(rel) => state.root.join(rel),
+        None => PathBuf::from(&decoded),
+    };
     let canon = match tokio::fs::canonicalize(&path).await {
         Ok(c) => c,
         Err(e) => return (StatusCode::NOT_FOUND, format!("oj start: asset: {e}")).into_response(),
@@ -7564,14 +7579,9 @@ mod tests {
         file("src/.oj/start/manifest.ts");
         let kept = file("src/routeTree.generated.ts");
         let cache = app.join("src/.oj/start");
-        let scopes = app.join("glob-scopes.json");
         let a = app.to_string_lossy().replace('\\', "/");
-        std::fs::write(
-            &scopes,
-            serde_json::json!([{"patterns": [format!("{a}/src/**/*.ts")], "exhaustive": true, "caseSensitive": true}])
-                .to_string(),
-        )
-        .unwrap();
+        let scopes = serde_json::json!([{"patterns": [format!("{a}/src/**/*.ts")], "exhaustive": true, "caseSensitive": true}])
+            .to_string();
         let mut got = restorable_glob_members(&scopes, &cache);
         got.sort();
         assert_eq!(got, [member, kept]);
@@ -7611,6 +7621,7 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
+        let scopes = std::fs::read_to_string(&scopes).unwrap();
         assert_eq!(restorable_glob_members(&scopes, &cache), [member]);
         let _ = std::fs::remove_dir_all(&app);
     }

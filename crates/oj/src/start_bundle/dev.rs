@@ -218,8 +218,13 @@ impl DevBundler {
     /// `configFileDependencies`, on which Vite restarts), which the store's
     /// epoch cannot name.
     pub(crate) fn cache_key_files(&self) -> Vec<PathBuf> {
-        let mut config: Vec<PathBuf> = oj_server::plugins::config_dependencies().to_vec();
-        config.extend(self.config_file.clone());
+        let vite =
+            oj_server::plugins::vite_config_file(&self.start.root, self.config_file.as_deref());
+        let mut config: Vec<PathBuf> = vite
+            .as_deref()
+            .map(oj_server::plugins::config_dependencies_of)
+            .unwrap_or_default();
+        config.extend(vite);
         // A cached extraction lists the config itself and sorted, a fresh one
         // only what it imported, in import order: the same set keys the same.
         config.sort();

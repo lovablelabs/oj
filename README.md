@@ -120,6 +120,26 @@ oj lint --fix src          # oxlint's own flags pass through
 
 oxlint comes from the project (`node_modules/.bin/oxlint`, from the current directory up; `OJ_OXLINT_PATH` names another). A project that runs oxlint itself can point it at oj instead: `OXLINT_TSGOLINT_PATH=$(which oj) oxlint --type-aware`.
 
+## The oj store
+
+`oj dev --store` keeps what a dev server builds in a per-user store, so a second worktree of the app, a second app on the same dependencies or a fresh sandbox starts warm instead of compiling what already exists on the machine. The idea, and why a per-user content-addressed store is the right shape for ephemeral sandboxes and agents, is in [JavaScript tooling for a world of ephemeral sandboxes](https://rapha.land/javascript-tooling-for-a-world-of-ephemeral-sandboxes/).
+
+```sh
+oj dev --store                                   # the store at $XDG_CACHE_HOME/oj/store (else ~/.cache/oj/store)
+oj dev --store=/srv/oj-store                     # a directory of your choosing (also OJ_STORE_DIR)
+oj store serve --dir /srv/oj-store --port 5399   # an HTTP substituter over a store
+OJ_STORE_REMOTE=http://host:5399 oj dev --store  # read through to it; OJ_STORE_PUSH=1 also pushes
+```
+
+How it works:
+
+- The store is off unless `OJ_STORE_DIR` is set, which `--store` does for the server and every child process. A plain `oj dev` writes nothing outside the app.
+- An entry is named by content, never by path: the module's source and every input that shapes its output (the compile mode and import stamps, the lockfiles, every `tsconfig*.json`, the config file and the files it imports, the PostCSS config, the env it inlines) hashed under a worktree-independent key. Paths inside an artifact are root-relative (`/src/App.tsx`) or workspace-relative (`/@fs/@mono/<rel>`), so two checkouts compute the same name and serve the same bytes, sourcemaps included. An artifact that still names a checkout (an import from outside the workspace) stays in that app's own cache.
+- A warm hit is verified before it is served: the side files a plugin read while transforming (recorded through `node:fs` and the engine's file system) and the files an `import.meta.glob` expanded to are digested again, and a mismatch, a file that appeared or one that moved is a miss, never a stale serve. Plugins that collect state from every transform (UnoCSS's shape) keep app modules out of the store for the session.
+- It holds the compiled module cache, the V8 bytecode cache of the plugin host, the TanStack Start client bundle (a cold worktree restores the generation its sources hash to) and the dependency URL ledger, so two checkouts bundling the same dependency bytes mint the same `/@oj-deps/...?v=` URLs.
+- Writes are atomic and write-once: two servers on one store, or two pushers of one key, leave one whole entry and never a torn one. A store that cannot be written costs sharing, not correctness. A corrupt or foreign entry is dropped on read.
+- `oj store serve` publishes a store over HTTP with read and write bearer tokens (`OJ_STORE_READ_TOKEN`, `OJ_STORE_WRITE_TOKEN`; a dev server sends `OJ_STORE_TOKEN`). A dev server asks it only on a local miss, with a 2 s connect and 5 s fetch timeout, and stops asking for the session after three failures in a row.
+
 ## Quickstart
 
 Install the CLI from crates.io, then run `oj` in any app:
@@ -189,6 +209,7 @@ Production builds (`oj build` vs `vite build`) produce the same output on the 10
 - [vitejs/vite-plugin-react](https://github.com/vitejs/vite-plugin-react): the Fast Refresh glue semantics oj replicates
 - [vite/packages/vite/src/node/server](https://github.com/vitejs/vite/tree/main/packages/vite/src/node/server): HMR propagation, `import.meta.hot` protocol
 - [rolldown/rolldown](https://github.com/rolldown/rolldown): plugin hook filters, the prod linker oj embeds
+- [JavaScript tooling for a world of ephemeral sandboxes](https://rapha.land/javascript-tooling-for-a-world-of-ephemeral-sandboxes/): the design brief for the oj store
 
 ## Misc
 

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Raphael Amorim
 
-//! Per-generation (size, mtime) -> digest memo, so a restore rehashes only
-//! closure files whose stat changed.
+//! Per-root (size, mtime) -> digest memo, keyed by closure id, so a restore
+//! rehashes only closure files whose stat changed.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -32,8 +32,8 @@ struct MemoFile {
 }
 
 /// An unparseable memo is deleted so the next write starts clean.
-pub(super) fn read_memo(entry: &Path) -> Option<Memo> {
-    let path = entry.join(MEMO_FILE);
+pub(super) fn read_memo(dir: &Path) -> Option<Memo> {
+    let path = dir.join(MEMO_FILE);
     let bytes = fs::read(&path).ok()?;
     match serde_json::from_slice(&bytes) {
         Ok(memo) => Some(memo),
@@ -44,30 +44,32 @@ pub(super) fn read_memo(entry: &Path) -> Option<Memo> {
     }
 }
 
-pub(super) fn write_memo(entry: &Path, memo: &Memo) {
+pub(super) fn write_memo(dir: &Path, memo: &Memo) {
     let Ok(bytes) = serde_json::to_vec(memo) else {
         return;
     };
-    let _ = integrity::atomic_write(&entry.join(MEMO_FILE), &bytes);
+    // A cold worktree's first restore may be the first write to its dir.
+    let _ = fs::create_dir_all(dir);
+    let _ = integrity::atomic_write(&dir.join(MEMO_FILE), &bytes);
 }
 
-/// The memo of a [`verified_digests`] pass: each file under the stat it had
-/// before it was read. A stat taken after (once the persist's blob copies are
-/// done) would pair an edit made meanwhile with the digest of the bytes
-/// before it, and every later persist would take that digest as settled.
-pub(super) fn build_memo(files: &[PathBuf], digests: &Digests) -> Memo {
+/// The memo of a [`verified_digests`] pass: each file, by its closure id,
+/// under the stat it had before it was read. A stat taken after (once the
+/// persist's blob copies are done) would pair an edit made meanwhile with
+/// the digest of the bytes before it, and every later persist would take
+/// that digest as settled.
+pub(super) fn build_memo(ids: &[String], digests: &Digests) -> Memo {
     let written_at_ns = digests.statted_at_ns;
     let mut map = HashMap::new();
-    for ((path, digest), stat) in files.iter().zip(&digests.hashes).zip(&digests.stats) {
-        let (Some(digest), Some((size, mtime_ns)), Some(path)) = (digest, stat, path.to_str())
-        else {
+    for ((id, digest), stat) in ids.iter().zip(&digests.hashes).zip(&digests.stats) {
+        let (Some(digest), Some((size, mtime_ns))) = (digest, stat) else {
             continue;
         };
         if mtime_ns.saturating_add(MEMO_FRESHNESS_SLACK_NS) > written_at_ns {
             continue;
         }
         map.insert(
-            path.to_string(),
+            id.clone(),
             MemoFile {
                 size: *size,
                 mtime_ns: *mtime_ns,
@@ -91,17 +93,19 @@ pub(super) struct Digests {
     pub(super) rehashed: usize,
 }
 
-/// Digests for `files`, taken from the memo when size and mtime still match.
-pub(super) fn verified_digests(files: &[PathBuf], memo: Option<&Memo>) -> Digests {
+/// Digests for `files` (each named by the id in `ids`), taken from the memo
+/// when size and mtime still match.
+pub(super) fn verified_digests(files: &[PathBuf], ids: &[String], memo: Option<&Memo>) -> Digests {
     let statted_at_ns = now_ns();
     let rehashed = AtomicUsize::new(0);
-    let both = par_map(files, |p| {
+    let pairs: Vec<(&PathBuf, &String)> = files.iter().zip(ids).collect();
+    let both = par_map(&pairs, |&(p, id)| {
         let stat = fs::metadata(p)
             .ok()
             .and_then(|meta| Some((meta.len(), mtime_ns(&meta)?)));
         if let Some(digest) = memo
             .zip(stat)
-            .and_then(|(m, stat)| memoized_digest(m, p, stat))
+            .and_then(|(m, stat)| memoized_digest(m, id, stat))
         {
             return Some((stat, Some(digest)));
         }
@@ -141,8 +145,8 @@ impl Digests {
     }
 }
 
-fn memoized_digest(memo: &Memo, p: &Path, (size, mtime_ns): (u64, u64)) -> Option<blake3::Hash> {
-    let known = memo.files.get(p.to_str()?)?;
+fn memoized_digest(memo: &Memo, id: &str, (size, mtime_ns): (u64, u64)) -> Option<blake3::Hash> {
+    let known = memo.files.get(id)?;
     if size != known.size || mtime_ns != known.mtime_ns {
         return None;
     }

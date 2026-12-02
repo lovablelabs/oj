@@ -169,6 +169,35 @@ pub(crate) async fn ensure_module_as(
     if let Some(module) = memory_hit(state, url, &key) {
         return Ok((key, module));
     }
+    // The persistent cache, with the oj store on: an entry of an earlier
+    // process (a restart, another worktree, the remote substituter), served
+    // without a compile when it passes the same checks a memory entry would.
+    // Not an app module where a plugin collects state from transforms: the
+    // transform a hit skips is state it never sees (see `collector_plugins`).
+    let session_only = |stamped: bool| stamped || (!is_dep && state.collector_plugins);
+    let mut verify_against: Option<Arc<CachedModule>> = None;
+    if state.persistent_cache && !session_only(false) {
+        let disk_key = state.cache.disk_key(&key);
+        let hit = match persistent_hit(state, &disk_key, is_dep, imports_stamp) {
+            Some(module) => Some(module),
+            None => remote_hit(state, &disk_key, is_dep, imports_stamp).await,
+        };
+        if let Some(module) = hit {
+            if verify_hit_sampled() {
+                // Trust but verify: recompile this hit anyway and compare
+                // below. A divergence means a plugin produced different
+                // output from identical keyed-and-traced inputs, impurity
+                // the key cannot see, and names itself in the log instead
+                // of poisoning caches silently.
+                verify_against = Some(Arc::clone(&module));
+            } else {
+                memory_put(state, url, &key, &module);
+                register_in_graph(state, url, &module);
+                replay_module_parsed(state, file, &key, is_dep, is_server).await;
+                return Ok((key, module));
+            }
+        }
+    }
 
     if is_server {
         let code = server_fn_stub(&oj_compiler::exports(&source, file), url);
@@ -180,13 +209,26 @@ pub(crate) async fn ensure_module_as(
             module.stylex_rules = pre.rules;
         }
         let module = Arc::new(module);
-        store_module(state, url, &key, &module);
+        store_module(state, url, &key, &module, session_only(imports_stamp > 0));
         return Ok((key, module));
     }
 
     // The StyleX plugin is `enforce: 'pre'`: it compiles the module's own
     // source, ahead of the app's transforms and oj's CJS-interop rewrite (off
     // the async workers: a large module's compile is real work).
+    //
+    // A compile, then: glob rows key the entry on what the patterns match
+    // today (listed here, after the hit checks, so a hit lists nothing), and
+    // the clock marks when the inputs were read. A side file saved while the
+    // transform ran is digested as it is now, next to output built from what
+    // it was: such an entry is this session's alone.
+    let glob_rows = if state.persistent_cache {
+        glob_trace_rows(state, file, &source)
+    } else {
+        Vec::new()
+    };
+    let compile_started = std::time::SystemTime::now();
+    let mut trace_unsettled = false;
     let (source, stylex_map, stylex_rules) = match &state.stylex {
         Some(plugin) if plugin.handles(transform_id, &source) => {
             let (st, id) = (Arc::clone(state), transform_id.to_string());
@@ -229,6 +271,7 @@ pub(crate) async fn ensure_module_as(
             plugin_transform_phase(state, file, transform_id, compiled, is_dep, phase("normal"))
                 .await?;
         transformed.watch_files.extend(normal.watch_files);
+        transformed.read_files.extend(normal.read_files);
         normal.code
     } else {
         source
@@ -255,7 +298,7 @@ pub(crate) async fn ensure_module_as(
             url,
             disk_svg.as_deref().map(str::as_bytes),
         )?);
-        store_module(state, url, &key, &module);
+        store_module(state, url, &key, &module, session_only(imports_stamp > 0));
         return Ok((key, module));
     }
     let source = if is_svelte {
@@ -314,7 +357,11 @@ pub(crate) async fn ensure_module_as(
         verbatim_module_syntax,
         importer_format,
         css,
-        plugin_maps: transformed.maps,
+        plugin_maps: transformed
+            .maps
+            .into_iter()
+            .map(|map| served_map_sources(&state.root, map))
+            .collect(),
         dep_map,
         pre_resolved,
         unresolved_bare,
@@ -327,6 +374,29 @@ pub(crate) async fn ensure_module_as(
             if let Some(rules) = stylex_rules {
                 module.stylex_rules = rules;
             }
+            // Constructive trace: digest every side file the plugin read, so
+            // a warm hit can prove those inputs unchanged. The module's own
+            // source is already in the key; host scratch is oj's machinery.
+            let own = file.to_string_lossy();
+            let scratch = oj_cache::cache_base(&state.root);
+            module.trace = transformed
+                .read_files
+                .iter()
+                .filter(|p| p.as_str() != own && !Path::new(p.as_str()).starts_with(&scratch))
+                // A file the plugin looked for and did not find is an input too
+                // (it took a fallback): its row has no digest, and a warm hit
+                // that finds the file is a miss.
+                .map(|p| {
+                    trace_unsettled |= modified_since(Path::new(p), compile_started);
+                    oj_cache::TraceRow {
+                        id: p.clone(),
+                        digest: std::fs::read(p)
+                            .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
+                            .unwrap_or_default(),
+                    }
+                })
+                .collect();
+            module.trace.extend(glob_rows);
             Arc::new(module)
         }
         Ok(Err(err)) => {
@@ -352,8 +422,8 @@ pub(crate) async fn ensure_module_as(
     // imports are other deps, which are never stamped, so a dep is never
     // re-keyed.
     let baked = imports_stamp_of(state, &module.imports);
-    let key = if !is_dep && baked != imports_stamp {
-        compile_key(
+    let (key, stamped) = if !is_dep && baked != imports_stamp {
+        let rekeyed = compile_key(
             state,
             file,
             url,
@@ -369,11 +439,29 @@ pub(crate) async fn ensure_module_as(
                 importer_format,
             }),
         )
-        .key
+        .key;
+        (rekeyed, baked > 0)
     } else {
-        key
+        (key, imports_stamp > 0)
     };
-    store_module(state, url, &key, &module);
+    if let Some(prev) = &verify_against {
+        if prev.code != module.code {
+            eprintln!(
+                "oj: cache verify: {url} recompiled differently from identical inputs; \
+a plugin is impure (reads env, network or time the key cannot see). Serving the fresh output."
+            );
+        }
+    }
+    store_module(
+        state,
+        url,
+        &key,
+        &module,
+        session_only(stamped) || trace_unsettled,
+    );
+    if state.plugins_use_module_parsed && !is_dep && !is_server {
+        state.parsed_fired.lock().unwrap().insert(key);
+    }
     state
         .resolve_failed
         .lock()
@@ -431,6 +519,7 @@ fn code_module(code: String) -> CachedModule {
         watch_files: Vec::new(),
         import_bindings: Vec::new(),
         stylex_rules: Vec::new(),
+        trace: Vec::new(),
     }
 }
 
@@ -472,14 +561,56 @@ fn memory_hit(
     Some(module)
 }
 
+/// `OJ_VERIFY_HITS`: the share (0..=1) of persistent hits that are recompiled
+/// and compared anyway. Off (0) by default; CI can run at 1.
+fn verify_hit_sampled() -> bool {
+    let p = oj_env::get().knobs.verify_hits;
+    if p <= 0.0 {
+        return false;
+    }
+    if p >= 1.0 {
+        return true;
+    }
+    // Cheap process-local sampling; cryptographic quality is irrelevant here.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    (now % 10_000) as f64 / 10_000.0 < p
+}
+
+/// `session_only`: the entry is this session's alone (its key carries HMR
+/// import stamps, which a later session starts over; or a plugin collects
+/// state from app transforms), so it is kept in memory and never persisted.
 fn store_module(
     state: &ServerState,
     url: &str,
     key: &oj_cache::ModuleKey,
     module: &Arc<CachedModule>,
+    session_only: bool,
 ) {
+    // A sheet that may have inlined a file it names (a small svg; any file
+    // under `?inline`, a JSON one included) embeds its content as it is now:
+    // kept in memory, recompiled when one changes, never persisted. A `t=`
+    // stamp is 0 after a restart, so a sheet with only asset URLs persists.
+    let inlines_assets =
+        module.kind == "css" && !module.imports.is_empty() && module.code.contains("data:");
+    if state.persistent_cache && !session_only && !inlines_assets {
+        let _ = state
+            .cache_writes
+            .try_send((state.cache.disk_key(key), Arc::clone(module)));
+    }
     memory_put(state, url, key, module);
     register_in_graph(state, url, module);
+}
+
+/// Whether `file` was written at or after `since`: a side file a transform
+/// read with an mtime no older than the compile may have been read before
+/// that write. A file that is not there was not written.
+fn modified_since(file: &Path, since: std::time::SystemTime) -> bool {
+    std::fs::metadata(file)
+        .and_then(|m| m.modified())
+        .is_ok_and(|mtime| mtime >= since)
 }
 
 async fn file_stamp(file: &Path) -> Option<FileStamp> {
@@ -620,6 +751,104 @@ async fn plugin_load(
         .map_err(|e| format!("plugin load error for {url}:\n{e}"))
 }
 
+/// A worktree-independent digest of what an `import.meta.glob` pattern
+/// matches RIGHT NOW: the sorted workspace-spelled matches, hashed. A file
+/// created or deleted under the pattern changes the digest, so a cold restart
+/// re-expands instead of serving the stale expansion (HMR covers the live
+/// case; this covers the cache).
+fn glob_listing_digest(root: &Path, workspace: &Path, abs_pattern: &str) -> String {
+    // The expansion's own matcher (picomatch's dialect: braces, classes and
+    // all), never another's: the row must list what the compile listed, or a
+    // pattern one matcher reads differently keeps a constant digest.
+    let call = oj_compiler::glob::GlobCall {
+        patterns: vec![abs_pattern.to_string()],
+        exhaustive: false,
+        case_sensitive: true,
+    };
+    let mut names: Vec<String> = call
+        .files_in(root)
+        .iter()
+        .map(|p| oj_cache::store::salt_key(root, workspace, p))
+        .collect();
+    names.sort();
+    let mut hasher = blake3::Hasher::new();
+    for n in &names {
+        hasher.update(n.as_bytes());
+        hasher.update(&[0]);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Trace rows for every glob pattern a module expands, appended at compile
+/// time and re-verified on warm hits. One row per affirmative pattern of each
+/// call: a negation only shrinks what a call matches, so the un-negated
+/// listing changes whenever the call's does (and sometimes when it does not,
+/// which costs a recompile, never a stale serve).
+fn glob_trace_rows(state: &ServerState, file: &Path, source: &str) -> Vec<oj_cache::TraceRow> {
+    if !source.contains("import.meta.glob") {
+        return Vec::new();
+    }
+    let workspace = &state.workspace_root_dir;
+    glob_trace_patterns(source, file, &state.root, &state.glob_alias)
+        .into_iter()
+        .map(|pattern| oj_cache::TraceRow {
+            digest: glob_listing_digest(&state.root, workspace, &pattern),
+            id: format!("glob:{pattern}"),
+        })
+        .collect()
+}
+
+/// A map an earlier transform returned (a plugin's, StyleX's), its in-root
+/// `sources` named by served path as the compile names the module itself
+/// (`/src/App.tsx`): the composed map then carries no checkout's path, so a
+/// cached entry means the same in every worktree. `sourcesContent` is
+/// embedded, so the name is a label; out-of-root sources stay as written.
+pub(crate) fn served_map_sources(root: &Path, map: String) -> String {
+    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&map) else {
+        return map;
+    };
+    let canonical = std::fs::canonicalize(root).ok();
+    let Some(sources) = json.get_mut("sources").and_then(|s| s.as_array_mut()) else {
+        return map;
+    };
+    let mut changed = false;
+    for source in sources.iter_mut() {
+        let Some(path) = source.as_str() else {
+            continue;
+        };
+        let rel = std::iter::once(root)
+            .chain(canonical.as_deref())
+            .find_map(|r| oj_cache::store::rel_key(r, Path::new(path)));
+        if let Some(rel) = rel.filter(|r| !r.is_empty()) {
+            *source = serde_json::Value::String(format!("/{rel}"));
+            changed = true;
+        }
+    }
+    if changed {
+        json.to_string()
+    } else {
+        map
+    }
+}
+
+/// The affirmative patterns a module's globs expand, resolved as the compile
+/// resolves them (root-led and aliased ones included), so a trace row lists
+/// what the expansion actually read.
+pub(crate) fn glob_trace_patterns(
+    source: &str,
+    file: &Path,
+    root: &Path,
+    alias: &[(String, String)],
+) -> Vec<String> {
+    oj_compiler::glob::glob_patterns_aliased(source, file, Some(root), &|id| {
+        oj_compiler::glob::string_alias(alias, id)
+    })
+    .into_iter()
+    .flat_map(|call| call.patterns)
+    .filter(|pattern| !pattern.starts_with('!'))
+    .collect()
+}
+
 fn record_glob_importer(state: &ServerState, file: &Path, url: &str, source: &str) {
     if !source.contains("import.meta.glob") {
         return;
@@ -756,7 +985,13 @@ fn compile_key(
         mode_key.push_str("+rtenv");
         mode_key.push_str(&env.cache_salt());
     }
-    let key = oj_cache::module_key(source, url, &mode_key);
+    // /@fs URLs under the workspace key by their relative spelling, so a
+    // hoisted dep's path-free entry is one entry for every worktree.
+    let key = oj_cache::module_key(
+        source,
+        &crate::rewrite::key_url(&state.workspace_root_dir, url),
+        &mode_key,
+    );
     if let Some((mtime, size)) = stamp {
         state
             .mtime_keys
@@ -772,9 +1007,104 @@ fn compile_key(
     }
 }
 
+/// A persistent entry under `disk_key`, when it may be served as it is.
+/// `imports_stamp` is the stamp the request keyed on: a module the graph has
+/// no edges for yet keys on no import stamps, which finds an entry compiled
+/// when none of its imports had been updated. Its imports may have been
+/// since (a module first requested after an update of a dep of its): served
+/// as is, it would name the dep's bare url while the importers recompiled
+/// after the update name the stamped one, two instances of one module in
+/// the page. Vite's transform cache lives per server, so a first transform
+/// always sees the current stamps; the on-disk entry is used only when it
+/// bakes in the stamps of now. Cached post-transform code may also import a
+/// plugin-served virtual whose content lives only in plugin memory
+/// (wyw-in-js cssLookup) and 404s on a warm start: the transform runs again
+/// for an entry whose imports name a filesystem path with no file on disk.
+fn persistent_hit(
+    state: &ServerState,
+    disk_key: &str,
+    is_dep: bool,
+    imports_stamp: u64,
+) -> Option<Arc<CachedModule>> {
+    let module = Arc::new(
+        state
+            .cache
+            .get(disk_key)?
+            // Expand ws:/mono: metadata against THIS worktree's roots.
+            .rehomed(&state.root, &state.workspace_root_dir),
+    );
+    if imports_stamp_of(state, &module.imports) != imports_stamp {
+        return None;
+    }
+    // An import the entry resolved to a file with no file there now: a
+    // plugin-served virtual of the session that compiled it, or a file that
+    // moved since (`./Foo` to `Foo/index.tsx` on a branch switch, the
+    // importer untouched). A compile resolves it anew; the hit would 404.
+    let needs_retransform =
+        !is_dep && imports_a_plugin_virtual(&module.imports, &state.root, &state.dir_cache);
+    // Constructive-trace verification: every side input recorded at build
+    // time must still digest the same, or the entry is a miss. File rows
+    // re-hash the file (unreadable counts as changed); glob rows re-expand
+    // the pattern against THIS worktree. Empty for plugin-less, glob-less
+    // modules, which cost nothing.
+    let trace_stale = module
+        .trace
+        .iter()
+        .any(|row| match row.id.strip_prefix("glob:") {
+            Some(pattern) => {
+                glob_listing_digest(&state.root, &state.workspace_root_dir, pattern) != row.digest
+            }
+            None => match std::fs::read(&row.id) {
+                Ok(bytes) => blake3::hash(&bytes).to_hex().to_string() != row.digest,
+                // Looked for and not found at compile time: still not there.
+                Err(_) => !row.digest.is_empty(),
+            },
+        });
+    (!needs_retransform && !trace_stale).then_some(module)
+}
+
+/// Remote read-through: on a local shared-store miss, ask the substituter
+/// for this exact key. The fetched entry lands in the local shared store (so
+/// the next worktree on this machine never asks again) and then passes the
+/// same admission path as a local hit: rehome, the stamp check, the
+/// plugin-virtual check, and trace verification against this worktree.
+async fn remote_hit(
+    state: &ServerState,
+    disk_key: &str,
+    is_dep: bool,
+    imports_stamp: u64,
+) -> Option<Arc<CachedModule>> {
+    let remote = state.remote_store.as_ref()?;
+    let stored = remote.fetch_module(disk_key).await?;
+    state.cache.put(disk_key, &stored);
+    persistent_hit(state, disk_key, is_dep, imports_stamp)
+}
+
+/// A disk hit skipped the plugin chain, so its `moduleParsed` never fired on
+/// the host: fired once per key here, as a compile fires it there.
+pub(crate) async fn replay_module_parsed(
+    state: &Arc<ServerState>,
+    file: &Path,
+    key: &oj_cache::ModuleKey,
+    is_dep: bool,
+    is_server: bool,
+) {
+    if !state.plugins_use_module_parsed || is_dep || is_server {
+        return;
+    }
+    if !state.parsed_fired.lock().unwrap().insert(*key) {
+        return;
+    }
+    if let Some(host) = &state.plugins {
+        let _ = host.module_parsed(&file.to_string_lossy()).await;
+    }
+}
+
 pub(crate) struct Transformed {
     pub(crate) code: String,
     pub(crate) watch_files: Vec<String>,
+    /// Side files the plugin hooks read, for the entry's trace.
+    read_files: Vec<String>,
     maps: Vec<String>,
 }
 
@@ -800,6 +1130,7 @@ pub(crate) async fn plugin_transform_phase(
     phase: Option<&str>,
 ) -> Result<Transformed, String> {
     let untouched = |code| Transformed {
+        read_files: Vec::new(),
         code,
         watch_files: Vec::new(),
         maps: Vec::new(),
@@ -832,6 +1163,7 @@ pub(crate) async fn plugin_transform_phase(
         Ok(t) => Ok(Transformed {
             code: t.code,
             watch_files: t.watch_files,
+            read_files: t.reads,
             maps: t.maps,
         }),
         // Vite fails the request with the plugin's error (code frame in the
@@ -1319,7 +1651,7 @@ impl CompileJob {
             }),
             code: output.code,
             map_json: output.map_json,
-            fs_allow: fs_allow_from(&output.imports),
+            fs_allow: fs_allow_from(&self.state.root, &output.imports),
             watch_files: Vec::new(),
             import_bindings: output.import_bindings,
             imports: output.imports,
@@ -1331,6 +1663,7 @@ impl CompileJob {
             require_map: Vec::new(),
             css_exports: Vec::new(),
             stylex_rules: output.stylex_rules,
+            trace: Vec::new(),
         })
     }
 
@@ -1411,6 +1744,20 @@ impl CompileJob {
         if self.is_svelte {
             opts.refresh = false;
         }
+        // Name the module by its served, root-relative path in its own
+        // artifact (jsx __source, sourcemap sources): the compiled bytes are
+        // then identical in every worktree. sourcesContent is embedded, so
+        // the relative name is a label. A file outside the root but in the
+        // workspace is named by its served `/@fs/@mono/<rel>` url, the same in
+        // every checkout; anything else keeps its real path, which keeps its
+        // entry out of the shared store.
+        opts.display_path = oj_cache::store::rel_key(&self.state.root, &self.file)
+            .map(|rel| format!("/{rel}"))
+            .or_else(|| {
+                oj_cache::store::rel_key(&self.state.workspace_root_dir, &self.file)
+                    .map(|rel| format!("/@fs/@mono/{rel}"))
+            })
+            .map(std::path::PathBuf::from);
         // The key already folded this decision (from the original path); the
         // compile must never re-derive it from a synthetic one.
         opts.class_field_set_semantics = Some(self.class_field_semantics);
@@ -1446,7 +1793,7 @@ impl ImportRewrite<'_> {
         format!(
             "/@id/{}?importer={}",
             hex_encode(spec),
-            hex_encode(&self.job.importer_abs)
+            crate::rewrite::encode_importer(&self.job.state.root, &self.job.importer_abs)
         )
     }
 
@@ -1935,11 +2282,16 @@ pub(crate) fn package_root(path: &Path) -> PathBuf {
     path.parent().unwrap_or(path).to_path_buf()
 }
 
-pub(crate) fn fs_allow_from(imports: &[String]) -> Vec<String> {
+pub(crate) fn fs_allow_from(root: &Path, imports: &[String]) -> Vec<String> {
+    let workspace = crate::rewrite::workspace_of(root);
     imports
         .iter()
         .filter_map(|i| i.split('?').next().unwrap_or(i).strip_prefix("/@fs"))
-        .map(|p| package_root(Path::new(p)).display().to_string())
+        .map(|p| {
+            package_root(&crate::rewrite::fs_url_to_path(&workspace, p))
+                .display()
+                .to_string()
+        })
         .collect()
 }
 

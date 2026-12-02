@@ -86,6 +86,10 @@ pub(crate) struct HostCore {
     /// was told to leave Start's own plugins out (`ojNativeImportProtection`).
     import_protection:
         std::sync::OnceLock<std::sync::Arc<crate::import_protection::ImportProtection>>,
+    /// TracingFs sink (pulp P2): content reads the isolates perform while a
+    /// transform window is open, the safety net under the JS-level
+    /// AsyncLocalStorage attribution.
+    read_log: std::sync::Arc<oj_js::tracing_fs::ReadLog>,
     /// Engine hosting plugin-host.mjs; an Option so `declare_gone`/`shutdown` can
     /// take + abandon it. A thread wedged in NATIVE code leaks with its isolate.
     engine: Mutex<Option<std::sync::Arc<oj_js::JsEngine>>>,
@@ -212,6 +216,7 @@ pub struct HostPrewarm {
     bundles: BundleGraphs,
     registry: Option<oj_js::EngineRegistry>,
     boot_preseed: BootPreseed,
+    read_log: Arc<oj_js::tracing_fs::ReadLog>,
 }
 
 impl HostPrewarm {
@@ -401,6 +406,7 @@ fn new_host_engine(
     import_meta_env: Arc<std::sync::OnceLock<Arc<oj_compiler::ImportMetaEnv>>>,
     resolvers: ResolverSlot,
     bundles: BundleGraphs,
+    read_log: Arc<oj_js::tracing_fs::ReadLog>,
     post_tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
     runtime: Option<tokio::runtime::Handle>,
     boot_preseed: BootPreseed,
@@ -430,6 +436,7 @@ fn new_host_engine(
     };
     let mut engine_config = oj_js::EngineConfig::new(&root);
     engine_config.code_cache_dir = Some(crate::engine_code_cache_dir(&root));
+    engine_config.trace_reads = Some(read_log);
     engine_config.memory_limit_bytes = Some(memory_limit_bytes);
     engine_config.registry = registry;
     oj_js::JsEngine::spawn(
@@ -1171,6 +1178,7 @@ impl PluginHost {
         let bundles = BundleGraphs::default();
         let boot_preseed = BootPreseed::default();
         let resolvers = ResolverSlot::default();
+        let read_log: Arc<oj_js::tracing_fs::ReadLog> = Arc::default();
         let engine = new_host_engine(
             root,
             plugin_host_memory_mb() * 1024 * 1024,
@@ -1178,6 +1186,7 @@ impl PluginHost {
             Arc::clone(&import_meta_env),
             Arc::clone(&resolvers),
             Arc::clone(&bundles),
+            Arc::clone(&read_log),
             post_tx,
             tokio::runtime::Handle::try_current().ok(),
             Arc::clone(&boot_preseed),
@@ -1199,6 +1208,7 @@ impl PluginHost {
             bundles,
             registry,
             boot_preseed,
+            read_log,
         })
     }
 
@@ -1251,6 +1261,11 @@ impl PluginHost {
         });
         let core = std::sync::Arc::new(HostCore {
             import_protection: std::sync::OnceLock::new(),
+            // A prewarmed engine already records into its own log.
+            read_log: prewarm
+                .as_ref()
+                .map(|p| Arc::clone(&p.read_log))
+                .unwrap_or_default(),
             engine: Mutex::new(None),
             host_module: script.to_string_lossy().into_owned(),
             ws_out: std::sync::OnceLock::new(),
@@ -1340,8 +1355,17 @@ impl PluginHost {
         id: &str,
         resolved: &str,
     ) -> Result<HostTransform, String> {
-        let raw = self.call("transform", &[code, id, resolved]).await?;
-        Ok(HostTransform::parse(raw, code))
+        // TracingFs window: every content read the isolates perform while
+        // this call is in flight is charged to it (and to any concurrent
+        // transform — sound over-approximation; the JS AsyncLocalStorage
+        // buckets carry the precise attribution for everything they see).
+        let window = self.core.read_log.begin();
+        let called = self.call("transform", &[code, id, resolved]).await;
+        Ok(Self::with_fs_reads(
+            called?,
+            code,
+            self.core.read_log.finish(window),
+        ))
     }
 
     /// One slot of a stylesheet's transform chain, around Vite's core CSS
@@ -1353,10 +1377,34 @@ impl PluginHost {
         id: &str,
         phase: &str,
     ) -> Result<HostTransform, String> {
-        let raw = self
-            .call("transformPhase", &[code, id, "{}", phase])
-            .await?;
-        Ok(HostTransform::parse(raw, code))
+        let window = self.core.read_log.begin();
+        let called = self.call("transformPhase", &[code, id, "{}", phase]).await;
+        Ok(Self::with_fs_reads(
+            called?,
+            code,
+            self.core.read_log.finish(window),
+        ))
+    }
+
+    /// The host's reply with the reads the TracingFs window saw folded in:
+    /// one no plugin answered (no reply) read nothing of its own.
+    fn with_fs_reads(
+        raw: Option<String>,
+        code: &str,
+        fs_reads: Vec<std::path::PathBuf>,
+    ) -> HostTransform {
+        let had_reply = raw.is_some();
+        let mut t = HostTransform::parse(raw, code);
+        if had_reply {
+            t.reads.extend(
+                fs_reads
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned()),
+            );
+            t.reads.sort();
+            t.reads.dedup();
+        }
+        t
     }
 
     /// [`PluginHost::transform_phase`] continuing a chain run elsewhere:
@@ -2104,6 +2152,14 @@ impl PluginHost {
         self.call_flag("getHasLoad", false).await
     }
 
+    /// Whether an active plugin collects state from every module's transform
+    /// and serves it from a virtual (UnoCSS, WindiCSS): a transform the
+    /// persistent cache skips is state such a plugin never sees. Defaults to
+    /// false on RPC failure, as the cache is off without a host anyway.
+    pub async fn collects_from_transforms(&self) -> bool {
+        self.call_flag("getCollectsFromTransforms", false).await
+    }
+
     /// `filter.code` include patterns of every object-form transform hook;
     /// dependency transforms are gated on these.
     pub async fn dep_transform_filters(&self) -> Vec<HookFilter> {
@@ -2750,6 +2806,7 @@ impl HostCore {
             Arc::clone(&self.boot.import_meta_env),
             Arc::clone(&self.boot.resolvers),
             Arc::clone(&self.boot.bundles),
+            Arc::clone(&self.read_log),
             post_tx,
             self.boot.runtime.clone(),
             Arc::clone(&self.boot.boot_preseed),
@@ -3826,6 +3883,9 @@ pub struct HostTransform {
     /// (vite:oxc's strip returns `"js"`): rolldown then runs no TypeScript
     /// transform of its own over the lowered code.
     pub module_type: Option<String>,
+    /// Side files the transform hooks read (pulp P2): the host's
+    /// per-hook `readFiles` plus the TracingFs window, sorted and deduped.
+    pub reads: Vec<String>,
 }
 
 impl HostTransform {
@@ -3851,6 +3911,7 @@ impl HostTransform {
         if next.module_type.is_some() {
             self.module_type = next.module_type;
         }
+        self.reads.extend(next.reads);
     }
 
     /// A reply that is not the host's JSON is the code itself; none leaves
@@ -3892,6 +3953,7 @@ impl HostTransform {
                 .and_then(|n| n.as_str())
                 .map(str::to_string),
             chunks: emitted_chunks(&v),
+            reads: str_array("readFiles"),
             module_type: v
                 .get("moduleType")
                 .and_then(|n| n.as_str())

@@ -36,6 +36,7 @@ mod css_preprocessor_options;
 mod css_url_inline;
 mod define_env_object;
 mod dep_plugin_load;
+mod determinism;
 mod dev_base;
 mod dev_condition;
 mod dev_cors_host;
@@ -58,6 +59,7 @@ mod hmr_invalidate;
 mod hmr_plugin_filtered_stamps;
 mod hmr_plugin_passthrough;
 mod hmr_protocol;
+mod hmr_stamp_persistent;
 mod host_binding;
 mod hot_update_burst;
 mod html_entry;
@@ -111,6 +113,7 @@ mod runtime_env;
 mod silent_proxy;
 mod spa_socket_keepalive;
 mod ssr_externalize;
+mod store;
 mod stylex;
 mod svelte;
 mod svg_import_mark;
@@ -125,6 +128,7 @@ mod virtual_importer;
 mod vite_dep_paths;
 mod vite_esm_entry;
 mod vite_hmr_socket;
+mod warm_transform_virtual;
 mod wasm;
 mod watch_reads;
 mod watcher;
@@ -147,7 +151,9 @@ pub struct App {
 }
 
 /// This process's parent dir for apps; the first call removes the dirs of
-/// runs whose process is gone.
+/// runs whose process is gone. It also points the shared oj store at
+/// `<run dir>/store` before the env snapshot is taken, so no test writes into
+/// the developer's real store.
 pub fn run_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
@@ -162,8 +168,18 @@ pub fn run_dir() -> &'static Path {
                 }
             }
         }
-        tmp.join(format!("oj-dev-tests-{}", std::process::id()))
+        let dir = tmp.join(format!("oj-dev-tests-{}", std::process::id()));
+        std::env::set_var("OJ_STORE_DIR", dir.join("store"));
+        oj_env::init();
+        dir
     })
+}
+
+/// The modules dir of this run's shared store (see [`run_dir`]).
+pub fn store_modules_dir() -> PathBuf {
+    oj_cache::store::store_root()
+        .expect("the run's store")
+        .join("modules")
 }
 
 impl App {
@@ -202,6 +218,7 @@ impl App {
             lazy: false,
             typecheck: false,
             mode: None,
+            store: false,
             runtime_env: None,
             // The test's own runtime.
             rolldown: tokio::runtime::Handle::current(),

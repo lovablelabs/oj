@@ -16,7 +16,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use oj_cache::CachedModule;
+use oj_cache::{CachedModule, PersistentCache};
 
 pub mod css_engine;
 pub mod etag;
@@ -44,6 +44,8 @@ mod assets_serve;
 mod css_urls;
 use assets_serve::*;
 mod rewrite;
+pub mod store_remote;
+pub mod store_server;
 use rewrite::*;
 mod deps;
 use deps::*;
@@ -160,7 +162,8 @@ pub use assets_serve::{asset_data_url, has_word_param, inline_url_under, svg_to_
 pub use ssr::*;
 pub use style_file::{
     compile_style_file, needs_css_compile, needs_preprocess_engine, read_style_source,
-    start_dev_inline_style, start_dev_url_base, style_slot, StyleInputs, StyleModule, StyleSlots,
+    start_dev_file_url, start_dev_inline_style, start_dev_url_base, style_slot, StyleInputs,
+    StyleModule, StyleSlots,
 };
 mod middleware;
 pub use middleware::{RouteHook, RouteHookSlot};
@@ -276,9 +279,18 @@ const START_ASSETS: &[(&str, &str)] = &[
 /// Persistent V8 code-cache dir for embedded engines, keyed by the V8 ABI and
 /// NOT the oj version: per-entry source hashes already invalidate changed scripts.
 pub fn engine_code_cache_dir(root: &Path) -> PathBuf {
-    oj_cache::cache_root(root)
-        .join("code-cache")
-        .join(oj_js::engine_abi_key())
+    engine_code_cache_dir_in(root, oj_cache::store::store_root().as_deref())
+}
+
+/// [`engine_code_cache_dir`] with the shared store given. Bytecode is
+/// path-free (keys are root-relative, entries carry their source hash), so
+/// with a store every worktree and app on this machine warms one directory.
+fn engine_code_cache_dir_in(root: &Path, store: Option<&Path>) -> PathBuf {
+    let leaf = PathBuf::from("code-cache").join(oj_js::engine_abi_key());
+    match store {
+        Some(store) => store.join(leaf),
+        None => oj_cache::cache_root(root).join(leaf),
+    }
 }
 
 pub fn prepare_cache_root(root: &Path) {
@@ -346,6 +358,10 @@ pub struct DevServer {
     /// Vite's `--mode` for `serve` (default `development`): selects `.env.<mode>`,
     /// `import.meta.env.MODE`, and the mode plugin `config` hooks see.
     pub mode: Option<String>,
+    /// `oj dev --store`: the oj store is on. Compiled modules persist to
+    /// disk, relocatable ones in the shared per-user store, so a restart, a
+    /// second worktree or a fresh sandbox serves them without compiling.
+    pub store: bool,
     /// `import.meta.env` keys served at request time ([`runtime_env`]).
     pub runtime_env: Option<RuntimeEnvConfig>,
     /// The runtime the dep optimizer's rolldown runs on (see
@@ -355,6 +371,27 @@ pub struct DevServer {
 
 struct ServerState {
     root: PathBuf,
+    /// The remote substituter (OJ_STORE_REMOTE), when configured: local
+    /// shared store first, then this, Metro's chain.
+    remote_store: Option<std::sync::Arc<store_remote::RemoteStore>>,
+    /// The (canonical) workspace root: `/@fs/@mono/<rel>` URLs resolve
+    /// against it, and module-cache keys relativize /@fs URLs through it.
+    workspace_root_dir: PathBuf,
+    /// The oj store is on (`oj dev --store`): compiled modules persist.
+    persistent_cache: bool,
+    /// The `--config` file the server was started with, if any.
+    config_file: Option<PathBuf>,
+    cache: PersistentCache,
+    cache_writes: tokio::sync::mpsc::Sender<(String, Arc<CachedModule>)>,
+    /// A plugin collects state from every app module's transform and serves
+    /// it from a virtual (UnoCSS's `uno.css`): an app module served from the
+    /// persistent cache would be state it never saw, so app modules compile
+    /// each session and only dependencies serve from the store.
+    collector_plugins: bool,
+    plugins_use_module_parsed: bool,
+    /// The keys whose `moduleParsed` the plugins saw this session: a compile
+    /// fires it on the host, a disk hit replays it once.
+    parsed_fired: Mutex<std::collections::HashSet<oj_cache::ModuleKey>>,
     /// Vite's `publicDir`; None when the config disables it (`publicDir: false`).
     public_dir: Option<PathBuf>,
     /// The URL prefix Vite would serve this app's optimized deps under
@@ -1044,13 +1081,22 @@ impl ClientDefines<'_> {
 /// What the final client define list yields for the server state.
 struct InstalledDefines {
     html_env: std::collections::BTreeMap<String, String>,
+    /// Salts the persistent cache: a cached compile embeds the defines.
+    digest: String,
 }
 
 impl InstalledDefines {
     fn of(defines: &Defines) -> Self {
-        InstalledDefines {
-            html_env: oj_env::html_env_map(defines),
+        let html_env = oj_env::html_env_map(defines);
+        let mut hasher = blake3::Hasher::new();
+        for (k, v) in defines {
+            hasher.update(k.as_bytes());
+            hasher.update(&[0]);
+            hasher.update(v.as_bytes());
+            hasher.update(&[0]);
         }
+        let digest = hasher.finalize().to_hex().to_string();
+        InstalledDefines { html_env, digest }
     }
 }
 
@@ -1340,6 +1386,8 @@ async fn fold_plugin_defines(host: &PluginHost, defines: &ClientDefines<'_>) -> 
 /// are skipped (the tagger case: no transform, no HMR hooks).
 #[derive(Default)]
 struct PluginCaps {
+    use_module_parsed: bool,
+    collects_from_transforms: bool,
     have_transform: bool,
     have_load: bool,
     have_resolve_id: bool,
@@ -1364,6 +1412,8 @@ async fn pre_resolve_filters(
 
 impl PluginCaps {
     async fn probe(host: &PluginHost) -> Self {
+        let use_module_parsed = host.has_module_parsed().await;
+        let collects_from_transforms = host.collects_from_transforms().await;
         let have_transform = host.has_transform().await;
         let have_load = host.has_load().await;
         let have_resolve_id = host.has_resolve_id().await;
@@ -1376,6 +1426,8 @@ impl PluginCaps {
         let _ = host.build_hook_plan().await;
         let have_transform_index_html = host.has_transform_index_html().await;
         PluginCaps {
+            use_module_parsed,
+            collects_from_transforms,
             have_transform,
             have_load,
             have_resolve_id,
@@ -1526,20 +1578,7 @@ pub fn tsconfig_file(config: &oj_config::OjConfig) -> Option<PathBuf> {
 
 /// The client environment's resolver, as the dev server builds it.
 pub fn client_resolver(root: &Path, config: &oj_config::OjConfig) -> OjResolver {
-    OjResolver::with_settings(
-        root,
-        oj_resolver::ResolveSettings {
-            conditions: oj_config::resolve_conditions(config, "client"),
-            alias: oj_config::resolve_alias(config, "client"),
-            dedupe: oj_config::environment_dedupe(config, "client"),
-            extensions: oj_config::resolve_extensions(config),
-            main_fields: oj_config::resolve_main_fields(config),
-            preserve_symlinks: oj_config::resolve_preserve_symlinks(config),
-            server: false,
-            tsconfig_paths: tsconfig_paths(config),
-            tsconfig_file: tsconfig_file(config),
-        },
-    )
+    OjResolver::with_settings(root, client_settings(config))
 }
 
 /// A dev environment's resolver for plugins (`this.resolve`, `this.load`), with
@@ -1588,6 +1627,133 @@ pub(crate) fn environment_resolver(
             tsconfig_file: tsconfig_file(config),
         },
     )
+}
+
+/// The client environment's resolve settings, as the dev server builds them.
+fn client_settings(config: &oj_config::OjConfig) -> oj_resolver::ResolveSettings {
+    oj_resolver::ResolveSettings {
+        conditions: oj_config::resolve_conditions(config, "client"),
+        alias: oj_config::resolve_alias(config, "client"),
+        dedupe: oj_config::environment_dedupe(config, "client"),
+        extensions: oj_config::resolve_extensions(config),
+        main_fields: oj_config::resolve_main_fields(config),
+        preserve_symlinks: oj_config::resolve_preserve_symlinks(config),
+        server: false,
+        tsconfig_paths: tsconfig_paths(config),
+        tsconfig_file: tsconfig_file(config),
+    }
+}
+
+/// Everything besides the source bytes that changes a module's compiled
+/// output, folded into the persistent module cache's salt. Metro's rule:
+/// hash the toolchain, not just the file. Covers, by content digest: the
+/// dependency epoch (lockfiles, patches, package.json, also the
+/// plugin-version epoch), the config graph (vite config plus every file it
+/// imported, an `oj.plugins.mjs`), every `tsconfig*.json` at the root, the
+/// PostCSS config and browserslist, and the resolver settings with alias targets
+/// hashed root- or workspace-relative so the salt is worktree-independent.
+fn module_cache_config_salt(
+    root: &Path,
+    settings: &oj_resolver::ResolveSettings,
+    config_path: Option<&Path>,
+) -> String {
+    // Spelled (uncanonicalized) workspace: alias targets come from config
+    // resolution against the root's own spelling, and the salt only needs
+    // internal consistency, not realpath identity.
+    let workspace = oj_cache::store::workspace_root(root);
+    let mut hasher = blake3::Hasher::new();
+    optimize::hash_lockfiles(root, &mut hasher);
+    // Every tsconfig at the root, not the top one alone: the resolver follows
+    // `references` and `extends`, and Vite's template keeps `paths` in
+    // tsconfig.app.json.
+    let mut inputs = vec![root.join("package.json")];
+    if let Ok(entries) = std::fs::read_dir(root) {
+        inputs.extend(entries.flatten().map(|e| e.path()).filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("tsconfig") && n.ends_with(".json"))
+        }));
+    }
+    inputs.extend(settings.tsconfig_file.iter().cloned());
+    // A plain stylesheet compiles through the app's PostCSS config and its
+    // browserslist targets, and its entry persists like a module's.
+    inputs.extend(crate::css_serve::find_postcss_config(root));
+    inputs.push(root.join(".browserslistrc"));
+    inputs.sort();
+    inputs.dedup();
+    for file in &inputs {
+        if let Ok(bytes) = std::fs::read(file) {
+            hasher.update(oj_cache::store::salt_key(root, &workspace, file).as_bytes());
+            hasher.update(&bytes);
+        }
+    }
+    // The plugin chain: the vite config and what it imports, and an
+    // `oj.plugins.mjs` when the app has one (which `plugin_source` runs in
+    // the vite config's place; its own imports are not recorded, so an edit
+    // to a file it imports is not a re-salt).
+    let mut config_files: Vec<PathBuf> = config_path.map(Path::to_path_buf).into_iter().collect();
+    if let Some(config) = config_path {
+        config_files.extend(plugins::config_dependencies_of(config));
+    }
+    config_files.extend(plugins::plugins_file(root));
+    config_files.sort();
+    config_files.dedup();
+    for file in &config_files {
+        if let Ok(bytes) = std::fs::read(file) {
+            let id = oj_cache::store::salt_key(root, &workspace, file);
+            hasher.update(id.as_bytes());
+            hasher.update(&bytes);
+        }
+    }
+    // Each list under its own tag, each entry NUL-terminated: two lists
+    // whose entries merely concatenate alike salt apart.
+    hasher.update(b"\0resolve");
+    for (tag, list) in [
+        (b"c" as &[u8], Some(&settings.conditions)),
+        (b"d", Some(&settings.dedupe)),
+        (b"e", settings.extensions.as_ref()),
+        (b"m", settings.main_fields.as_ref()),
+    ] {
+        hasher.update(b"\0");
+        hasher.update(tag);
+        for entry in list.into_iter().flatten() {
+            hasher.update(entry.as_bytes());
+            hasher.update(b"\0");
+        }
+    }
+    for (find, replacement) in &settings.alias {
+        hasher.update(b"a");
+        hasher.update(find.as_bytes());
+        hasher.update(b"=");
+        hasher
+            .update(oj_cache::store::salt_key(root, &workspace, Path::new(replacement)).as_bytes());
+    }
+    hasher.update(&[b's', settings.preserve_symlinks as u8]);
+    hasher.update(format!("\0tp={:?}", settings.tsconfig_paths).as_bytes());
+    if let Some(file) = &settings.tsconfig_file {
+        hasher.update(b"\0tf=");
+        hasher.update(oj_cache::store::salt_key(root, &workspace, file).as_bytes());
+    }
+    format!("cfg={}", hasher.finalize().to_hex())
+}
+
+/// Whether a stored entry's code or sourcemap names one of `dirs` as a path:
+/// the directory followed by a separator, so a root `/app` is not found in
+/// a route string `"/app-settings"`. A directory with no name of its own
+/// (`/`, the workspace of a sandbox image with a top-level `node_modules`)
+/// names nothing: every path would match it.
+pub(crate) fn names_checkout(stored: &CachedModule, dirs: &[&Path]) -> bool {
+    dirs.iter().any(|dir| {
+        if dir.file_name().is_none() {
+            return false;
+        }
+        let needle = format!("{}/", dir.to_string_lossy().trim_end_matches('/'));
+        stored.code.contains(&needle)
+            || stored
+                .map_json
+                .as_deref()
+                .is_some_and(|m| m.contains(&needle))
+    })
 }
 
 /// Feeds the unbundled Node SSR path, and the SSR build's externalization
@@ -1730,9 +1896,10 @@ fn optimized_deps(
     )
 }
 
-/// Plugin server events and the file watcher.
+/// Plugin server events, the cache writer thread and the file watcher.
 fn spawn_state_tasks(
     state: &Arc<ServerState>,
+    mut write_rx: tokio::sync::mpsc::Receiver<(String, Arc<CachedModule>)>,
     watch_rx: std::sync::mpsc::Receiver<WatchMsg>,
     watch_ready: tokio::sync::watch::Sender<bool>,
 ) {
@@ -1758,6 +1925,31 @@ fn spawn_state_tasks(
                         host.rpc_reply(rpc.id, result);
                     }
                 });
+            }
+        });
+    }
+    {
+        let state = Arc::clone(state);
+        std::thread::spawn(move || {
+            while let Some((key, module)) = write_rx.blocking_recv() {
+                // Disk gets the worktree-independent form (ws:/mono:
+                // relative metadata paths); memory keeps the absolute one.
+                let stored = module.relocated_for_store(&state.root, &state.workspace_root_dir);
+                // Debug info may name a checkout where the metadata does not (a
+                // file the compiler named by its real path): such an entry is
+                // this checkout's alone.
+                if names_checkout(&stored, &[&state.root, &state.workspace_root_dir]) {
+                    state.cache.put_local(&key, &stored);
+                    continue;
+                }
+                state.cache.put(&key, &stored);
+                // Push relocatable entries to the remote substituter (queued,
+                // never blocking this thread on the network).
+                if let Some(remote) = &state.remote_store {
+                    if stored.is_relocatable() {
+                        remote.push_module(&key, &stored);
+                    }
+                }
             }
         });
     }
@@ -2394,6 +2586,7 @@ impl DevServer {
         let (reload_tx, _) = broadcast::channel::<String>(64);
         let (crawl_tx, crawl_rx) = tokio::sync::watch::channel(false);
         let (watch_tx, watch_rx) = std::sync::mpsc::channel::<WatchMsg>();
+        let (write_tx, write_rx) = tokio::sync::mpsc::channel::<(String, Arc<CachedModule>)>(65536);
         let (watch_ready_tx, watch_ready) = tokio::sync::watch::channel(false);
         let public_dir = oj_config::public_dir(&config, &root);
         let css_resolve = oj_css::CssResolveConfig {
@@ -2444,6 +2637,8 @@ impl DevServer {
         let state = Arc::new(ServerState {
             engine_registry: engine_registry.clone(),
             root: root.clone(),
+            remote_store: store_remote::RemoteStore::from_env(),
+            workspace_root_dir: rewrite::workspace_of(&root),
             public_dir,
             vite_deps_prefix: optimize::vite_deps_url_prefix(
                 &root,
@@ -2456,6 +2651,42 @@ impl DevServer {
             ssr_resolver,
             ssr_external_resolver: Arc::new(ssr_external_resolver(&root, &config)),
             ssr_aliases: oj_config::resolve_alias(&config, "ssr"),
+            persistent_cache: self.store,
+            config_file: config_file.clone(),
+            cache: PersistentCache::new(oj_cache::cache_root(&root), env!("CARGO_PKG_VERSION"))
+                // Relocatable entries go to the shared per-user store, where
+                // worktree B hits what worktree A compiled; pinned entries
+                // (/@fs imports and friends) stay in this app's cache.
+                .with_shared(oj_cache::store::store_root().map(|s| s.join("modules")))
+                .with_salt_extra(&installed.digest)
+                // Everything else that shapes compiled output: the plugin
+                // chain and its options (config graph, lockfile epoch), the
+                // resolver config, tsconfig paths. A config edit is a clean
+                // miss, never a stale hit.
+                .with_salt_extra(&module_cache_config_salt(
+                    &root,
+                    &client_settings(&config),
+                    plugins::vite_config_file(&root, config_file.as_deref()).as_deref(),
+                ))
+                // A cached compile embeds the JSX runtime import; a changed
+                // importSource/runtime must not serve the old module.
+                .with_salt_extra(&format!("jsx={jsx:?}"))
+                // A cached module embeds its asset URLs (origin, base,
+                // inlined svgs).
+                .with_salt_extra(&format!(
+                    "asset-urls={:?}:{:?}:{:?}",
+                    config.server.as_ref().and_then(|s| s.origin.as_deref()),
+                    config.base,
+                    config.build.as_ref().map(|b| (
+                        b.assets_inline_limit,
+                        b.assets_inline_limit_envs.as_ref(),
+                        b.assets_inline_limit_fn,
+                    )),
+                )),
+            cache_writes: write_tx,
+            plugins_use_module_parsed: caps.use_module_parsed,
+            collector_plugins: caps.collects_from_transforms,
+            parsed_fired: Mutex::new(std::collections::HashSet::new()),
             memory: Mutex::new(MemoryCache::new(memory_cache_budget())),
             mtime_keys: Mutex::new(HashMap::new()),
             content: Arc::default(),
@@ -2603,7 +2834,10 @@ impl DevServer {
                 ))
             },
         });
-        spawn_state_tasks(&state, watch_rx, watch_ready_tx);
+        if state.persistent_cache && state.collector_plugins {
+            println!("oj: store: a plugin collects state from transforms; app modules compile each session, dependencies serve from the store");
+        }
+        spawn_state_tasks(&state, write_rx, watch_rx, watch_ready_tx);
         // A dep re-optimization that changed previously served chunks (or
         // whose batch failed) commits a new map: drop every compiled module
         // (their rewrites carry the old URLs) and reload the page, Vite's

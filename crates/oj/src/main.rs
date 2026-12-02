@@ -68,6 +68,20 @@ fn debug_with_scopes(debug: Option<&str>, scopes: &str) -> String {
 }
 
 #[derive(Subcommand)]
+enum StoreCommand {
+    /// Serve DIR as a remote oj store (the six-endpoint substituter).
+    Serve {
+        /// Directory holding the served entries (created if missing).
+        #[arg(long, default_value = "oj-store")]
+        dir: PathBuf,
+        #[arg(long, default_value_t = 5399)]
+        port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     Dev {
         root: Option<PathBuf>,
@@ -82,6 +96,13 @@ enum Command {
         /// Vite's `--mode` for the dev server (default `development`).
         #[arg(long)]
         mode: Option<String>,
+        /// Use the oj store: compiled modules persist, and build output (the
+        /// Start client bundle, codegen, V8 bytecode, dep URLs) is shared across
+        /// worktrees through the per-user store at `$XDG_CACHE_HOME/oj/store`
+        /// (else `~/.cache/oj/store`). An optional DIR relocates it (also
+        /// `OJ_STORE_DIR`, which `--store` exports for every child process).
+        #[arg(long, value_name = "DIR", num_args = 0..=1, require_equals = true)]
+        store: Option<Option<PathBuf>>,
         /// Compile modules on demand instead of eagerly crawling the whole graph
         /// on boot. Opt-in: the eager crawl pre-compiles in parallel and warms
         /// HMR, which is usually the faster default; --lazy suits apps that
@@ -97,6 +118,14 @@ enum Command {
         file: PathBuf,
         #[arg(long)]
         prod: bool,
+    },
+    /// The oj store's wire: serve a store directory over HTTP so worktrees,
+    /// CI, and sandboxes share one substituter. Reads are public unless
+    /// OJ_STORE_READ_TOKEN is set; writes require OJ_STORE_WRITE_TOKEN.
+    #[command(name = "store")]
+    Store {
+        #[command(subcommand)]
+        action: StoreCommand,
     },
     /// Internal: run an ES module on the embedded JS engine and print its
     /// default export as JSON. Used by oj's own tests (the napi symbols the
@@ -484,6 +513,33 @@ fn sniffed_manager_version(path: &std::path::Path, manager: &str, default_versio
     }
 }
 
+/// The store `--store` turns on: its DIR when given, else the `OJ_STORE_DIR`
+/// already in the environment (a CI job, a test harness pointing every oj at
+/// one store), else the user's cache dir.
+fn store_dir_for(
+    flag: Option<&std::path::Path>,
+    env: Option<PathBuf>,
+    default: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let non_empty = |p: PathBuf| (!p.as_os_str().is_empty()).then_some(p);
+    flag.map(std::path::Path::to_path_buf)
+        .and_then(non_empty)
+        .or_else(|| env.and_then(non_empty))
+        .or(default)
+}
+
+/// Where `--store` keeps the shared store when neither a DIR nor
+/// `OJ_STORE_DIR` says: `$XDG_CACHE_HOME/oj/store`, else
+/// `$HOME/.cache/oj/store`. Read before the env snapshot, like the other
+/// startup env access in `main`.
+fn default_store_dir() -> Option<PathBuf> {
+    let non_empty = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    if let Some(xdg) = non_empty("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(xdg).join("oj/store"));
+    }
+    non_empty("HOME").map(|home| PathBuf::from(home).join(".cache/oj/store"))
+}
+
 /// The root when none is named: the current directory, as in Vite
 /// (`config.root ? path.resolve(config.root) : process.cwd()`). A folder the
 /// app happens to hold, `playground/` say, is never picked in its place.
@@ -578,6 +634,26 @@ fn main() -> anyhow::Result<()> {
         reap_on_parent_death();
         std::env::remove_var(PARENT_PID_ENV);
     }
+    // `--store` turns the oj store on for this process and every child (the
+    // engine, the plugin host, one-shot builders all read OJ_STORE_DIR), so
+    // the store's dir is exported before the snapshot below: the given DIR,
+    // else the user's cache dir.
+    if let Command::Dev {
+        store: Some(store), ..
+    } = &cli.command
+    {
+        let dir = store_dir_for(
+            store.as_deref(),
+            std::env::var_os("OJ_STORE_DIR").map(PathBuf::from),
+            default_store_dir(),
+        );
+        match dir {
+            Some(dir) => std::env::set_var("OJ_STORE_DIR", dir),
+            None => eprintln!(
+                "oj: --store: no store directory (set OJ_STORE_DIR, XDG_CACHE_HOME or HOME)"
+            ),
+        }
+    }
     // The startup writes above are oj's only direct process-env access. Snapshot
     // the env now, still single-threaded: everything after reads `oj_env::get()`.
     oj_env::init();
@@ -633,6 +709,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
             host,
             config,
             mode,
+            store,
             lazy,
             typecheck,
         } => {
@@ -648,7 +725,17 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                 if runtime_env.is_some() {
                     eprintln!("oj: OJ_RUNTIME_ENV_KEYS is not applied to a TanStack Start app yet; the keys keep their literals");
                 }
-                start_dev::start_dev(root, port, host, config, mode, typecheck, rolldown).await
+                start_dev::start_dev(
+                    root,
+                    port,
+                    host,
+                    config,
+                    mode,
+                    typecheck,
+                    store.is_some(),
+                    rolldown,
+                )
+                .await
             } else {
                 oj_server::DevServer {
                     root,
@@ -658,6 +745,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                     lazy,
                     typecheck,
                     mode,
+                    store: store.is_some(),
                     runtime_env,
                     rolldown,
                 }
@@ -721,6 +809,15 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                 .context("engine-job result write")?;
             Ok(())
         }
+        Command::Store { action } => match action {
+            StoreCommand::Serve { dir, port, host } => {
+                if let Err(e) = oj_server::store_server::serve(dir, &host, port).await {
+                    eprintln!("oj store: {e}");
+                    std::process::exit(1);
+                }
+                Ok(())
+            }
+        },
         Command::Compile { file, prod } => {
             let source = std::fs::read_to_string(&file)
                 .with_context(|| format!("cannot read {}", file.display()))?;
@@ -928,6 +1025,74 @@ fn resolve_config_arg(root: &std::path::Path, config: Option<PathBuf>) -> Option
             root.join(cfg)
         }
     })
+}
+
+#[cfg(test)]
+mod store_flag_tests {
+    use super::*;
+    use clap::Parser;
+    use std::path::Path;
+
+    fn parse_dev(args: &[&str]) -> (Option<Option<PathBuf>>, Option<PathBuf>) {
+        let cli = Cli::try_parse_from(args).expect("parse");
+        match cli.command {
+            Command::Dev { store, root, .. } => (store, root),
+            _ => panic!("expected dev"),
+        }
+    }
+
+    #[test]
+    fn bare_store_enables_without_eating_the_root() {
+        let (store, root) = parse_dev(&["oj", "dev", "--store", "app"]);
+        assert_eq!(store, Some(None), "bare --store carries no dir");
+        assert_eq!(
+            root.as_deref(),
+            Some(Path::new("app")),
+            "the positional stays the root"
+        );
+    }
+
+    #[test]
+    fn store_with_a_dir_requires_equals_and_carries_it() {
+        let (store, root) = parse_dev(&["oj", "dev", "--store=/shared/oj", "app"]);
+        assert_eq!(store, Some(Some(PathBuf::from("/shared/oj"))));
+        assert_eq!(root.as_deref(), Some(Path::new("app")));
+    }
+
+    #[test]
+    fn absent_store_stays_none() {
+        let (store, _) = parse_dev(&["oj", "dev"]);
+        assert_eq!(store, None);
+    }
+
+    #[test]
+    fn the_store_dir_is_the_flags_then_the_environments_then_the_default() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let env = p("/env/store");
+        let default = p("/home/u/.cache/oj/store");
+        assert_eq!(
+            store_dir_for(Some(Path::new("/flag")), env.clone(), default.clone()),
+            p("/flag")
+        );
+        assert_eq!(
+            store_dir_for(None, env.clone(), default.clone()),
+            p("/env/store"),
+            "a bare --store keeps the store the environment names"
+        );
+        assert_eq!(
+            store_dir_for(Some(Path::new("")), env, default.clone()),
+            p("/env/store")
+        );
+        assert_eq!(store_dir_for(None, p(""), default.clone()), default);
+        assert_eq!(store_dir_for(None, None, None), None);
+    }
+
+    #[test]
+    fn the_old_cache_flags_are_gone() {
+        for flag in ["--enable-cache", "--no-cache"] {
+            assert!(Cli::try_parse_from(["oj", "dev", flag]).is_err(), "{flag}");
+        }
+    }
 }
 
 #[cfg(test)]

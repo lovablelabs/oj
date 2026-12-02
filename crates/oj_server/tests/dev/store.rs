@@ -1,0 +1,792 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Raphael Amorim
+
+//! The oj store under the dev server when the store itself misbehaves or is
+//! shared: a poisoned or corrupt entry, two servers on one store at once,
+//! and a compile input that changed between sessions. (A store that cannot
+//! be written or is deleted underneath is `oj_cache`'s to test: the run's
+//! store is every test's here.)
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::App;
+
+/// An app whose entry carries `marker`, so its store entries are this
+/// test's alone in the run's shared store.
+fn app(marker: &str) -> App {
+    App::new(&[
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "src/main.ts",
+            &format!(
+                "import {{ util }} from \"./util\";\nexport const main = util + \"-{marker}\";\n"
+            ),
+        ),
+        (
+            "src/util.ts",
+            &format!("export const util: string = \"util-{marker}\";\n"),
+        ),
+    ])
+}
+
+fn dev(app: &App) -> oj_server::DevServer {
+    oj_server::DevServer {
+        store: true,
+        ..app.dev()
+    }
+}
+
+/// The shared store's entries whose text contains `needle`.
+fn shared_entries(needle: &str) -> Vec<PathBuf> {
+    fn walk(dir: &std::path::Path, needle: &str, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                walk(&path, needle, out);
+            } else if path.extension().is_some_and(|x| x == "json")
+                && std::fs::read_to_string(&path).is_ok_and(|s| s.contains(needle))
+            {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&crate::store_modules_dir(), needle, &mut out);
+    out
+}
+
+/// Cache writes are asynchronous: waits until `needle` names at least
+/// `count` shared entries.
+async fn wait_for_entries(needle: &str, count: usize) -> Vec<PathBuf> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let found = shared_entries(needle);
+        if found.len() >= count {
+            return found;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{needle}: {} shared entries, wanted {count}",
+            found.len()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+// Garbage under a key, and an entry that names another checkout (a store
+// copied from elsewhere, another oj's write): the server serves a fresh
+// compile and the store ends up with a good entry, never the poison.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_poisoned_shared_entry_is_recompiled_not_served() {
+    let marker = "poison-store";
+    let app = app(marker);
+    {
+        let server = crate::serve(dev(&app)).await;
+        assert!(server.text("/src/main.ts").await.contains(marker));
+    }
+    let entries = wait_for_entries(marker, 1).await;
+    let entry = entries
+        .iter()
+        .find(|p| std::fs::read_to_string(p).unwrap().contains("util-"))
+        .cloned()
+        .unwrap_or_else(|| entries[0].clone());
+    let good = std::fs::read(&entry).unwrap();
+
+    for poison in [
+        b"{ not json at all".to_vec(),
+        good[..good.len() / 2].to_vec(),
+        serde_json::to_vec(&oj_cache::CachedModule {
+            code: "import x from \"/@fs//other/checkout/x.js\"; export const main = \"POISON\";"
+                .into(),
+            imports: vec!["/@fs//other/checkout/x.js".into()],
+            kind: "esm".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+    ] {
+        std::fs::write(&entry, &poison).unwrap();
+        let server = crate::serve(dev(&app)).await;
+        let main = server.text("/src/main.ts").await;
+        assert!(main.contains(marker), "{main}");
+        assert!(!main.contains("POISON"), "{main}");
+        assert!(!main.contains("/other/checkout"), "{main}");
+        drop(server);
+        // The poison is gone: removed on read, and the recompile rewrote it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let now = std::fs::read(&entry).unwrap_or_default();
+            if now != poison && !now.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the poisoned entry was neither removed nor rewritten"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let module: oj_cache::CachedModule =
+            serde_json::from_slice(&std::fs::read(&entry).unwrap()).unwrap();
+        assert!(module.is_relocatable());
+        assert!(!module.code.contains("POISON"));
+    }
+}
+
+// Two servers of two checkouts on one store at once, hammered in parallel:
+// both serve the same bytes for every module, whichever compiled first.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_servers_on_one_store_serve_identical_bytes() {
+    let marker = "twin-store";
+    let (a, b) = (app(marker), app(marker));
+    let extra: Vec<(String, String)> = (0..12)
+        .map(|i| {
+            (
+                format!("src/m{i}.ts"),
+                format!("import {{ util }} from \"./util\";\nexport const m{i} = util + {i};\n"),
+            )
+        })
+        .collect();
+    for app in [&a, &b] {
+        let files: Vec<(&str, &str)> = extra
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        app.write(&files);
+    }
+    let (sa, sb) = tokio::join!(crate::serve(dev(&a)), crate::serve(dev(&b)));
+    let mut urls = vec!["/src/main.ts".to_string(), "/src/util.ts".to_string()];
+    urls.extend((0..12).map(|i| format!("/src/m{i}.ts")));
+    async fn fetch_all(server: &crate::Server, urls: Vec<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        for url in urls {
+            out.push(server.text(&url).await);
+        }
+        out
+    }
+    for round in 0..3 {
+        let (from_a, from_b) = tokio::join!(
+            fetch_all(&sa, urls.clone()),
+            fetch_all(&sb, urls.iter().rev().cloned().collect::<Vec<_>>())
+        );
+        let from_b: Vec<String> = from_b.into_iter().rev().collect();
+        for ((url, ta), tb) in urls.iter().zip(&from_a).zip(&from_b) {
+            assert_eq!(ta, tb, "round {round}: {url} differs between the servers");
+            if url.ends_with("main.ts") || url.ends_with("util.ts") {
+                assert!(ta.contains(marker), "{url}: {ta}");
+            } else {
+                assert!(ta.contains("util"), "{url}: {ta}");
+            }
+            for root in [&a.root, &b.root] {
+                let root = root.to_string_lossy();
+                assert!(!ta.contains(&*root), "{url} names the checkout {root}");
+            }
+        }
+    }
+    drop((sa, sb));
+    // Each module is one shared entry: the twin never wrote a duplicate.
+    let entries = wait_for_entries(marker, 1).await;
+    let mut codes: Vec<String> = entries
+        .iter()
+        .map(|p| {
+            serde_json::from_slice::<oj_cache::CachedModule>(&std::fs::read(p).unwrap())
+                .unwrap()
+                .code
+        })
+        .collect();
+    let total = codes.len();
+    codes.sort();
+    codes.dedup();
+    assert_eq!(
+        codes.len(),
+        total,
+        "two entries hold the same compiled bytes"
+    );
+}
+
+// A compile input outside the module changed between sessions (tsconfig,
+// package.json, the config graph: the salt of every key): the second session
+// misses, compiles under its own key and leaves both entries in the store,
+// never a stale hit under the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_config_edit_between_sessions_is_a_miss() {
+    let marker = "config-salt-store";
+    let app = app(marker);
+    app.write(&[("tsconfig.json", "{\"compilerOptions\":{}}")]);
+    let session = || async {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/main.ts").await
+    };
+    let first = session().await;
+    // Both modules name the marker (util's string, main's suffix).
+    let before = wait_for_entries(marker, 2).await.len();
+    assert_eq!(session().await, first, "an unchanged session hits");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(shared_entries(marker).len(), before, "a hit writes nothing");
+    app.write(&[(
+        "tsconfig.json",
+        "{\"compilerOptions\":{\"useDefineForClassFields\":true}}",
+    )]);
+    assert_eq!(session().await, first, "the same source still serves");
+    let after = wait_for_entries(marker, before + 2).await;
+    assert_eq!(
+        after.len(),
+        before + 2,
+        "both modules again, under the new salt"
+    );
+    app.write(&[("package.json", "{\"name\":\"renamed\"}")]);
+    session().await;
+    assert_eq!(
+        wait_for_entries(marker, before + 4).await.len(),
+        before + 4,
+        "package.json is in the salt too"
+    );
+}
+
+/// A checkout laid out as a workspace: a hoisted `node_modules` above the
+/// app, as pnpm and yarn workspaces leave it. `App::new`'s dir is the
+/// workspace; the app the server runs is `mono/app` under it.
+fn workspace_app(marker: &str) -> (App, PathBuf) {
+    let app = App::new(&[
+        (
+            "mono/node_modules/hoisted/package.json",
+            r#"{"name":"hoisted","version":"1.0.0","type":"module","main":"index.js"}"#,
+        ),
+        (
+            "mono/node_modules/hoisted/index.js",
+            "export const hoisted = \"hoisted\";\n",
+        ),
+        ("mono/node_modules/hoisted/data.json", "{\"n\":1}\n"),
+        (
+            "mono/app/package.json",
+            r#"{"name":"app","version":"1.0.0"}"#,
+        ),
+        (
+            "mono/app/index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "mono/app/src/main.ts",
+            &format!(
+                "import {{ hoisted }} from \"hoisted\";\nimport data from \"hoisted/data.json\";\nexport const main = hoisted + data.n + \"-{marker}\";\n"
+            ),
+        ),
+        ("secret.txt", "not for serving\n"),
+    ]);
+    let root = app.root.join("mono/app");
+    (app, root)
+}
+
+fn dev_at(app: &App, root: &std::path::Path) -> oj_server::DevServer {
+    oj_server::DevServer {
+        root: root.to_path_buf(),
+        store: true,
+        ..app.dev()
+    }
+}
+
+// A file of a dependency hoisted above the app root that the optimizer
+// leaves alone (its JSON) is served at `/@fs/@mono/<rel>`, the same URL in
+// every checkout of the workspace, so the importer's entry is shared: the
+// second checkout serves the first's bytes and writes no entry of its own,
+// and the hoisted file serves under that URL in both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hoisted_dependency_is_shared_across_workspace_checkouts() {
+    let marker = "hoisted-store";
+    let (a, root_a) = workspace_app(marker);
+    let (b, root_b) = workspace_app(marker);
+    let main_a = {
+        let server = crate::serve(dev_at(&a, &root_a)).await;
+        let main = server.text("/src/main.ts").await;
+        assert!(
+            main.contains("/@fs/@mono/node_modules/hoisted/data.json"),
+            "the hoisted import is workspace-relative:\n{main}"
+        );
+        assert!(!main.contains(&*a.root.to_string_lossy()), "{main}");
+        let dep = server
+            .get("/@fs/@mono/node_modules/hoisted/data.json")
+            .await;
+        assert_eq!(dep.status, 200);
+        main
+    };
+    let before = wait_for_entries(marker, 1).await.len();
+    let server = crate::serve(dev_at(&b, &root_b)).await;
+    assert_eq!(
+        server.text("/src/main.ts").await,
+        main_a,
+        "the second checkout serves the first's bytes"
+    );
+    let dep = server
+        .get("/@fs/@mono/node_modules/hoisted/data.json")
+        .await;
+    assert_eq!(
+        dep.status, 200,
+        "the @mono URL resolves against B's workspace"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        shared_entries(marker).len(),
+        before,
+        "B compiled main.ts again"
+    );
+}
+
+// `/@fs/@mono/` resolves against the workspace, never past it: a traversal
+// that would reach a file beside the workspace is refused like any other
+// `/@fs` path outside the allow list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mono_url_cannot_climb_out_of_the_workspace() {
+    let (app, root) = workspace_app("mono-traversal");
+    let server = crate::serve(dev_at(&app, &root)).await;
+    server.text("/src/main.ts").await;
+    for url in [
+        "/@fs/@mono/../secret.txt",
+        "/@fs/@mono/node_modules/../../secret.txt",
+        "/@fs/@mono/%2e%2e/secret.txt",
+    ] {
+        let response = server.get(url).await;
+        assert_ne!(
+            response.status, 200,
+            "{url} served a file outside the workspace"
+        );
+        assert!(
+            !response.body.contains("not for serving"),
+            "{url} leaked the file"
+        );
+    }
+}
+
+/// The `/@oj-deps/` URLs a served module imports.
+fn dep_urls(code: &str) -> Vec<String> {
+    code.split('"')
+        .filter(|s| s.starts_with("/@oj-deps/"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// An app with a pre-bundled dependency of its own, `served-dep`, whose
+/// entry `src/main.ts` imports it.
+fn dep_app(marker: &str, dep_body: &str) -> App {
+    App::new(&[
+        ("package.json", r#"{"name":"dep-urls","version":"1.0.0"}"#),
+        (
+            "node_modules/served-dep/package.json",
+            r#"{"name":"served-dep","version":"1.0.0","type":"module","main":"index.js"}"#,
+        ),
+        ("node_modules/served-dep/index.js", dep_body),
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "src/main.ts",
+            &format!(
+                "import {{ dep }} from \"served-dep\";\nexport const main = dep + \"-{marker}\";\n"
+            ),
+        ),
+    ])
+}
+
+/// The dep URLs `main.ts` imports once the optimizer committed its bundle
+/// (the URLs are provisional until then).
+async fn committed_dep_urls(server: &crate::Server, app: &App) -> Vec<String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let urls = dep_urls(&server.text("/src/main.ts").await);
+        let manifest = oj_cache::cache_root(&app.root).join("deps");
+        let committed = std::fs::read_dir(&manifest)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".json"));
+        if committed && !urls.is_empty() {
+            return urls;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the optimizer never committed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+// Two checkouts bundle the same dependency bytes: with the ledger in the
+// store, both mint the same immutable URLs, so the modules compiled against
+// them are one entry. A checkout whose dependency differs never serves its
+// bytes under a URL the others hand out.
+#[tokio::test(flavor = "multi_thread")]
+async fn checkouts_bundling_the_same_dependency_mint_the_same_urls() {
+    let marker = "dep-urls-store";
+    let same = "export const dep = 1;\n";
+    let (a, b) = (dep_app(marker, same), dep_app(marker, same));
+    let urls_a = {
+        let server = crate::serve(dev(&a)).await;
+        committed_dep_urls(&server, &a).await
+    };
+    let urls_b = {
+        let server = crate::serve(dev(&b)).await;
+        committed_dep_urls(&server, &b).await
+    };
+    assert_eq!(urls_a, urls_b, "same bytes, same URLs across checkouts");
+    let other = dep_app(marker, "export const dep = 2;\n");
+    let server = crate::serve(dev(&other)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let urls_other = loop {
+        let urls = committed_dep_urls(&server, &other).await;
+        if urls.iter().all(|u| !urls_a.contains(u)) {
+            break urls;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "other bytes kept a URL the first checkouts serve: {urls:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(urls_other.len(), urls_a.len());
+    assert!(server.text(&urls_other[0]).await.contains("2"));
+}
+
+// An `import.meta.glob` expansion is a store entry's input too: a file added
+// under the pattern while no server ran makes the next session's hit a miss
+// (the glob row re-expands against this checkout), never a stale listing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_added_under_a_glob_between_sessions_is_a_miss() {
+    let marker = "glob-trace-store";
+    let app = App::new(&[
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "src/main.ts",
+            &format!("export const pages = import.meta.glob(\"./pages/*.ts\");\nexport const tag = \"{marker}\";\n"),
+        ),
+        ("src/pages/a.ts", "export default 1;\n"),
+    ]);
+    let first = {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/main.ts").await
+    };
+    assert!(first.contains("./pages/a.ts"), "{first}");
+    assert!(!first.contains("./pages/b.ts"));
+    wait_for_entries(marker, 1).await;
+    app.write(&[("src/pages/b.ts", "export default 2;\n")]);
+    let server = crate::serve(dev(&app)).await;
+    let second = server.text("/src/main.ts").await;
+    assert!(
+        second.contains("./pages/b.ts"),
+        "the stored expansion was served without the new page:\n{second}"
+    );
+}
+
+/// A config whose plugin reads an optional side file during `transform` and
+/// takes a default when it is missing: `transforms.log` counts its runs.
+const OPTIONAL_THEME_PLUGIN: &str = r#"import fs from "node:fs";
+const here = new URL(".", import.meta.url).pathname;
+export default {
+  plugins: [{
+    name: "optional-theme",
+    transform(code, id) {
+      if (!id.split("?")[0].endsWith("/src/main.ts")) return null;
+      fs.appendFileSync(here + "transforms.log", id + "\n");
+      let theme = "default";
+      try {
+        theme = fs.readFileSync(here + "theme.txt", "utf8").trim();
+      } catch {}
+      return { code: code.replace("__THEME__", theme), map: null };
+    },
+  }],
+};
+"#;
+
+fn transforms(app: &App) -> usize {
+    std::fs::read_to_string(app.root.join("transforms.log"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+// A side file the plugin looked for and did not find is an input of the
+// entry too: the fallback it took is baked in. Creating the file between
+// sessions is a miss (the row records the absence), so the next session
+// transforms again and serves the file's value, as Vite would.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_file_created_after_a_transform_missed_it_is_a_miss() {
+    let marker = "optional-theme-store";
+    let app = App::new(&[
+        ("vite.config.mjs", OPTIONAL_THEME_PLUGIN),
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "src/main.ts",
+            &format!("export const theme = \"__THEME__-{marker}\";\n"),
+        ),
+    ]);
+    let session = || async {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/main.ts").await
+    };
+    let first = session().await;
+    assert!(first.contains(&format!("default-{marker}")), "{first}");
+    assert_eq!(transforms(&app), 1);
+    wait_for_entries(marker, 1).await;
+    assert!(session().await.contains(&format!("default-{marker}")));
+    assert_eq!(transforms(&app), 1, "a warm hit runs no transform");
+    app.write(&[("theme.txt", "dark\n")]);
+    let third = session().await;
+    assert!(
+        third.contains(&format!("dark-{marker}")),
+        "the entry compiled without the file was served after it appeared:\n{third}"
+    );
+    assert_eq!(transforms(&app), 2);
+    // The file read is now a traced input: an edit misses too.
+    wait_for_entries(&format!("dark-{marker}"), 1).await;
+    app.write(&[("theme.txt", "light\n")]);
+    assert!(session().await.contains(&format!("light-{marker}")));
+    assert_eq!(transforms(&app), 3);
+}
+
+// A plugin that collects state from every module's transform (UnoCSS's
+// shape) sees no module a persistent hit skips: with one active, app modules
+// compile each session and are never persisted; the session still works.
+#[tokio::test(flavor = "multi_thread")]
+async fn app_modules_compile_each_session_under_a_collector_plugin() {
+    let marker = "collector-store";
+    let app = App::new(&[
+        (
+            "vite.config.mjs",
+            r#"import fs from "node:fs";
+const here = new URL(".", import.meta.url).pathname;
+export default {
+  plugins: [{
+    name: "unocss:collector",
+    transform(code, id) {
+      if (id.split("?")[0].endsWith("/src/main.ts")) fs.appendFileSync(here + "transforms.log", id + "\n");
+      return null;
+    },
+  }],
+};
+"#,
+        ),
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "src/main.ts",
+            &format!("export const main = \"{marker}\";\n"),
+        ),
+    ]);
+    for session in 1..=3 {
+        let server = crate::serve(dev(&app)).await;
+        assert!(server.text("/src/main.ts").await.contains(marker));
+        assert_eq!(
+            transforms(&app),
+            session,
+            "session {session} transformed afresh"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        shared_entries(marker).is_empty(),
+        "an app module was persisted under a collector plugin"
+    );
+}
+
+// A source file outside the app root but in the workspace (a monorepo
+// package) is named by its `/@fs/@mono/<rel>` url in its own debug info
+// (the sourcemap's `sources`), so its entry carries no checkout's path, goes
+// to the shared store, and the second checkout hits it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_package_source_is_path_free_and_shared() {
+    let marker = "ws-package-store";
+    let checkout =
+        || {
+            App::new(&[
+            ("mono/node_modules/.keep", ""),
+            (
+                "mono/packages/ui/label.ts",
+                &format!("export const label: string = \"{marker}\";\n"),
+            ),
+            ("mono/app/package.json", r#"{"name":"app","version":"1.0.0"}"#),
+            (
+                "mono/app/index.html",
+                "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+            ),
+            (
+                "mono/app/src/main.ts",
+                "import { label } from \"../../packages/ui/label\";\nexport const main = label;\n",
+            ),
+        ])
+        };
+    let (a, b) = (checkout(), checkout());
+    let url = "/@fs/@mono/packages/ui/label.ts";
+    let label_a = {
+        let server = crate::serve(dev_at(&a, &a.root.join("mono/app"))).await;
+        let main = server.text("/src/main.ts").await;
+        assert!(main.contains(url), "{main}");
+        let label = server.get(url).await;
+        assert_eq!(label.status, 200, "{}", label.body);
+        assert!(label.body.contains(marker));
+        label.body
+    };
+    let entries = wait_for_entries(marker, 1).await;
+    let package = entries
+        .iter()
+        .map(|p| {
+            serde_json::from_slice::<oj_cache::CachedModule>(&std::fs::read(p).unwrap()).unwrap()
+        })
+        .find(|m| m.code.contains("label"))
+        .expect("the package's entry is in the shared store");
+    let map = package.map_json.clone().unwrap_or_default();
+    assert!(map.contains(url), "the map names the served url: {map}");
+    for root in [&a.root, &b.root] {
+        let root = root.to_string_lossy();
+        assert!(!map.contains(&*root), "the map names {root}: {map}");
+        assert!(!package.code.contains(&*root));
+    }
+    let before = entries.len();
+    let server = crate::serve(dev_at(&b, &b.root.join("mono/app"))).await;
+    server.text("/src/main.ts").await;
+    assert_eq!(server.get(url).await.body, label_a, "B serves A's bytes");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        shared_entries(marker).len(),
+        before,
+        "B compiled the package again"
+    );
+}
+
+// An import the entry resolved to a file that moved since (`./util` to
+// `util/index.ts` on a branch switch, the importer untouched): the next
+// session misses, resolves anew and serves the file where it is, instead of
+// a hit whose import 404s.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_whose_target_moved_between_sessions_is_a_miss() {
+    let marker = "moved-import-store";
+    let app = app(marker);
+    let first = {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/main.ts").await
+    };
+    assert!(first.contains("\"/src/util.ts\""), "{first}");
+    wait_for_entries(marker, 2).await;
+    std::fs::create_dir_all(app.root.join("src/util")).unwrap();
+    std::fs::rename(
+        app.root.join("src/util.ts"),
+        app.root.join("src/util/index.ts"),
+    )
+    .unwrap();
+    let server = crate::serve(dev(&app)).await;
+    let second = server.text("/src/main.ts").await;
+    assert!(
+        second.contains("\"/src/util/index.ts\""),
+        "the entry with the old resolution was served:\n{second}"
+    );
+    assert_eq!(server.get("/src/util/index.ts").await.status, 200);
+}
+
+/// A config whose plugin rewrites the side file it reads during
+/// `transform`: the entry's output comes from the file as it was, its
+/// digest from the file as it is.
+const REWRITING_THEME_PLUGIN: &str = r#"import fs from "node:fs";
+const here = new URL(".", import.meta.url).pathname;
+export default {
+  plugins: [{
+    name: "rewriting-theme",
+    transform(code, id) {
+      if (!id.split("?")[0].endsWith("/src/main.ts")) return null;
+      const theme = fs.readFileSync(here + "theme.txt", "utf8").trim();
+      fs.writeFileSync(here + "theme.txt", theme + "+");
+      return { code: code.replace("__THEME__", theme), map: null };
+    },
+  }],
+};
+"#;
+
+// A side file written while the transform that read it ran (here by the
+// transform itself; an editor's save in the same instant is the same race)
+// is digested as it is now, next to output built from what it was. Such an
+// entry is never persisted: the next session transforms again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_file_written_during_its_transform_is_not_persisted() {
+    let marker = "unsettled-theme-store";
+    let app = App::new(&[
+        ("vite.config.mjs", REWRITING_THEME_PLUGIN),
+        ("theme.txt", "dark\n"),
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "src/main.ts",
+            &format!("export const theme = \"__THEME__-{marker}\";\n"),
+        ),
+    ]);
+    let session = || async {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/main.ts").await
+    };
+    assert!(session().await.contains(&format!("dark-{marker}")));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        shared_entries(marker).is_empty(),
+        "an entry whose side file was written under it was persisted"
+    );
+    assert!(!crate::warm_transform_virtual::cached_module_contains(
+        &oj_cache::cache_root(&app.root),
+        marker
+    ));
+    let second = session().await;
+    assert!(
+        second.contains(&format!("dark+-{marker}")),
+        "the entry built from the older file was served:\n{second}"
+    );
+}
+
+// The app's plugin file is in the salt when it is an `oj.plugins.mjs` (run
+// in a vite config's place): an edit to it between sessions is a miss, and
+// the edited plugin's output is served.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oj_plugins_file_edit_between_sessions_is_a_miss() {
+    let marker = "oj-plugins-salt-store";
+    let plugin = |tag: &str| {
+        format!(
+            r#"export default [{{
+  name: "tagger",
+  transform(code, id) {{
+    if (!id.split("?")[0].endsWith("/src/main.ts")) return null;
+    return {{ code: code.replace("__TAG__", "{tag}"), map: null }};
+  }},
+}}];
+"#
+        )
+    };
+    let app = App::new(&[
+        ("oj.plugins.mjs", &plugin("one")),
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "src/main.ts",
+            &format!("export const tag = \"__TAG__-{marker}\";\n"),
+        ),
+    ]);
+    let session = || async {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/main.ts").await
+    };
+    assert!(session().await.contains(&format!("one-{marker}")));
+    wait_for_entries(marker, 1).await;
+    app.write(&[("oj.plugins.mjs", &plugin("two"))]);
+    let second = session().await;
+    assert!(
+        second.contains(&format!("two-{marker}")),
+        "the entry of the old plugin file was served:\n{second}"
+    );
+}

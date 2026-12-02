@@ -105,7 +105,7 @@ fn crawl_url(import: &str) -> String {
 fn crawl_file(state: &ServerState, url: &str) -> Option<PathBuf> {
     let url = url.split('?').next().unwrap_or(url);
     let file = if let Some(abs) = url.strip_prefix("/@fs") {
-        let f = PathBuf::from(abs);
+        let f = crate::rewrite::fs_url_to_path(&state.workspace_root_dir, abs);
         let allowed = state
             .fs_allow
             .lock()
