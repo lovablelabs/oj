@@ -4,9 +4,11 @@
 // CSS module class names are Vite's, in dev and in the build: postcss-modules'
 // default `_${local}_${hash}_${line}`, the hash over the sheet Vite hands
 // PostCSS (a Sass module's over the Sass output), the line of the first
-// `.${local}` in it. The expected names were recorded from Vite 8.3.5; when
-// the start-app fixture's Vite is installed, the plain-CSS modules are also
-// built with it here and must agree.
+// `.${local}` in it, or the sheet's line count when there is none (an id, a
+// keyframes name: postcss-modules 9.1's `slice(0, -1)`, from Vite 8.4.0 on). The
+// expected names were recorded from Vite 8.4.0; when the start-app fixture's
+// Vite is installed, the plain-CSS modules are also built with it here and
+// must agree.
 
 import { spawn, execSync } from "node:child_process";
 import fs from "node:fs";
@@ -38,9 +40,9 @@ const VITE = {
     a: "_a_hn2ce_1",
     b: "_b_hn2ce_3",
     c: "_c_hn2ce_4 _a_hn2ce_1",
-    main: "_main_hn2ce_1",
+    main: "_main_hn2ce_7",
     d: "_d_hn2ce_7",
-    spin: "_spin_hn2ce_1",
+    spin: "_spin_hn2ce_7",
   },
   "crlf.module.css": { x: "_x_1kb7v_1", y: "_y_1kb7v_7" },
   "prefix.module.css": { "btn-primary": "_btn-primary_n9bj6_1", btn: "_btn_n9bj6_1" },

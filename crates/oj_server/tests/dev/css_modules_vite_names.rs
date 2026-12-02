@@ -4,8 +4,10 @@
 //! A CSS module's class map in dev is the one Vite serves: postcss-modules'
 //! default `_${local}_${hash}_${line}`, the hash over the sheet Vite hands
 //! PostCSS (a Sass module's over the Sass output), the line of the first
-//! `.${local}` in it. The names were recorded from Vite 8.3.5; the build half
-//! and a live-Vite check live in e2e/css-modules-vite-names.mjs.
+//! `.${local}` in it, or the sheet's line count when there is none (an id, a
+//! keyframes name: postcss-modules 9.1's `slice(0, -1)`, from Vite 8.4.0 on).
+//! The names were recorded from Vite 8.4.0; the build half and a live-Vite
+//! check live in e2e/css-modules-vite-names.mjs.
 
 use crate::{App, INDEX_HTML};
 
@@ -30,8 +32,8 @@ const SHEETS: &[Sheet] = &[
             ("b", "_b_hn2ce_3"),
             ("c", "_c_hn2ce_4 _a_hn2ce_1"),
             ("d", "_d_hn2ce_7"),
-            ("main", "_main_hn2ce_1"),
-            ("spin", "_spin_hn2ce_1"),
+            ("main", "_main_hn2ce_7"),
+            ("spin", "_spin_hn2ce_7"),
         ],
     ),
     (
