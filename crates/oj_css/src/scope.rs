@@ -968,13 +968,13 @@ mod tests {
 ._a_{h}_10._b_{h}_10 {{ color: red; }}\n\
 ._\\31 0_{h}_11 {{ color: red; }}\n\
 [class=\"attr\"] {{ color: red; }}\n\
-._anim1_{h}_13 {{ animation: 1s ease-in-out infinite alternate _spin_{h}_1; }}\n\
-._anim2_{h}_14 {{ animation: _spin2_{h}_1 1s, none; }}\n\
-._anim3_{h}_15 {{ animation-name: _spin_{h}_1, _spin3_{h}_1; }}\n\
+._anim1_{h}_13 {{ animation: 1s ease-in-out infinite alternate _spin_{h}_21; }}\n\
+._anim2_{h}_14 {{ animation: _spin2_{h}_21 1s, none; }}\n\
+._anim3_{h}_15 {{ animation-name: _spin_{h}_21, _spin3_{h}_21; }}\n\
 ._anim4_{h}_16 {{ animation: none; }}\n\
-._anim5_{h}_17 {{ -webkit-animation: _spin_{h}_1 1s; }}\n\
-@keyframes _spin_{h}_1 {{ to {{ opacity: 1; }} }}\n\
-@-webkit-keyframes _spin3_{h}_1 {{ to {{ opacity: 1; }} }}\n\
+._anim5_{h}_17 {{ -webkit-animation: _spin_{h}_21 1s; }}\n\
+@keyframes _spin_{h}_21 {{ to {{ opacity: 1; }} }}\n\
+@-webkit-keyframes _spin3_{h}_21 {{ to {{ opacity: 1; }} }}\n\
 ._vt_{h}_20 {{ view-transition-name: hero; grid-area: main; container-name: sidebar; }}\n\
 ._cap_{h}_21 {{ font-family: Arial; }}\n"
         );
@@ -1089,7 +1089,7 @@ mod tests {
         let h = hash(src);
         assert_eq!(
             out.css,
-            format!("@keyframes spin{{to{{opacity:1}}}}\n@keyframes _glow_{h}_1 {{}}\n")
+            format!("@keyframes spin{{to{{opacity:1}}}}\n@keyframes _glow_{h}_2 {{}}\n")
         );
         assert_eq!(out.order, [Walk::Keyframes("glow".to_string())]);
     }

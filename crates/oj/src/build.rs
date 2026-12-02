@@ -13820,7 +13820,7 @@ pub(crate) fn apply_preload_helper(
         let map_path = out_dir.join(format!("{file}.map"));
         if let Ok(map) = fs::read_to_string(&map_path) {
             if let Some(shifted) =
-                vite_preload::shift_sourcemap(&map, &code, &spans, inserted, true)
+                vite_preload::shift_sourcemap(&map, &code, &file, &spans, inserted, true)
             {
                 fs::write(&map_path, shifted)?;
             }
@@ -13829,7 +13829,7 @@ pub(crate) fn apply_preload_helper(
             // comment goes (the newline before it stays, as the regex replace
             // leaves it) and the remapped map is appended as a data URL.
             if let Some(shifted) =
-                vite_preload::shift_sourcemap(&map, &code, &spans, inserted, false)
+                vite_preload::shift_sourcemap(&map, &code, &file, &spans, inserted, false)
             {
                 if let Some(at) = written.rfind(INLINE_SOURCEMAP_COMMENT_HEAD) {
                     written.truncate(at);

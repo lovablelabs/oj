@@ -797,10 +797,320 @@ pub(crate) fn fill_preload_markers<'d>(
     })
 }
 
-/// The chunk's sourcemap after `fill_preload_markers`: each replaced span's
-/// width change shifts what follows it on its line, and a table line inserted
-/// at `inserted` moves that line and the ones after it down one.
+/// The chunk's sourcemap after `fill_preload_markers`, as Vite 8.4's
+/// `SourcemapEditor.generateMap` makes it: rolldown's map moved by the edits
+/// ([`shift_map_for_edits`]) or, for an edit that spans lines, traced through
+/// a map of the edits as 8.3 traced every one (`combineSourcemaps`,
+/// [`retrace_sourcemap`]). `spans` are each edit's `(start, end, replacement
+/// length)` in `code`, `inserted` the line the one-line table went in at,
+/// `file` the chunk's name (the map's `file` when it has none).
 pub(crate) fn shift_sourcemap(
+    map_json: &str,
+    code: &str,
+    file: &str,
+    spans: &[(usize, usize, usize)],
+    inserted: Option<u32>,
+    keep_debug_id: bool,
+) -> Option<String> {
+    shift_map_for_edits(map_json, code, file, spans, inserted)
+        .or_else(|| retrace_sourcemap(map_json, code, spans, inserted, keep_debug_id))
+}
+
+/// A decoded mapping segment: `[column]`, `[column, source, line, column]`
+/// or that with a name, absolute, as @jridgewell/sourcemap-codec decodes it.
+type Segment = Vec<i64>;
+
+/// Vite's `shiftSourcemapForEdits` (utils.ts): on each edited line the
+/// segments move by the edits' width changes, the segments inside a replaced
+/// span go but for the last, which stands at the span's end unless a segment
+/// does already (`shiftSegments`); an empty line goes in where the table
+/// went; and the segments `combineSourcemaps` would have left out go, with
+/// the names no segment uses (`removeRedundantSegments`). The map is
+/// rolldown's with `names` and `mappings` replaced (`{ ...map, names,
+/// mappings }`): its keys in their order, every source it listed, its
+/// `debugId`, and `file` set to the chunk's name when it had none. None
+/// when an edit spans lines (the `Promise.resolve({})` of a multi-line
+/// import), which Vite traces instead.
+fn shift_map_for_edits(
+    map_json: &str,
+    code: &str,
+    file: &str,
+    spans: &[(usize, usize, usize)],
+    inserted: Option<u32>,
+) -> Option<String> {
+    let mut map: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(map_json).ok()?;
+    let mappings = map.get("mappings")?.as_str()?.to_string();
+    let names: Vec<serde_json::Value> = map
+        .get("names")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    // (start column, end column, added length) per line, in UTF-16 units as
+    // the JS string indexes them; Vite walks `code` by `\n` alone.
+    let mut edits: Vec<(usize, usize, usize)> = spans.to_vec();
+    edits.sort_by_key(|e| e.0);
+    let mut by_line: std::collections::HashMap<u32, Vec<(i64, i64, i64)>> =
+        std::collections::HashMap::new();
+    let mut line = 0u32;
+    let mut line_start = 0usize;
+    let mut next_newline = code.find('\n');
+    for &(start, end, new_len) in &edits {
+        while let Some(at) = next_newline {
+            if at >= start {
+                break;
+            }
+            line += 1;
+            line_start = at + 1;
+            next_newline = code[line_start..].find('\n').map(|i| i + line_start);
+        }
+        if next_newline.is_some_and(|at| at < end) {
+            return None;
+        }
+        let start_col = code[line_start..start].encode_utf16().count() as i64;
+        let end_col = code[line_start..end].encode_utf16().count() as i64;
+        by_line.entry(line).or_default().push((
+            start_col,
+            end_col,
+            new_len as i64 - (end_col - start_col),
+        ));
+    }
+    let mut lines: Vec<Vec<Segment>> = Vec::new();
+    for (i, segments) in decode_mappings(&mappings).into_iter().enumerate() {
+        if inserted == Some(i as u32) {
+            lines.push(Vec::new());
+        }
+        lines.push(match by_line.get(&(i as u32)) {
+            Some(edits) => shift_segments(segments, edits),
+            None => segments,
+        });
+    }
+    let names = remove_redundant_segments(&mut lines, &names);
+    map.insert("names".into(), serde_json::Value::Array(names));
+    map.insert(
+        "mappings".into(),
+        serde_json::json!(encode_mappings(&lines)),
+    );
+    // `map.file = originalFile || chunk.fileName`: a new key lands last.
+    if !map
+        .get("file")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|f| !f.is_empty())
+    {
+        map.insert("file".into(), serde_json::json!(file));
+    }
+    Some(serde_json::Value::Object(map).to_string())
+}
+
+/// Vite's `shiftSegments`: `edits` are `(start, end, added)` columns of
+/// one line, by start.
+fn shift_segments(segments: Vec<Segment>, edits: &[(i64, i64, i64)]) -> Vec<Segment> {
+    let mut shifted: Vec<Segment> = Vec::with_capacity(segments.len());
+    let mut e = 0usize;
+    let mut delta = 0i64;
+    // The last segment inside a replaced span, which the map used for the
+    // code after the span unless another segment starts there.
+    let mut inside: Option<Segment> = None;
+    let pass_edit = |next_column: i64,
+                     e: &mut usize,
+                     delta: &mut i64,
+                     inside: &mut Option<Segment>,
+                     shifted: &mut Vec<Segment>| {
+        let (_, end, added) = edits[*e];
+        *e += 1;
+        *delta += added;
+        if let Some(mut segment) = inside.take() {
+            if next_column != end {
+                segment[0] = end + *delta;
+                shifted.push(segment);
+            }
+        }
+    };
+    for mut segment in segments {
+        let column = segment[0];
+        while e < edits.len() && edits[e].1 <= column {
+            pass_edit(column, &mut e, &mut delta, &mut inside, &mut shifted);
+        }
+        if e < edits.len() && edits[e].0 < column {
+            inside = Some(segment);
+            continue;
+        }
+        segment[0] = column + delta;
+        shifted.push(segment);
+    }
+    while e < edits.len() {
+        pass_edit(i64::MAX, &mut e, &mut delta, &mut inside, &mut shifted);
+    }
+    shifted
+}
+
+/// Vite's `removeRedundantSegments`: the segments gen-mapping's
+/// `maybeAddSegment` leaves out go (a sourceless one unless it shares its
+/// column or follows a sourced one; one repeating the segment kept before it
+/// unless it shares its column), and the names are renumbered by first use,
+/// a dropped segment's included. The used names, in that order.
+fn remove_redundant_segments(
+    lines: &mut [Vec<Segment>],
+    names: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    let mut used: Vec<serde_json::Value> = Vec::new();
+    let mut new_index: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    for line in lines.iter_mut() {
+        let segments = std::mem::take(line);
+        let mut kept: Vec<Segment> = Vec::with_capacity(segments.len());
+        for (i, mut segment) in segments.iter().cloned().enumerate() {
+            let shares_column = segments
+                .get(i + 1)
+                .is_some_and(|next| next[0] == segment[0]);
+            let previous = kept.last();
+            if segment.len() == 1 {
+                if shares_column || previous.is_some_and(|p| p.len() != 1) {
+                    kept.push(segment);
+                }
+                continue;
+            }
+            if segment.len() == 5 {
+                let index = *new_index.entry(segment[4]).or_insert_with(|| {
+                    used.push(
+                        usize::try_from(segment[4])
+                            .ok()
+                            .and_then(|i| names.get(i))
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                    );
+                    (used.len() - 1) as i64
+                });
+                segment[4] = index;
+            }
+            if !shares_column
+                && previous.is_some_and(|p| {
+                    p.len() != 1
+                        && p[1] == segment[1]
+                        && p[2] == segment[2]
+                        && p[3] == segment[3]
+                        && p.get(4) == segment.get(4)
+                })
+            {
+                continue;
+            }
+            kept.push(segment);
+        }
+        *line = kept;
+    }
+    used
+}
+
+const VLQ_CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// sourcemap-codec's `decode`: one list of absolute segments per line, a
+/// line's segments by column; a malformed segment is skipped.
+fn decode_mappings(mappings: &str) -> Vec<Vec<Segment>> {
+    let (mut source, mut src_line, mut src_col, mut name) = (0i64, 0i64, 0i64, 0i64);
+    mappings
+        .split(';')
+        .map(|line| {
+            let mut column = 0i64;
+            let mut segments: Vec<Segment> = Vec::new();
+            for text in line.split(',').filter(|t| !t.is_empty()) {
+                let mut fields = Vec::with_capacity(5);
+                let (mut value, mut shift) = (0i64, 0u32);
+                for &b in text.as_bytes() {
+                    let Some(digit) = VLQ_CHARS.iter().position(|&c| c == b) else {
+                        break;
+                    };
+                    let digit = digit as i64;
+                    value |= (digit & 31) << shift;
+                    if digit & 32 == 0 {
+                        fields.push(if value & 1 == 1 {
+                            -(value >> 1)
+                        } else {
+                            value >> 1
+                        });
+                        value = 0;
+                        shift = 0;
+                    } else {
+                        shift += 5;
+                    }
+                }
+                if fields.is_empty() {
+                    continue;
+                }
+                column += fields[0];
+                let mut segment = vec![column];
+                if fields.len() >= 4 {
+                    source += fields[1];
+                    src_line += fields[2];
+                    src_col += fields[3];
+                    segment.extend([source, src_line, src_col]);
+                    if fields.len() >= 5 {
+                        name += fields[4];
+                        segment.push(name);
+                    }
+                }
+                segments.push(segment);
+            }
+            segments.sort_by_key(|s| s[0]);
+            segments
+        })
+        .collect()
+}
+
+/// sourcemap-codec's `encode` of absolute segments.
+fn encode_mappings(lines: &[Vec<Segment>]) -> String {
+    fn vlq(mut value: i64, out: &mut String) {
+        value = if value < 0 {
+            ((-value) << 1) | 1
+        } else {
+            value << 1
+        };
+        loop {
+            let mut digit = (value & 31) as usize;
+            value >>= 5;
+            if value > 0 {
+                digit |= 32;
+            }
+            out.push(VLQ_CHARS[digit] as char);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+    let mut out = String::new();
+    let (mut source, mut src_line, mut src_col, mut name) = (0i64, 0i64, 0i64, 0i64);
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push(';');
+        }
+        let mut column = 0i64;
+        for (j, segment) in line.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            vlq(segment[0] - column, &mut out);
+            column = segment[0];
+            if segment.len() >= 4 {
+                vlq(segment[1] - source, &mut out);
+                vlq(segment[2] - src_line, &mut out);
+                vlq(segment[3] - src_col, &mut out);
+                source = segment[1];
+                src_line = segment[2];
+                src_col = segment[3];
+                if segment.len() == 5 {
+                    vlq(segment[4] - name, &mut out);
+                    name = segment[4];
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Vite 8.3's path, which 8.4 keeps for an edit that spans lines: each
+/// replaced span's width change shifts what follows it on its line, a table
+/// line inserted at `inserted` moves that line and the ones after it down
+/// one, and the map is written as the JS side's remap writes it
+/// ([`vite_rewritten_map_json`]).
+fn retrace_sourcemap(
     map_json: &str,
     code: &str,
     spans: &[(usize, usize, usize)],
@@ -881,7 +1191,8 @@ pub(crate) fn shift_sourcemap(
 }
 
 /// The map of a chunk Vite's import analysis rewrote in generateBundle, as
-/// Vite writes it: not rolldown's encoding of the chunk's map (which the
+/// Vite writes it on its `combineSourcemaps` path ([`retrace_sourcemap`]):
+/// not rolldown's encoding of the chunk's map (which the
 /// chunks it left alone keep) but `JSON.stringify` of the map the JS side
 /// remapped, with `version`, `mappings`, `names`, `ignoreList`, `sources`,
 /// `sourcesContent` and `file` in that order, `names` holding the names
@@ -1083,18 +1394,51 @@ mod tests {
         assert!(table.unwrap().contains("[\"./lazy-a.css\"]"));
     }
 
-    /// A `debugId` (`sourcemapDebugIds`) rides along to the `.map` file,
-    /// as Vite puts the chunk's back on the remapped map, and not to an
-    /// inline one.
+    /// Vite 8.4's shift (`shiftSourcemapForEdits`): the segments after a
+    /// replaced marker move by its width change, the ones inside it go but
+    /// the one at its start, and a segment at its end stands where the end
+    /// moved to; the map keeps rolldown's keys in their order.
     #[test]
-    fn the_debug_id_survives_the_shift_for_a_map_file_only() {
-        let map = r#"{"version":3,"sources":["a.js"],"sourcesContent":["a"],"names":[],"mappings":"AAAA","debugId":"7f3a0000-0000-4000-8000-000000000001"}"#;
-        let kept = shift_sourcemap(map, "a", &[], None, true).unwrap();
+    fn a_marker_replacement_shifts_the_segments_after_it_as_vite_does() {
+        // f(__VITE_PRELOAD__);g  -> f([]);g: columns 0, 2 (the marker's
+        // start), 10 (inside), 18 (the `)`), 20 (`g`).
+        let code = "f(__VITE_PRELOAD__);g";
+        let map = r#"{"version":3,"file":"c.js","names":[],"sources":["a.js"],"sourcesContent":["f(x);g"],"mappings":"AAAA,EAAE,QAAQ,QAAQ,EAAE"}"#;
+        let out = shift_sourcemap(map, code, "c.js", &[(2, 18, 2)], None, true).unwrap();
+        assert_eq!(
+            out,
+            r#"{"version":3,"file":"c.js","names":[],"sources":["a.js"],"sourcesContent":["f(x);g"],"mappings":"AAAA,EAAE,EAAgB,EAAE"}"#
+        );
+    }
+
+    /// The table's line pushes the map down one; `names` keeps the names
+    /// the segments use, by first use, and a segment repeating the one kept
+    /// before it goes; a map without `file` gains the chunk's, last; the
+    /// `debugId` rolldown set stays, inline or not (`{ ...map }`).
+    #[test]
+    fn the_table_line_the_used_names_and_the_file_follow_vites_shift() {
+        let map = r#"{"version":3,"names":["a","b"],"sources":["a.js"],"sourcesContent":["x"],"mappings":"AAAAC,GAAAA,KAAK","debugId":"7f3a0000-0000-4000-8000-000000000001"}"#;
+        let out = shift_sourcemap(map, "x", "c.js", &[], Some(0), false).unwrap();
+        assert_eq!(
+            out,
+            r#"{"version":3,"names":["b"],"sources":["a.js"],"sourcesContent":["x"],"mappings":";AAAAA,QAAK","debugId":"7f3a0000-0000-4000-8000-000000000001","file":"c.js"}"#
+        );
+    }
+
+    /// An edit that spans lines (a multi-line import's
+    /// `Promise.resolve({})`) takes Vite's trace path: the remap's key
+    /// order, and the `debugId` back on a `.map` file alone.
+    #[test]
+    fn an_edit_across_lines_falls_back_to_the_trace() {
+        let code = "import(\n  './x.js'\n);";
+        let map = r#"{"version":3,"file":"c.js","names":[],"sources":["a.js"],"sourcesContent":["a"],"mappings":"AAAA;;AAAA","debugId":"7f3a0000-0000-4000-8000-000000000001"}"#;
+        let kept = shift_sourcemap(map, code, "c.js", &[(0, 21, 19)], None, true).unwrap();
+        assert!(kept.starts_with(r#"{"version":3,"mappings":"#), "{kept}");
         assert!(
-            kept.ends_with(r#","file":null,"debugId":"7f3a0000-0000-4000-8000-000000000001"}"#),
+            kept.ends_with(r#","file":"c.js","debugId":"7f3a0000-0000-4000-8000-000000000001"}"#),
             "{kept}"
         );
-        let inline = shift_sourcemap(map, "a", &[], None, false).unwrap();
+        let inline = shift_sourcemap(map, code, "c.js", &[(0, 21, 19)], None, false).unwrap();
         assert!(!inline.contains("debugId"), "{inline}");
     }
 

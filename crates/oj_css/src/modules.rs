@@ -157,8 +157,10 @@ pub(crate) fn scoped_name_pattern() -> css_modules::Pattern {
 pub(crate) enum ScopedNames<'a> {
     /// `_${name}_${hash}_${line}`, the hash being string-hash over
     /// `hashPrefix + css` in base 36 (5 characters), the line that of the
-    /// first `.${name}` in `css`. `css` is what Vite hands PostCSS: the sheet
-    /// after the "pre" plugins and the preprocessor, before `@import`s inline.
+    /// first `.${name}` in `css`, or the sheet's line count when there is
+    /// none ([`Self::sheet_name`]). `css` is what Vite hands PostCSS: the
+    /// sheet after the "pre" plugins and the preprocessor, before `@import`s
+    /// inline.
     Default {
         css: &'a str,
         hash: String,
@@ -217,14 +219,18 @@ impl<'a> ScopedNames<'a> {
     pub(crate) fn sheet_name(&self, raw: &str) -> String {
         match self {
             Self::Default { css, hash, breaks } => {
-                // `css.substr(0, i).split(/[\r\n]/).length` for the first
-                // `.${raw}` (`indexOf`): a missing name (i = -1) takes
-                // nothing, so line 1; `\r\n` counts twice.
-                let found = css
+                // `css.slice(0, i).split(/[\r\n]/).length` for the first
+                // `.${raw}` (`indexOf`; postcss-modules 9.1, where 9.0's
+                // `substr` took nothing for i = -1): a missing name (a
+                // `:local` keyframes name, a class an `@value` renamed)
+                // slices off the sheet's last code unit and counts the rest,
+                // so it takes the sheet's line count, one less when the sheet
+                // ends on a break; `\r\n` counts twice.
+                let upto = css
                     .match_indices('.')
                     .find(|(i, _)| css[i + 1..].starts_with(raw))
-                    .map(|(i, _)| i);
-                let line = found.map_or(1, |i| breaks.partition_point(|&at| at < i) + 1);
+                    .map_or(css.len().saturating_sub(1), |(i, _)| i);
+                let line = breaks.partition_point(|&at| at < upto) + 1;
                 format!("_{raw}_{hash}_{line}")
             }
             Self::Pattern(names) => names.name(raw),
@@ -1751,9 +1757,11 @@ mod tests {
     }
 
     // Vite's names for these sheets (postcss-modules' generateScopedNameDefault,
-    // recorded from a Vite 8.3.5 build): `_${local}_${hash}_${line}`, the hash
-    // over the sheet, the line of the first `.${local}` in it, so an id or a
-    // keyframes name is line 1 and `\r\n` counts as two lines.
+    // recorded from a Vite 8.3.5 build and re-read against 8.4.0's postcss-modules
+    // 9.1): `_${local}_${hash}_${line}`, the hash over the sheet, the line of the
+    // first `.${local}` in it, so `\r\n` counts as two lines, and an id or a
+    // keyframes name, with no `.name` in the sheet, takes the sheet's line count
+    // (9.1's `slice(0, -1)` of the text; 9.0's `substr` gave line 1).
     #[test]
     fn default_scoped_names_are_vites() {
         // The map comes in source order (the goldens check that); the names
@@ -1787,9 +1795,9 @@ mod tests {
                 ("a", "_a_hn2ce_1"),
                 ("b", "_b_hn2ce_3"),
                 ("c", "_c_hn2ce_4 _a_hn2ce_1"),
-                ("main", "_main_hn2ce_1"),
+                ("main", "_main_hn2ce_7"),
                 ("d", "_d_hn2ce_7"),
-                ("spin", "_spin_hn2ce_1"),
+                ("spin", "_spin_hn2ce_7"),
             ])
         );
         assert_eq!(
@@ -1829,9 +1837,9 @@ mod tests {
         for name in [
             "._a_hn2ce_1",
             "._b_hn2ce_3",
-            "#_main_hn2ce_1",
-            "@keyframes _spin_hn2ce_1",
-            "1s _spin_hn2ce_1",
+            "#_main_hn2ce_7",
+            "@keyframes _spin_hn2ce_7",
+            "1s _spin_hn2ce_7",
         ] {
             assert!(out.css.contains(name), "{name} in {}", out.css);
         }
@@ -1908,7 +1916,7 @@ mod tests {
         assert!(out.css.contains("@keyframes spin{"), "{}", out.css);
         assert!(!out.css.contains("@keyframes _spin"), "{}", out.css);
         assert!(
-            get("spin").starts_with("_spin_") && get("spin").ends_with("_1"),
+            get("spin").starts_with("_spin_") && get("spin").ends_with("_2"),
             "{exports:?}"
         );
         assert!(
@@ -2160,9 +2168,9 @@ mod tests {
             "{exports:?}"
         );
         // `.primary` is `.tomato` before the scoping; no `.tomato` in the
-        // source, so line 1.
+        // source, so the sheet's line count, 6.
         assert!(
-            get("tomato").starts_with("_tomato_") && get("tomato").ends_with("_1"),
+            get("tomato").starts_with("_tomato_") && get("tomato").ends_with("_6"),
             "{exports:?}"
         );
         // lightningcss reorders the declarations and lowers the color-mix.
@@ -2432,7 +2440,7 @@ mod tests {
         let out = compile_css_with("/src/g.module.css", src, &cfg.as_ref()).unwrap();
         assert_eq!(
             out.css.trim_end(),
-            "._grid_1skpg_1{grid-template-columns:[a]1fr[b];grid-template-areas:\"head\";display:grid}._y_1skpg_2{grid-area:head/a/head/b}._hero_1skpg_3{view-transition-name:hero}@counter-style thumbs{system:cyclic;symbols:\"👍\";suffix:\" \"}._list_1skpg_5{list-style:thumbs}._card_1skpg_6{container:card/inline-size}@container card (width>=1px){._y_1skpg_2{color:red}}@keyframes _spin_1skpg_1{to{opacity:1}}._s_1skpg_9{animation:1s _spin_1skpg_1}"
+            "._grid_1skpg_1{grid-template-columns:[a]1fr[b];grid-template-areas:\"head\";display:grid}._y_1skpg_2{grid-area:head/a/head/b}._hero_1skpg_3{view-transition-name:hero}@counter-style thumbs{system:cyclic;symbols:\"👍\";suffix:\" \"}._list_1skpg_5{list-style:thumbs}._card_1skpg_6{container:card/inline-size}@container card (width>=1px){._y_1skpg_2{color:red}}@keyframes _spin_1skpg_9{to{opacity:1}}._s_1skpg_9{animation:1s _spin_1skpg_9}"
         );
         let mut keys: Vec<String> = out.exports.unwrap().into_iter().map(|(k, _)| k).collect();
         keys.sort();
@@ -2445,7 +2453,7 @@ mod tests {
             scoped.css
         );
         assert!(
-            scoped.css.contains("animation: _spin_1skpg_1 1s;"),
+            scoped.css.contains("animation: _spin_1skpg_9 1s;"),
             "{}",
             scoped.css
         );
@@ -2477,8 +2485,9 @@ mod tests {
 
     /// The default names' hash and lines, from a fold over the sheet's
     /// characters and its linebreak offsets, agree with the JS's reading
-    /// (`split(/[\r\n]/)` over the prefix of the first `.${name}`) for a
-    /// `\r\n` sheet, a non-ASCII class and an escaped one.
+    /// (`split(/[\r\n]/)` over the prefix of the first `.${name}`, or over
+    /// all but the sheet's last unit when there is none) for a `\r\n` sheet,
+    /// a non-ASCII class and an escaped one.
     #[test]
     fn default_names_lines_and_hash_match_the_js_reading() {
         let css = ".a\u{e9} { color: red; }\r\n.b { color: blue; }\r\n\n.\\31 0 { color: green; }\n.a\u{e9}.c { x: y }";
@@ -2491,13 +2500,12 @@ mod tests {
         expected.truncate(5);
         assert_eq!(*hash, expected);
         let line = |raw: &str| {
-            css.find(&format!(".{raw}")).map_or(1, |i| {
-                css[..i]
-                    .chars()
-                    .filter(|c| matches!(c, '\r' | '\n'))
-                    .count()
-                    + 1
-            })
+            let upto = css.find(&format!(".{raw}")).unwrap_or(css.len() - 1);
+            css[..upto]
+                .chars()
+                .filter(|c| matches!(c, '\r' | '\n'))
+                .count()
+                + 1
         };
         for raw in ["a\u{e9}", "b", "\\31 0", "c", "missing"] {
             assert_eq!(
