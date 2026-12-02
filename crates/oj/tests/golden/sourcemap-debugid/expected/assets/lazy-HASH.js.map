@@ -1,1 +1,1 @@
-{"version":3,"file":"lazy-HASH.js","names":["lazy"],"sources":["../../src/lazy.js"],"sourcesContent":["export function lazy() {\n  return \"lazy\";\n}\n"],"mappings":"AAAA,SAAgBA,GAAO,CACrB,MAAO,MACT,C","debugId":"56292980-6a0f-4f94-b369-c6b1bedaa7cd"}
+{"version":3,"file":"lazy-HASH.js","names":["lazy"],"sources":["../../src/lazy.js"],"sourcesContent":["export function lazy() {\n  return \"lazy\";\n}\n"],"mappings":"AAAA,SAAgBA,GAAO,CACrB,MAAO,MACT,C","debugId":"UUID"}

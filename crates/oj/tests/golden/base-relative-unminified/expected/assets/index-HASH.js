@@ -33,7 +33,7 @@ var card_module_default = {
 	card: "_card_tau4n_1",
 	cardTitle: "_cardTitle_tau4n_6"
 };
-// ../../../pub.png
+// ../pub.png
 var pub_default = "" + new URL("../pub.png", import.meta.url).href;
 // src/sheet.css?url
 var sheet_default = "" + new URL("sheet-HASH.css", import.meta.url).href;

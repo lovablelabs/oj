@@ -1,5 +1,5 @@
-// src/pages/about/index.js
-var about_default = "about index";
+// src/pages/about.js
+var about_default = "about";
 export { about_default as default };
 
 //# sourceMappingURL=about-HASH1.js.map

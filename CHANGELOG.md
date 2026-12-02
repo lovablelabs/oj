@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The goldens and the TanStack Start fixture (`e2e/fixtures/start-app`) are recorded from Vite 8.4.0, the release, in place of 8.4.0-beta.1; rolldown stays 1.3.2, the crate oj builds with (8.4.0 declares `~1.3.2`; 8.4.1 declares `~1.3.4`, whose Rust crates are not published, and its build import analysis hands rolldown a field 1.3.2 rejects). Recorded from `/tmp`, so a recording carries no path depth of the machine it was made on.
+
+### Fixed
+
+- The source map of a chunk whose preload markers `oj build` fills is shifted as Vite 8.4 shifts it (`SourcemapEditor`, `shiftSourcemapForEdits`): the segments after a filled marker move by its width change, the ones inside it go but for the last, which stands at the marker's end unless a segment does already, a line goes in where the `__vite__mapDeps` table went, the segments a trace would have left out go with the names none uses, and the map keeps rolldown's keys in their order, every source rolldown listed and its `debugId`. oj traced the map through a map of the edits, as Vite 8.3 did, which dropped the sources no segment reached and wrote the keys in the trace's order; that path stays for an edit that spans lines (a multi-line import's `Promise.resolve({})`), where Vite still traces. Goldens `sourcemap`, `sourcemap-inline`, `sourcemap-debugid`, `sourcemap-esbuild`, `sourcemap-destructured`, the `ssr-manifest` three and the Start maps, re-recorded.
+- A CSS module local with no `.name` in the sheet's text (a `:local` keyframes name, a class an `@value` renamed) takes the sheet's line count as its `_line` suffix, as postcss-modules 9.1 (Vite 8.4.0) does: its `slice(0, -1)` of the text for a name `indexOf` did not find, where 9.0's `substr(0, -1)` took nothing and gave line 1. Goldens `css-modules-values` and `css-modules-keyframes-global`.
+- The Rust reader of a literal `vite.config` (a serve without a JS engine) lists each environment's resolved `cssTarget` and the `experimental` key as 0.5.3's evaluation does, so `static_config_parity` holds again; the values are the ones oj already fell back to, so a boot read the same config either way.
+
 ## [0.5.3] - 2026-12-01
 
 ### Added

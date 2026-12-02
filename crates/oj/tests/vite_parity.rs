@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Raphael Amorim
 
 //! `oj build` writes the same files as `vite build`, byte for byte: each app
-//! here is built by the real Vite (8.4.0-beta.1, from e2e/fixtures/start-app's
+//! here is built by the real Vite (8.4.0, from e2e/fixtures/start-app's
 //! install, whose react/vite/plugin-react they share: the Vite whose output
 //! oj's build reproduces) and by oj, and every page, JS chunk, stylesheet and
 //! asset must be identical under the same name.
