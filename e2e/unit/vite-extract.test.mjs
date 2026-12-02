@@ -715,8 +715,8 @@ test("extractEnvironmentBuild carries the per-environment target, cssTarget, css
       assetsInlineLimit: 0,
       minify: false,
     }),
-    { minify: false, target: ["es2020"], cssMinify: "lightningcss", assetsInlineLimit: 0 },
-    "a cssTarget equal to the target is Vite's default, not a choice",
+    { minify: false, target: ["es2020"], cssTarget: ["es2020"], cssMinify: "lightningcss", assetsInlineLimit: 0 },
+    "the resolved cssTarget travels whole, the target's echo included: oj reads it before the environment's target",
   );
   assert.deepEqual(extractEnvironmentBuild({ target: false, cssTarget: ["chrome100"] }), {
     target: false,

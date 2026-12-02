@@ -72,6 +72,13 @@
           "safari16.4",
           "ios16.4"
         ],
+        "cssTarget": [
+          "chrome111",
+          "edge111",
+          "firefox114",
+          "safari16.4",
+          "ios16.4"
+        ],
         "cssMinify": true,
         "assetsInlineLimit": 4096
       }
@@ -93,12 +100,20 @@
           "safari16.4",
           "ios16.4"
         ],
+        "cssTarget": [
+          "chrome111",
+          "edge111",
+          "firefox114",
+          "safari16.4",
+          "ios16.4"
+        ],
         "cssMinify": "lightningcss",
         "assetsInlineLimit": 4096
       }
     }
   },
   "esbuild": null,
+  "experimental": null,
   "fsAllow": null,
   "fsStrict": true,
   "headers": null,
