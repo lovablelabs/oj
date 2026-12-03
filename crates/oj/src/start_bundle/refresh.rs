@@ -405,14 +405,14 @@ impl Plugin for SourceTagsPre {
         {
             return Ok(None);
         }
-        let Some((code, _)) =
+        let Some(tagged) =
             oj_compiler::source_tags::tag_text(args.code, Path::new(path), &self.tags)
         else {
             return Ok(None);
         };
-        let map = oj_compiler::line_map(path, args.code, &code);
+        let map = tagged.map(path, args.code);
         Ok(Some(HookTransformOutput {
-            code: Some(code),
+            code: Some(tagged.code),
             map: HookTransformOutputMap::Sourcemap(Box::new(map)),
             ..Default::default()
         }))

@@ -91,16 +91,31 @@ async fn the_flag_tags_every_element_of_an_app_module_in_development() {
     assert!(!module.contains("data-tsd-source"), "{module}");
 }
 
+/// The flag tags in any mode (an editor's choice); the plugin in the config
+/// only in development, as its `apply` says.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_production_mode_serve_tags_nothing() {
+async fn a_production_mode_serve_tags_for_the_flag_and_not_for_the_plugin() {
     crate::require_fixture!("react");
-    let app = app("export default {};\n");
-    let mut dev = app.dev();
+    let flagged = app("export default {};\n");
+    let mut dev = flagged.dev();
     dev.source_tags = true;
     dev.mode = Some("production".to_string());
     let server = crate::serve(dev).await;
     let module = server.text("/src/App.jsx").await;
-    assert!(!module.contains("data-tsd-source"), "{module}");
+    assert!(
+        module.contains("\"data-tsd-source\": \"/src/App.jsx:1:26\""),
+        "the flag tags in production mode too:\n{module}"
+    );
+
+    let plugged = app(SOURCE_TAGS_PLUGIN);
+    let mut dev = plugged.dev();
+    dev.mode = Some("production".to_string());
+    let server = crate::serve(dev).await;
+    let module = server.text("/src/App.jsx").await;
+    assert!(
+        !module.contains("data-tsd-source"),
+        "the plugin does not apply in production mode:\n{module}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -290,5 +305,41 @@ async fn a_stylex_module_is_tagged_at_its_source_positions() {
         module.contains("\"data-tsd-source\": \"/src/App.jsx:3:26\"")
             && module.contains("\"data-tsd-source\": \"/src/App.jsx:3:61\""),
         "tagged at the source's positions, ahead of StyleX's reprint:\n{module}"
+    );
+}
+
+/// A module a plugin `load`s under a path of the app is tagged on the
+/// server as on the client: over a file on disk, and with no file behind it
+/// (a generated module only the plugin provides).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_module_a_plugin_loads_under_a_path_is_tagged_on_the_server_too() {
+    crate::require_fixture!("react");
+    let app = app(
+        "export default { plugins: [{ name: \"loads-jsx\", load(id) { const m = /\\/src\\/(Loaded|Generated)\\.jsx$/.exec(id); return m ? { code: `export const ${m[1]} = () => <p>plugin</p>;\\n`, map: null } : null; } }] };\n",
+    );
+    app.write(&[(
+        "src/Loaded.jsx",
+        "export const Loaded = () => <p>disk</p>;\n",
+    )]);
+    let mut dev = app.dev();
+    dev.source_tags = true;
+    let server = crate::serve(dev).await;
+    // `<p` at column 29 and 32 of the plugin's code.
+    let client = server.text("/src/Loaded.jsx").await;
+    assert!(
+        client.contains("\"plugin\"")
+            && client.contains("\"data-tsd-source\": \"/src/Loaded.jsx:1:29\""),
+        "the client module is the plugin's, tagged:\n{client}"
+    );
+    let ssr = server
+        .text(&format!(
+            "/@ssr-module?id={}",
+            app.root.join("src/Generated.jsx").display()
+        ))
+        .await;
+    assert!(
+        ssr.contains("\"plugin\"")
+            && ssr.contains("\"data-tsd-source\": \"/src/Generated.jsx:1:32\""),
+        "the server module is the plugin's, tagged:\n{ssr}"
     );
 }

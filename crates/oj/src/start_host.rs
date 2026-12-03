@@ -1289,7 +1289,7 @@ impl StartHost {
             let raw = match self.bridge.source_tags() {
                 Some(tags) => {
                     match oj_compiler::source_tags::tag_text(&raw, Path::new(&clean), &tags) {
-                        Some((tagged, _)) => tagged,
+                        Some(tagged) => tagged.code,
                         None => raw,
                     }
                 }
@@ -1314,11 +1314,19 @@ impl StartHost {
         // The plugins see the id with its query, as Vite's transforms do: a
         // route's `?tsr-split=component` is what TanStack's code splitter
         // compiles into the split-off component, from the route file's code.
-        let code = self
-            .bridge
-            .transform_module(id, raw, from_plugin, true)
-            .await
-            .map_err(|e| e.to_string())?;
+        // An app module's source tags went in above, so the pipeline's own
+        // pre-tag (for a module a plugin claims or loaded) is skipped.
+        let pre_tagged = !in_deps && self.bridge.source_tags().is_some();
+        let code = if pre_tagged {
+            self.bridge
+                .transform_tagged_module(id, raw, from_plugin)
+                .await
+        } else {
+            self.bridge
+                .transform_module(id, raw, from_plugin, true)
+                .await
+        }
+        .map_err(|e| e.to_string())?;
         Ok(js(code))
     }
 

@@ -2152,7 +2152,10 @@ async function sourceTagsOf(raw) {
   }
   // The probe is a real file beside this script: an editor's matcher reads
   // the file at the id (not the code it is handed) to see what it imports.
-  const probePath = resolve(dirname(fileURLToPath(import.meta.url)), "oj-source-tags-probe.tsx");
+  const probePath = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    `oj-source-tags-probe-${process.pid}-${Math.random().toString(36).slice(2)}.tsx`,
+  );
   let ignoreReactThree = false;
   try {
     writeFileSync(probePath, 'import { Canvas } from "@react-three/fiber";\nexport const Probe = () => <div />;\n');

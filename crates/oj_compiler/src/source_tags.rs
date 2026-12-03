@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Raphael Amorim
 
-//! Source tags: in a development serve, every JSX element of an app module
-//! gets a `data-tsd-source="<file>:<line>:<column>"` attribute, the one
+//! Source tags: every JSX element of an app module a serve compiles (under
+//! `--source-tags`, or with the plugin in a development-mode config) gets a
+//! `data-tsd-source="<file>:<line>:<column>"` attribute, the one
 //! TanStack Devtools' Vite plugin writes (`@tanstack/devtools-vite`'s
 //! `injectSource`, `addSourceToJsx` in `@tanstack/devtools-bundler-core`), so
 //! an editor can map a rendered element back to the element in its source.
-//! Done on the AST the compile parsed anyway, before the JSX transform
-//! ([`apply`]): no second parse, no string splice, no source map to compose,
-//! and the attribute reaches the compiled `jsxDEV` props like one the author
-//! wrote. A module another transform reads before oj's compile is tagged in
-//! its text first instead ([`tag_text`]), as the plugin runs ahead of every
-//! other transform.
+//! A module nothing else transforms is tagged on the AST the compile parsed
+//! anyway, before the JSX transform ([`apply`]): no second parse, no splice,
+//! no source map to compose. A module another transform reads before oj's
+//! compile (StyleX's reprint, a hosted plugin's transform, a Start app's
+//! server-function rewrite, the client bundle's plugin chain) is tagged in
+//! its text first ([`tag_text`]), as the plugin runs ahead of every other
+//! transform; the compile's own pass then finds the elements tagged and
+//! leaves them.
 //!
 //! The plugin's rules, kept exactly. Only JSX inside a function body is
 //! tagged, and a function is a boundary: an inner function's elements go by
@@ -26,10 +29,11 @@
 //! an editor); line and column are 1-based and counted in UTF-16 code
 //! units, as the plugin's offset mapping counts them. Files under
 //! `node_modules`, `dist` or `build` are left alone (the plugin's id
-//! filter), and so is a file that uses react-three-fiber when
-//! `ignore_react_three` is set: R3F reads a dashed prop as a nested path,
-//! and an editor's config lists such files in the plugin's `ignore.files`.
-//! Other `ignore` patterns of a config are not read.
+//! filter), oj's own files under its cache are too, and so is a file that
+//! uses react-three-fiber when `ignore_react_three` is set: R3F reads a
+//! dashed prop as a nested path, and an editor's config lists such files in
+//! the plugin's `ignore.files`. Other `ignore` patterns of a config are not
+//! read.
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -37,7 +41,7 @@ use std::sync::LazyLock;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingPattern, Expression, FormalParameters, Function,
-    JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName,
+    JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElement, JSXElementName,
     JSXMemberExpressionObject, JSXOpeningElement, Program,
 };
 use oxc_ast::builder::AstBuilder;
@@ -59,6 +63,9 @@ pub struct SourceTags {
     pub attribute: String,
     /// Leave a file that uses react-three-fiber alone.
     pub ignore_react_three: bool,
+    /// A directory whose files are never tagged: oj's own cache, where it
+    /// writes the modules it serves an app with (a Start app's client entry).
+    pub exclude: Option<PathBuf>,
 }
 
 impl SourceTags {
@@ -67,6 +74,7 @@ impl SourceTags {
             root: root.into(),
             attribute: DEFAULT_ATTRIBUTE.to_string(),
             ignore_react_three: false,
+            exclude: None,
         }
     }
 }
@@ -99,7 +107,12 @@ fn location(root: &Path, path: &Path) -> String {
 /// Whether `tags` apply to the file at `path` with `source_text` at all.
 fn applies(source_text: &str, path: &Path, tags: &SourceTags) -> bool {
     let shown = path.to_string_lossy().replace('\\', "/");
-    tags_file(&shown) && !(tags.ignore_react_three && REACT_THREE.is_match(source_text))
+    tags_file(&shown)
+        && !tags
+            .exclude
+            .as_ref()
+            .is_some_and(|dir| path.starts_with(dir))
+        && !(tags.ignore_react_three && REACT_THREE.is_match(source_text))
 }
 
 /// Tags the program's JSX elements on the AST. Returns how many were tagged.
@@ -121,6 +134,7 @@ pub fn apply<'a>(
         file: &file,
         line_starts: None,
         ctx: Vec::new(),
+        self_closing: Vec::new(),
         tagged: 0,
         insertions: None,
     };
@@ -128,16 +142,96 @@ pub fn apply<'a>(
     tagger.tagged
 }
 
+/// A module tagged in its text ([`tag_text`]).
+pub struct Tagged {
+    /// The text with the attributes in.
+    pub code: String,
+    /// Where they went, in the original's lines and UTF-16 columns.
+    insertions: Vec<Insertion>,
+}
+
+/// One attribute written into the text.
+struct Insertion {
+    /// Byte offset in the original.
+    at: u32,
+    /// 0-based line of the original.
+    line: u32,
+    /// 0-based UTF-16 column of the original.
+    column: u32,
+    /// UTF-16 length of what went in.
+    len: u32,
+}
+
+impl Tagged {
+    /// The segments of a map from the tagged text to the original, in
+    /// generated order: every line starts aligned, the text put in maps to
+    /// where it went in, and the original text after it keeps its column.
+    fn segments(&self, original: &str, emit: &mut dyn FnMut(u32, u32, u32, u32)) {
+        let lines = original.split('\n').count() as u32;
+        let mut next = self.insertions.iter().peekable();
+        for line in 0..lines {
+            emit(line, 0, line, 0);
+            let mut shift = 0u32;
+            while let Some(insertion) = next.next_if(|i| i.line == line) {
+                emit(line, insertion.column + shift, line, insertion.column);
+                shift += insertion.len;
+                emit(line, insertion.column + shift, line, insertion.column);
+            }
+        }
+    }
+
+    /// The map as JSON, with the original as the source's content.
+    pub fn map_json(&self, name: &str, original: &str) -> String {
+        let mut mappings = String::new();
+        let (mut at_line, mut prev_gen_col, mut prev_src_line, mut prev_src_col) =
+            (0u32, 0i64, 0i64, 0i64);
+        let mut first_segment = true;
+        self.segments(original, &mut |line, gen_col, src_line, src_col| {
+            while at_line < line {
+                mappings.push(';');
+                at_line += 1;
+                prev_gen_col = 0;
+                first_segment = true;
+            }
+            if !first_segment {
+                mappings.push(',');
+            }
+            first_segment = false;
+            crate::sourcemap::vlq(&mut mappings, i64::from(gen_col) - prev_gen_col);
+            crate::sourcemap::vlq(&mut mappings, 0);
+            crate::sourcemap::vlq(&mut mappings, i64::from(src_line) - prev_src_line);
+            crate::sourcemap::vlq(&mut mappings, i64::from(src_col) - prev_src_col);
+            prev_gen_col = i64::from(gen_col);
+            prev_src_line = i64::from(src_line);
+            prev_src_col = i64::from(src_col);
+        });
+        let mut json = String::with_capacity(name.len() + original.len() + mappings.len() + 80);
+        json.push_str("{\"version\":3,\"sources\":[");
+        crate::scan::push_json_string(&mut json, name);
+        json.push_str("],\"sourcesContent\":[");
+        crate::scan::push_json_string(&mut json, original);
+        json.push_str("],\"names\":[],\"mappings\":");
+        crate::scan::push_json_string(&mut json, &mappings);
+        json.push('}');
+        json
+    }
+
+    /// The map as oxc's own value, for a bundler hook.
+    pub fn map(&self, name: &str, original: &str) -> oxc_sourcemap::SourceMap<'static> {
+        let mut builder = oxc_sourcemap::SourceMapBuilder::default();
+        let source = builder.add_source_and_content(name, original);
+        self.segments(original, &mut |line, gen_col, src_line, src_col| {
+            builder.add_token(line, gen_col, src_line, src_col, Some(source), None);
+        });
+        builder.into_sourcemap().into_owned()
+    }
+}
+
 /// Tags the JSX elements of `source_text` in the text, as the plugin does
 /// (` data-tsd-source="…"` before the element's `>` or `/>`), for a module
-/// that another transform reads before oj's compile: StyleX's reprint, a
-/// hosted plugin's transform (after which the host has stripped the JSX in
-/// Vite's `vite:oxc` slot), a Start app's server-function rewrite, a
-/// bundler's plugin chain. The plugin runs ahead of those too. Returns the
-/// tagged text and a map from it to `source_text` (its lines are kept, the
-/// columns after an insertion move), or None when nothing was tagged. The
-/// compile's own pass then finds the elements tagged and leaves them.
-pub fn tag_text(source_text: &str, path: &Path, tags: &SourceTags) -> Option<(String, String)> {
+/// that another transform reads before oj's compile. None when nothing was
+/// tagged, or the text does not parse (the plugin bails too).
+pub fn tag_text(source_text: &str, path: &Path, tags: &SourceTags) -> Option<Tagged> {
     if !applies(source_text, path, tags) {
         return None;
     }
@@ -155,6 +249,7 @@ pub fn tag_text(source_text: &str, path: &Path, tags: &SourceTags) -> Option<(St
         file: &file,
         line_starts: None,
         ctx: Vec::new(),
+        self_closing: Vec::new(),
         tagged: 0,
         insertions: Some(Vec::new()),
     };
@@ -163,19 +258,25 @@ pub fn tag_text(source_text: &str, path: &Path, tags: &SourceTags) -> Option<(St
     if insertions.is_empty() {
         return None;
     }
-    insertions.sort_by_key(|(at, _)| *at);
-    let mut out = String::with_capacity(source_text.len() + insertions.len() * 48);
+    // An element inside another's attributes (a function's there) ends
+    // before the outer's `>`: by offset, not by the walk's order.
+    insertions.sort_by_key(|(insertion, _)| insertion.at);
+    let mut code = String::with_capacity(source_text.len() + insertions.len() * 48);
     let mut from = 0usize;
-    for (at, text) in &insertions {
-        let at = *at as usize;
-        out.push_str(&source_text[from..at]);
-        out.push_str(text);
+    for (insertion, text) in &insertions {
+        let at = insertion.at as usize;
+        code.push_str(&source_text[from..at]);
+        code.push_str(text);
         from = at;
     }
-    out.push_str(&source_text[from..]);
-    let shown = path.to_string_lossy().replace('\\', "/");
-    let map = crate::sourcemap::line_map_json(&shown, source_text, &out);
-    Some((out, map))
+    code.push_str(&source_text[from..]);
+    Some(Tagged {
+        code,
+        insertions: insertions
+            .into_iter()
+            .map(|(insertion, _)| insertion)
+            .collect(),
+    })
 }
 
 /// Where the walk is: inside a function body (elements are tagged, and the
@@ -200,10 +301,12 @@ struct Tagger<'a, 'b> {
     /// Byte offsets where each line starts, built on the first tag.
     line_starts: Option<Vec<u32>>,
     ctx: Vec<Ctx<'a>>,
+    /// Whether each element being walked closes itself (`<a />`).
+    self_closing: Vec<bool>,
     tagged: usize,
-    /// Text mode: the attribute texts and where they go (a byte offset),
-    /// in place of a change to the AST.
-    insertions: Option<Vec<(u32, String)>>,
+    /// Text mode: the attributes and where they go, in place of a change to
+    /// the AST.
+    insertions: Option<Vec<(Insertion, String)>>,
 }
 
 /// The plugin's `getPropsName`: a plain identifier first parameter, or the
@@ -299,16 +402,32 @@ impl<'a> Tagger<'a, '_> {
         let (line, column) = self.line_col(element.span.start);
         let value = format!("{}:{line}:{column}", self.file);
         self.tagged += 1;
-        if let Some(insertions) = self.insertions.as_mut() {
-            // Before `>`, or before `/>` of a self-closing element, as the
-            // plugin appends it.
+        if self.insertions.is_some() {
+            // Before `>`, or before the `/` of a self-closing element (the
+            // plugin's `/>`; `<a / >` keeps its spacing), as the plugin
+            // appends it.
             let end = element.span.end as usize;
-            let at = if self.source[..end].ends_with("/>") {
-                end - 2
+            let at = if self.self_closing.last().copied().unwrap_or(false) {
+                let head = self.source[..end - 1].trim_end();
+                if head.ends_with('/') {
+                    head.len() - 1
+                } else {
+                    end - 1
+                }
             } else {
                 end - 1
             };
-            insertions.push((at as u32, format!(" {}=\"{value}\"", self.attribute)));
+            let text = format!(" {}=\"{value}\"", self.attribute);
+            let (line, column) = self.line_col(at as u32);
+            let insertion = Insertion {
+                at: at as u32,
+                line: line as u32 - 1,
+                column: column as u32 - 1,
+                len: text.encode_utf16().count() as u32,
+            };
+            if let Some(insertions) = self.insertions.as_mut() {
+                insertions.push((insertion, text));
+            }
             return;
         }
         let ast = AstBuilder::new(self.allocator);
@@ -361,6 +480,12 @@ impl<'a> VisitMut<'a> for Tagger<'a, '_> {
         self.visit_params_and_body(params, |tagger| tagger.visit_arrow_function_body(body));
     }
 
+    fn visit_jsx_element(&mut self, it: &mut JSXElement<'a>) {
+        self.self_closing.push(it.closing_element.is_none());
+        walk_mut::walk_jsx_element(self, it);
+        self.self_closing.pop();
+    }
+
     fn visit_jsx_opening_element(&mut self, it: &mut JSXOpeningElement<'a>) {
         let ctx = self.current();
         if ctx.tagging && self.should_tag(it, ctx.props) {
@@ -380,7 +505,7 @@ impl<'a> VisitMut<'a> for Tagger<'a, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxc_ast::ast::{JSXElement, JSXMemberExpression};
+    use oxc_ast::ast::JSXMemberExpression;
     use oxc_ast_visit::{walk, Visit};
 
     fn member_object_name(object: &JSXMemberExpressionObject<'_>) -> String {
@@ -621,30 +746,92 @@ mod tests {
             tagged(source, "src/A.jsx", &ignoring),
             pairs(&[("div", "/src/A.jsx:1:23")])
         );
+        // oj's own files, under its cache.
+        let mut excluding = app();
+        excluding.exclude = Some(PathBuf::from("/app/.oj-cache"));
+        assert_eq!(
+            tagged(source, ".oj-cache/v1/start/client-entry.jsx", &excluding),
+            pairs(&[])
+        );
+        assert_eq!(
+            tagged(source, "src/A.jsx", &excluding),
+            pairs(&[("div", "/src/A.jsx:1:23")])
+        );
     }
 
     #[test]
     fn the_text_form_writes_what_the_plugin_writes() {
         let strip = |s: &str| s.split_whitespace().collect::<String>();
         let source = "\n      export const Route = createFileRoute(\"/test\")({\n      component: function() { return <div>Hello World</div> },\n      })\n        ";
-        let (code, map) = tag_text(source, Path::new("/app/test.jsx"), &app()).unwrap();
+        let tagged = tag_text(source, Path::new("/app/test.jsx"), &app()).unwrap();
         assert_eq!(
-            strip(&code),
+            strip(&tagged.code),
             strip("\n      export const Route = createFileRoute(\"/test\")({\n      component: function() { return <div data-tsd-source=\"/test.jsx:3:38\">Hello World</div> },\n      })\n        ")
         );
-        assert!(map.contains("\"mappings\":"), "{map}");
-        // Before `/>` of a self-closing element, as the plugin appends it.
-        let (code, _) = tag_text(
+        // Before the `/` of a self-closing element, as the plugin appends
+        // it; a space before the `/` stays where it was.
+        let tagged = tag_text(
             "function A() { return <b />; }\n",
             Path::new("/app/a.jsx"),
             &app(),
         )
         .unwrap();
         assert_eq!(
-            code,
+            tagged.code,
             "function A() { return <b  data-tsd-source=\"/a.jsx:1:23\"/>; }\n"
         );
+        let tagged = tag_text(
+            "function A() { return <b / >; }\n",
+            Path::new("/app/a.jsx"),
+            &app(),
+        )
+        .unwrap();
+        assert_eq!(
+            tagged.code,
+            "function A() { return <b  data-tsd-source=\"/a.jsx:1:23\"/ >; }\n"
+        );
         assert!(tag_text("const x = <div />;\n", Path::new("/app/a.jsx"), &app()).is_none());
+    }
+
+    #[test]
+    fn the_text_forms_map_keeps_every_column_after_an_insertion() {
+        // Two tags on one line: the text after each keeps its own column.
+        let source = "function A() { return <div><b>x</b></div>; }\n";
+        let tagged = tag_text(source, Path::new("/app/a.jsx"), &app()).unwrap();
+        assert_eq!(
+            tagged.code,
+            "function A() { return <div data-tsd-source=\"/a.jsx:1:23\"><b data-tsd-source=\"/a.jsx:1:28\">x</b></div>; }\n"
+        );
+        let json = tagged.map_json("/app/a.jsx", source);
+        let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
+        let segments: Vec<(u32, u32, u32, u32)> = map
+            .get_tokens()
+            .map(|t| {
+                (
+                    t.get_dst_line(),
+                    t.get_dst_col(),
+                    t.get_src_line(),
+                    t.get_src_col(),
+                )
+            })
+            .collect();
+        let shift = " data-tsd-source=\"/a.jsx:1:23\"".len() as u32;
+        let shift2 = " data-tsd-source=\"/a.jsx:1:28\"".len() as u32;
+        assert_eq!(
+            segments,
+            vec![
+                (0, 0, 0, 0),
+                (0, 26, 0, 26),
+                (0, 26 + shift, 0, 26),
+                (0, 29 + shift, 0, 29),
+                (0, 29 + shift + shift2, 0, 29),
+                (1, 0, 1, 0),
+            ],
+            "{json}"
+        );
+        // The same segments as oxc's own value.
+        let value = tagged.map("/app/a.jsx", source);
+        assert_eq!(value.get_tokens().count(), segments.len());
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! `oj dev --source-tags` on a TanStack Start app: the server-rendered page
 //! carries `data-tsd-source` on its elements (the SSR pipeline tags) and so
 //! does the dev client bundle (the bundler's transform tags), each naming the
-//! `<` of the element in its source file; without the flag, neither does.
+//! `<` of the element in its source file; without the flag, neither does,
+//! page or bundle.
 
 #[allow(dead_code)]
 mod start_app;
@@ -103,11 +104,20 @@ fn the_page_and_the_client_bundle_tag_their_elements_with_the_flag_only() {
     );
     drop(server);
 
+    // Without the flag: on a fresh cache, so the chunks on disk are this
+    // run's and not the tagged runs'.
+    std::fs::remove_dir_all(root.join(".oj-cache")).unwrap();
     let server = Server::oj_dev(&root);
     let (status, html) = server.request("GET", "/", &[]);
     assert_eq!(status, 200, "{html}");
     assert!(
         !html.contains("data-tsd-source"),
-        "nothing tags without the flag:\n{html}"
+        "nothing tags the page without the flag:\n{html}"
+    );
+    let chunks = client_chunks(&root);
+    assert!(
+        !chunks.is_empty() && !chunks.contains("data-tsd-source"),
+        "nor the client bundle ({} bytes of chunks)",
+        chunks.len()
     );
 }

@@ -453,10 +453,11 @@ pub async fn start_dev(
             stylex: oj_server::stylex::plugin_for(&root, &inputs.config, "serve")
                 .map_err(|e| anyhow::anyhow!(e))?,
             // As the dev server: the flag or the config's plugin, in development.
-            source_tags: (mode == "development"
-                && (source_tags || inputs.config.vite_source_tags.is_some()))
+            source_tags: (source_tags
+                || (mode == "development" && inputs.config.vite_source_tags.is_some()))
             .then(|| {
                 let mut tags = oj_compiler::source_tags::SourceTags::new(root.clone());
+                tags.exclude = Some(oj_cache::cache_base(&root));
                 tags.ignore_react_three = inputs
                     .config
                     .vite_source_tags

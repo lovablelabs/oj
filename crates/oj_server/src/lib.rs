@@ -2452,10 +2452,13 @@ impl DevServer {
         // Source tags for an editor: asked for by `--source-tags` or by the
         // config's TanStack Devtools plugin, in a development serve (the
         // plugin's `apply`).
-        let source_tags = (dev_mode == "development"
-            && (self.source_tags || config.vite_source_tags.is_some()))
+        // The flag tags in any mode; the plugin only in development (its
+        // `apply`).
+        let source_tags = (self.source_tags
+            || (dev_mode == "development" && config.vite_source_tags.is_some()))
         .then(|| {
             let mut tags = oj_compiler::source_tags::SourceTags::new(root.clone());
+            tags.exclude = Some(oj_cache::cache_base(&root));
             tags.ignore_react_three = config
                 .vite_source_tags
                 .as_ref()

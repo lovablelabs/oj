@@ -203,7 +203,10 @@ pub(crate) async fn ensure_module_as(
                     })) =>
         {
             match oj_compiler::source_tags::tag_text(&source, file, tags) {
-                Some((tagged, map)) => (tagged, Some(map)),
+                Some(tagged) => {
+                    let map = tagged.map_json(&file.to_string_lossy(), &source);
+                    (tagged.code, Some(map))
+                }
                 None => (source, None),
             }
         }
