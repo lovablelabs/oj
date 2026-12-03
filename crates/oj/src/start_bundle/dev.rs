@@ -31,7 +31,7 @@ use super::host::StartHostPlugin;
 use super::hosts::{self, BundleHost};
 use super::hot::{EngineSlot, HotSession, SessionParts};
 use super::inputs::{BuiltInputs, LoadedInputs, Notes, RecordLoadedInputs};
-use super::refresh::{RefreshPreamble, RefreshTransform, RefreshWrapper};
+use super::refresh::{RefreshPreamble, RefreshTransform, RefreshWrapper, SourceTagsPre};
 use super::shims::NodeBuiltinShims;
 use super::StartConfig;
 use crate::build::EmitState;
@@ -243,6 +243,16 @@ impl DevBundler {
     pub(crate) fn cache_key_defines(&self) -> String {
         let defines = self.start.client_defines(&[], &[]);
         serde_json::to_string(&defines).unwrap_or_default()
+    }
+
+    /// The source tags the bundle writes (`oj_compiler::source_tags`), which
+    /// the bundle store keys a generation by: a bundle built tagged must
+    /// never be restored for a serve without the flag, nor the reverse.
+    pub(crate) fn cache_key_source_tags(&self) -> String {
+        match &self.start.source_tags {
+            Some(tags) => format!("{}:{}", tags.attribute, u8::from(tags.ignore_react_three)),
+            None => "0".to_string(),
+        }
     }
 
     pub(crate) fn set_hot_enabled(&self, enabled: bool) {
@@ -1191,6 +1201,11 @@ impl DevBundler {
         let mut plugins: Vec<SharedPluginable> = vec![Pluginable::new_shared(RecordLoadedInputs(
             Arc::clone(&self.loaded),
         ))];
+        if let Some(tags) = &start.source_tags {
+            plugins.push(Pluginable::new_shared(SourceTagsPre {
+                tags: Arc::clone(tags),
+            }));
+        }
         if let Some(plugin) = &start.stylex {
             plugins.push(crate::stylex_plugin::transform(plugin));
         }
@@ -1308,7 +1323,10 @@ impl DevBundler {
             // and the wrapper reads the refresh registrations this emits).
             plugins.insert(
                 plugins.len() - 1,
-                Pluginable::new_shared(RefreshTransform { jsx }),
+                Pluginable::new_shared(RefreshTransform {
+                    jsx,
+                    source_tags: start.source_tags.clone(),
+                }),
             );
         }
 
@@ -2033,6 +2051,7 @@ pub(crate) mod tests {
             ),
             base: "/".into(),
             stylex: None,
+            source_tags: None,
             rolldown: test_runtime(),
         }
     }

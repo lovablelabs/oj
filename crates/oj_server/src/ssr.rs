@@ -34,6 +34,12 @@ pub struct SsrBridge {
 }
 
 impl SsrBridge {
+    /// The source tags a development serve writes, for a loader that
+    /// rewrites a module before handing it to [`Self::transform_module`].
+    pub fn source_tags(&self) -> Option<Arc<oj_compiler::source_tags::SourceTags>> {
+        self.state.source_tags.clone()
+    }
+
     /// The dev server's engine registry, for hosts on the other side of the
     /// bridge to register their engines in (SSR, Start).
     pub fn engine_registry(&self) -> oj_js::EngineRegistry {
@@ -963,6 +969,25 @@ pub(crate) async fn ssr_transform_source(
     runner: bool,
 ) -> Result<String, SsrModuleError> {
     let host = ssr_plugin_host(state).await;
+    // Source tags ahead of the plugins (see `plugin_transform_phase`).
+    let source = match (&state.source_tags, &host) {
+        // Not again for a loader that tagged already (a Start app's).
+        (Some(tags), Some(host))
+            if !from_plugin
+                && !source.contains(tags.attribute.as_str())
+                && host.hook_wants_transform(id, &source) =>
+        {
+            match oj_compiler::source_tags::tag_text(
+                &source,
+                Path::new(id.split('?').next().unwrap_or(id)),
+                tags,
+            ) {
+                Some((tagged, _)) => tagged,
+                None => source,
+            }
+        }
+        _ => source,
+    };
     // StyleX ahead of the app's transforms, as the client path runs it.
     let pre_stylex = match &host {
         Some(host) if host.hook_wants_transform(id, &source) => {
@@ -1055,6 +1080,10 @@ fn compile_ssr(
     let mut opts = dev_compile_opts(state);
     opts.refresh = false;
     opts.ssr = true;
+    if from_plugin {
+        // A synthetic path (`virtual.tsx`): no source to tag.
+        opts.source_tags = None;
+    }
     if stylex_rules.is_some() {
         opts.stylex = None;
     }

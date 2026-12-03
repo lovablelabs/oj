@@ -184,6 +184,31 @@ pub(crate) async fn ensure_module_as(
         return Ok((key, module));
     }
 
+    // Source tags ahead of StyleX and the plugins, as their plugin runs ahead
+    // of both: StyleX reprints the module, and a later plugin that claims it
+    // has the host strip its JSX, after which the compile's own pass would
+    // tag reprinted code, or nothing. A module neither touches keeps the
+    // compile's pass, on the AST it parses anyway.
+    let (source, tags_map) = match &state.source_tags {
+        Some(tags)
+            if !is_dep
+                && !is_stylesheet
+                && (state
+                    .stylex
+                    .as_ref()
+                    .is_some_and(|plugin| plugin.handles(transform_id, &source))
+                    || state.plugins.as_ref().is_some_and(|host| {
+                        state.plugins_have_transform
+                            && host.hook_wants_transform(transform_id, &source)
+                    })) =>
+        {
+            match oj_compiler::source_tags::tag_text(&source, file, tags) {
+                Some((tagged, map)) => (tagged, Some(map)),
+                None => (source, None),
+            }
+        }
+        _ => (source, None),
+    };
     // The StyleX plugin is `enforce: 'pre'`: it compiles the module's own
     // source, ahead of the app's transforms and oj's CJS-interop rewrite (off
     // the async workers: a large module's compile is real work).
@@ -208,6 +233,9 @@ pub(crate) async fn ensure_module_as(
     let mut transformed =
         plugin_transform_phase(state, file, transform_id, source, is_dep, phase("pre")).await?;
     if let Some(map) = stylex_map {
+        transformed.maps.insert(0, map);
+    }
+    if let Some(map) = tags_map {
         transformed.maps.insert(0, map);
     }
     let mut css = CssState::default();
@@ -1417,6 +1445,11 @@ impl CompileJob {
         opts.verbatim_module_syntax = Some(self.verbatim_module_syntax);
         // StyleX ran ahead of the app's plugins (see ensure_module_as).
         opts.stylex = None;
+        // A synthetic compile path (an svg's `.svg.tsx`, a svelte component's)
+        // is no source to tag.
+        if self.file.to_string_lossy() != self.importer_abs {
+            opts.source_tags = None;
+        }
         oj_compiler::compile_module_with_maps(
             &self.file,
             interopped.as_deref().unwrap_or(&self.source),

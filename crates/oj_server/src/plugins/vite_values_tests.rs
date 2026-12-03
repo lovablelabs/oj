@@ -1715,6 +1715,7 @@ fn merge_adopts_only_unset_fields() {
         active_plugins: None,
         stylex: None,
         editor_hmr_gate: false,
+        source_tags: None,
         start_router: None,
         start_import_protection: None,
         resolve_error: None,
@@ -1783,6 +1784,7 @@ fn merge_never_overrides_config() {
         active_plugins: None,
         stylex: None,
         editor_hmr_gate: false,
+        source_tags: None,
         start_router: None,
         start_import_protection: None,
         resolve_error: None,
@@ -4160,4 +4162,25 @@ async fn closing_a_worker_container_never_respawns_a_dead_host() {
     assert_eq!(host.engine_generation(), before + 1);
     assert_eq!(worker.close_container().await, Ok(()));
     assert!(worker.load("/app/a.js").await.is_err(), "a stale handle");
+}
+
+#[test]
+fn a_source_tags_plugins_answers_reach_the_config() {
+    let json = serde_json::json!({ "sourceTags": { "ignoreReactThree": true } });
+    let mut config = oj_config::OjConfig::default();
+    merge_vite_values(&mut config, parse_vite_values(&json));
+    assert_eq!(
+        config.vite_source_tags,
+        Some(oj_config::SourceTagsFact {
+            ignore_react_three: true
+        })
+    );
+
+    // No such plugin, or not a development serve: nothing to tag for.
+    let mut config = oj_config::OjConfig::default();
+    merge_vite_values(
+        &mut config,
+        parse_vite_values(&serde_json::json!({ "sourceTags": null })),
+    );
+    assert!(config.vite_source_tags.is_none());
 }

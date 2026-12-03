@@ -45,6 +45,68 @@ export const OJ_NATIVE_PLUGIN_NAMES = new Set([
 // worker they spawn throws asynchronously; skip them outright.
 export const OJ_UNSUPPORTED_PLUGIN_NAMES = new Set(["vite-plugin-checker"]);
 
+// TanStack Devtools' source tags (`@tanstack/devtools-vite`'s `injectSource`):
+// a development-mode transform adding `data-tsd-source="file:line:col"` to
+// every JSX element, for an editor that maps a rendered element to its
+// source. oj's compiler does it on the AST it parses anyway (oj_compiler's
+// source_tags), so in a serve the host leaves the plugin out and config
+// extraction asks it what it ignores (`sourceTagsOf` in vite-extract.mjs).
+// An instance is known by its name and by tagging the probe as the plugin
+// does; one of another shape (an async transform, say) stays hosted.
+export const SOURCE_TAGS_PLUGIN = "@tanstack/devtools:inject-source";
+const SOURCE_TAGS_PROBE = "export const Probe = () => <div />;\n";
+const SOURCE_TAGS_PROBE_ID = "/oj-source-tags-probe/src/Probe.tsx";
+
+export function sourceTagsHandler(plugin) {
+  if (!plugin || plugin.name !== SOURCE_TAGS_PLUGIN) return null;
+  const transform = plugin.transform;
+  if (typeof transform === "function") return transform;
+  return transform && typeof transform.handler === "function" ? transform.handler : null;
+}
+
+// The code a transform answered with, or null.
+export function transformedCode(answer) {
+  if (typeof answer === "string") return answer;
+  return answer && typeof answer.code === "string" ? answer.code : null;
+}
+
+// A transform's answer that is a promise is one the probe cannot read; its
+// rejection, if any, is nobody's.
+export function settled(answer) {
+  if (answer && typeof answer.then === "function") {
+    answer.then(
+      () => {},
+      () => {},
+    );
+    return null;
+  }
+  return answer;
+}
+
+const sourceTagsProbes = new WeakMap();
+
+export function isSourceTagsPlugin(plugin) {
+  const handler = sourceTagsHandler(plugin);
+  if (!handler) return false;
+  const known = sourceTagsProbes.get(plugin);
+  if (known !== undefined) return known;
+  let native = false;
+  try {
+    const code = transformedCode(settled(handler.call({}, SOURCE_TAGS_PROBE, SOURCE_TAGS_PROBE_ID)));
+    native = typeof code === "string" && code.includes('data-tsd-source="');
+  } catch {
+    native = false;
+  }
+  sourceTagsProbes.set(plugin, native);
+  return native;
+}
+
+// Whether oj does `plugin`'s work itself under `command`: the host leaves
+// such a plugin out, and config extraction does not count it.
+export function nativeByName(plugin, command) {
+  return OJ_NATIVE_PLUGIN_NAMES.has(plugin && plugin.name) || (command === "serve" && isSourceTagsPlugin(plugin));
+}
+
 // Start's router plugin: the code splitter pair it adds per environment
 // (client and server, sharing one route list) and the router generator, whose
 // run fills that list (`routesByFile`, the files the route tree imports).

@@ -600,3 +600,73 @@ export default { define: { __API__: JSON.stringify(all.OJ_EXTRACT_TEST_API_URL ?
     ));
     assert!(serves(root, config, &env_with(&[("OLDPWD", "/elsewhere")])));
 }
+
+// TanStack Devtools' source-tags plugin as native-plugins.mjs knows it, with
+// a stand-in transform: `tag` is the tagging; `extra` adds or replaces keys.
+const SOURCE_TAGS_PLUGIN: &str = r#"import { readFileSync } from "node:fs";
+const tagging = (tag, extra = {}) => ({
+  name: "@tanstack/devtools:inject-source",
+  enforce: "pre",
+  apply(config) { return config.mode === "development"; },
+  transform: { order: "pre", handler(code, id) { return tag(code, id); } },
+  ...extra,
+});
+const tagAll = (code) => code.includes("<") ? { code: code.replace(/<([a-z]+)/g, '<$1 data-tsd-source="x:1:1"') } : null;
+// As an editor's matcher: it reads the file at the id, not the code it is handed.
+const tagButReactThree = (code, id) => {
+  let text = "";
+  try { text = readFileSync(id.split("?")[0], "utf8"); } catch {}
+  return text.includes("@react-three/") ? null : tagAll(code);
+};
+"#;
+
+#[test]
+fn a_source_tags_plugin_is_asked_what_it_ignores_and_counts_as_native_in_a_development_serve() {
+    let _g = lock();
+    let dir = app(&format!(
+        "{SOURCE_TAGS_PLUGIN}export default {{ plugins: [tagging(tagButReactThree)] }};"
+    ));
+    let root = dir.path();
+    let v = extract_vite_values_with(root, None, "serve", "development", true).expect("extracts");
+    assert_eq!(
+        v.source_tags,
+        Some(oj_config::SourceTagsFact {
+            ignore_react_three: true
+        })
+    );
+    assert_eq!(v.active_plugins, Some(0), "nothing is left for a host");
+
+    // One that tags react-three files too.
+    let dir = app(&format!(
+        "{SOURCE_TAGS_PLUGIN}export default {{ plugins: [tagging(tagAll)] }};"
+    ));
+    let v =
+        extract_vite_values_with(dir.path(), None, "serve", "development", true).expect("extracts");
+    assert_eq!(
+        v.source_tags,
+        Some(oj_config::SourceTagsFact {
+            ignore_react_three: false
+        })
+    );
+
+    // A build hosts it as before (its `apply` then decides), and a serve in
+    // another mode has nothing to tag for.
+    let v = extract_vite_values_with(root, None, "build", "production", true).expect("extracts");
+    assert!(v.source_tags.is_none());
+    assert_eq!(v.active_plugins, Some(1));
+    let v = extract_vite_values_with(root, None, "serve", "production", true).expect("extracts");
+    assert!(v.source_tags.is_none());
+}
+
+#[test]
+fn a_source_tags_plugin_of_another_shape_stays_hosted() {
+    let _g = lock();
+    // An async transform: the probe cannot read its answer.
+    let dir = app(&format!(
+        "{SOURCE_TAGS_PLUGIN}export default {{ plugins: [tagging(async (code) => tagAll(code))] }};"
+    ));
+    let v =
+        extract_vite_values_with(dir.path(), None, "serve", "development", true).expect("extracts");
+    assert!(v.source_tags.is_none());
+    assert_eq!(v.active_plugins, Some(1));
+}

@@ -2007,6 +2007,7 @@ fn refresh_plugins(start: &StartConfig) -> Vec<SharedPluginable> {
         }),
         Pluginable::new_shared(super::refresh::RefreshTransform {
             jsx: oj_compiler::JsxConfig::default(),
+            source_tags: None,
         }),
         Pluginable::new_shared(super::refresh::RefreshWrapper::new("react")),
     ]

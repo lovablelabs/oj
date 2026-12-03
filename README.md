@@ -24,6 +24,10 @@ Vite/Rollup-style plugins run through a persistent Node plugin host. Drop an `oj
 A TypeScript config (including one that imports local `.ts` files) is loaded via Vite's own config loader when Vite is installed, or bundled with the app's esbuild otherwise. From a `vite.config` oj also adopts the app's `base`, `server.port`/`host`, `define`, and `resolve.alias` for any field its own config
 leaves unset, alias entries resolve alongside tsconfig `paths`, in both `oj dev` and `oj build`.
 
+## Source tags
+
+`oj dev --source-tags` gives every JSX element of an app module a `data-tsd-source="file:line:col"` attribute in a development serve, the attribute TanStack Devtools' Vite plugin (`@tanstack/devtools-vite`, `injectSource`) writes, so an editor or a devtools panel can map a rendered element back to its source. A config that carries that plugin gets the same without the flag, and the plugin host leaves the plugin out: oj tags on the AST its compile parses anyway, in the dev server, the SSR pipeline and a TanStack Start app's client bundle alike. The plugin's rules hold (only JSX inside a function, never a Fragment or an element that spreads the enclosing function's props, the file from the root with a leading slash, 1-based line and UTF-16 column, nothing under `node_modules`, `dist` or `build`); whether the plugin leaves files that use react-three-fiber alone is asked of the instance, its other `ignore` patterns are not read. A production-mode serve tags nothing, and oj itself tags nothing in a build.
+
 ## Runtime env
 
 Normally an `import.meta.env` value is baked into the compiled code, so changing it means restarting the dev server. A runtime env key is read when the page loads instead. That helps when the dev server starts before its backend does (a preview whose database comes up later), or when it gets pointed at another backend while it runs.

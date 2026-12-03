@@ -1284,6 +1284,17 @@ impl StartHost {
                 .strip_prefix(&format!("{}/", self.root.to_string_lossy()))
                 .unwrap_or(&clean)
                 .to_string();
+            // Source tags first, as their plugin runs ahead of Start's compiler:
+            // the rewrites below and a hosted transform read tagged JSX.
+            let raw = match self.bridge.source_tags() {
+                Some(tags) => {
+                    match oj_compiler::source_tags::tag_text(&raw, Path::new(&clean), &tags) {
+                        Some((tagged, _)) => tagged,
+                        None => raw,
+                    }
+                }
+                None => raw,
+            };
             let raw = oj_compiler::env_fns::rewrite_env_fns(
                 &raw,
                 &clean,
