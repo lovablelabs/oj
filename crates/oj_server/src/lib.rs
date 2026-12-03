@@ -39,6 +39,7 @@ use plugin_routes::*;
 mod ui;
 pub use ui::*;
 mod client_js;
+mod source_tagging;
 use client_js::*;
 mod assets_serve;
 mod css_urls;
@@ -454,6 +455,9 @@ struct ServerState {
     /// The keys of `virtual_modules`, shared with per-request rewrite closures
     /// (the map is fixed at boot; cloning the keyset per compile was waste).
     virtual_ids: Arc<std::collections::BTreeSet<String>>,
+    /// The config's source-tagging plugin, done natively (see
+    /// [`source_tagging`]).
+    source_tagging: Option<Arc<oj_config::SourceTagging>>,
     /// Memo of is_cjs_dep_file's per-file verdict (a read + syntax probe):
     /// dep files do not change within a session, like `dir_cache`.
     cjs_dep_memo: Mutex<HashMap<PathBuf, bool>>,
@@ -2526,6 +2530,7 @@ impl DevServer {
             ),
             canon_memo: Mutex::new(std::collections::HashMap::new()),
             virtual_modules: config.virtual_modules.clone().unwrap_or_default(),
+            source_tagging: config.vite_source_tagging.clone().map(Arc::new),
             jsx_overrides,
             jsx,
             stylex,
@@ -2673,6 +2678,7 @@ impl DevServer {
             typecheck.follow(&state.watch_feed);
         }
         spawn_warmup(&state, &config);
+        source_tagging::spawn_tailwind_theme(&state);
         if self.lazy {
             // Lazy mode (Vite's default): compile on demand. Mark the crawl "done" so
             // preload injection and chunk assembly never block on a crawl that will not run.

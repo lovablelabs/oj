@@ -28,6 +28,7 @@ import {
   isReimplemented,
   isRouteSplitting,
   isStartManifest,
+  nativeByName,
   isStartPostBuild,
 } from "./native-plugins.mjs";
 import { idFilterGlob, idFilterRegExp, loadViteGlobs, viteGlobs } from "./start/vite-globs.mjs";
@@ -2365,7 +2366,7 @@ function esbuildMinifyPlugin() {
 // top-level list and what applyToEnvironment returns alike.
 function ojRunsNatively(p, c = main) {
   const name = p && p.name;
-  return OJ_NATIVE_PLUGIN_NAMES.has(name) || nativeImportProtection(name) || (c.leaveOut && startLeavesOut(name));
+  return nativeByName(p, command) || nativeImportProtection(name) || (c.leaveOut && startLeavesOut(name));
 }
 // Start's import protection (its resolve and transform-cache plugins), where
 // oj checks imports itself (`ojNativeImportProtection`: a dev server whose
@@ -2406,7 +2407,7 @@ try {
   // loads it; the hooks below run under the resolved one.
   applyUserNodeEnv(userConfig);
   allPlugins = (await flattenPlugins(list)).map(nativeStylexStandIn);
-  nativePlugins = allPlugins.filter((p) => OJ_NATIVE_PLUGIN_NAMES.has(p && p.name));
+  nativePlugins = allPlugins.filter((p) => nativeByName(p, command));
   main.rawPlugins = allPlugins;
   noteStartCompilerPosition(allPlugins);
   main.plugins = hostedPlugins(allPlugins, userConfig);
@@ -6530,7 +6531,7 @@ async function openWorkerContainer(parent, bundleChain) {
     bundleChain,
   };
   // As the app's: the natively run plugins stay listed (hooks unrun).
-  const native = raw.filter((p) => OJ_NATIVE_PLUGIN_NAMES.has(p && p.name));
+  const native = raw.filter((p) => nativeByName(p, command));
   resolved.plugins = withCssPostShim(workerPlugins.concat(native), cssPostShimInto(c.pluginCss));
   await runConfigResolved(workerPlugins, resolved, c);
   c.resolvedConfig = resolved;

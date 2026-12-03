@@ -1477,6 +1477,13 @@ impl ImportRewrite<'_> {
             let stamp = state.graph.lock().unwrap().hmr_timestamp(path);
             return Some(stamp_module_import(state, spec, stamp));
         }
+        // The source-tagging plugin's `pre` resolveId, ahead of the
+        // pre-bundle as a pre plugin's is of vite:resolve.
+        if let Some(url) =
+            crate::source_tagging::jsx_dev_runtime_url(state, spec, &job.importer_abs)
+        {
+            return Some(url);
+        }
         // Vite's URL for an optimized dep (`/node_modules/.vite/deps/react.js`),
         // written by hand or by tooling that knows Vite's cache: the import
         // of the dep itself, so the page keeps the one copy its bare imports

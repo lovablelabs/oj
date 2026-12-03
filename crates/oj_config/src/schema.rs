@@ -91,6 +91,36 @@ pub struct OjConfig {
     /// `recordStartImportProtection` writes.
     #[serde(skip)]
     pub vite_start_import_protection: Option<serde_json::Value>,
+    /// The config's source-tagging plugin (an editor's), from extraction
+    /// (not a config key): what oj does in its place in a serve.
+    #[serde(skip)]
+    pub vite_source_tagging: Option<SourceTagging>,
+}
+
+/// What a config's source-tagging plugin does in a serve, as config
+/// extraction asked the instance (native-plugins.mjs `isSourceTaggingPlugin`):
+/// oj serves the module and writes the theme itself and hosts no plugin for
+/// it.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SourceTagging {
+    /// The package the plugin ships in, whose own dependencies its theme
+    /// tools resolve from.
+    pub package: Option<String>,
+    /// The module it answers `react/jsx-dev-runtime` with, from every
+    /// importer but that module: its id (a `\0`-prefixed virtual id) and
+    /// its code. None: the feature is off (its `resolveId` passed).
+    pub jsx_dev_runtime: Option<JsxDevRuntime>,
+    /// It writes the app's resolved Tailwind theme to
+    /// `src/tailwind.config.lov.json` at boot and on a Tailwind config change.
+    pub tailwind_theme: bool,
+}
+
+/// A virtual module a plugin answers a specifier with: its id and its code.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+pub struct JsxDevRuntime {
+    pub id: String,
+    pub code: String,
 }
 
 /// Vite's `worker` block, the part a build's worker bundles take.

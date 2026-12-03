@@ -17,7 +17,10 @@ import {
   OJ_NATIVE_PLUGIN_NAMES,
   OJ_UNSUPPORTED_PLUGIN_NAMES,
   flattenPlugins,
+  isSourceTaggingPlugin,
+  sourceTaggingPackage,
   isReimplemented,
+  nativeByName,
 } from "./native-plugins.mjs";
 
 // The slice of Vite's mergeConfigRecursively these assets need (twin copies:
@@ -2106,11 +2109,60 @@ async function activePluginCount(raw) {
   if (!raw) return null;
   try {
     return (await flattenPlugins(raw.plugins)).filter(
-      (p) => !OJ_NATIVE_PLUGIN_NAMES.has(p.name) && !OJ_UNSUPPORTED_PLUGIN_NAMES.has(p.name),
+      (p) => !nativeByName(p, command) && !OJ_UNSUPPORTED_PLUGIN_NAMES.has(p.name),
     ).length;
   } catch {
     return null;
   }
+}
+
+// What the config's source-tagging plugin (native-plugins.mjs) does in this
+// serve, asked of the instance itself so no version of it is assumed: the
+// module it answers `react/jsx-dev-runtime` with (its resolveId, then its
+// load, from an importer of the app's), and whether it watches the Tailwind
+// config (its configureServer registers a change listener only with that
+// feature on, and the watcher calls are the hook's only effect, so a stand-in
+// server sees them). null: no such plugin, or not a serve.
+async function sourceTagging(raw) {
+  if (command !== "serve" || !raw) return null;
+  let plugin;
+  try {
+    plugin = (await flattenPlugins(raw.plugins)).find(isSourceTaggingPlugin);
+  } catch {
+    return null;
+  }
+  if (!plugin) return null;
+  const hook = (h) => (typeof h === "function" ? h : h && typeof h.handler === "function" ? h.handler : null);
+  let jsxDevRuntime = null;
+  try {
+    const resolveId = hook(plugin.resolveId);
+    const load = hook(plugin.load);
+    const answer =
+      resolveId &&
+      (await resolveId.call({}, "react/jsx-dev-runtime", appRoot + "/index.html", { ssr: false, isEntry: false }));
+    const id = typeof answer === "string" ? answer : answer && typeof answer.id === "string" ? answer.id : null;
+    const loaded = id && load ? await load.call({}, id) : null;
+    const code = typeof loaded === "string" ? loaded : loaded && typeof loaded.code === "string" ? loaded.code : null;
+    if (id && code != null) jsxDevRuntime = { id, code };
+  } catch (e) {
+    emitStderr(`oj: the source-tagging plugin's jsx-dev-runtime could not be read: ${(e && e.stack) || e}\n`);
+  }
+  let tailwindTheme = false;
+  try {
+    const configureServer = hook(plugin.configureServer);
+    if (configureServer) {
+      const watcher = {
+        add() {},
+        on(event) {
+          if (event === "change") tailwindTheme = true;
+        },
+      };
+      await configureServer.call({}, { watcher });
+    }
+  } catch {
+    // The plugin's own try/catch swallows a watcher error; so does this.
+  }
+  return { package: sourceTaggingPackage(plugin), jsxDevRuntime, tailwindTheme };
 }
 
 // Whether the config carries an editor's HMR gate plugin, which oj replaces
@@ -2409,6 +2461,7 @@ async function extractValues(input) {
         resolveError: resolveFailure ? String((resolveFailure && resolveFailure.message) || resolveFailure) : null,
         stylex: await stylexPlugin(raw),
         editorHmrGate: await hasEditorHmrGate(raw),
+        sourceTagging: await sourceTagging(raw),
       };
     };
     const out = await valuesOf(c);

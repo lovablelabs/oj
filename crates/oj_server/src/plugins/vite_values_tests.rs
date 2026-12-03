@@ -1715,6 +1715,7 @@ fn merge_adopts_only_unset_fields() {
         active_plugins: None,
         stylex: None,
         editor_hmr_gate: false,
+        source_tagging: None,
         start_router: None,
         start_import_protection: None,
         resolve_error: None,
@@ -1783,6 +1784,7 @@ fn merge_never_overrides_config() {
         active_plugins: None,
         stylex: None,
         editor_hmr_gate: false,
+        source_tagging: None,
         start_router: None,
         start_import_protection: None,
         resolve_error: None,
@@ -4160,4 +4162,35 @@ async fn closing_a_worker_container_never_respawns_a_dead_host() {
     assert_eq!(host.engine_generation(), before + 1);
     assert_eq!(worker.close_container().await, Ok(()));
     assert!(worker.load("/app/a.js").await.is_err(), "a stale handle");
+}
+
+#[test]
+fn a_source_tagging_plugins_answers_reach_the_config() {
+    let json = serde_json::json!({
+        "sourceTagging": {
+            "package": "tagger-pkg",
+            "jsxDevRuntime": { "id": "\u{0}jsx-source/jsx-dev-runtime", "code": "export {};" },
+            "tailwindTheme": true,
+        }
+    });
+    let mut config = oj_config::OjConfig::default();
+    merge_vite_values(&mut config, parse_vite_values(&json));
+    let tagging = config.vite_source_tagging.expect("the plugin's answers");
+    assert_eq!(tagging.package.as_deref(), Some("tagger-pkg"));
+    assert_eq!(
+        tagging
+            .jsx_dev_runtime
+            .as_ref()
+            .map(|m| (m.id.as_str(), m.code.as_str())),
+        Some(("\0jsx-source/jsx-dev-runtime", "export {};"))
+    );
+    assert!(tagging.tailwind_theme);
+
+    // No such plugin, or one left to the host: nothing to do natively.
+    let mut config = oj_config::OjConfig::default();
+    merge_vite_values(
+        &mut config,
+        parse_vite_values(&serde_json::json!({ "sourceTagging": null })),
+    );
+    assert!(config.vite_source_tagging.is_none());
 }

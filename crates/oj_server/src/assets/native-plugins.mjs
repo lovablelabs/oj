@@ -45,6 +45,46 @@ export const OJ_NATIVE_PLUGIN_NAMES = new Set([
 // worker they spawn throws asynchronously; skip them outright.
 export const OJ_UNSUPPORTED_PLUGIN_NAMES = new Set(["vite-plugin-checker"]);
 
+// An editor's source-tagging plugin: a `pre` plugin whose work in a serve is
+// two things oj does itself. It answers `react/jsx-dev-runtime` with a
+// virtual module wrapping React's jsxDEV, which records each element's source
+// on its DOM node for the editor (resolveId + load), and it writes the app's
+// resolved Tailwind theme to `src/tailwind.config.lov.json` at boot and when
+// the Tailwind config changes, for the editor's color picker (buildStart +
+// configureServer). Known by plugin name, with the package the plugin ships
+// in (where its own tools, esbuild and tailwindcss, resolve from). Config
+// extraction asks the instance what it does (`sourceTagging` in
+// vite-extract.mjs); the dev server serves the module and writes the file
+// (oj_server's source_tagging). Only an instance with exactly these hooks is
+// taken over: one with more (a later version's transform) stays hosted, and a
+// build hosts it as before.
+export const SOURCE_TAGGING_PLUGINS = new Map([["lovable-plugin", "lovable-tagger"]]);
+const SOURCE_TAGGING_PLUGIN_HOOKS = new Set([
+  "name",
+  "enforce",
+  "configResolved",
+  "buildStart",
+  "configureServer",
+  "resolveId",
+  "load",
+]);
+
+export function isSourceTaggingPlugin(plugin) {
+  if (!plugin || typeof plugin !== "object" || !SOURCE_TAGGING_PLUGINS.has(plugin.name)) return false;
+  return Object.keys(plugin).every((key) => SOURCE_TAGGING_PLUGIN_HOOKS.has(key));
+}
+
+// The package a source-tagging plugin ships in.
+export function sourceTaggingPackage(plugin) {
+  return SOURCE_TAGGING_PLUGINS.get(plugin && plugin.name) ?? null;
+}
+
+// Whether oj does `plugin`'s work itself under `command`, by its name: the
+// host leaves such a plugin out, and config extraction does not count it.
+export function nativeByName(plugin, command) {
+  return OJ_NATIVE_PLUGIN_NAMES.has(plugin && plugin.name) || (command === "serve" && isSourceTaggingPlugin(plugin));
+}
+
 // Start's router plugin: the code splitter pair it adds per environment
 // (client and server, sharing one route list) and the router generator, whose
 // run fills that list (`routesByFile`, the files the route tree imports).

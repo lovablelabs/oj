@@ -168,6 +168,14 @@ async fn serve_internal_route(
                 .await,
             );
         }
+        if let Some(source) = crate::source_tagging::jsx_dev_runtime_source(state, &spec) {
+            // Compiled like any module, so its own import of the runtime
+            // reaches the pre-bundle as an app module's would.
+            let file = crate::source_tagging::synthetic_file(state);
+            return Some(
+                serve_compiled_from(state, &file, &id_path, None, headers, Some(source)).await,
+            );
+        }
         // An id nothing resolves or loads (oj's 404) goes on to the app, as
         // Vite's transform hands its `ERR_LOAD_URL` on; a module request keeps it.
         let resp = serve_plugin_id(state, &spec, &importer).await;

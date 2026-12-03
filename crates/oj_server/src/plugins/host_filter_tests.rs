@@ -267,3 +267,36 @@ async fn in_start_mode_a_rejection_inside_an_apply_to_environment_result_keeps_t
     let names = hosted_names("nested-reject", "vite.config.mjs", src, extra).await;
     assert_eq!(names, ["user", "rejects"]);
 }
+
+// A source-tagging plugin (native-plugins.mjs), a lookalike with a hook oj
+// does not know, and a plugin of the user's.
+const TAGGING_AND_LOOKALIKE: &str = r#"const hooks = {
+  enforce: "pre",
+  configResolved() {},
+  async buildStart() {},
+  configureServer() {},
+  resolveId() { return null; },
+  load() { return null; },
+};
+export default {
+  plugins: [
+    { name: "lovable-plugin", ...hooks },
+    { name: "lovable-plugin", ...hooks, transform() { return null; } },
+    { name: "user-plugin" },
+  ],
+};
+"#;
+
+#[tokio::test]
+async fn a_build_host_keeps_the_source_tagging_plugin() {
+    // The native path is a serve's (the dev tests cover it); a build hosts
+    // the plugin, its lookalike and the user's plugin as before.
+    let names = hosted_names(
+        "tagging-build",
+        "vite.config.mjs",
+        TAGGING_AND_LOOKALIKE,
+        serde_json::json!({ "pluginsFormat": "vite" }),
+    )
+    .await;
+    assert_eq!(names, ["lovable-plugin", "lovable-plugin", "user-plugin"]);
+}

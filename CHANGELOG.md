@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- An editor's source-tagging plugin runs natively in `oj dev` (the `lovable-tagger` package's `lovable-plugin`, 1.3.x, is the one oj knows). Config extraction asks the instance what it does, and oj does it: `react/jsx-dev-runtime` is answered with the plugin's own module, served at Vite's URL for its virtual id and compiled like any module so its import of the real runtime reaches the pre-bundle; and the app's resolved Tailwind theme is written to `src/tailwind.config.lov.json` at boot and when `tailwind.config.ts` or a v4 CSS entry changes, with the app's own `@tailwindcss/node` (v4) or esbuild and `tailwindcss/resolveConfig` (v3), off the boot's path. The plugin host leaves the plugin out, so an app whose other plugins are native (React's) boots no host at all. An instance with a hook oj does not know, and every build, keep the host as before.
+
 ### Changed
 
 - The goldens and the TanStack Start fixture (`e2e/fixtures/start-app`) are recorded from Vite 8.4.0, the release, in place of 8.4.0-beta.1; rolldown stays 1.3.2, the crate oj builds with (8.4.0 declares `~1.3.2`; 8.4.1 declares `~1.3.4`, whose Rust crates are not published, and its build import analysis hands rolldown a field 1.3.2 rejects). Recorded from `/tmp`, so a recording carries no path depth of the machine it was made on.

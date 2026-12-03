@@ -93,6 +93,9 @@ pub struct ViteValues {
     /// The config has an editor's HMR gate plugin: oj's native gate stands
     /// in for it.
     pub editor_hmr_gate: bool,
+    /// The config's source-tagging plugin and what it does in this serve
+    /// (`sourceTagging`): oj does it in its place.
+    pub source_tagging: Option<oj_config::SourceTagging>,
     /// The routes directory, route tree and options TanStack Start's router
     /// generator ran with (`startRouter`).
     pub start_router: Option<oj_config::StartRouterPaths>,
@@ -1352,6 +1355,10 @@ pub(crate) fn parse_vite_values(json: &serde_json::Value) -> ViteValues {
             .get("editorHmrGate")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        source_tagging: json
+            .get("sourceTagging")
+            .filter(|v| v.is_object())
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
         start_router: json.get("startRouter").and_then(|v| {
             Some(oj_config::StartRouterPaths {
                 routes_directory: v.get("routesDirectory")?.as_str()?.into(),
@@ -1483,6 +1490,7 @@ pub(crate) fn merge_vite_values(config: &mut oj_config::OjConfig, v: ViteValues)
         server.hmr_gate.get_or_insert(true);
     }
     config.vite_stylex = v.stylex;
+    config.vite_source_tagging = v.source_tagging;
     config.vite_start_router = v.start_router;
     config.vite_start_import_protection = v.start_import_protection;
     if config.base.is_none() {

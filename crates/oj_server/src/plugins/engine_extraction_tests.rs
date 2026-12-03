@@ -600,3 +600,84 @@ export default { define: { __API__: JSON.stringify(all.OJ_EXTRACT_TEST_API_URL ?
     ));
     assert!(serves(root, config, &env_with(&[("OLDPWD", "/elsewhere")])));
 }
+
+// A source-tagging plugin's shape (native-plugins.mjs): the hooks of the
+// known plugin, answering the JSX dev runtime and watching the Tailwind
+// config; `extra` adds or replaces hooks.
+const TAGGING_PLUGIN: &str = r#"const tagging = (extra = {}) => ({
+  name: "lovable-plugin",
+  enforce: "pre",
+  configResolved() {},
+  async buildStart() {},
+  configureServer(server) {
+    try {
+      server.watcher.add("/app/tailwind.config.ts");
+      server.watcher.on("change", () => {});
+    } catch {}
+  },
+  resolveId(id, importer) {
+    if (id === "react/jsx-dev-runtime" && !importer?.includes("\0jsx-source")) return "\0jsx-source/jsx-dev-runtime";
+    return null;
+  },
+  load(id) {
+    return id === "\0jsx-source/jsx-dev-runtime" ? "export const tagged = true;" : null;
+  },
+  ...extra,
+});
+"#;
+
+#[test]
+fn a_source_tagging_plugin_is_asked_what_it_does_and_counts_as_native_in_a_serve() {
+    let _g = lock();
+    let dir = app(&format!(
+        "{TAGGING_PLUGIN}export default {{ plugins: [tagging()] }};"
+    ));
+    let root = dir.path();
+    let v = extract_vite_values_with(root, None, "serve", "development", true).expect("extracts");
+    let tagging = v.source_tagging.expect("the plugin was asked");
+    assert_eq!(tagging.package.as_deref(), Some("lovable-tagger"));
+    assert_eq!(
+        tagging.jsx_dev_runtime.map(|m| (m.id, m.code)),
+        Some((
+            "\0jsx-source/jsx-dev-runtime".to_string(),
+            "export const tagged = true;".to_string()
+        ))
+    );
+    assert!(tagging.tailwind_theme);
+    assert_eq!(
+        v.active_plugins,
+        Some(0),
+        "nothing is left for a plugin host"
+    );
+
+    // A build hosts it as before.
+    let v = extract_vite_values_with(root, None, "build", "production", true).expect("extracts");
+    assert!(v.source_tagging.is_none());
+    assert_eq!(v.active_plugins, Some(1));
+}
+
+#[test]
+fn a_source_tagging_plugin_with_its_features_off_is_native_with_nothing_to_do() {
+    let _g = lock();
+    let dir = app(&format!(
+        "{TAGGING_PLUGIN}export default {{ plugins: [tagging({{ resolveId: () => null, configureServer() {{}} }})] }};"
+    ));
+    let v =
+        extract_vite_values_with(dir.path(), None, "serve", "development", true).expect("extracts");
+    let tagging = v.source_tagging.expect("the plugin was asked");
+    assert!(tagging.jsx_dev_runtime.is_none());
+    assert!(!tagging.tailwind_theme);
+    assert_eq!(v.active_plugins, Some(0));
+}
+
+#[test]
+fn a_source_tagging_plugin_with_a_hook_oj_does_not_know_stays_hosted() {
+    let _g = lock();
+    let dir = app(&format!(
+        "{TAGGING_PLUGIN}export default {{ plugins: [tagging({{ transform() {{ return null; }} }})] }};"
+    ));
+    let v =
+        extract_vite_values_with(dir.path(), None, "serve", "development", true).expect("extracts");
+    assert!(v.source_tagging.is_none());
+    assert_eq!(v.active_plugins, Some(1));
+}
