@@ -132,7 +132,6 @@ impl Plugin for RefreshPreamble {
 #[derive(Debug)]
 pub(crate) struct RefreshTransform {
     pub jsx: oj_compiler::JsxConfig,
-    pub source_tags: Option<std::sync::Arc<oj_compiler::source_tags::SourceTags>>,
 }
 
 fn clean(id: &str) -> &str {
@@ -174,7 +173,8 @@ impl Plugin for RefreshTransform {
             args.code,
             &self.jsx,
             true,
-            self.source_tags.as_deref(),
+            // The source tags went in ahead (`SourceTagsPre`).
+            None,
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(Some(HookTransformOutput {

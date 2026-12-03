@@ -90,9 +90,9 @@ enum Command {
         lazy: bool,
         /// Tag every JSX element of an app module with its source
         /// (`data-tsd-source="file:line:col"`, what TanStack Devtools' Vite
-        /// plugin writes) in a development serve, for an editor that maps a
-        /// rendered element to its source. A config with that plugin gets
-        /// it without the flag.
+        /// plugin writes), in any mode, for an editor that maps a rendered
+        /// element to its source. A development-mode config with that
+        /// plugin gets it without the flag.
         #[arg(long)]
         source_tags: bool,
         /// Keep a TypeScript checker warm beside the dev server, for

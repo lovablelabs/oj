@@ -47,7 +47,7 @@ use oxc_ast::ast::{
 use oxc_ast::builder::AstBuilder;
 use oxc_ast_visit::{walk_mut, VisitMut};
 use oxc_parser::Parser;
-use oxc_span::{SourceType, SPAN};
+use oxc_span::{GetSpan, SourceType, SPAN};
 use oxc_syntax::scope::ScopeFlags;
 use regex::Regex;
 
@@ -106,7 +106,11 @@ fn location(root: &Path, path: &Path) -> String {
 
 /// Whether `tags` apply to the file at `path` with `source_text` at all.
 fn applies(source_text: &str, path: &Path, tags: &SourceTags) -> bool {
-    let shown = path.to_string_lossy().replace('\\', "/");
+    let shown = path.to_string_lossy();
+    let shown = match shown.contains('\\') {
+        true => std::borrow::Cow::Owned(shown.replace('\\', "/")),
+        false => shown,
+    };
     tags_file(&shown)
         && !tags
             .exclude
@@ -123,7 +127,8 @@ pub fn apply<'a>(
     path: &Path,
     tags: &SourceTags,
 ) -> usize {
-    if !applies(source_text, path, tags) {
+    // No walk for a text with no `<`.
+    if !source_text.contains('<') || !applies(source_text, path, tags) {
         return 0;
     }
     let file = location(&tags.root, path);
@@ -132,7 +137,7 @@ pub fn apply<'a>(
         source: source_text,
         attribute: allocator.alloc_str(&tags.attribute),
         file: &file,
-        line_starts: None,
+        lines: None,
         ctx: Vec::new(),
         self_closing: Vec::new(),
         tagged: 0,
@@ -164,18 +169,47 @@ struct Insertion {
 
 impl Tagged {
     /// The segments of a map from the tagged text to the original, in
-    /// generated order: every line starts aligned, the text put in maps to
-    /// where it went in, and the original text after it keeps its column.
-    fn segments(&self, original: &str, emit: &mut dyn FnMut(u32, u32, u32, u32)) {
-        let lines = original.split('\n').count() as u32;
-        let mut next = self.insertions.iter().peekable();
-        for line in 0..lines {
+    /// generated order. A lookup takes the nearest token before a position
+    /// and its column as is (a composer's `lookup_token_approx`), so one
+    /// token per line would map every position of the line to column 0:
+    /// there is a token at every word start of every line, with its exact
+    /// original column, and one at each insertion, mapped to where it went
+    /// in. One pass over the text, the insertions (ASCII, in order) skipped
+    /// by their length.
+    fn segments(&self, emit: &mut dyn FnMut(u32, u32, u32, u32)) {
+        let mut insertions = self.insertions.iter().peekable();
+        for (line, generated) in self.code.split('\n').enumerate() {
+            let line = line as u32;
             emit(line, 0, line, 0);
-            let mut shift = 0u32;
-            while let Some(insertion) = next.next_if(|i| i.line == line) {
-                emit(line, insertion.column + shift, line, insertion.column);
-                shift += insertion.len;
-                emit(line, insertion.column + shift, line, insertion.column);
+            // Where the walk is: byte and UTF-16 column of the generated
+            // line, the inserted units passed so far, the char before.
+            let (mut at, mut col, mut shifted) = (0usize, 0u32, 0u32);
+            let (mut prev, mut after_insertion) = (None::<char>, false);
+            while at < generated.len() {
+                if let Some(insertion) =
+                    insertions.next_if(|i| i.line == line && i.column + shifted == col)
+                {
+                    emit(line, col, line, insertion.column);
+                    at += insertion.len as usize;
+                    col += insertion.len;
+                    shifted += insertion.len;
+                    after_insertion = true;
+                    continue;
+                }
+                let Some(c) = generated[at..].chars().next() else {
+                    break;
+                };
+                let word_start = !c.is_whitespace()
+                    && prev.is_none_or(|p| {
+                        !crate::sourcemap::is_word(c) || !crate::sourcemap::is_word(p)
+                    });
+                if (word_start || after_insertion) && col > 0 {
+                    emit(line, col, line, col - shifted);
+                }
+                after_insertion = false;
+                prev = Some(c);
+                at += c.len_utf8();
+                col += c.len_utf16() as u32;
             }
         }
     }
@@ -186,7 +220,7 @@ impl Tagged {
         let (mut at_line, mut prev_gen_col, mut prev_src_line, mut prev_src_col) =
             (0u32, 0i64, 0i64, 0i64);
         let mut first_segment = true;
-        self.segments(original, &mut |line, gen_col, src_line, src_col| {
+        self.segments(&mut |line, gen_col, src_line, src_col| {
             while at_line < line {
                 mappings.push(';');
                 at_line += 1;
@@ -220,7 +254,7 @@ impl Tagged {
     pub fn map(&self, name: &str, original: &str) -> oxc_sourcemap::SourceMap<'static> {
         let mut builder = oxc_sourcemap::SourceMapBuilder::default();
         let source = builder.add_source_and_content(name, original);
-        self.segments(original, &mut |line, gen_col, src_line, src_col| {
+        self.segments(&mut |line, gen_col, src_line, src_col| {
             builder.add_token(line, gen_col, src_line, src_col, Some(source), None);
         });
         builder.into_sourcemap().into_owned()
@@ -232,10 +266,11 @@ impl Tagged {
 /// that another transform reads before oj's compile. None when nothing was
 /// tagged, or the text does not parse (the plugin bails too).
 pub fn tag_text(source_text: &str, path: &Path, tags: &SourceTags) -> Option<Tagged> {
-    if !applies(source_text, path, tags) {
+    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx());
+    // No parse for a file that carries no JSX (a `.ts`, a text with no `<`).
+    if !source_type.is_jsx() || !source_text.contains('<') || !applies(source_text, path, tags) {
         return None;
     }
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx());
     let allocator = Allocator::default();
     let mut parsed = Parser::new(&allocator, source_text, source_type).parse();
     if parsed.diagnostics.errors().next().is_some() {
@@ -247,7 +282,7 @@ pub fn tag_text(source_text: &str, path: &Path, tags: &SourceTags) -> Option<Tag
         source: source_text,
         attribute: allocator.alloc_str(&tags.attribute),
         file: &file,
-        line_starts: None,
+        lines: None,
         ctx: Vec::new(),
         self_closing: Vec::new(),
         tagged: 0,
@@ -279,6 +314,16 @@ pub fn tag_text(source_text: &str, path: &Path, tags: &SourceTags) -> Option<Tag
     })
 }
 
+/// The source's lines, for the positions of its elements.
+struct Lines {
+    /// Byte offsets where each line starts.
+    starts: Vec<u32>,
+    /// All ASCII: a column is a byte offset.
+    ascii: bool,
+    /// The last position counted: line, byte offset, 0-based UTF-16 column.
+    last: (usize, u32, usize),
+}
+
 /// Where the walk is: inside a function body (elements are tagged, and the
 /// function's props name decides the spread rule) or not.
 #[derive(Clone, Copy)]
@@ -298,8 +343,8 @@ struct Tagger<'a, 'b> {
     /// The attribute's name, in the arena (one copy for every element).
     attribute: &'a str,
     file: &'b str,
-    /// Byte offsets where each line starts, built on the first tag.
-    line_starts: Option<Vec<u32>>,
+    /// The lines of the source, built on the first tag.
+    lines: Option<Lines>,
     ctx: Vec<Ctx<'a>>,
     /// Whether each element being walked closes itself (`<a />`).
     self_closing: Vec<bool>,
@@ -378,10 +423,13 @@ impl<'a> Tagger<'a, '_> {
         true
     }
 
-    /// 1-based line and 1-based UTF-16 column of a byte offset.
+    /// 1-based line and 1-based UTF-16 column of a byte offset. The
+    /// elements come in source order, so the units are counted on from the
+    /// last position on the same line, not from the line's start each time
+    /// (a long line with many elements would be quadratic).
     fn line_col(&mut self, offset: u32) -> (usize, usize) {
         let source = self.source;
-        let starts = self.line_starts.get_or_insert_with(|| {
+        let lines = self.lines.get_or_insert_with(|| {
             let mut starts = vec![0u32];
             starts.extend(
                 source
@@ -390,17 +438,42 @@ impl<'a> Tagger<'a, '_> {
                     .filter(|(_, b)| *b == b'\n')
                     .map(|(i, _)| i as u32 + 1),
             );
-            starts
+            Lines {
+                starts,
+                ascii: source.is_ascii(),
+                last: (0, 0, 0),
+            }
         });
-        let line = starts.partition_point(|&start| start <= offset);
-        let start = starts[line - 1] as usize;
-        let column = source[start..offset as usize].encode_utf16().count();
+        let line = lines.starts.partition_point(|&start| start <= offset);
+        let mut start = lines.starts[line - 1];
+        // Vite strips a byte order mark before any transform: the first
+        // line's columns count past it.
+        if line == 1 && source.starts_with('\u{FEFF}') {
+            start = '\u{FEFF}'.len_utf8() as u32;
+        }
+        let column = if lines.ascii {
+            offset.saturating_sub(start) as usize
+        } else {
+            let (from, from_column) = match lines.last {
+                (last_line, last_offset, last_column)
+                    if last_line == line && last_offset <= offset =>
+                {
+                    (last_offset, last_column)
+                }
+                _ => (start, 0),
+            };
+            let column = from_column
+                + source[from as usize..offset as usize]
+                    .encode_utf16()
+                    .count();
+            lines.last = (line, offset, column);
+            column
+        };
         (line, column + 1)
     }
 
     fn tag(&mut self, element: &mut JSXOpeningElement<'a>) {
         let (line, column) = self.line_col(element.span.start);
-        let value = format!("{}:{line}:{column}", self.file);
         self.tagged += 1;
         if self.insertions.is_some() {
             // Before `>`, or before the `/` of a self-closing element (the
@@ -408,16 +481,11 @@ impl<'a> Tagger<'a, '_> {
             // appends it.
             let end = element.span.end as usize;
             let at = if self.self_closing.last().copied().unwrap_or(false) {
-                let head = self.source[..end - 1].trim_end();
-                if head.ends_with('/') {
-                    head.len() - 1
-                } else {
-                    end - 1
-                }
+                self.closing_slash(element).unwrap_or(end - 1)
             } else {
                 end - 1
             };
-            let text = format!(" {}=\"{value}\"", self.attribute);
+            let text = format!(" {}=\"{}:{line}:{column}\"", self.attribute, self.file);
             let (line, column) = self.line_col(at as u32);
             let insertion = Insertion {
                 at: at as u32,
@@ -431,7 +499,9 @@ impl<'a> Tagger<'a, '_> {
             return;
         }
         let ast = AstBuilder::new(self.allocator);
-        let value: &'a str = self.allocator.alloc_str(&value);
+        let value: &'a str = self
+            .allocator
+            .alloc_str(&format!("{}:{line}:{column}", self.file));
         let name = JSXAttributeName::new_identifier(SPAN, self.attribute, &ast);
         let value = JSXAttributeValue::new_string_literal(SPAN, value, None, &ast);
         element.attributes.push(JSXAttributeItem::new_attribute(
@@ -442,14 +512,50 @@ impl<'a> Tagger<'a, '_> {
         ));
     }
 
+    /// The byte offset of the `/` of a self-closing element: forward from
+    /// its last attribute (or its name), past whitespace and comments.
+    fn closing_slash(&self, element: &JSXOpeningElement<'a>) -> Option<usize> {
+        let from = element
+            .attributes
+            .last()
+            .map(|attribute| attribute.span().end)
+            .or_else(|| element.type_arguments.as_ref().map(|t| t.span.end))
+            .unwrap_or_else(|| element.name.span().end) as usize;
+        let end = element.span.end as usize - 1;
+        let mut at = from;
+        while at < end {
+            let rest = &self.source[at..end];
+            let c = rest.chars().next()?;
+            let skip = if c.is_whitespace() {
+                c.len_utf8()
+            } else if rest.starts_with("//") {
+                rest.find('\n')?
+            } else if let Some(comment) = rest.strip_prefix("/*") {
+                comment.find("*/")? + 4
+            } else if c == '/' {
+                return Some(at);
+            } else {
+                return None;
+            };
+            at += skip;
+        }
+        None
+    }
+
     /// A function: its parameters are nobody's (the plugin collects from
-    /// the body alone), its body is its own.
+    /// the body alone), its body is its own. `this_param`: a TypeScript
+    /// `this` parameter, which the plugin reads as the first parameter.
     fn visit_params_and_body(
         &mut self,
         params: &mut FormalParameters<'a>,
+        this_param: bool,
         body: impl FnOnce(&mut Self),
     ) {
-        let props = props_name(params);
+        let props = if this_param {
+            Some("this")
+        } else {
+            props_name(params)
+        };
         self.ctx.push(Ctx {
             tagging: false,
             props,
@@ -467,8 +573,13 @@ impl<'a> Tagger<'a, '_> {
 
 impl<'a> VisitMut<'a> for Tagger<'a, '_> {
     fn visit_function(&mut self, it: &mut Function<'a>, _flags: ScopeFlags) {
-        let Function { params, body, .. } = it;
-        self.visit_params_and_body(params, |tagger| {
+        let Function {
+            params,
+            body,
+            this_param,
+            ..
+        } = it;
+        self.visit_params_and_body(params, this_param.is_some(), |tagger| {
             if let Some(body) = body {
                 tagger.visit_function_body(body);
             }
@@ -477,7 +588,9 @@ impl<'a> VisitMut<'a> for Tagger<'a, '_> {
 
     fn visit_arrow_function_expression(&mut self, it: &mut ArrowFunctionExpression<'a>) {
         let ArrowFunctionExpression { params, body, .. } = it;
-        self.visit_params_and_body(params, |tagger| tagger.visit_arrow_function_body(body));
+        self.visit_params_and_body(params, false, |tagger| {
+            tagger.visit_arrow_function_body(body)
+        });
     }
 
     fn visit_jsx_element(&mut self, it: &mut JSXElement<'a>) {
@@ -795,43 +908,75 @@ mod tests {
 
     #[test]
     fn the_text_forms_map_keeps_every_column_after_an_insertion() {
-        // Two tags on one line: the text after each keeps its own column.
-        let source = "function A() { return <div><b>x</b></div>; }\n";
+        // Two tags on one line, an emoji before an element on another, an
+        // untouched line: every word keeps its own column, and a position
+        // inside a tag is the tag's.
+        let source = "function A() { return <div><b>x</b></div>; }\nconst later = \"🚀\", el = () => <i />;\nconst last = 1;\n";
         let tagged = tag_text(source, Path::new("/app/a.jsx"), &app()).unwrap();
+        let col16 = |text: &str, needle: &str| {
+            let at = text
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} in {text:?}"));
+            text[..at].encode_utf16().count() as u32
+        };
+        let src: Vec<&str> = source.lines().collect();
         assert_eq!(
             tagged.code,
-            "function A() { return <div data-tsd-source=\"/a.jsx:1:23\"><b data-tsd-source=\"/a.jsx:1:28\">x</b></div>; }\n"
+            format!(
+                "function A() {{ return <div data-tsd-source=\"/a.jsx:1:23\"><b data-tsd-source=\"/a.jsx:1:28\">x</b></div>; }}\nconst later = \"🚀\", el = () => <i  data-tsd-source=\"/a.jsx:2:{}\"/>;\nconst last = 1;\n",
+                col16(src[1], "<i") + 1
+            )
         );
         let json = tagged.map_json("/app/a.jsx", source);
         let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
-        let segments: Vec<(u32, u32, u32, u32)> = map
-            .get_tokens()
-            .map(|t| {
-                (
-                    t.get_dst_line(),
-                    t.get_dst_col(),
-                    t.get_src_line(),
-                    t.get_src_col(),
-                )
-            })
-            .collect();
-        let shift = " data-tsd-source=\"/a.jsx:1:23\"".len() as u32;
-        let shift2 = " data-tsd-source=\"/a.jsx:1:28\"".len() as u32;
-        assert_eq!(
-            segments,
-            vec![
-                (0, 0, 0, 0),
-                (0, 26, 0, 26),
-                (0, 26 + shift, 0, 26),
-                (0, 29 + shift, 0, 29),
-                (0, 29 + shift + shift2, 0, 29),
-                (1, 0, 1, 0),
-            ],
-            "{json}"
-        );
-        // The same segments as oxc's own value.
-        let value = tagged.map("/app/a.jsx", source);
-        assert_eq!(value.get_tokens().count(), segments.len());
+        let table = map.generate_lookup_table();
+        let at = |line: u32, col: u32| {
+            let token = map.lookup_token(&table, line, col).unwrap();
+            (token.get_src_line(), token.get_src_col())
+        };
+        let gen: Vec<&str> = tagged.code.lines().collect();
+        // Line 1: before, between and after the two tags, each word its own.
+        for (in_tagged, in_source) in [
+            ("return", "return"),
+            ("<div", "<div"),
+            ("<b ", "<b>"),
+            ("x</b>", "x</b>"),
+            ("</div>", "</div>"),
+            ("; }", "; }"),
+        ] {
+            assert_eq!(
+                at(0, col16(gen[0], in_tagged)),
+                (0, col16(src[0], in_source)),
+                "{in_source} ({json})"
+            );
+        }
+        // Inside a tag: where it went in, the `>` it stands before.
+        let tag = col16(gen[0], " data-tsd-source");
+        assert_eq!(at(0, tag + 5), (0, col16(src[0], "><b>")));
+        // Line 2, after an emoji: UTF-16 columns. Line 3 untouched.
+        for needle in ["el", "=>", "<i", "/>;"] {
+            assert_eq!(
+                at(1, col16(gen[1], needle)),
+                (1, col16(src[1], needle)),
+                "{needle}"
+            );
+        }
+        assert_eq!(at(2, col16(gen[2], "last")), (2, col16(src[2], "last")));
+        assert_eq!(at(2, col16(gen[2], "1;")), (2, col16(src[2], "1;")));
+        // oxc's own value carries the same tokens.
+        let tokens = |map: &oxc_sourcemap::SourceMap| {
+            map.get_tokens()
+                .map(|t| {
+                    (
+                        t.get_dst_line(),
+                        t.get_dst_col(),
+                        t.get_src_line(),
+                        t.get_src_col(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tokens(&tagged.map("/app/a.jsx", source)), tokens(&map));
     }
 
     #[test]
@@ -851,5 +996,160 @@ mod tests {
             code.contains("data-src=\"/elsewhere/A.jsx:1:23\""),
             "{code}"
         );
+    }
+
+    #[test]
+    fn a_spread_of_a_member_or_of_another_name_is_not_the_props() {
+        // The plugin's rule reads a spread of the props identifier itself.
+        let source = "function A(props) { return <div {...props.x}><b {...props} /><i {...other} /></div>; }\n";
+        let col = |needle: &str| source.find(needle).unwrap() + 1;
+        assert_eq!(
+            tagged(source, "a.jsx", &app()),
+            pairs(&[
+                ("div", &format!("/a.jsx:1:{}", col("<div"))),
+                ("i", &format!("/a.jsx:1:{}", col("<i"))),
+            ])
+        );
+    }
+
+    #[test]
+    fn jsx_in_a_nested_function_goes_by_that_functions_props() {
+        // The inner arrow's `item` is its props: its spread is left, while a
+        // spread of the outer function's props in there is not the inner's.
+        let source = "function List(props) {\n  return <ul {...props}>{props.items.map((item) => <li {...item}><i {...props} /></li>)}</ul>;\n}\n";
+        let col = |needle: &str| source.lines().nth(1).unwrap().find(needle).unwrap() + 1;
+        assert_eq!(
+            tagged(source, "l.jsx", &app()),
+            pairs(&[("i", &format!("/l.jsx:2:{}", col("<i")))])
+        );
+    }
+
+    #[test]
+    fn the_tag_is_the_last_attribute_after_a_spread_as_the_plugin_appends_it() {
+        let source = "function A() { return <div a=\"1\" {...other} />; }\n";
+        let path = Path::new("/app/a.jsx");
+        // The AST form.
+        let allocator = Allocator::default();
+        let mut parsed = Parser::new(&allocator, source, SourceType::jsx()).parse();
+        assert_eq!(
+            apply(&allocator, &mut parsed.program, source, path, &app()),
+            1
+        );
+        let code = oxc_codegen::Codegen::new().build(&parsed.program).code;
+        let (spread, tag) = (
+            code.find("{...other}").unwrap(),
+            code.find("data-tsd-source=").unwrap(),
+        );
+        assert!(spread < tag, "{code}");
+        // The text form.
+        assert_eq!(
+            tag_text(source, path, &app()).unwrap().code,
+            "function A() { return <div a=\"1\" {...other}  data-tsd-source=\"/a.jsx:1:23\"/>; }\n"
+        );
+    }
+
+    #[test]
+    fn typescript_syntax_around_an_element_keeps_its_position() {
+        let source = "const A = <T,>(p: T) => <div />;\nfunction B(): JSX.Element { return (<i /> as any)!; }\nclass C { declare x: number; m = (): JSX.Element => <u />; }\n";
+        let col =
+            |line: usize, needle: &str| source.lines().nth(line).unwrap().find(needle).unwrap() + 1;
+        assert_eq!(
+            tagged(source, "t.tsx", &app()),
+            pairs(&[
+                ("div", &format!("/t.tsx:1:{}", col(0, "<div"))),
+                ("i", &format!("/t.tsx:2:{}", col(1, "<i"))),
+                ("u", &format!("/t.tsx:3:{}", col(2, "<u"))),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_left_alone_as_the_plugin_leaves_it() {
+        assert!(tag_text(
+            "function A( { return <div />; }\n",
+            Path::new("/app/a.jsx"),
+            &app()
+        )
+        .is_none());
+        // And a file with nothing to tag.
+        assert!(tag_text("export const x = 1;\n", Path::new("/app/x.jsx"), &app()).is_none());
+    }
+
+    #[test]
+    fn a_comment_before_a_self_closing_elements_slash_is_passed_over() {
+        let tags = app();
+        let path = Path::new("/app/a.jsx");
+        let cases = [
+            (
+                "const A = () => <a / /*c*/ >;\n",
+                "const A = () => <a  data-tsd-source=\"/a.jsx:1:17\"/ /*c*/ >;\n",
+            ),
+            (
+                "const A = () => <a /\n//c\n>;\n",
+                "const A = () => <a  data-tsd-source=\"/a.jsx:1:17\"/\n//c\n>;\n",
+            ),
+            (
+                "const A = () => <a b=\"1\" /* c */ />;\n",
+                "const A = () => <a b=\"1\" /* c */  data-tsd-source=\"/a.jsx:1:17\"/>;\n",
+            ),
+            (
+                "const A = () => <a/>;\n",
+                "const A = () => <a data-tsd-source=\"/a.jsx:1:17\"/>;\n",
+            ),
+        ];
+        for (source, expected) in cases {
+            let tagged = tag_text(source, path, &tags).unwrap();
+            assert_eq!(tagged.code, expected);
+            // What came out parses again.
+            let allocator = Allocator::default();
+            let parsed = Parser::new(&allocator, &tagged.code, SourceType::jsx()).parse();
+            assert_eq!(parsed.diagnostics.errors().count(), 0, "{}", tagged.code);
+        }
+        // A type argument is not the last attribute.
+        let tagged = tag_text(
+            "const A = () => <B<T> />;\n",
+            Path::new("/app/a.tsx"),
+            &tags,
+        )
+        .unwrap();
+        assert_eq!(
+            tagged.code,
+            "const A = () => <B<T>  data-tsd-source=\"/a.tsx:1:17\"/>;\n"
+        );
+    }
+
+    #[test]
+    fn a_typescript_this_parameter_is_the_first_parameter_to_the_plugin() {
+        // The plugin reads the parameter list as TypeScript's ESTree prints
+        // it, with `this` first: `props` is not the props name here.
+        let source = "function f(this: Window, props: P) { return <div {...props} />; }\nfunction g(props: P) { return <div {...props} />; }\n";
+        assert_eq!(
+            tagged(source, "t.tsx", &app()),
+            pairs(&[("div", "/t.tsx:1:45")])
+        );
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_a_column_of_the_first_line() {
+        let source = "\u{FEFF}const A = () => <a />;\nconst B = () => <b />;\n";
+        assert_eq!(
+            tagged(source, "bom.jsx", &app()),
+            pairs(&[("a", "/bom.jsx:1:17"), ("b", "/bom.jsx:2:17")])
+        );
+    }
+
+    #[test]
+    fn a_file_with_no_jsx_is_not_parsed_in_the_text_form() {
+        // A TypeScript file has no JSX, whatever its `<`; a text with no
+        // `<` has none either: no parse, no insertion. (A `.js` is parsed
+        // without JSX by oj's compile as well.)
+        let tags = app();
+        assert!(tag_text(
+            "export const x = <T,>(v: T) => v;\nconst y = a < b;\n",
+            Path::new("/app/x.ts"),
+            &tags
+        )
+        .is_none());
+        assert!(tag_text("export const x = 1;\n", Path::new("/app/x.tsx"), &tags).is_none());
     }
 }

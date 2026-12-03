@@ -343,3 +343,150 @@ async fn a_module_a_plugin_loads_under_a_path_is_tagged_on_the_server_too() {
         "the server module is the plugin's, tagged:\n{ssr}"
     );
 }
+
+/// A TypeScript module: the types around an element do not move its tag.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tsx_module_is_tagged_at_its_elements() {
+    crate::require_fixture!("react");
+    let app = app("export default {};\n");
+    let app_tsx = "type Props = { title: string };\nexport const App = ({ title }: Props): JSX.Element => <div title={title as string}><b>{title!}</b></div>;\n";
+    app.write(&[
+        ("src/App.tsx", app_tsx),
+        (
+            "src/main.js",
+            "import { App } from \"./App.tsx\";\nwindow.__APP = App;\n",
+        ),
+    ]);
+    let mut dev = app.dev();
+    dev.source_tags = true;
+    let server = crate::serve(dev).await;
+    let module = server.text("/src/App.tsx").await;
+    let col = |needle: &str| app_tsx.lines().nth(1).unwrap().find(needle).unwrap() + 1;
+    for needle in ["<div", "<b>"] {
+        let tag = format!("\"data-tsd-source\": \"/src/App.tsx:2:{}\"", col(needle));
+        assert!(module.contains(&tag), "{needle} tagged {tag}:\n{module}");
+    }
+}
+
+/// Standard base64, as an inline source map is encoded.
+fn base64_decode(text: &str) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (mut out, mut bits, mut have) = (Vec::new(), 0u32, 0);
+    for byte in text.bytes().take_while(|b| *b != b'=') {
+        let value = ALPHABET.iter().position(|a| *a == byte).expect("base64");
+        bits = (bits << 6) | value as u32;
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            out.push((bits >> have) as u8);
+        }
+    }
+    out
+}
+
+/// A served module's inline source map.
+fn source_map_of(module: &str) -> oxc_sourcemap::SourceMap<'static> {
+    let encoded = module
+        .rsplit_once("sourceMappingURL=data:application/json;base64,")
+        .unwrap_or_else(|| panic!("an inline source map in:\n{module}"))
+        .1
+        .trim();
+    let json = String::from_utf8(base64_decode(encoded)).unwrap();
+    oxc_sourcemap::SourceMap::from_json_string(&json)
+        .unwrap()
+        .into_owned()
+}
+
+/// The served module's source map, through the tags put in the text, the
+/// host's transform and the compile, points every position at its own
+/// column of the original: a lookup takes the nearest token before a
+/// position as is, so the tags' map carries a token per word.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_map_of_a_module_tagged_in_its_text_keeps_the_sources_columns() {
+    crate::require_fixture!("react");
+    // A plugin whose filter claims the module (the host strips its JSX) and
+    // whose transform leaves it.
+    let app = app(
+        "export default { plugins: [{ name: \"claims-jsx\", transform: { filter: { id: /\\.jsx$/ }, handler() { return null; } } }] };\n",
+    );
+    let mut dev = app.dev();
+    dev.source_tags = true;
+    let server = crate::serve(dev).await;
+    assert!(server.built.plugin_host.is_some(), "the plugin is hosted");
+    let module = server.text("/src/App.jsx").await;
+    assert!(
+        module.contains("\"data-tsd-source\": \"/src/App.jsx:1:45\""),
+        "tagged:\n{module}"
+    );
+    let map = source_map_of(&module);
+    let table = map.generate_lookup_table();
+    let original = |line: usize, column: usize| {
+        let token = map
+            .lookup_token(&table, line as u32, column as u32)
+            .unwrap_or_else(|| panic!("a token at {line}:{column} in:\n{module}"));
+        (token.get_src_line(), token.get_src_col())
+    };
+    // The `span` element's call and its text, both after a tag on the line.
+    let (line, text) = module
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("\"span\""))
+        .unwrap_or_else(|| panic!("the span's call in:\n{module}"));
+    assert_eq!(
+        original(line, text.find("_jsxDEV").unwrap()),
+        (0, APP_JSX.find("<span").unwrap() as u32),
+        "the span's call maps to its element:\n{module}"
+    );
+    let (line, text) = module
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("\"hi\""))
+        .unwrap_or_else(|| panic!("the text in:\n{module}"));
+    assert_eq!(
+        original(line, text.find("\"hi\"").unwrap()),
+        (0, APP_JSX.find("hi").unwrap() as u32),
+        "the text maps to its own column:\n{module}"
+    );
+}
+
+/// The CJS interop rewrite puts its bindings at the start of the file and
+/// rewrites a dynamic import in place, on the line: the tags name the
+/// source's columns all the same, on the client as on the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_module_the_cjs_interop_rewrites_is_tagged_at_its_source_columns() {
+    crate::require_fixture!("react");
+    let app = app("export default {};\n");
+    let app_jsx =
+        "import kit from \"plain-cjs\"; export const App = () => <div>{kit.a}<i /></div>;\n";
+    app.write(&[
+        ("src/App.jsx", app_jsx),
+        (
+            "node_modules/plain-cjs/package.json",
+            r#"{"name":"plain-cjs","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/plain-cjs/index.js", "exports.a = \"a\";\n"),
+    ]);
+    let mut dev = app.dev();
+    dev.source_tags = true;
+    let server = crate::serve(dev).await;
+    let col = |needle: &str| app_jsx.find(needle).unwrap() + 1;
+    let client = server.text("/src/App.jsx").await;
+    let ssr = server
+        .text(&format!(
+            "/@ssr-module?id={}",
+            app.root.join("src/App.jsx").display()
+        ))
+        .await;
+    assert!(
+        client.contains("__ojcjs"),
+        "the module took the interop rewrite:\n{client}"
+    );
+    for needle in ["<div", "<i"] {
+        let tag = format!("\"data-tsd-source\": \"/src/App.jsx:1:{}\"", col(needle));
+        assert!(
+            client.contains(&tag),
+            "{needle} on the client, {tag}:\n{client}"
+        );
+        assert!(ssr.contains(&tag), "{needle} on the server, {tag}:\n{ssr}");
+    }
+}

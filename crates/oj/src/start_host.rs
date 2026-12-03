@@ -1279,44 +1279,54 @@ impl StartHost {
                 }
             },
         };
-        let raw = if !in_deps {
+        let (raw, pre_tagged) = if !in_deps {
             let rel = clean
                 .strip_prefix(&format!("{}/", self.root.to_string_lossy()))
                 .unwrap_or(&clean)
                 .to_string();
-            // Source tags first, as their plugin runs ahead of Start's compiler:
-            // the rewrites below and a hosted transform read tagged JSX.
-            let raw = match self.bridge.source_tags() {
+            let rewritten = |raw: String| -> Result<String, String> {
+                let raw = oj_compiler::env_fns::rewrite_env_fns(
+                    &raw,
+                    &clean,
+                    oj_compiler::env_fns::Env::Server,
+                )
+                .map_err(|e| format!("{clean}: {e}"))?
+                .unwrap_or(raw);
+                Ok(oj_compiler::server_fns::rewrite_server(
+                    &raw,
+                    &rel,
+                    &oj_compiler::server_fns::FsModules::new(&self.root),
+                )
+                .unwrap_or(raw))
+            };
+            match self.bridge.source_tags() {
+                None => (rewritten(raw)?, false),
+                // Source tags go into the text first, as their plugin runs
+                // ahead of Start's compiler, where a rewrite or a hosted
+                // transform reads the module at its positions; a module
+                // neither touches is tagged by the compile's own pass, on
+                // the AST it parses anyway (no second parse).
                 Some(tags) => {
-                    match oj_compiler::source_tags::tag_text(&raw, Path::new(&clean), &tags) {
-                        Some(tagged) => tagged.code,
-                        None => raw,
+                    let out = rewritten(raw.clone())?;
+                    if out == raw && !self.bridge.wants_text_tags(id, &raw).await {
+                        (out, false)
+                    } else {
+                        let tagged =
+                            oj_compiler::source_tags::tag_text(&raw, Path::new(&clean), &tags)
+                                .map(|tagged| tagged.code)
+                                .unwrap_or(raw);
+                        (rewritten(tagged)?, true)
                     }
                 }
-                None => raw,
-            };
-            let raw = oj_compiler::env_fns::rewrite_env_fns(
-                &raw,
-                &clean,
-                oj_compiler::env_fns::Env::Server,
-            )
-            .map_err(|e| format!("{clean}: {e}"))?
-            .unwrap_or(raw);
-            oj_compiler::server_fns::rewrite_server(
-                &raw,
-                &rel,
-                &oj_compiler::server_fns::FsModules::new(&self.root),
-            )
-            .unwrap_or(raw)
+            }
         } else {
-            raw
+            (raw, false)
         };
         // The plugins see the id with its query, as Vite's transforms do: a
         // route's `?tsr-split=component` is what TanStack's code splitter
         // compiles into the split-off component, from the route file's code.
-        // An app module's source tags went in above, so the pipeline's own
+        // An app module's source tags went in above: the pipeline's own
         // pre-tag (for a module a plugin claims or loaded) is skipped.
-        let pre_tagged = !in_deps && self.bridge.source_tags().is_some();
         let code = if pre_tagged {
             self.bridge
                 .transform_tagged_module(id, raw, from_plugin)

@@ -75,8 +75,8 @@ fn the_page_and_the_client_bundle_tag_their_elements_with_the_flag_only() {
         html.contains("data-tsd-source=\"/src/routes/__root.tsx:"),
         "the root route's elements too:\n{html}"
     );
-    // The client bundle tags the same element the same, so hydration finds
-    // the attribute it rendered.
+    // The client bundle tags the same elements the same, every one the page
+    // carries, so hydration finds the attributes it rendered.
     let chunks = client_chunks(&root);
     assert!(
         chunks.contains(&format!(
@@ -84,6 +84,20 @@ fn the_page_and_the_client_bundle_tag_their_elements_with_the_flag_only() {
         )),
         "the client bundle tags the same elements"
     );
+    let page_tags: Vec<&str> = html
+        .match_indices("data-tsd-source=\"/src/")
+        .map(|(at, _)| {
+            let value = &html[at + "data-tsd-source=\"".len()..];
+            &value[..value.find('"').unwrap()]
+        })
+        .collect();
+    assert!(page_tags.len() >= 2, "{page_tags:?}");
+    for tag in &page_tags {
+        assert!(
+            chunks.contains(&format!("\"data-tsd-source\": \"{tag}\"")),
+            "{tag} is in the client bundle too"
+        );
+    }
     drop(server);
 
     // Without React Refresh (an editor's HMR gate reloads the page whole),

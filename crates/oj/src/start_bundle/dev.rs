@@ -1323,10 +1323,7 @@ impl DevBundler {
             // and the wrapper reads the refresh registrations this emits).
             plugins.insert(
                 plugins.len() - 1,
-                Pluginable::new_shared(RefreshTransform {
-                    jsx,
-                    source_tags: start.source_tags.clone(),
-                }),
+                Pluginable::new_shared(RefreshTransform { jsx }),
             );
         }
 

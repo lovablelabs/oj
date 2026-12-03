@@ -2162,9 +2162,13 @@ async function sourceTagsOf(raw) {
     const answer = sourceTagsHandler(plugin).call({}, readFileSync(probePath, "utf8"), probePath);
     const code = transformedCode(settled(answer));
     ignoreReactThree = !(typeof code === "string" && code.includes('data-tsd-source="'));
-  } catch {
-    // A transform that throws on the probe tags nothing: left alone too.
+  } catch (error) {
+    // A transform that throws on the probe tags nothing: left alone too,
+    // and said, as the files it would tag are left alone with it.
     ignoreReactThree = true;
+    console.error(
+      `oj: source tags: the plugin could not be asked about react-three-fiber (${error && error.message ? error.message : error}); files that use it are left untagged`,
+    );
   } finally {
     try {
       unlinkSync(probePath);
