@@ -91,6 +91,20 @@ pub struct OjConfig {
     /// `recordStartImportProtection` writes.
     #[serde(skip)]
     pub vite_start_import_protection: Option<serde_json::Value>,
+    /// The config has TanStack Devtools' source-tags plugin and what it
+    /// ignores, from extraction (not a config key): oj tags the elements
+    /// itself in a development serve (oj_compiler's source_tags).
+    #[serde(skip)]
+    pub vite_source_tags: Option<SourceTagsFact>,
+}
+
+/// What a config's source-tags plugin was asked (native-plugins.mjs
+/// `isSourceTagsPlugin`, vite-extract.mjs `sourceTagsOf`).
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SourceTagsFact {
+    /// It leaves a file that uses react-three-fiber alone (its `ignore.files`).
+    pub ignore_react_three: bool,
 }
 
 /// Vite's `worker` block, the part a build's worker bundles take.

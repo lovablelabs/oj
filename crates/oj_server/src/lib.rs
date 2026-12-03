@@ -339,6 +339,11 @@ pub struct DevServer {
     pub port: Option<u16>,
     pub host: Option<String>,
     pub config: Option<PathBuf>,
+    /// `--source-tags`: tag every JSX element of an app module with its
+    /// source in a development serve (oj_compiler's source_tags), as
+    /// TanStack Devtools' Vite plugin does; a config with that plugin gets
+    /// it without the flag.
+    pub source_tags: bool,
     /// Skip the eager graph crawl; compile modules on demand (Vite's default).
     pub lazy: bool,
     /// `--typecheck`: keep a TypeScript checker warm for `/@oj/typecheck`.
@@ -454,6 +459,9 @@ struct ServerState {
     /// The keys of `virtual_modules`, shared with per-request rewrite closures
     /// (the map is fixed at boot; cloning the keyset per compile was waste).
     virtual_ids: Arc<std::collections::BTreeSet<String>>,
+    /// The source tags a development serve writes (see
+    /// [`oj_compiler::source_tags`]).
+    source_tags: Option<Arc<oj_compiler::source_tags::SourceTags>>,
     /// Memo of is_cjs_dep_file's per-file verdict (a read + syntax probe):
     /// dep files do not change within a session, like `dir_cache`.
     cjs_dep_memo: Mutex<HashMap<PathBuf, bool>>,
@@ -2441,6 +2449,22 @@ impl DevServer {
                 })
             })));
         }
+        // Source tags for an editor: asked for by `--source-tags` or by the
+        // config's TanStack Devtools plugin, in a development serve (the
+        // plugin's `apply`).
+        // The flag tags in any mode; the plugin only in development (its
+        // `apply`).
+        let source_tags = (self.source_tags
+            || (dev_mode == "development" && config.vite_source_tags.is_some()))
+        .then(|| {
+            let mut tags = oj_compiler::source_tags::SourceTags::new(root.clone());
+            tags.exclude = Some(oj_cache::cache_base(&root));
+            tags.ignore_react_three = config
+                .vite_source_tags
+                .as_ref()
+                .is_some_and(|fact| fact.ignore_react_three);
+            Arc::new(tags)
+        });
         let state = Arc::new(ServerState {
             engine_registry: engine_registry.clone(),
             root: root.clone(),
@@ -2526,6 +2550,7 @@ impl DevServer {
             ),
             canon_memo: Mutex::new(std::collections::HashMap::new()),
             virtual_modules: config.virtual_modules.clone().unwrap_or_default(),
+            source_tags: source_tags.clone(),
             jsx_overrides,
             jsx,
             stylex,
@@ -2907,6 +2932,7 @@ fn dev_compile_opts(state: &ServerState) -> oj_compiler::CompileOptions {
         move |importer, pattern| resolver.glob_mapped(importer, pattern),
     )));
     opts.stylex = state.stylex.clone();
+    opts.source_tags = state.source_tags.clone();
     opts
 }
 

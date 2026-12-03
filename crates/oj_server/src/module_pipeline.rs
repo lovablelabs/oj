@@ -184,6 +184,47 @@ pub(crate) async fn ensure_module_as(
         return Ok((key, module));
     }
 
+    // Source tags ahead of StyleX and the plugins, as their plugin runs ahead
+    // of both: StyleX reprints the module, and a later plugin that claims it
+    // has the host strip its JSX, after which the compile's own pass would
+    // tag reprinted code, or nothing. A module neither touches keeps the
+    // compile's pass, on the AST it parses anyway.
+    let text_tags = match &state.source_tags {
+        Some(tags)
+            if !is_dep
+                && !is_stylesheet
+                && (state
+                    .stylex
+                    .as_ref()
+                    .is_some_and(|plugin| plugin.handles(transform_id, &source))
+                    || state.plugins.as_ref().is_some_and(|host| {
+                        state.plugins_have_transform
+                            && host.hook_wants_transform(transform_id, &source)
+                    })) =>
+        {
+            Some(Arc::clone(tags))
+        }
+        _ => None,
+    };
+    let text_tagged = text_tags.is_some();
+    let (source, tags_map) = match text_tags {
+        // A parse and a map (off the async workers, like StyleX's compile).
+        Some(tags) => {
+            let path = file.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                match oj_compiler::source_tags::tag_text(&source, &path, &tags) {
+                    Some(tagged) => {
+                        let map = tagged.map_json(&path.to_string_lossy(), &source);
+                        (tagged.code, Some(map))
+                    }
+                    None => (source, None),
+                }
+            })
+            .await
+            .map_err(|e| format!("source tags task failed: {e}"))?
+        }
+        None => (source, None),
+    };
     // The StyleX plugin is `enforce: 'pre'`: it compiles the module's own
     // source, ahead of the app's transforms and oj's CJS-interop rewrite (off
     // the async workers: a large module's compile is real work).
@@ -208,6 +249,9 @@ pub(crate) async fn ensure_module_as(
     let mut transformed =
         plugin_transform_phase(state, file, transform_id, source, is_dep, phase("pre")).await?;
     if let Some(map) = stylex_map {
+        transformed.maps.insert(0, map);
+    }
+    if let Some(map) = tags_map {
         transformed.maps.insert(0, map);
     }
     let mut css = CssState::default();
@@ -315,6 +359,7 @@ pub(crate) async fn ensure_module_as(
         importer_format,
         css,
         plugin_maps: transformed.maps,
+        text_tagged,
         dep_map,
         pre_resolved,
         unresolved_bare,
@@ -755,6 +800,14 @@ fn compile_key(
     if let Some(env) = &state.runtime_env {
         mode_key.push_str("+rtenv");
         mode_key.push_str(&env.cache_salt());
+    }
+    // A tagged compile is not an untagged one, nor the reverse.
+    if let Some(tags) = &state.source_tags {
+        mode_key.push_str("+tags:");
+        mode_key.push_str(&tags.attribute);
+        if tags.ignore_react_three {
+            mode_key.push_str("+r3f");
+        }
     }
     let key = oj_cache::module_key(source, url, &mode_key);
     if let Some((mtime, size)) = stamp {
@@ -1229,6 +1282,10 @@ struct CompileJob {
     importer_format: oj_compiler::interop::ImporterFormat,
     css: CssState,
     plugin_maps: Vec<String>,
+    /// The source tags went into the text ahead of the transforms (see
+    /// `ensure_module_as`): the compile's own pass is off, as the plugin
+    /// runs once, first, and tags nothing a transform adds.
+    text_tagged: bool,
     dep_map: Arc<optimize::DepMap>,
     /// Bare specifiers a `pre` plugin's resolveId claimed, to its answers.
     pre_resolved: HashMap<String, PreAnswer>,
@@ -1398,15 +1455,18 @@ impl CompileJob {
         &self,
         rw: &ImportRewrite<'_>,
     ) -> Result<oj_compiler::CompileOutput, oj_compiler::CompileError> {
-        let interopped = oj_compiler::interop::rewrite_cjs_interop_logged(
-            &self.source,
-            &self.file,
-            self.importer_format,
-            &self.later_transforms(),
-            &|spec: &str| rw.may_need_interop(spec),
-            &|spec: &str| rw.cjs_interop_url(spec),
-            &mut warn_interop_once,
-        );
+        let interop = |source: &str| {
+            oj_compiler::interop::rewrite_cjs_interop_logged(
+                source,
+                &self.file,
+                self.importer_format,
+                &self.later_transforms(),
+                &|spec: &str| rw.may_need_interop(spec),
+                &|spec: &str| rw.cjs_interop_url(spec),
+                &mut warn_interop_once,
+            )
+        };
+        let mut interopped = interop(&self.source);
         let mut opts = dev_compile_opts(&self.state);
         if self.is_svelte {
             opts.refresh = false;
@@ -1417,12 +1477,34 @@ impl CompileJob {
         opts.verbatim_module_syntax = Some(self.verbatim_module_syntax);
         // StyleX ran ahead of the app's plugins (see ensure_module_as).
         opts.stylex = None;
+        // A synthetic compile path (an svg's `.svg.tsx`, a svelte component's)
+        // is no source to tag; a text tagged ahead of the transforms is done.
+        if self.text_tagged || self.file.to_string_lossy() != self.importer_abs {
+            opts.source_tags = None;
+        }
+        // The interop rewrite moves text on a line (its bindings onto the
+        // first statement's, a dynamic import in place), so a module it
+        // rewrites is tagged in its text first, at the source's columns, as
+        // the server tags it; the tags' map is the last before the compile's.
+        let mut maps = None;
+        if interopped.is_some() {
+            if let Some(tagged) = opts
+                .source_tags
+                .as_deref()
+                .and_then(|tags| oj_compiler::source_tags::tag_text(&self.source, &self.file, tags))
+            {
+                let mut chain = self.plugin_maps.clone();
+                chain.push(tagged.map_json(&self.file.to_string_lossy(), &self.source));
+                maps = Some(chain);
+                interopped = interop(&tagged.code).or(Some(tagged.code));
+            }
+        }
         oj_compiler::compile_module_with_maps(
             &self.file,
             interopped.as_deref().unwrap_or(&self.source),
             &opts,
             Some(&mut |spec: &str| rw.rewrite(spec, &self.state.resolver)),
-            &self.plugin_maps,
+            maps.as_deref().unwrap_or(&self.plugin_maps),
         )
     }
 }

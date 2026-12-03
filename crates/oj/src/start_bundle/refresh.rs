@@ -168,9 +168,15 @@ impl Plugin for RefreshTransform {
         {
             return Ok(None);
         }
-        let (code, map) =
-            oj_compiler::transform_for_bundle_map(Path::new(path), args.code, &self.jsx, true)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (code, map) = oj_compiler::transform_for_bundle_map(
+            Path::new(path),
+            args.code,
+            &self.jsx,
+            true,
+            // The source tags went in ahead (`SourceTagsPre`).
+            None,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(Some(HookTransformOutput {
             code: Some(code),
             map: match map {
@@ -317,6 +323,7 @@ mod tests {
             "export function App(): JSX.Element { return <div />; }",
             &oj_compiler::JsxConfig::default(),
             true,
+            None,
         )
         .unwrap();
         assert!(code.contains("$RefreshReg$("), "{code}");
@@ -357,5 +364,57 @@ mod tests {
         // The wrapper reads registrations as `$RefreshReg$(`: the stubs are
         // assignments, so the runtime is never wrapped as a component module.
         assert!(!out.contains("$RefreshReg$("), "{out}");
+    }
+}
+
+/// Source tags on the app's JSX modules ahead of every other transform of
+/// the client bundle, as TanStack Devtools' plugin runs ahead of them: a
+/// hosted plugin that claims a module has the host strip its JSX, after
+/// which [`RefreshTransform`]'s own pass finds no element (and finds these
+/// tagged, and leaves them). See `oj_compiler::source_tags`.
+#[derive(Debug)]
+pub(crate) struct SourceTagsPre {
+    pub tags: std::sync::Arc<oj_compiler::source_tags::SourceTags>,
+}
+
+impl Plugin for SourceTagsPre {
+    fn name(&self) -> Cow<'static, str> {
+        Cow::Borrowed("oj:source-tags")
+    }
+
+    fn register_hook_usage(&self) -> rolldown_plugin::HookUsage {
+        rolldown_plugin::HookUsage::Transform
+    }
+
+    async fn transform(
+        &self,
+        _ctx: SharedTransformPluginContext,
+        args: &HookTransformArgs<'_>,
+    ) -> HookTransformReturn {
+        if rolldown_common::is_lazy_proxy(args.id) {
+            return Ok(None);
+        }
+        let id = args.id;
+        let path = clean(id);
+        if id.contains('\0')
+            || path.contains("/node_modules/")
+            || !matches!(
+                Path::new(path).extension().and_then(|e| e.to_str()),
+                Some("jsx" | "tsx")
+            )
+        {
+            return Ok(None);
+        }
+        let Some(tagged) =
+            oj_compiler::source_tags::tag_text(args.code, Path::new(path), &self.tags)
+        else {
+            return Ok(None);
+        };
+        let map = tagged.map(path, args.code);
+        Ok(Some(HookTransformOutput {
+            code: Some(tagged.code),
+            map: HookTransformOutputMap::Sourcemap(Box::new(map)),
+            ..Default::default()
+        }))
     }
 }

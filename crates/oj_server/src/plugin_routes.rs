@@ -64,6 +64,8 @@ async fn compile_plugin_source(
     // it, and its rules are recorded there), not under the synthetic path the
     // compile below uses.
     compile_opts.stylex = None;
+    // A plugin-loaded module compiles under a synthetic path: no source to tag.
+    compile_opts.source_tags = None;
     let stylex_id = importer.trim_start_matches('\0').to_string();
     let st = Arc::clone(state);
     // Its bare imports reach the `pre` resolveId hooks as app source's do.

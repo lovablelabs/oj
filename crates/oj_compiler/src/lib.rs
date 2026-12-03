@@ -19,6 +19,7 @@ mod rewrite;
 pub mod route_options;
 mod scan;
 pub mod server_fns;
+pub mod source_tags;
 mod sourcemap;
 pub mod ssr;
 pub mod tsconfig;

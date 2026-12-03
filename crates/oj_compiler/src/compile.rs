@@ -95,6 +95,9 @@ pub struct CompileOptions {
     /// The config's `@stylexjs/unplugin`, run on the parsed source before any
     /// other transform (the plugin is `enforce: 'pre'`).
     pub stylex: Option<Arc<oj_stylex::plugin::StylexPlugin>>,
+    /// Tag every JSX element with its source (a development serve for an
+    /// editor; see [`crate::source_tags`]).
+    pub source_tags: Option<Arc<crate::source_tags::SourceTags>>,
 }
 
 /// A glob pattern's mapping from its importing file (see
@@ -126,6 +129,7 @@ impl CompileOptions {
             alias: Arc::from([]),
             glob_paths: None,
             stylex: None,
+            source_tags: None,
         }
     }
 
@@ -143,6 +147,7 @@ impl CompileOptions {
             alias: Arc::from([]),
             glob_paths: None,
             stylex: None,
+            source_tags: None,
         }
     }
 }
@@ -240,6 +245,9 @@ pub fn compile_module_with_maps(
     let allocator = Allocator::default();
 
     let mut program = parse(&allocator, path, source_text, source_type)?;
+    if let Some(tags) = &opts.source_tags {
+        crate::source_tags::apply(&allocator, &mut program, source_text, path, tags);
+    }
     let stylex_rules = match &opts.stylex {
         Some(stylex) if stylex.handles(&path.to_string_lossy(), source_text) => stylex
             .transform_program(&allocator, &mut program, path, source_text)
@@ -373,8 +381,9 @@ pub fn transform_for_bundle(
     source_text: &str,
     jsx: &JsxConfig,
     dev: bool,
+    source_tags: Option<&crate::source_tags::SourceTags>,
 ) -> Result<(String, Option<String>), CompileError> {
-    let (code, map) = transform_for_bundle_map(path, source_text, jsx, dev)?;
+    let (code, map) = transform_for_bundle_map(path, source_text, jsx, dev, source_tags)?;
     Ok((
         code,
         map.map(|map| {
@@ -394,6 +403,7 @@ pub fn transform_for_bundle_map(
     source_text: &str,
     jsx: &JsxConfig,
     dev: bool,
+    source_tags: Option<&crate::source_tags::SourceTags>,
 ) -> Result<(String, Option<oxc_sourcemap::SourceMap<'static>>), CompileError> {
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
     let opts = CompileOptions {
@@ -405,6 +415,9 @@ pub fn transform_for_bundle_map(
     };
     let allocator = Allocator::default();
     let mut program = parse(&allocator, path, source_text, source_type)?;
+    if let (true, Some(tags)) = (dev, source_tags) {
+        crate::source_tags::apply(&allocator, &mut program, source_text, path, tags);
+    }
     let check_emitted = transform(&allocator, path, source_text, &opts, &mut program)?;
     let codegen_options = CodegenOptions {
         source_map_path: Some(path.to_path_buf()),
@@ -1161,6 +1174,7 @@ import React from "react";
                 alias: Arc::from([]),
                 glob_paths: None,
                 stylex: None,
+                source_tags: None,
             },
             None,
         )
@@ -1254,6 +1268,7 @@ import React from "react";
                 alias: Arc::from([]),
                 glob_paths: None,
                 stylex: None,
+                source_tags: None,
             },
             None,
         )

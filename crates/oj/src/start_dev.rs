@@ -328,6 +328,7 @@ async fn watcher_covers(timing: &crate::start_reloads::FlushTiming) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn start_dev(
     root: PathBuf,
     port: Option<u16>,
@@ -335,6 +336,7 @@ pub async fn start_dev(
     config: Option<PathBuf>,
     mode: Option<String>,
     typecheck: bool,
+    source_tags: bool,
     rolldown: tokio::runtime::Handle,
 ) -> anyhow::Result<()> {
     let root = root
@@ -373,6 +375,7 @@ pub async fn start_dev(
             config: config_file.clone(),
             lazy: false,
             typecheck,
+            source_tags,
             mode: Some(mode.clone()),
             runtime_env: None,
             rolldown: rolldown.clone(),
@@ -449,6 +452,19 @@ pub async fn start_dev(
             mode: mode.clone(),
             stylex: oj_server::stylex::plugin_for(&root, &inputs.config, "serve")
                 .map_err(|e| anyhow::anyhow!(e))?,
+            // As the dev server: the flag or the config's plugin, in development.
+            source_tags: (source_tags
+                || (mode == "development" && inputs.config.vite_source_tags.is_some()))
+            .then(|| {
+                let mut tags = oj_compiler::source_tags::SourceTags::new(root.clone());
+                tags.exclude = Some(oj_cache::cache_base(&root));
+                tags.ignore_react_three = inputs
+                    .config
+                    .vite_source_tags
+                    .as_ref()
+                    .is_some_and(|fact| fact.ignore_react_three);
+                Arc::new(tags)
+            }),
             config: inputs.config,
             app_env: inputs.app_env,
             rolldown,
@@ -2932,6 +2948,7 @@ pub async fn start_build(
         mode: mode.to_string(),
         stylex: oj_server::stylex::plugin_for(&root, &config, "build")
             .map_err(|e| anyhow::anyhow!(e))?,
+        source_tags: None,
         config,
         app_env,
         rolldown,
@@ -3959,6 +3976,7 @@ fn keyed_bundle_store(
         .keyed_by_files(&bundler.cache_key_files())
         .keyed_by("defines", &bundler.cache_key_defines())
         .keyed_by("hot", if bundler.hot_bundle() { "1" } else { "0" })
+        .keyed_by("source-tags", &bundler.cache_key_source_tags())
 }
 
 /// Caches the bundle just written, unless a file it was built from was saved

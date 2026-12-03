@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Source tags: `oj dev --source-tags` gives every JSX element of an app module a `data-tsd-source="file:line:col"` attribute, the attribute TanStack Devtools' Vite plugin (`@tanstack/devtools-vite`, `injectSource`) writes, so an editor maps a rendered element back to its source. A development-mode config that carries that plugin gets the same without the flag, and the plugin host leaves the plugin out: oj tags on the AST its compile parses anyway, or in the module's text ahead of a transform that must see the tagged source (StyleX, a hosted plugin's transform, a Start app's server-function rewrite, the client bundle's plugin chain), in the dev server, the SSR pipeline and a TanStack Start app's client bundle alike, so no module goes to the host for it. The plugin's rules are kept: only JSX inside a function body, never a Fragment, an element already tagged or one that spreads the enclosing function's props (the caller's tag stands on the rendered node), nothing under `node_modules`, `dist` or `build`, the file written from the root with a leading slash, line and column 1-based in UTF-16 units; a source file a plugin loads is tagged, a virtual module or a generated component (an svg's, an MDX page's) is not; and whether the plugin leaves files that use react-three-fiber alone is asked of the instance (its other `ignore` patterns are not read). oj itself tags nothing in a build (a development-mode build keeps the plugin hosted, which tags as under Vite).
+
 ### Changed
 
 - The goldens and the TanStack Start fixture (`e2e/fixtures/start-app`) are recorded from Vite 8.4.0, the release, in place of 8.4.0-beta.1; rolldown stays 1.3.2, the crate oj builds with (8.4.0 declares `~1.3.2`; 8.4.1 declares `~1.3.4`, whose Rust crates are not published, and its build import analysis hands rolldown a field 1.3.2 rejects). Recorded from `/tmp`, so a recording carries no path depth of the machine it was made on.

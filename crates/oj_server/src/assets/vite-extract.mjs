@@ -18,6 +18,11 @@ import {
   OJ_UNSUPPORTED_PLUGIN_NAMES,
   flattenPlugins,
   isReimplemented,
+  isSourceTagsPlugin,
+  nativeByName,
+  settled,
+  sourceTagsHandler,
+  transformedCode,
 } from "./native-plugins.mjs";
 
 // The slice of Vite's mergeConfigRecursively these assets need (twin copies:
@@ -2106,7 +2111,7 @@ async function activePluginCount(raw) {
   if (!raw) return null;
   try {
     return (await flattenPlugins(raw.plugins)).filter(
-      (p) => !OJ_NATIVE_PLUGIN_NAMES.has(p.name) && !OJ_UNSUPPORTED_PLUGIN_NAMES.has(p.name),
+      (p) => !nativeByName(p, command) && !OJ_UNSUPPORTED_PLUGIN_NAMES.has(p.name),
     ).length;
   } catch {
     return null;
@@ -2122,6 +2127,54 @@ async function hasEditorHmrGate(raw) {
   } catch {
     return false;
   }
+}
+
+// What the config's source-tags plugin (native-plugins.mjs) ignores, in a
+// development serve (its `apply`): whether a file that uses react-three-fiber
+// is left alone, asked by running its transform on such a file (an editor's
+// config lists those files in `ignore.files` with a matcher of its own, which
+// no option names). null: no such plugin, or not a development serve.
+async function sourceTagsOf(raw) {
+  if (command !== "serve" || !raw) return null;
+  let plugin;
+  try {
+    plugin = (await flattenPlugins(raw.plugins)).find(isSourceTagsPlugin);
+  } catch {
+    return null;
+  }
+  if (!plugin) return null;
+  try {
+    const apply = plugin.apply;
+    if (apply === "build") return null;
+    if (typeof apply === "function" && !(await apply.call(plugin, { ...raw, mode }, { command, mode }))) return null;
+  } catch {
+    return null;
+  }
+  // The probe is a real file beside this script: an editor's matcher reads
+  // the file at the id (not the code it is handed) to see what it imports.
+  const probePath = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    `oj-source-tags-probe-${process.pid}-${Math.random().toString(36).slice(2)}.tsx`,
+  );
+  let ignoreReactThree = false;
+  try {
+    writeFileSync(probePath, 'import { Canvas } from "@react-three/fiber";\nexport const Probe = () => <div />;\n');
+    const answer = sourceTagsHandler(plugin).call({}, readFileSync(probePath, "utf8"), probePath);
+    const code = transformedCode(settled(answer));
+    ignoreReactThree = !(typeof code === "string" && code.includes('data-tsd-source="'));
+  } catch (error) {
+    // A transform that throws on the probe tags nothing: left alone too,
+    // and said, as the files it would tag are left alone with it.
+    ignoreReactThree = true;
+    console.error(
+      `oj: source tags: the plugin could not be asked about react-three-fiber (${error && error.message ? error.message : error}); files that use it are left untagged`,
+    );
+  } finally {
+    try {
+      unlinkSync(probePath);
+    } catch {}
+  }
+  return { ignoreReactThree };
 }
 
 // The option values that cross to Rust: functions (`cssInjectionTarget`, which
@@ -2409,6 +2462,7 @@ async function extractValues(input) {
         resolveError: resolveFailure ? String((resolveFailure && resolveFailure.message) || resolveFailure) : null,
         stylex: await stylexPlugin(raw),
         editorHmrGate: await hasEditorHmrGate(raw),
+        sourceTags: await sourceTagsOf(raw),
       };
     };
     const out = await valuesOf(c);

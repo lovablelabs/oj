@@ -57,6 +57,9 @@ pub(crate) struct StartConfig {
     pub base: String,
     /// The config's `@stylexjs/unplugin`, run natively in every app bundle.
     pub stylex: Option<std::sync::Arc<oj_stylex::plugin::StylexPlugin>>,
+    /// Tag every JSX element of an app module with its source in the dev
+    /// client bundle (see `oj_compiler::source_tags`).
+    pub source_tags: Option<std::sync::Arc<oj_compiler::source_tags::SourceTags>>,
     /// The runtime the bundles run on (see `oj_server::rolldown_runtime`).
     pub rolldown: tokio::runtime::Handle,
 }
