@@ -1394,9 +1394,18 @@ impl PluginHost {
     }
 
     /// The host's reply with what the TracingFs window saw folded in, files
-    /// into `reads` and listings into `read_dirs`, each sorted and deduped
-    /// with the host's own buckets: one no plugin answered (no reply) read
-    /// nothing of its own.
+    /// into `reads` and listings into `read_dirs`, each sorted and deduped:
+    /// one no plugin answered (no reply) read nothing of its own.
+    ///
+    /// The host's own buckets are exact (AsyncLocalStorage follows the hook
+    /// that read); the engine's window is charged with every read of every
+    /// hook in flight, since the isolate interleaves them. A read some hook
+    /// made through the patched `node:fs` is that hook's (the host lists
+    /// them as claimed), so it is dropped from this transform's share of the
+    /// window: a bystander is never charged a concurrent scanner's thousand
+    /// files beside its own one read. What no hook claimed (a read through
+    /// a binding the patch cannot see, a named `node:fs` import bound before
+    /// it) stays charged to every transform in flight, the sound side.
     fn with_fs_reads(
         raw: Option<String>,
         code: &str,
@@ -1405,13 +1414,20 @@ impl PluginHost {
         let had_reply = raw.is_some();
         let mut t = HostTransform::parse(raw, code);
         if had_reply {
-            let strings = |paths: Vec<std::path::PathBuf>| {
-                paths.into_iter().map(|p| p.to_string_lossy().into_owned())
+            let claimed: std::collections::HashSet<&str> =
+                t.claimed.iter().map(String::as_str).collect();
+            let unclaimed = |paths: Vec<std::path::PathBuf>| {
+                paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .filter(|p| !claimed.contains(p.as_str()))
+                    .collect::<Vec<_>>()
             };
-            t.reads.extend(strings(fs_reads.files));
+            let (files, dirs) = (unclaimed(fs_reads.files), unclaimed(fs_reads.dirs));
+            t.reads.extend(files);
             t.reads.sort();
             t.reads.dedup();
-            t.read_dirs.extend(strings(fs_reads.dirs));
+            t.read_dirs.extend(dirs);
             t.read_dirs.sort();
             t.read_dirs.dedup();
         }
@@ -3901,6 +3917,11 @@ pub struct HostTransform {
     /// Directories the transform hooks listed (`readDirs` plus the window's
     /// listings): an entry added or removed under one changes the output.
     pub read_dirs: Vec<String>,
+    /// Paths any hook in flight read or listed through the host's patched
+    /// `node:fs` while this transform ran (`claimedFiles`, `claimedDirs`):
+    /// attributed exactly by the host, so the engine's shared window is not
+    /// charged with them here.
+    pub claimed: Vec<String>,
 }
 
 impl HostTransform {
@@ -3928,6 +3949,7 @@ impl HostTransform {
         }
         self.reads.extend(next.reads);
         self.read_dirs.extend(next.read_dirs);
+        self.claimed.extend(next.claimed);
     }
 
     /// A reply that is not the host's JSON is the code itself; none leaves
@@ -3971,6 +3993,11 @@ impl HostTransform {
             chunks: emitted_chunks(&v),
             reads: str_array("readFiles"),
             read_dirs: str_array("readDirs"),
+            claimed: {
+                let mut c = str_array("claimedFiles");
+                c.extend(str_array("claimedDirs"));
+                c
+            },
             module_type: v
                 .get("moduleType")
                 .and_then(|n| n.as_str())
@@ -4127,5 +4154,73 @@ mod bare_import_tests {
         ] {
             assert!(!is_bare_import(not), "{not}");
         }
+    }
+}
+
+#[cfg(test)]
+mod fs_reads_attribution_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn window(files: &[&str], dirs: &[&str]) -> oj_js::tracing_fs::Reads {
+        oj_js::tracing_fs::Reads {
+            files: files.iter().map(PathBuf::from).collect(),
+            dirs: dirs.iter().map(PathBuf::from).collect(),
+        }
+    }
+
+    // Reads other hooks made through the patched `node:fs` while this one
+    // ran (claimed) are theirs: dropped from this transform's window share.
+    // A read nobody claimed (a named import's) stays, with its own.
+    #[test]
+    fn claimed_reads_leave_the_shared_window_and_unclaimed_ones_stay() {
+        let raw = r#"{"code":"x","readFiles":["/app/own.txt"],"readDirs":[],
+            "claimedFiles":["/app/own.txt","/app/scanner-1.txt","/app/scanner-2.txt"],
+            "claimedDirs":["/app/src"]}"#
+            .to_string();
+        let t = PluginHost::with_fs_reads(
+            Some(raw),
+            "x",
+            window(
+                &[
+                    "/app/scanner-1.txt",
+                    "/app/scanner-2.txt",
+                    "/app/named-import.txt",
+                ],
+                &["/app/src"],
+            ),
+        );
+        assert_eq!(
+            t.reads,
+            vec![
+                "/app/named-import.txt".to_string(),
+                "/app/own.txt".to_string()
+            ]
+        );
+        assert!(t.read_dirs.is_empty(), "{:?}", t.read_dirs);
+    }
+
+    // Nothing claimed (reads through a binding the patch cannot see): the
+    // window is all there is, sorted and deduped.
+    #[test]
+    fn an_empty_bucket_takes_the_window() {
+        let raw = r#"{"code":"x","readFiles":[],"readDirs":[]}"#.to_string();
+        let t = PluginHost::with_fs_reads(
+            Some(raw),
+            "x",
+            window(&["/app/b.txt", "/app/a.txt", "/app/a.txt"], &["/app/icons"]),
+        );
+        assert_eq!(
+            t.reads,
+            vec!["/app/a.txt".to_string(), "/app/b.txt".to_string()]
+        );
+        assert_eq!(t.read_dirs, vec!["/app/icons".to_string()]);
+    }
+
+    // No reply at all (no plugin answered): nothing is charged.
+    #[test]
+    fn no_reply_reads_nothing() {
+        let t = PluginHost::with_fs_reads(None, "x", window(&["/app/a.txt"], &[]));
+        assert!(t.reads.is_empty() && t.read_dirs.is_empty());
     }
 }

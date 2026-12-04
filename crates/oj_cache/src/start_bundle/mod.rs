@@ -8,8 +8,9 @@
 //! Generations and blobs live in the shared oj store when there is one, so
 //! worktree B restores the bundle worktree A built: closure keys and stored
 //! closures are root-relative (`ws:<rel>`), and so are the stored globs.
-//! `current` and the memo stay per-root; each root mirrors its `current`
-//! into `pins/`, which every store's eviction honors.
+//! `current` and the memo stay per-root; each process mirrors its root's
+//! `current` into `pins/`, which every store's eviction honors while the
+//! process lives and keeps refreshing it.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -60,14 +61,20 @@ const CLOSURE_FILE: &str = "closure.json";
 const MEMO_FILE: &str = "memo.json";
 const MANIFEST_FILE: &str = "manifest.json";
 const CURRENT_FILE: &str = "current";
-/// Pin files inside the shared dir: `pins/<hash(root)>-<session>` names the
-/// generation a running process at that root serves, so one worktree's
-/// eviction can never delete blobs another running server reads live.
+/// Pin files inside the shared dir: `pins/<hash(root)>-<boot>-<pid>-<session>`
+/// names the generation a running process at that root serves, so one
+/// worktree's eviction can never delete blobs another running server reads
+/// live (see [`pin_id_for`]).
 const PINS_DIR: &str = "pins";
 /// A pin whose file has not been refreshed for this long belongs to a
-/// worktree that is gone (deleted checkout, abandoned sandbox): eviction may
-/// ignore it, and the next prune removes the pin file itself.
-const PIN_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// process that is gone (deleted checkout, abandoned sandbox, a crash on a
+/// machine that has since rebooted): eviction may ignore it, and the next
+/// scan removes the pin file itself. A running server refreshes its pin
+/// well inside this ([`StartBundleStore::refresh_pin`], every ten minutes),
+/// and a pin of a process this boot knows to be dead is dropped sooner.
+pub const PIN_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+/// How often a long-lived server should call [`StartBundleStore::refresh_pin`].
+pub const PIN_REFRESH_EVERY: Duration = Duration::from_secs(10 * 60);
 /// What an in-root glob pattern's root prefix is stored as.
 const GLOB_ROOT_TOKEN: &str = "\0ws/";
 const LEGACY_POINTER_FILE: &str = "latest";
@@ -351,12 +358,21 @@ impl StartBundleStore {
 
     /// Rewrites this process's pin for the generation it serves (the root's
     /// `current`), so a server that has not persisted or restored for a
-    /// while still holds its blobs past [`PIN_MAX_AGE`]. Cheap; a caller
-    /// with a long-lived server calls it on a timer.
+    /// while still holds its blobs past [`PIN_MAX_AGE`]. Two small file
+    /// writes, nothing read but `current`; a long-lived server calls it
+    /// every [`PIN_REFRESH_EVERY`].
     pub fn refresh_pin(&self) {
         if let Some(key) = read_current(&self.local) {
             self.write_current(&key);
         }
+    }
+
+    /// Removes this process's pin: on a clean shutdown the generation it
+    /// served is a plain generation again, evictable at once rather than
+    /// after [`PIN_MAX_AGE`]. The root's `current` stays, so the next boot
+    /// at this root restores it when it still holds.
+    pub fn release_pin(&self) {
+        let _ = fs::remove_file(self.dir.join(PINS_DIR).join(&self.pin_id));
     }
 
     /// This store with the contents of `files` in its key: inputs of the
@@ -682,44 +698,50 @@ impl StartBundleStore {
     }
 
     /// Generation keys eviction must not remove: this root's `current` plus
-    /// every fresh pin. A pin older than [`PIN_MAX_AGE`] belongs to a dead
-    /// worktree and is deleted instead of honored.
+    /// every pin still held (see [`Self::held_pins`]).
     fn protected_keys(&self) -> HashSet<String> {
         let mut keys: HashSet<String> = read_current(&self.local).into_iter().collect();
+        keys.extend(self.held_pins().into_iter().map(|pin| pin.key));
+        keys
+    }
+
+    /// Whether a held pin of another process names `key`: that process
+    /// serves the generation from its blobs right now.
+    fn pinned_by_another_root(&self, key: &str) -> bool {
+        self.held_pins()
+            .iter()
+            .any(|pin| pin.name != self.pin_id && pin.key == key)
+    }
+
+    /// One pass over the pins dir: the pins still held, each with the key it
+    /// names. A pin older than [`PIN_MAX_AGE`], or whose name says its
+    /// process is gone ([`pin_holder_is_dead`]), is deleted instead of
+    /// honored, so a fleet of short-lived processes leaves no pile behind
+    /// and the budget stays enforceable. Only this process's own pin is
+    /// never deleted here.
+    fn held_pins(&self) -> Vec<HeldPin> {
+        let mut pins = Vec::new();
         let Ok(entries) = fs::read_dir(self.dir.join(PINS_DIR)) else {
-            return keys;
+            return pins;
         };
         for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
             let stale = e
                 .metadata()
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|m| m.elapsed().ok())
                 .is_some_and(|age| age > PIN_MAX_AGE);
-            if stale {
+            if name != self.pin_id && (stale || pin_holder_is_dead(&name)) {
                 let _ = fs::remove_file(e.path());
             } else if let Ok(key) = fs::read_to_string(e.path()) {
-                keys.insert(key.trim().to_string());
+                pins.push(HeldPin {
+                    name,
+                    key: key.trim().to_string(),
+                });
             }
         }
-        keys
-    }
-
-    /// Whether a fresh pin of another root names `key`: that root serves the
-    /// generation from its blobs right now.
-    fn pinned_by_another_root(&self, key: &str) -> bool {
-        let Ok(entries) = fs::read_dir(self.dir.join(PINS_DIR)) else {
-            return false;
-        };
-        entries.flatten().any(|e| {
-            e.file_name().to_string_lossy() != self.pin_id
-                && e.metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|m| m.elapsed().ok())
-                    .is_some_and(|age| age <= PIN_MAX_AGE)
-                && fs::read_to_string(e.path()).is_ok_and(|k| k.trim() == key)
-        })
+        pins
     }
 
     /// A short digest of this store's salt, what every key of this store
@@ -757,20 +779,78 @@ impl StartBundleStore {
     }
 }
 
-/// The pin file name of `root` under `session`: the root's hash, so pins of
-/// one checkout sort together, and the session, so two processes at the
-/// same path (sandboxes run their app at one path over one store) never
-/// share a pin. Sharing one, the second process's pin named only its own
-/// generation and the first's lost its protection, and eviction swept the
-/// blobs from under a running server.
+/// A pin as a scan found it: its file name and the generation it names.
+struct HeldPin {
+    name: String,
+    key: String,
+}
+
+/// The pin file name of `root` under `session`:
+/// `<hash(root)>-<boot>-<pid>-<session>`. The root's hash, so pins of one
+/// checkout sort together; the boot and the pid, so a scan can tell a pin
+/// whose process is gone (see [`pin_holder_is_dead`]) without waiting for
+/// it to age out; and the session, so two processes at the same path
+/// (sandboxes run their app at one path over one store) never share a pin.
+/// Sharing one, the second process's pin named only its own generation and
+/// the first's lost its protection, and eviction swept the blobs from under
+/// a running server.
 fn pin_id_for(root: &Path, session: &str) -> String {
     let root = &blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex()[..16];
-    format!("{root}-{session}")
+    format!("{root}-{}-{}-{session}", boot_token(), std::process::id())
+}
+
+/// What a pid means on this machine right now: the kernel's boot id and
+/// this process's pid namespace (Linux), joined without hyphens. A pid is
+/// only comparable to the pids a scan can see when both match; across a
+/// reboot or a container boundary the same number is another process. "0"
+/// where neither is readable, which no real token equals.
+fn boot_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map(|s| s.trim().replace('-', ""))
+            .unwrap_or_default();
+        let pid_ns = fs::read_link("/proc/self/ns/pid")
+            .map(|l| {
+                l.to_string_lossy()
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        if boot.is_empty() || pid_ns.is_empty() {
+            "0".to_string()
+        } else {
+            format!("{boot}{pid_ns}")
+        }
+    })
+}
+
+/// Whether a pin's name says its process is gone: the pin is from this
+/// boot and pid namespace, so its pid is one of ours to look up, and
+/// `/proc/<pid>` is not there. A pin from another boot or namespace, of an
+/// older layout, or on a platform without `/proc` cannot be told, and is
+/// honored until it ages out.
+fn pin_holder_is_dead(name: &str) -> bool {
+    let mut parts = name.splitn(4, '-');
+    let (Some(_root), Some(boot), Some(pid), Some(_session)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if boot == "0" || boot != boot_token() {
+        return false;
+    }
+    let Ok(pid) = pid.parse::<u32>() else {
+        return false;
+    };
+    pid != std::process::id() && !Path::new("/proc").join(pid.to_string()).exists()
 }
 
 /// This process's pin session: random, made once. Every store of this
 /// process (one per persist) rewrites the same pin file, so a process leaves
-/// one pin behind, which ages out after [`PIN_MAX_AGE`].
+/// one pin behind, which the next scan drops once the process is gone (or
+/// after [`PIN_MAX_AGE`] when that cannot be told).
 fn process_pin_session() -> &'static str {
     static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SESSION.get_or_init(integrity::random_tag)
@@ -959,8 +1039,11 @@ fn par_map<I: Sync, T: Send>(items: &[I], f: impl Fn(&I) -> Option<T> + Sync) ->
     out
 }
 
+/// Stamps the entry as used now. Written aside and renamed over, never
+/// opened in place: in a shared store a symlink planted at the touch file
+/// would otherwise be followed and its target truncated.
 fn touch(entry: &Path) {
-    let _ = fs::write(entry.join(TOUCH_FILE), b"");
+    let _ = integrity::atomic_write(&entry.join(TOUCH_FILE), b"");
 }
 
 fn entry_size(dir: &Path) -> u64 {

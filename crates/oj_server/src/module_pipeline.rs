@@ -144,6 +144,7 @@ pub(crate) async fn ensure_module_as(
         class_field_semantics,
         verbatim_module_syntax,
         importer_format,
+        invalidated,
     } = compile_key(
         state,
         file,
@@ -174,7 +175,11 @@ pub(crate) async fn ensure_module_as(
     // without a compile when it passes the same checks a memory entry would.
     // Not an app module where a plugin collects state from transforms: the
     // transform a hit skips is state it never sees (see `collector_plugins`).
-    let session_only = |stamped: bool| stamped || (!is_dep && state.collector_plugins);
+    // Nor a module hard-invalidated by an edit this session: its key carries
+    // the process's invalidation counter, which no other session computes,
+    // so persisting it would only fill the store with entries nobody hits.
+    let session_only =
+        |stamped: bool| stamped || invalidated || (!is_dep && state.collector_plugins);
     let mut verify_against: Option<Arc<CachedModule>> = None;
     if state.persistent_cache && !session_only(false) {
         let disk_key = state.cache.disk_key(&key);
@@ -433,10 +438,18 @@ pub(crate) async fn ensure_module_as(
             // A sheet's rows (the files it inlined) were digested by the
             // compile: one saved while it ran is this session's alone too.
             if module.kind == "css" {
-                trace_unsettled |= module
-                    .trace
-                    .iter()
-                    .any(|row| modified_since(Path::new(&row.id), compile_started));
+                trace_unsettled |= module.trace.iter().any(|row| {
+                    let path = row.id.strip_prefix("dir:").unwrap_or(&row.id);
+                    modified_since(Path::new(path), compile_started)
+                });
+            }
+            // A transform that read or listed hundreds of files (a scanner
+            // over the whole tree, or a bystander charged with a concurrent
+            // scanner's reads, which the engine's window cannot tell apart)
+            // would cost a warm hit as much as the compile and swell the
+            // store: such an entry stays in memory.
+            if module.trace.len() > TRACE_ROWS_MAX {
+                trace_unsettled = true;
             }
             Arc::new(module)
         }
@@ -478,6 +491,7 @@ pub(crate) async fn ensure_module_as(
                 class_field_semantics,
                 verbatim_module_syntax,
                 importer_format,
+                invalidated,
             }),
         )
         .key;
@@ -660,7 +674,10 @@ fn modified_since(file: &Path, since: std::time::SystemTime) -> bool {
     let Ok(mtime) = std::fs::metadata(file).and_then(|m| m.modified()) else {
         return false;
     };
-    if mtime >= since {
+    // The kernel stamps files from a coarser clock than the one `since` was
+    // read from (a jiffy behind at most): a write just after the compile
+    // started can carry a stamp just before it.
+    if mtime + RACY_MTIME_MARGIN >= since {
         return true;
     }
     let whole_second = mtime
@@ -690,27 +707,79 @@ fn dir_listing_digest(dir: &Path) -> String {
 /// virtiofs mounts round to 1 s or 2 s).
 const RACY_MTIME_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The files a sheet pulled in (`@import`s inlined into its output, Sass
-/// partials, PostCSS dependencies) as constructive-trace rows: inputs of the
-/// entry that change without the sheet's own bytes, so a warm hit re-digests
-/// them. The sheet itself is in the key already.
-fn css_trace_rows(sheet: &Path, deps: &[PathBuf]) -> Vec<oj_cache::TraceRow> {
-    let mut files: Vec<PathBuf> = deps
-        .iter()
-        .map(|p| normalize(p))
-        .filter(|p| p != sheet)
-        .collect();
-    files.sort();
-    files.dedup();
-    files
-        .into_iter()
-        .map(|file| oj_cache::TraceRow {
-            digest: std::fs::read(&file)
-                .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
-                .unwrap_or_default(),
-            id: file.to_string_lossy().into_owned(),
-        })
-        .collect()
+/// How far the file-time clock may lag the wall clock `since` is read from
+/// (Linux stamps from the coarse clock, up to one tick, 10 ms at HZ=100).
+const RACY_MTIME_MARGIN: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// More rows than this and an entry stays in memory: see `ensure_module_as`.
+const TRACE_ROWS_MAX: usize = 256;
+
+/// A sheet's inputs beyond its own bytes (those are in the key) as
+/// constructive-trace rows, so a warm hit re-checks each:
+/// - the files it pulled in (`@import`s inlined into its output, Sass
+///   partials, PostCSS dependencies) and the files its PostCSS plugins read
+///   on their own, each with its digest (empty where the plugin looked and
+///   found nothing);
+/// - the paths its imports were looked for at before they resolved, as
+///   digest-less rows: a file created there later shadows the hit;
+/// - the directories a `dir-dependency` expansion walked and the ones a
+///   plugin listed, as listing rows (`dir:<path>`): a file added under one
+///   is a miss. A directory an import probed and found missing is one too,
+///   with the empty listing.
+///
+/// A path both read and probed missing (changed under the compile) keeps
+/// the read's digest; the mtime check sees to the rest. Host scratch is
+/// oj's own machinery, not an input.
+fn css_trace_rows(root: &Path, sheet: &Path, css: &CssState) -> Vec<oj_cache::TraceRow> {
+    let scratch = oj_cache::cache_base(root);
+    let sheet = normalize(sheet);
+    let mut rows: Vec<oj_cache::TraceRow> = Vec::new();
+    let digested = |file: &Path| oj_cache::TraceRow {
+        digest: std::fs::read(file)
+            .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
+            .unwrap_or_default(),
+        id: file.to_string_lossy().into_owned(),
+    };
+    let listed = |dir: &Path| oj_cache::TraceRow {
+        digest: dir_listing_digest(dir),
+        id: format!("dir:{}", dir.display()),
+    };
+    let own = |p: &Path| *p == sheet || p.starts_with(&scratch);
+    for file in css.deps.iter().chain(&css.read_files) {
+        let file = normalize(file);
+        if !own(&file) {
+            rows.push(digested(&file));
+        }
+    }
+    for file in &css.missing.files {
+        let file = normalize(file);
+        if !own(&file) {
+            rows.push(oj_cache::TraceRow {
+                id: file.to_string_lossy().into_owned(),
+                digest: String::new(),
+            });
+        }
+    }
+    for dir in css.listed_dirs.iter().chain(&css.read_dirs) {
+        let dir = normalize(dir);
+        if !dir.starts_with(&scratch) {
+            rows.push(listed(&dir));
+        }
+    }
+    for dir in &css.missing.dirs {
+        rows.push(oj_cache::TraceRow {
+            id: format!("dir:{}", normalize(dir).display()),
+            digest: String::new(),
+        });
+    }
+    // One row per path: the read's digest ahead of a probe's absence, a
+    // listing's digest ahead of a missing directory's.
+    rows.sort_by(|a, b| {
+        a.id.cmp(&b.id)
+            .then(a.digest.is_empty().cmp(&b.digest.is_empty()))
+    });
+    rows.dedup_by(|b, a| a.id == b.id);
+    rows
 }
 
 async fn file_stamp(file: &Path) -> Option<FileStamp> {
@@ -992,6 +1061,9 @@ struct CompileKey {
     verbatim_module_syntax: bool,
     /// How Node reads the file, decided from the real path too.
     importer_format: oj_compiler::interop::ImporterFormat,
+    /// The key carries this process's invalidation counter (an edit this
+    /// session hard-invalidated the module): a key of this session alone.
+    invalidated: bool,
 }
 
 /// The newest HMR stamp among a module's imports, by their served urls: what
@@ -1117,6 +1189,7 @@ fn compile_key(
         class_field_semantics,
         verbatim_module_syntax,
         importer_format,
+        invalidated: invalidated > 0,
     }
 }
 
@@ -1340,6 +1413,19 @@ async fn preprocess_less_stylus(
 struct CssState {
     /// Pulled-in files (@import targets, sass loads), collected for the module graph.
     deps: Vec<PathBuf>,
+    /// Where its imports were looked for and not found before they resolved
+    /// (the candidates ahead of each hit): trace rows, so a file created at
+    /// one of them later is a miss. Empty without the store.
+    missing: oj_css::Missing,
+    /// The directories a PostCSS `dir-dependency` expansion walked: listing
+    /// rows, so a file added under one is a miss. Empty without the store.
+    listed_dirs: Vec<PathBuf>,
+    /// What the PostCSS engine's TracingFs saw while the sheet compiled: the
+    /// files its plugins read or checked for and the directories they
+    /// listed. Rows of the trace, not imports of the graph. Empty without
+    /// the store (no window opens).
+    read_files: Vec<PathBuf>,
+    read_dirs: Vec<PathBuf>,
     /// A CSS module's class map, its classes scoped in the sheet already.
     exports: Option<Vec<(String, String)>>,
     /// The text a module's default names hash, when it is not the sheet
@@ -1363,35 +1449,52 @@ async fn css_prepass(
         let load_paths = sass_load_paths_for(state, url);
         let dir = file.parent().map(Path::to_path_buf);
         let css_resolve = state.css_resolve.clone();
-        let (compiled, deps) = tokio::task::spawn_blocking(move || {
+        // The paths Sass probed before each hit are rows of the trace; a
+        // server without the store does not collect them.
+        let tracing = state.persistent_cache;
+        let (compiled, deps, missing) = tokio::task::spawn_blocking(move || {
             let mut deps = Vec::new();
-            let out = oj_css::compile_sass_collecting(
-                &source,
-                &oj_css::SassOptions {
-                    load_dir: dir.as_deref(),
-                    additional_data: data.as_deref(),
-                    load_paths: &load_paths,
-                    resolve: css_resolve.as_ref(),
-                },
-                &mut deps,
-            );
-            out.map(|css| (css, deps))
+            let mut missing = oj_css::Missing::default();
+            let opts = oj_css::SassOptions {
+                load_dir: dir.as_deref(),
+                additional_data: data.as_deref(),
+                load_paths: &load_paths,
+                resolve: css_resolve.as_ref(),
+            };
+            let out = if tracing {
+                oj_css::compile_sass_tracing(&source, &opts, &mut deps, &mut missing)
+            } else {
+                oj_css::compile_sass_collecting(&source, &opts, &mut deps)
+            };
+            out.map(|css| (css, deps, missing))
         })
         .await
         .map_err(|e| format!("sass compile task failed for {url}: {e}"))??;
         css.deps.extend(deps);
+        css.missing = missing;
         compiled
     } else {
         source
     };
     // What Vite hands PostCSS, whose CSS-module names hash it.
     let postcss_input = css.scope_source.take().unwrap_or_else(|| source.clone());
-    let source = oj_css::inline_imports_collecting(
-        &source,
-        file,
-        &state.css_resolve.as_ref(),
-        &mut css.deps,
-    )?;
+    // The same for the paths its `@import`s were looked for at.
+    let source = if state.persistent_cache {
+        oj_css::inline_imports_tracing(
+            &source,
+            file,
+            &state.css_resolve.as_ref(),
+            &mut css.deps,
+            &mut css.missing,
+        )?
+    } else {
+        oj_css::inline_imports_collecting(
+            &source,
+            file,
+            &state.css_resolve.as_ref(),
+            &mut css.deps,
+        )?
+    };
     let source = if state.has_postcss {
         let compiled = match lazy_engine(state, EngineKind::Tailwind).await {
             Ok(engine) => engine.compile_tracked(&source, url).await,
@@ -1400,11 +1503,15 @@ async fn css_prepass(
         match compiled {
             Ok((out, deps)) => {
                 // The PostCSS deps join the sheet's graph imports, as Vite's
-                // compileCSS adds them to the module's watch files.
-                let files = tokio::task::spawn_blocking(move || css_dep_files(deps, None))
-                    .await
-                    .unwrap_or_default();
-                css.deps.extend(files);
+                // compileCSS adds them to the module's watch files. What
+                // the expansion listed and the plugins read on their own
+                // (a window was open only with the store) go to the trace.
+                if let Ok(trace) = tokio::task::spawn_blocking(move || css_dep_trace(deps)).await {
+                    css.deps.extend(trace.files);
+                    css.listed_dirs = trace.listed;
+                    css.read_files = trace.read_files;
+                    css.read_dirs = trace.read_dirs;
+                }
                 out
             }
             Err(e) => {
@@ -1727,7 +1834,7 @@ impl CompileJob {
         };
         let dep_imports = css_dep_imports(state, &self.file, &self.css.deps);
         let trace = if state.persistent_cache {
-            css_trace_rows(&self.file, &self.css.deps)
+            css_trace_rows(&state.root, &self.file, &self.css)
         } else {
             Vec::new()
         };
@@ -2903,6 +3010,13 @@ mod tests {
         assert!(
             !super::modified_since(&file, now),
             "nanoseconds compare exactly"
+        );
+        // A stamp the coarse file-time clock put just below the compile's
+        // start: racy.
+        at(now - std::time::Duration::from_micros(500));
+        assert!(
+            super::modified_since(&file, now),
+            "within the clock's lag is racy"
         );
         at(whole(now - s(1)));
         assert!(

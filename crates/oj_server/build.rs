@@ -29,8 +29,10 @@ fn source_id() {
         "oj_config",
         "oj_css",
         "oj_env",
+        "oj_graph",
         "oj_js",
         "oj_resolver",
+        "oj_rolldown_dev",
         "oj_server",
         "oj_stylex",
     ] {
@@ -53,6 +55,10 @@ fn source_id() {
     println!("cargo:rustc-env=OJ_SOURCE_ID={:016x}", hasher.finish());
 }
 
+/// Code and the assets embedded in it (`include_str!`ed scripts, templates
+/// and stylesheets shape output as much as the Rust around them).
+const SOURCE_EXTENSIONS: &[&str] = &["rs", "mjs", "js", "cjs", "ts", "tsx", "json", "css", "html"];
+
 fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -60,7 +66,8 @@ fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             walk(&path, out);
         } else if path
             .extension()
-            .is_some_and(|e| e == "rs" || e == "mjs" || e == "js")
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e))
         {
             out.push(path);
         }

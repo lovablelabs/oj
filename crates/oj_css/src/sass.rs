@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::imports::{exports_sass_entry, split_package_specifier};
 use crate::path::{node_modules_load_paths, read_package_json, with_ext};
-use crate::resolve::{CssResolve, CssResolveConfig};
+use crate::resolve::{CssResolve, CssResolveConfig, Missing};
 
 pub fn is_sass(url: &str) -> bool {
     let f = url.split('?').next().unwrap_or(url);
@@ -56,10 +56,25 @@ pub fn compile_sass_collecting(
     opts: &SassOptions<'_>,
     deps: &mut Vec<PathBuf>,
 ) -> Result<String, String> {
+    compile_sass_tracing(source, opts, deps, &mut Missing::default())
+}
+
+/// `compile_sass_collecting`, also appending to `missing` every path Sass
+/// probed and found nothing at before it found each stylesheet (the
+/// candidates ahead of the hit in its search order: a `_partial` beside
+/// the importer, a load path's copy, an index directory). A file created
+/// at one of them later changes what the same source compiles to.
+pub fn compile_sass_tracing(
+    source: &str,
+    opts: &SassOptions<'_>,
+    deps: &mut Vec<PathBuf>,
+    missing: &mut Missing,
+) -> Result<String, String> {
     let fs = SassFs {
         resolve: opts.resolve.into(),
         seen: RefCell::default(),
         probes: RefCell::default(),
+        missing: RefCell::default(),
         failed: RefCell::default(),
     };
     let mut options = grass::Options::default().fs(&fs);
@@ -96,6 +111,9 @@ pub fn compile_sass_collecting(
         })
         .map_err(|e| format!("sass error: {e}"));
     deps.append(&mut fs.seen.borrow_mut());
+    let mut probed = fs.missing.take();
+    missing.files.append(&mut probed.files);
+    missing.dirs.append(&mut probed.dirs);
     match fs.failed.take() {
         Some(e) => Err(format!("sass error: {e}")),
         None => out,
@@ -314,6 +332,12 @@ struct SassFs {
     /// `(is_dir, is_file)` answers: grass re-probes the same candidates from
     /// every partial, and files do not change within a compile.
     probes: RefCell<HashMap<(bool, PathBuf), bool>>,
+    /// The probes answered "no", in order. grass stops at the first
+    /// candidate it finds, so every one of these came before a hit or a
+    /// failure, never after. Relative probes (grass tries the entry's
+    /// specifier against its own empty path first) name nothing on disk
+    /// and are left out.
+    missing: RefCell<Missing>,
 }
 
 impl SassFs {
@@ -323,6 +347,14 @@ impl SassFs {
             return hit;
         }
         let v = answer();
+        if !v && p.is_absolute() {
+            let mut missing = self.missing.borrow_mut();
+            if dir {
+                missing.dirs.push(p.to_path_buf());
+            } else {
+                missing.files.push(p.to_path_buf());
+            }
+        }
         self.probes.borrow_mut().insert(key, v);
         v
     }
@@ -860,6 +892,77 @@ mod tests {
         );
         // Without the alias the import is unresolvable, as before.
         assert!(compile_sass(src, Some(&base.join("src/comp"))).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // A `@use "theme"` answered by a package under node_modules was looked
+    // for beside the importer first: those candidates are reported as
+    // missing, in search order, and nothing probed after the hit is. A
+    // partial created at one of them then shadows the package.
+    #[test]
+    fn missing_probes_are_the_candidates_ahead_of_the_hit() {
+        let base = std::env::temp_dir().join(format!("oj-css-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let styles = base.join("src/styles");
+        let pkg = base.join("node_modules/theme");
+        std::fs::create_dir_all(&styles).unwrap();
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("_index.scss"), "$c: red;\n").unwrap();
+        let compile = || {
+            let mut deps = Vec::new();
+            let mut missing = Missing::default();
+            let css = compile_sass_tracing(
+                "@use \"theme\";\n.a { color: theme.$c; }",
+                &SassOptions {
+                    load_dir: Some(&styles),
+                    ..SassOptions::default()
+                },
+                &mut deps,
+                &mut missing,
+            )
+            .unwrap();
+            (css, deps, missing)
+        };
+        let (css, deps, missing) = compile();
+        assert!(css.contains("red"), "{css}");
+        assert_eq!(deps, vec![pkg.join("_index.scss")]);
+        // The importer's directory comes before the package, the plain name
+        // before the partial, and the package's own index directory probe
+        // ends the search: nothing under it is tried once it is found.
+        let files = &missing.files;
+        let at = |p: PathBuf| {
+            files
+                .iter()
+                .position(|m| *m == p)
+                .unwrap_or_else(|| panic!("{} not in {files:?}", p.display()))
+        };
+        assert!(at(styles.join("theme.scss")) < at(styles.join("_theme.scss")));
+        assert!(at(styles.join("_theme.scss")) < at(base.join("node_modules/theme.scss")));
+        assert!(at(base.join("node_modules/theme.scss")) < at(pkg.join("index.scss")));
+        assert!(files.iter().all(|p| p.is_absolute()), "{files:?}");
+        assert!(
+            !files.contains(&pkg.join("_index.scss")),
+            "the hit is a dep, not a miss: {files:?}"
+        );
+        assert!(
+            !files.contains(&pkg.join("index.css")),
+            "nothing is probed after the hit: {files:?}"
+        );
+        assert!(
+            missing.dirs.contains(&styles.join("theme")),
+            "{:?}",
+            missing.dirs
+        );
+        // Shadowed: the partial beside the importer is the answer now, and
+        // the package is never reached.
+        std::fs::write(styles.join("_theme.scss"), "$c: blue;\n").unwrap();
+        let (css, deps, missing) = compile();
+        assert!(css.contains("blue"), "{css}");
+        assert_eq!(deps, vec![styles.join("_theme.scss")]);
+        assert!(
+            !missing.files.iter().any(|p| p.starts_with(&pkg)),
+            "{missing:?}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1654,3 +1654,194 @@ fn the_generation_window_is_per_salt() {
     store_b_dev.join_eviction();
     assert!(!shared.join("start-bundle").join(&key_a).is_dir());
 }
+
+/// Three generations of one root, persisted in turn: the keys oldest first,
+/// `current` naming the last.
+fn three_generations(fx: &Fixture, store: &StartBundleStore) -> Vec<String> {
+    let mut keys = Vec::new();
+    for i in 0..3 {
+        fx.write_module("a.tsx", &format!("export const a = {i} + 7000;"));
+        fx.write_build(&format!("bundle-{i}"));
+        keys.push(store.persist(&fx.start).unwrap().0);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    store.join_eviction();
+    keys
+}
+
+fn plant_pin(shared: &Path, name: &str, key: &str, age: Duration) -> PathBuf {
+    let pins = shared.join("start-bundle").join(PINS_DIR);
+    fs::create_dir_all(&pins).unwrap();
+    let pin = pins.join(name);
+    fs::write(&pin, key).unwrap();
+    set_mtime(&pin, SystemTime::now() - age);
+    pin
+}
+
+fn generation_dirs(shared: &Path) -> Vec<String> {
+    fs::read_dir(shared.join("start-bundle"))
+        .unwrap()
+        .flatten()
+        .filter(is_generation_dir)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+// A fleet of short-lived processes leaves a pin per boot behind. Aged past
+// PIN_MAX_AGE they protect nothing: the budget prune evicts what they named
+// and sweeps the pile, one scan.
+#[test]
+fn a_pile_of_aged_pins_holds_nothing_over_the_budget() {
+    let shared = shared_base("pin-pile");
+    let fx = Fixture::new("pin-pile");
+    let store = split_store_at(&fx.root, &shared, SHARED_KEEP_GENERATIONS);
+    let keys = three_generations(&fx, &store);
+    for i in 0..1000 {
+        plant_pin(
+            &shared,
+            &format!("{i:016x}-0-1-gone"),
+            &keys[i % 2],
+            Duration::from_secs(2 * 60 * 60),
+        );
+    }
+    let started = Instant::now();
+    store.prune(1);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "a thousand pins scanned in {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        generation_dirs(&shared),
+        vec![keys[2].clone()],
+        "only current survives a budget of one byte"
+    );
+    let pins = fs::read_dir(shared.join("start-bundle").join(PINS_DIR))
+        .unwrap()
+        .count();
+    assert_eq!(pins, 1, "the aged pins are gone, this process's stays");
+}
+
+// A pin names its process: one of this boot that is no longer running is
+// ignored and removed at once, one still running is honored however the
+// store was opened.
+#[test]
+fn a_pin_of_a_dead_process_is_ignored_and_a_live_one_honored() {
+    if boot_token() == "0" {
+        return;
+    }
+    let shared = shared_base("pin-pids");
+    let fx = Fixture::new("pin-pids");
+    let store = split_store_at(&fx.root, &shared, SHARED_KEEP_GENERATIONS);
+    let keys = three_generations(&fx, &store);
+    let root = store.pin_id.split('-').next().unwrap().to_string();
+    let dead = plant_pin(
+        &shared,
+        &format!("{root}-{}-2147483646-dead", boot_token()),
+        &keys[0],
+        Duration::ZERO,
+    );
+    let live = plant_pin(
+        &shared,
+        &format!("{root}-{}-{}-live", boot_token(), std::process::id()),
+        &keys[1],
+        Duration::ZERO,
+    );
+    store.prune(1);
+    let mut left = generation_dirs(&shared);
+    left.sort();
+    let mut expected = vec![keys[1].clone(), keys[2].clone()];
+    expected.sort();
+    assert_eq!(
+        left, expected,
+        "the dead pin's generation went, the live one stayed"
+    );
+    assert!(!dead.is_file(), "the dead pin is removed");
+    assert!(live.is_file(), "the live pin is kept");
+}
+
+// A pin from another boot (or another pid namespace) names a pid this
+// machine cannot look up: it is honored until it ages out, then dropped.
+#[test]
+fn a_pin_from_another_boot_is_honored_until_it_ages() {
+    let shared = shared_base("pin-boot");
+    let fx = Fixture::new("pin-boot");
+    let store = split_store_at(&fx.root, &shared, SHARED_KEEP_GENERATIONS);
+    let keys = three_generations(&fx, &store);
+    let root = store.pin_id.split('-').next().unwrap().to_string();
+    let name = format!("{root}-deadbeef0000-2147483646-elsewhere");
+    let pin = plant_pin(&shared, &name, &keys[0], Duration::ZERO);
+    store.prune(1);
+    assert!(
+        shared.join("start-bundle").join(&keys[0]).is_dir(),
+        "a fresh pin of another boot protects"
+    );
+    assert!(pin.is_file());
+    set_mtime(&pin, SystemTime::now() - Duration::from_secs(2 * 60 * 60));
+    store.prune(1);
+    assert!(
+        !shared.join("start-bundle").join(&keys[0]).is_dir(),
+        "aged past PIN_MAX_AGE it protects nothing"
+    );
+    assert!(!pin.is_file());
+}
+
+// refresh_pin re-stamps the pin on the hour scale PIN_MAX_AGE now runs at,
+// and release_pin takes it away on a clean shutdown, leaving `current`.
+#[test]
+fn a_pin_is_refreshed_on_a_timer_and_released_on_shutdown() {
+    let shared = shared_base("pin-refresh");
+    let fx = Fixture::new("pin-refresh");
+    let store = split_store_at(&fx.root, &shared, SHARED_KEEP_GENERATIONS);
+    let (key, _) = store.persist(&fx.start).unwrap();
+    let pin = shared
+        .join("start-bundle")
+        .join(PINS_DIR)
+        .join(&store.pin_id);
+    assert!(PIN_MAX_AGE <= Duration::from_secs(60 * 60));
+    assert!(
+        PIN_REFRESH_EVERY * 3 <= PIN_MAX_AGE,
+        "a missed refresh or two is survivable"
+    );
+    set_mtime(
+        &pin,
+        SystemTime::now() - PIN_MAX_AGE - Duration::from_secs(60),
+    );
+    store.refresh_pin();
+    let age = fs::metadata(&pin)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .elapsed()
+        .unwrap();
+    assert!(age < Duration::from_secs(60), "re-stamped: {age:?}");
+    assert_eq!(fs::read_to_string(&pin).unwrap().trim(), key);
+    store.release_pin();
+    assert!(!pin.is_file(), "released");
+    assert_eq!(read_current(&store.local).as_deref(), Some(key.as_str()));
+    assert!(
+        split_store_at(&fx.root, &shared, SHARED_KEEP_GENERATIONS)
+            .restore(&fx.start, no_globs)
+            .is_ok(),
+        "the next boot still restores"
+    );
+}
+
+// The touch file is rewritten in a shared directory: a symlink planted
+// there is replaced, never followed to its target.
+#[test]
+fn touching_an_entry_never_follows_a_symlink() {
+    let shared = shared_base("touch-link");
+    let fx = Fixture::new("touch-link");
+    let store = split_store_at(&fx.root, &shared, SHARED_KEEP_GENERATIONS);
+    let (key, _) = store.persist(&fx.start).unwrap();
+    let entry = shared.join("start-bundle").join(&key);
+    let victim = fx.root.join("victim");
+    fs::write(&victim, b"precious").unwrap();
+    fs::remove_file(entry.join(TOUCH_FILE)).unwrap();
+    std::os::unix::fs::symlink(&victim, entry.join(TOUCH_FILE)).unwrap();
+    touch(&entry);
+    assert_eq!(fs::read(&victim).unwrap(), b"precious");
+    let meta = fs::symlink_metadata(entry.join(TOUCH_FILE)).unwrap();
+    assert!(meta.is_file(), "the link was replaced by a plain file");
+}

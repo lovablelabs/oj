@@ -64,6 +64,9 @@ test("plugin-host reports the files a transform read or checked and the director
     };
     for (const [what, p] of Object.entries(expected)) assert.ok(files.includes(p), `${what}: ${p} in ${files}`);
     assert.ok(!files.includes(path.join(fx.root, "transforms.log")), `a write-only open is not an input: ${files}`);
+    // Every read through the patch is claimed for the engine window's sake.
+    for (const p of files) assert.ok(out.claimedFiles.includes(p), `claimed: ${p} in ${out.claimedFiles}`);
+    for (const d of out.readDirs) assert.ok(out.claimedDirs.includes(d), `claimed dir: ${d}`);
     for (const p of [...files, ...out.readDirs]) assert.ok(path.isAbsolute(p), `absolute: ${p}`);
   } finally {
     host.close();

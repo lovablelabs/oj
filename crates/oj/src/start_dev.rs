@@ -933,6 +933,25 @@ pub async fn start_dev(
                 .prune(oj_cache::start_bundle::DEFAULT_PRUNE_BUDGET_BYTES);
         });
     }
+    // The pin that keeps this server's generation (and its blobs) from
+    // eviction ages out after an hour unless refreshed: a long-lived server
+    // re-stamps it on a timer, and a dead one stops protecting within the
+    // hour.
+    {
+        let (root, mode) = (root.clone(), mode.clone());
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(oj_cache::start_bundle::PIN_REFRESH_EVERY);
+            every.tick().await;
+            loop {
+                every.tick().await;
+                let (root, mode) = (root.clone(), mode.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    start_bundle_store(&root, &mode).refresh_pin()
+                })
+                .await;
+            }
+        });
+    }
 
     // This server's routes run inside the dev server's cors and host gates,
     // as Vite's corsMiddleware and hostValidationMiddleware come before every
@@ -3033,7 +3052,7 @@ fn codegen_store(
     oj_cache::start_codegen::StartCodegenStore::new(
         root,
         kind,
-        env!("CARGO_PKG_VERSION"),
+        oj_server::tool_version(),
         &extra,
         marker,
     )
@@ -3948,7 +3967,7 @@ fn hot_styles_added(cache: &Path) -> Vec<String> {
 fn start_bundle_store(root: &Path, mode: &str) -> oj_cache::start_bundle::StartBundleStore {
     oj_cache::start_bundle::StartBundleStore::for_mode(
         root,
-        env!("CARGO_PKG_VERSION"),
+        oj_server::tool_version(),
         oj_cache::integrity::VerifyMode::Standard,
         mode,
     )

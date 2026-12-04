@@ -2485,7 +2485,13 @@ const transformEmitStore = new AsyncLocalStorage();
       const bucket = transformReadStore.getStore();
       if (!bucket) return;
       const path = pathOf(p);
-      if (path != null) bucket[kind].add(pathResolve(path));
+      if (path == null) return;
+      const abs = pathResolve(path);
+      bucket[kind].add(abs);
+      // Claimed: every hook in flight learns this read went through the
+      // patch, so the engine's shared window (which cannot tell hooks
+      // apart) is not charged with it on anyone else's behalf.
+      patchedReads.at.set(kind + "\0" + abs, ++patchedReads.seq);
     };
     // open with a flag that writes makes bytes rather than depending on them
     // (a plugin's log line during its transform is not an input): only an
@@ -2658,6 +2664,29 @@ const transformWatchStore = new AsyncLocalStorage();
 // syncBuiltinESMExports is a no-op) and are covered by the Rust TracingFs
 // ops layer instead.
 const transformReadStore = new AsyncLocalStorage();
+// Reads made through the patched node:fs, each with the sequence number of
+// its moment, so a transform's reply can list the reads any hook made that
+// way while it ran ("claimed"): the server charges a transform the engine
+// window's reads minus the claimed ones, which leaves only reads the patch
+// cannot see (a named esm import bound before it). Trimmed to what the
+// transforms still in flight can need.
+const patchedReads = { seq: 0, at: new Map(), active: new Set() };
+function claimedSince(since) {
+  const files = [];
+  const dirs = [];
+  for (const [key, seq] of patchedReads.at) {
+    if (seq <= since) continue;
+    const i = key.indexOf("\0");
+    (key.slice(0, i) === "dirs" ? dirs : files).push(key.slice(i + 1));
+  }
+  return { files, dirs };
+}
+function trimPatchedReads() {
+  if (patchedReads.at.size < 4096) return;
+  let oldest = patchedReads.seq;
+  for (const b of patchedReads.active) oldest = Math.min(oldest, b.since);
+  for (const [key, seq] of patchedReads.at) if (seq <= oldest) patchedReads.at.delete(key);
+}
 // Per-transform map of oj-resolved imports (spec -> id) the Rust side computes and
 // passes in, so a plugin's `this.resolve` during transform is a local lookup rather
 // than a host round-trip. ctx.resolve consults it first.
@@ -6507,18 +6536,22 @@ async function transform(c, code, id, resolvedJson, phase, priorJson) {
       } else if (r.code != null && r.map === undefined) mapBroken ??= p.name ?? "?";
       updateModuleInfo(c, id, r);
     }
-    const result = () =>
-      JSON.stringify({
+    const result = () => {
+      const claimed = claimedSince(readBucket.since);
+      return JSON.stringify({
         code: current,
         watchFiles: [...bucket],
         readFiles: [...readBucket.files],
         readDirs: [...readBucket.dirs],
+        claimedFiles: claimed.files,
+        claimedDirs: claimed.dirs,
         maps,
         mapPlugins,
         mapBroken,
         moduleType: lowered ? "js" : null,
         emittedChunks: chunkBucket,
       });
+    };
     if (phase && phase !== "post" && phase !== "after-compile" && phase !== "normal-post") return result();
     const prior = c.moduleInfoCache.get(id);
     const info = makeModuleInfo(
@@ -6539,12 +6572,18 @@ async function transform(c, code, id, resolvedJson, phase, priorJson) {
       for (const { p, fn } of pluginsWithHook(c, "moduleParsed")) await fn.call(ctxFor(c, p), info);
     return result();
   };
-  const readBucket = { files: new Set(), dirs: new Set() };
-  return transformWatchStore.run(bucket, () =>
-    transformEmitStore.run(chunkBucket, () =>
-      transformResolveStore.run({ importer: id, map: resolveMap }, () => transformReadStore.run(readBucket, runLoop)),
-    ),
-  );
+  const readBucket = { files: new Set(), dirs: new Set(), since: patchedReads.seq };
+  patchedReads.active.add(readBucket);
+  try {
+    return await transformWatchStore.run(bucket, () =>
+      transformEmitStore.run(chunkBucket, () =>
+        transformResolveStore.run({ importer: id, map: resolveMap }, () => transformReadStore.run(readBucket, runLoop)),
+      ),
+    );
+  } finally {
+    patchedReads.active.delete(readBucket);
+    trimPatchedReads();
+  }
 }
 
 async function replayModuleParsed(c, id) {

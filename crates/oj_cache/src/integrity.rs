@@ -88,7 +88,7 @@ pub(crate) fn write_via_tmp(tmp: &Path, path: &Path, bytes: &[u8]) -> io::Result
 /// something else planted there first (a symlink into another directory,
 /// in a shared store) is refused instead of followed, which plain
 /// `fs::write` would do.
-pub(crate) fn write_new(tmp: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_new(tmp: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = open_new(tmp)?;
     file.write_all(bytes)
 }
@@ -102,7 +102,7 @@ pub(crate) fn open_new(tmp: &Path) -> io::Result<fs::File> {
 /// part. The counter keeps threads of one process apart, the random part
 /// keeps the name from being predicted (and so pre-planted) by anything
 /// else that can write the directory.
-pub(crate) fn temp_tag() -> String {
+pub fn temp_tag() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{}-{seq}-{}", std::process::id(), random_tag())

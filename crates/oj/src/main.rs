@@ -527,6 +527,20 @@ fn sniffed_manager_version(path: &std::path::Path, manager: &str, default_versio
 /// The store `--store` turns on: its DIR when given, else the `OJ_STORE_DIR`
 /// already in the environment (a CI job, a test harness pointing every oj at
 /// one store), else the user's cache dir.
+/// The commands a user runs that have no `--store`: a dev server without
+/// the flag and the one-shot commands (`oj store serve` keeps its own dir). The commands a server spawns for
+/// itself (engine jobs, scripts, the type checker) inherit its choice.
+fn clears_store_dir(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Dev { store: None, .. }
+            | Command::Build { .. }
+            | Command::Preview { .. }
+            | Command::Lint { .. }
+            | Command::Typecheck { .. }
+    )
+}
+
 fn store_dir_for(
     flag: Option<&std::path::Path>,
     env: Option<PathBuf>,
@@ -652,7 +666,8 @@ fn main() -> anyhow::Result<()> {
     // Without the flag the store is off, wherever `OJ_STORE_DIR` points: the
     // variable is cleared for this process and its children (the engine,
     // the plugin host, the builders), so nothing of theirs is shared either.
-    if let Command::Dev { store: None, .. } = &cli.command {
+    // The commands a server spawns keep what it exported.
+    if clears_store_dir(&cli.command) {
         std::env::remove_var("OJ_STORE_DIR");
     }
     if let Command::Dev {
@@ -1076,6 +1091,20 @@ mod store_flag_tests {
             Command::Dev { store, root, .. } => (store, root),
             _ => panic!("expected dev"),
         }
+    }
+
+    #[test]
+    fn user_commands_without_the_flag_clear_the_store_dir_and_children_keep_it() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).expect("parse").command;
+        assert!(clears_store_dir(&parse(&["oj", "dev", "app"])));
+        assert!(!clears_store_dir(&parse(&["oj", "dev", "--store", "app"])));
+        assert!(clears_store_dir(&parse(&["oj", "build", "app"])));
+        assert!(!clears_store_dir(&parse(&["oj", "store", "serve"])));
+        assert!(!clears_store_dir(&parse(&[
+            "oj",
+            "typecheck-worker",
+            "app"
+        ])));
     }
 
     #[test]

@@ -3496,6 +3496,47 @@ fn module_cache_salt_covers_the_roots_place_in_its_workspace() {
 // manifest and entry files are in the salt by content. A registry install
 // reached through a link (pnpm's `.pnpm`) is the lockfile's.
 #[cfg(unix)]
+// A package linked into the WORKSPACE's node_modules (npm and yarn
+// workspaces hoist it above the app) is salted like one linked into the
+// app's own.
+#[cfg(unix)]
+#[test]
+fn module_cache_salt_covers_packages_linked_above_the_app() {
+    let mono = std::env::temp_dir().join(format!("oj-salt-hoisted-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&mono);
+    let app = mono.join("app");
+    std::fs::create_dir_all(mono.join("node_modules")).unwrap();
+    std::fs::create_dir_all(mono.join("packages/plugin")).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("package.json"), br#"{"name":"app"}"#).unwrap();
+    std::fs::write(app.join("package-lock.json"), br#"{"lockfileVersion":3}"#).unwrap();
+    std::fs::write(
+        mono.join("packages/plugin/package.json"),
+        br#"{"name":"plugin","main":"index.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(mono.join("packages/plugin/index.js"), b"1").unwrap();
+    let settings = oj_resolver::ResolveSettings {
+        alias: vec![],
+        ..salt_settings(&app)
+    };
+    let base = module_cache_config_salt(&app, &settings, None);
+    std::os::unix::fs::symlink(
+        mono.join("packages/plugin"),
+        mono.join("node_modules/plugin"),
+    )
+    .unwrap();
+    let linked = module_cache_config_salt(&app, &settings, None);
+    assert_ne!(base, linked, "a hoisted link joins the salt");
+    std::fs::write(mono.join("packages/plugin/index.js"), b"2").unwrap();
+    assert_ne!(
+        linked,
+        module_cache_config_salt(&app, &settings, None),
+        "its entry file by content"
+    );
+    let _ = std::fs::remove_dir_all(&mono);
+}
+
 #[test]
 fn module_cache_salt_covers_linked_packages_by_content() {
     let root = salt_fixture("linked");

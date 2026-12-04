@@ -22,8 +22,13 @@
 //! The remote is on the request path, so it is held to a budget: a fetch
 //! that fails OR takes longer than [`SLOW_FETCH`] is a strike, three strikes
 //! open the breaker, and an open breaker lets one probe through after
-//! [`COOLDOWN`] to see whether the remote is back. Pushes queue behind a
-//! bound and are dropped, not waited for, when the queue is full or the
+//! [`COOLDOWN`] to see whether the remote is back. A fetch runs inside a
+//! request handler, which hyper drops when the browser goes away, so the
+//! probe is a lease: dropped without a verdict it is given back, and one
+//! older than the fetch timeout is treated as given back. At most
+//! [`MAX_IN_FLIGHT`] fetches are on the wire at once; an eager crawl waits
+//! its turn rather than opening a thousand connections. Pushes queue behind
+//! a bound and are dropped, not waited for, when the queue is full or the
 //! breaker is open.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -46,6 +51,9 @@ pub(crate) const SLOW_FETCH: Duration = Duration::from_millis(500);
 pub(crate) const TRIPS_AFTER: usize = 3;
 /// How long an open breaker leaves the remote alone before one probe.
 pub(crate) const COOLDOWN: Duration = Duration::from_secs(30);
+/// Fetches on the wire at once; the rest wait for a slot (or return at once
+/// while the breaker is open).
+pub(crate) const MAX_IN_FLIGHT: usize = 16;
 /// The push queue's bounds: entries waiting and the bytes they hold.
 pub(crate) const PUSH_QUEUE_ENTRIES: usize = 256;
 pub(crate) const PUSH_QUEUE_BYTES: usize = 64 * 1024 * 1024;
@@ -57,6 +65,8 @@ pub(crate) const MAX_ENTRY_BYTES: usize = crate::store_server::MAX_AC_BYTES;
 pub(crate) struct Tuning {
     pub cooldown: Duration,
     pub slow_fetch: Duration,
+    /// A probe this old without a verdict no longer holds the slot.
+    pub probe_expiry: Duration,
     pub queue_entries: usize,
     pub queue_bytes: usize,
 }
@@ -66,6 +76,7 @@ impl Default for Tuning {
         Tuning {
             cooldown: COOLDOWN,
             slow_fetch: SLOW_FETCH,
+            probe_expiry: FETCH_TIMEOUT,
             queue_entries: PUSH_QUEUE_ENTRIES,
             queue_bytes: PUSH_QUEUE_BYTES,
         }
@@ -73,13 +84,58 @@ impl Default for Tuning {
 }
 
 /// The breaker: closed while the remote answers in budget, open after
-/// [`TRIPS_AFTER`] strikes in a row, half-open (one probe in flight) once
-/// the cooldown has passed. The probe's outcome closes or re-opens it.
+/// [`TRIPS_AFTER`] strikes in a row, half-open (one probe in flight, started
+/// at `probing`) once the cooldown has passed. The probe's outcome closes
+/// or re-opens it; a probe dropped without one gives the slot back.
 #[derive(Default)]
 struct Breaker {
     strikes: usize,
     open_since: Option<Instant>,
-    probing: bool,
+    probing: Option<Instant>,
+}
+
+impl Breaker {
+    /// Whether a probe holds the slot: one started, not concluded, and not
+    /// older than `expiry` (a handler dropped mid-await and never reporting
+    /// back must not hold the remote shut for the rest of the session).
+    fn probe_live(&self, expiry: Duration) -> bool {
+        self.probing.is_some_and(|since| since.elapsed() < expiry)
+    }
+}
+
+/// A fetch's admission to the wire: whether it is the probe, and the
+/// promise of a verdict. Dropped without one (hyper drops a handler's
+/// future when the client disconnects), it gives the probe slot back.
+struct Admission<'a> {
+    store: &'a RemoteStore,
+    probe: Option<Instant>,
+    concluded: bool,
+}
+
+impl Admission<'_> {
+    fn struck(mut self, why: &str) {
+        self.concluded = true;
+        self.store.struck(why, self.probe.is_some());
+    }
+
+    fn answered_in_budget(mut self) {
+        self.concluded = true;
+        self.store.answered_in_budget();
+    }
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        if self.concluded {
+            return;
+        }
+        if let Some(probe) = self.probe {
+            let mut b = self.store.breaker.lock().unwrap_or_else(|e| e.into_inner());
+            if b.probing == Some(probe) {
+                b.probing = None;
+            }
+        }
+    }
 }
 
 pub struct RemoteStore {
@@ -89,6 +145,8 @@ pub struct RemoteStore {
     client: reqwest::Client,
     tuning: Tuning,
     breaker: Mutex<Breaker>,
+    /// The fetch slots: [`MAX_IN_FLIGHT`] at once.
+    in_flight: tokio::sync::Semaphore,
     /// Fire-and-forget pushes run on their own small thread to keep the
     /// cache writer thread off the network. The channel is bounded by
     /// entries; `queued_bytes` bounds it by size.
@@ -141,6 +199,7 @@ impl RemoteStore {
             client,
             tuning,
             breaker: Mutex::new(Breaker::default()),
+            in_flight: tokio::sync::Semaphore::new(MAX_IN_FLIGHT),
             push_tx,
             queued_bytes: AtomicUsize::new(0),
             dropped: AtomicUsize::new(0),
@@ -176,20 +235,39 @@ impl RemoteStore {
         Some(store)
     }
 
-    /// Whether the remote is left alone right now. An open breaker whose
-    /// cooldown has passed answers `false` exactly once: that caller is the
-    /// probe, and its result decides for everyone else.
+    /// Whether the remote is left alone right now: the breaker is open and
+    /// either the cooldown has not passed or a probe holds the slot. A look
+    /// only; [`Self::admit`] takes the slot.
     pub(crate) fn tripped(&self) -> bool {
-        let mut b = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
+        let b = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
         match b.open_since {
             None => false,
-            Some(_) if b.probing => true,
-            Some(since) if since.elapsed() >= self.tuning.cooldown => {
-                b.probing = true;
-                false
-            }
-            Some(_) => true,
+            Some(_) if b.probe_live(self.tuning.probe_expiry) => true,
+            Some(since) => since.elapsed() < self.tuning.cooldown,
         }
+    }
+
+    /// A fetch's admission, or None while the remote is left alone. An
+    /// open breaker whose cooldown has passed admits exactly one caller as
+    /// the probe (until it concludes, is dropped, or expires), and its
+    /// verdict decides for everyone else.
+    fn admit(&self) -> Option<Admission<'_>> {
+        let mut b = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
+        let probe = match b.open_since {
+            None => None,
+            Some(_) if b.probe_live(self.tuning.probe_expiry) => return None,
+            Some(since) if since.elapsed() >= self.tuning.cooldown => {
+                let now = Instant::now();
+                b.probing = Some(now);
+                Some(now)
+            }
+            Some(_) => return None,
+        };
+        Some(Admission {
+            store: self,
+            probe,
+            concluded: false,
+        })
     }
 
     /// Whether the breaker is open, without touching the probe.
@@ -201,12 +279,18 @@ impl RemoteStore {
             .is_some()
     }
 
-    fn struck(&self, why: &str) {
+    /// A strike against the remote, by the probe or by an ordinary fetch.
+    fn struck(&self, why: &str, probe: bool) {
         let mut b = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
-        if b.probing {
+        if probe {
             // The probe failed: another cooldown, quietly.
-            b.probing = false;
+            b.probing = None;
             b.open_since = Some(Instant::now());
+            return;
+        }
+        if b.open_since.is_some() {
+            // Admitted before the breaker opened, back after: it has nothing
+            // to add, and must not take the probe's slot or its verdict.
             return;
         }
         b.strikes += 1;
@@ -254,9 +338,14 @@ impl RemoteStore {
     /// Read-through for a module entry this client's key computation missed
     /// locally. Returns the STORED (ws:/mono:) form; the caller rehomes it.
     pub async fn fetch_module(&self, key: &str) -> Option<CachedModule> {
+        // Looked at before waiting for a slot, so a tripped remote costs a
+        // caller nothing, and admitted after, since the breaker may have
+        // opened meanwhile.
         if self.tripped() {
             return None;
         }
+        let _slot = self.in_flight.acquire().await.ok()?;
+        let admission = self.admit()?;
         let url = format!("{}/v1/ac/modules/{key}", self.base);
         let started = Instant::now();
         let answered = async {
@@ -268,7 +357,7 @@ impl RemoteStore {
         }
         .await;
         let Some(resp) = answered else {
-            self.struck("did not answer");
+            admission.struck("did not answer");
             return None;
         };
         let body = if resp.status() == reqwest::StatusCode::OK {
@@ -279,9 +368,9 @@ impl RemoteStore {
         // The clock covers the body too: a hit that trickles in is as slow
         // as a miss that does.
         if started.elapsed() > self.tuning.slow_fetch {
-            self.struck("answered slowly");
+            admission.struck("answered slowly");
         } else {
-            self.answered_in_budget();
+            admission.answered_in_budget();
         }
         let module: CachedModule = serde_json::from_slice(&body?).ok()?;
         // The admission gate, applied to what the WIRE delivered: nothing
@@ -480,16 +569,22 @@ mod breaker_tests {
         puts: AtomicUsize,
         put_delay_ms: AtomicU64,
         gets: AtomicUsize,
+        /// GETs being answered right now, and the most there ever were.
+        in_flight: AtomicUsize,
+        most_in_flight: AtomicUsize,
     }
 
     async fn stand_in() -> (String, Arc<Stub>) {
         let stub = Arc::new(Stub::default());
         async fn on_get(State(s): State<Arc<Stub>>) -> axum::response::Response {
             s.gets.fetch_add(1, Ordering::Relaxed);
+            let now = s.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+            s.most_in_flight.fetch_max(now, Ordering::Relaxed);
             let delay = s.delay_ms.load(Ordering::Relaxed);
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
+            s.in_flight.fetch_sub(1, Ordering::Relaxed);
             match s.hit_bytes.load(Ordering::Relaxed) {
                 0 => StatusCode::NOT_FOUND.into_response(),
                 n => {
@@ -636,6 +731,7 @@ mod breaker_tests {
             slow_fetch: Duration::from_millis(20),
             queue_entries: 4,
             queue_bytes: body_len * 3,
+            ..Tuning::default()
         };
 
         // The breaker is open (slow misses tripped it): the pusher takes
@@ -713,5 +809,124 @@ mod breaker_tests {
             remote.fetch_module(&key).await.map(|m| m.code.len()),
             Some(1024)
         );
+    }
+
+    // The probe runs inside a request handler, and hyper drops the handler
+    // when the browser gives up on the request. A probe dropped mid-await
+    // gives the slot back, so the remote is asked again after the cooldown
+    // instead of being held shut for the rest of the session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_probe_dropped_mid_flight_gives_the_slot_back() {
+        let (base, stub) = stand_in().await;
+        let tuning = Tuning {
+            cooldown: Duration::from_millis(200),
+            slow_fetch: Duration::from_millis(20),
+            ..Tuning::default()
+        };
+        let remote = RemoteStore::connect_with(&base, None, false, tuning).unwrap();
+        let key = "ab".repeat(32);
+        stub.delay_ms.store(60, Ordering::Relaxed);
+        for _ in 0..TRIPS_AFTER {
+            assert_eq!(remote.fetch_module(&key).await, None);
+        }
+        assert!(remote.tripped());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!remote.tripped(), "the cooldown has passed");
+
+        // The probe goes out and its handler is dropped before the remote
+        // answers.
+        stub.delay_ms.store(2000, Ordering::Relaxed);
+        let probe = remote.fetch_module(&key);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), probe)
+                .await
+                .is_err(),
+            "the probe was still waiting on the remote"
+        );
+        assert_eq!(
+            stub.gets.load(Ordering::Relaxed),
+            TRIPS_AFTER + 1,
+            "the probe was sent"
+        );
+        assert!(
+            !remote.tripped(),
+            "a dropped probe does not hold the breaker shut"
+        );
+
+        // The remote is quick again: the next fetch is the probe, and it
+        // closes the breaker.
+        stub.delay_ms.store(0, Ordering::Relaxed);
+        stub.hit_bytes.store(4, Ordering::Relaxed);
+        assert_eq!(
+            remote.fetch_module(&key).await.map(|m| m.code),
+            Some("xxxx".into())
+        );
+        assert_eq!(stub.gets.load(Ordering::Relaxed), TRIPS_AFTER + 2);
+        assert!(!remote.tripped());
+    }
+
+    // A probe that is neither concluded nor dropped (its future parked
+    // somewhere for good) expires after the fetch timeout, and the slot is
+    // free again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_probe_without_a_verdict_expires() {
+        let (base, stub) = stand_in().await;
+        let tuning = Tuning {
+            cooldown: Duration::from_millis(100),
+            slow_fetch: Duration::from_millis(20),
+            probe_expiry: Duration::from_millis(150),
+            ..Tuning::default()
+        };
+        let remote = RemoteStore::connect_with(&base, None, false, tuning).unwrap();
+        let key = "ab".repeat(32);
+        stub.delay_ms.store(60, Ordering::Relaxed);
+        for _ in 0..TRIPS_AFTER {
+            assert_eq!(remote.fetch_module(&key).await, None);
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let held = remote.admit().expect("the cooldown has passed");
+        assert!(held.probe.is_some(), "this admission is the probe");
+        assert!(
+            remote.tripped(),
+            "while the probe is out, everyone else waits"
+        );
+        assert!(remote.admit().is_none());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!remote.tripped(), "an expired probe holds nothing");
+        stub.delay_ms.store(0, Ordering::Relaxed);
+        stub.hit_bytes.store(4, Ordering::Relaxed);
+        assert!(remote.fetch_module(&key).await.is_some());
+        assert!(!remote.tripped());
+        std::mem::forget(held);
+    }
+
+    // An eager crawl asks for many modules at once; the wire sees at most
+    // MAX_IN_FLIGHT of them at a time, and every one is still answered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetches_in_flight_are_bounded() {
+        let (base, stub) = stand_in().await;
+        let tuning = Tuning {
+            slow_fetch: Duration::from_secs(30),
+            ..Tuning::default()
+        };
+        let remote = RemoteStore::connect_with(&base, None, false, tuning).unwrap();
+        stub.delay_ms.store(50, Ordering::Relaxed);
+        stub.hit_bytes.store(4, Ordering::Relaxed);
+        // Spawned all at once (collected, not awaited one by one).
+        let fetches: Vec<_> = (0..50u8)
+            .map(|i| {
+                let remote = Arc::clone(&remote);
+                tokio::spawn(
+                    async move { remote.fetch_module(&format!("{i:02x}").repeat(32)).await },
+                )
+            })
+            .collect();
+        for fetch in fetches {
+            assert!(fetch.await.unwrap().is_some());
+        }
+        assert_eq!(stub.gets.load(Ordering::Relaxed), 50);
+        let most = stub.most_in_flight.load(Ordering::Relaxed);
+        assert!(most <= MAX_IN_FLIGHT, "{most} fetches in flight at once");
+        assert!(most > 1, "the fetches did run concurrently: {most}");
     }
 }

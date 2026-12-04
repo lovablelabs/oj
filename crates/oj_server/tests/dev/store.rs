@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::listen::{close, frame_matching, is_reload};
 use crate::App;
 
 /// An app whose entry carries `marker`, so its store entries are this
@@ -812,6 +813,104 @@ export default {
 };
 "#;
 
+// A module hard-invalidated by an edit this session compiles under a key
+// that carries the process's invalidation counter: no other session
+// computes it, so the entry stays in memory. The next session compiles the
+// edited file cold and persists it under the key everyone computes. The
+// socket's frame says the watcher has invalidated the module: a request
+// ahead of the watcher reads the edited source and compiles it under the
+// key every session computes, which is the cold case.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_in_session_edits_recompile_is_not_persisted_but_the_next_sessions_is() {
+    let before = "inv-before-store";
+    let after = "inv-after-store";
+    let app = App::new(&[
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "src/main.ts",
+            &format!("export const main = \"{before}\";\n"),
+        ),
+    ]);
+    {
+        let server = crate::serve(dev(&app)).await;
+        let listening = server.listen().await;
+        let (mut socket, _) = server.ws(listening.addr, "/__ws", None).await;
+        assert!(server.text("/src/main.ts").await.contains(before));
+        wait_for_entries(before, 1).await;
+        app.write(&[(
+            "src/main.ts",
+            &format!("export const main = \"{after}\";\n"),
+        )]);
+        frame_matching(&mut socket, "the edit's reload frame", is_reload).await;
+        close(socket).await;
+        assert!(
+            server.text("/src/main.ts").await.contains(after),
+            "the edit serves once the watcher has it"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            shared_entries(after).is_empty(),
+            "an edit's recompile was persisted under this session's key"
+        );
+    }
+    let server = crate::serve(dev(&app)).await;
+    assert!(server.text("/src/main.ts").await.contains(after));
+    wait_for_entries(after, 1).await;
+}
+
+// A transform that read hundreds of files (a scanner over the tree) makes
+// an entry whose warm hit would cost as much as the compile: it stays in
+// memory, served all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_with_hundreds_of_trace_rows_stays_in_memory() {
+    let marker = "many-rows-store";
+    let mut files: Vec<(String, String)> = (0..300)
+        .map(|i| (format!("side/f{i}.txt"), format!("{i}\n")))
+        .collect();
+    files.push((
+        "vite.config.mjs".into(),
+        r#"import fs from "node:fs";
+const here = new URL(".", import.meta.url).pathname;
+export default {
+  plugins: [{
+    name: "scanner",
+    transform(code, id) {
+      if (!id.split("?")[0].endsWith("/src/main.ts")) return null;
+      let n = 0;
+      for (const f of fs.readdirSync(here + "side")) n += fs.readFileSync(here + "side/" + f, "utf8").length;
+      return { code: code.replace("__N__", String(n)), map: null };
+    },
+  }],
+};
+"#
+        .into(),
+    ));
+    files.push((
+        "index.html".into(),
+        "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>".into(),
+    ));
+    files.push((
+        "src/main.ts".into(),
+        format!("export const n = __N__; export const m = \"{marker}\";\n"),
+    ));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let app = App::new(&refs);
+    let server = crate::serve(dev(&app)).await;
+    let body = server.text("/src/main.ts").await;
+    assert!(body.contains(marker) && !body.contains("__N__"), "{body}");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        shared_entries(marker).is_empty(),
+        "an entry with hundreds of rows was persisted"
+    );
+}
+
 // A side file written while the transform that read it ran (here by the
 // transform itself; an editor's save in the same instant is the same race)
 // is digested as it is now, next to output built from what it was. Such an
@@ -1050,5 +1149,202 @@ async fn a_side_file_read_by_url_and_edited_between_sessions_is_a_miss() {
     assert!(
         second.contains(&format!("\"light-{marker}\"")),
         "the entry built from the old file was served:\n{second}"
+    );
+}
+
+// CSS tracing
+
+/// `rel`, requested as the page's stylesheet: the served module carries
+/// the sheet's text.
+fn sheet_app(marker: &str, rel: &str, body: &str, files: &[(&str, &str)]) -> App {
+    let app = App::new(&[
+        (
+            "index.html",
+            &format!("<!doctype html><link rel=\"stylesheet\" href=\"/{rel}\">"),
+        ),
+        (rel, &format!("{body}\n.{marker} {{ margin: 0; }}\n")),
+    ]);
+    app.write(files);
+    app
+}
+
+// A Sass `@use "theme"` answered by a package was looked for beside the
+// importer first; those candidates are inputs of the entry (digest-less
+// rows). A partial created at one of them between sessions shadows the
+// package, so the next session is a miss and serves the partial, as a
+// server without the store does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sass_partial_added_that_shadows_a_module_is_a_miss() {
+    let marker = "sass-shadow-store";
+    let app = sheet_app(
+        marker,
+        "src/styles/main.scss",
+        "@use \"theme\";\n.t { color: theme.$c; }",
+        &[("node_modules/theme/_index.scss", "$c: red;\n")],
+    );
+    settle(&app, "node_modules/theme/_index.scss");
+    let session = || async {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/styles/main.scss").await
+    };
+    let first = session().await;
+    assert!(first.contains("red"), "{first}");
+    wait_for_entries(marker, 1).await;
+    assert!(session().await.contains("red"), "unchanged inputs hit");
+    app.write(&[("src/styles/_theme.scss", "$c: blue;\n")]);
+    let second = session().await;
+    // The dev compile prints the color as `#00f`.
+    assert!(
+        (second.contains("#00f") || second.contains("blue")) && !second.contains("red"),
+        "the entry built before the partial shadowed the package was served:\n{second}"
+    );
+}
+
+// The same for a CSS `@import "x"`: `x` and `x.css` beside the importer
+// are tried before the package, so a sheet created there between sessions
+// is a miss that serves the local sheet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_css_sheet_added_that_shadows_a_package_import_is_a_miss() {
+    let marker = "css-shadow-store";
+    let app = sheet_app(
+        marker,
+        "src/index.css",
+        "@import \"x\";",
+        &[
+            (
+                "node_modules/x/package.json",
+                r#"{"name":"x","style":"x.css"}"#,
+            ),
+            ("node_modules/x/x.css", ".pkg { color: red; }\n"),
+        ],
+    );
+    settle(&app, "node_modules/x/x.css");
+    let session = || async {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/index.css").await
+    };
+    let first = session().await;
+    assert!(first.contains(".pkg"), "{first}");
+    wait_for_entries(marker, 1).await;
+    assert!(session().await.contains(".pkg"), "unchanged inputs hit");
+    app.write(&[("src/x.css", ".local { color: blue; }\n")]);
+    let second = session().await;
+    assert!(
+        second.contains(".local") && !second.contains(".pkg"),
+        "the entry built before the local sheet shadowed the package was served:\n{second}"
+    );
+}
+
+/// A PostCSS config whose plugin injects a side file's text without
+/// declaring it (postcss-url's inlining, a home-grown plugin): the read is
+/// the engine's TracingFs to see.
+const SIDE_FILE_POSTCSS: &str = r#"import { readFileSync } from "node:fs";
+const here = new URL(".", import.meta.url).pathname;
+export default {
+  plugins: [{
+    postcssPlugin: "side",
+    Once(root) {
+      root.append(`.${readFileSync(here + "side.txt", "utf8").trim()} { margin: 0; }`);
+    },
+  }],
+};
+"#;
+
+// A file a PostCSS plugin read on its own is an input of the sheet: edited
+// between sessions, the entry is a miss and the new text is served.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_a_postcss_plugin_read_and_edited_between_sessions_is_a_miss() {
+    crate::require_fixture!("postcss");
+    let marker = "postcss-side-store";
+    let app = sheet_app(
+        marker,
+        "src/index.css",
+        ".a { color: red; }",
+        &[
+            (
+                "package.json",
+                r#"{"name":"postcss-side","version":"1.0.0"}"#,
+            ),
+            ("postcss.config.mjs", SIDE_FILE_POSTCSS),
+            ("side.txt", "dark\n"),
+        ],
+    );
+    app.link_fixture("postcss");
+    settle(&app, "side.txt");
+    let session = || async {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/index.css").await
+    };
+    let first = session().await;
+    assert!(first.contains(".dark"), "{first}");
+    wait_for_entries(marker, 1).await;
+    assert!(session().await.contains(".dark"), "unchanged inputs hit");
+    app.write(&[("side.txt", "light\n")]);
+    let second = session().await;
+    assert!(
+        second.contains(".light") && !second.contains(".dark"),
+        "the entry built from the old side file was served:\n{second}"
+    );
+}
+
+/// A PostCSS config whose plugin declares a `dir-dependency` and bakes the
+/// count of the files under it in, as an icon-sprite plugin does.
+const DIR_DEPENDENCY_POSTCSS: &str = r#"import { readdirSync } from "node:fs";
+const here = new URL(".", import.meta.url).pathname;
+export default {
+  plugins: [{
+    postcssPlugin: "icons",
+    Once(root, { result }) {
+      const count = readdirSync(here + "icons").filter((n) => n.endsWith(".svg")).length;
+      root.append(`.icons-${count} { margin: 0; }`);
+      result.messages.push({ type: "dir-dependency", plugin: "icons", dir: here + "icons", glob: "*.svg", parent: result.opts.from });
+    },
+  }],
+};
+"#;
+
+// A declared `dir-dependency` is a listing row for its directory, not the
+// files matched at compile time: a file added under it between sessions is
+// a miss, and the next session counts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_added_under_a_postcss_dir_dependency_between_sessions_is_a_miss() {
+    crate::require_fixture!("postcss");
+    let marker = "postcss-dir-dep-store";
+    let app = sheet_app(
+        marker,
+        "src/index.css",
+        ".a { color: red; }",
+        &[
+            (
+                "package.json",
+                r#"{"name":"postcss-dir-dep","version":"1.0.0"}"#,
+            ),
+            ("postcss.config.mjs", DIR_DEPENDENCY_POSTCSS),
+            ("icons/a.svg", "<svg/>"),
+        ],
+    );
+    app.link_fixture("postcss");
+    settle(&app, "icons");
+    settle(&app, "icons/a.svg");
+    let session = || async {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/index.css").await
+    };
+    let first = session().await;
+    assert!(first.contains(".icons-1"), "{first}");
+    let entries = wait_for_entries(marker, 1).await;
+    // The row is the directory's listing (stored workspace-relative), with
+    // the matched file's row beside it.
+    let entry = std::fs::read_to_string(&entries[0]).unwrap();
+    assert!(
+        entry.contains("\"dir:ws:icons\"") && entry.contains("\"ws:icons/a.svg\""),
+        "no listing row for the declared directory:\n{entry}"
+    );
+    assert!(session().await.contains(".icons-1"), "unchanged inputs hit");
+    app.write(&[("icons/b.svg", "<svg/>")]);
+    let second = session().await;
+    assert!(
+        second.contains(".icons-2"),
+        "the entry with the old listing was served:\n{second}"
     );
 }

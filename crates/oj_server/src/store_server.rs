@@ -12,7 +12,7 @@
 //! HEAD   /v1/cas/{blake3}
 //! PUT    /v1/cas/{blake3}    write-once; body must match its digest
 //! DELETE /v1/cas/{blake3}    operator purge (write token): 204, or 404
-//! POST   /v1/cas/missing     {"digests":[..]} -> {"missing":[..]}
+//! POST   /v1/cas/missing     {"digests":[..]} -> {"missing":[..]}  (at most 4096)
 //! ```
 //!
 //! Write-once entries and split read/write tokens are the CREEP lesson
@@ -53,6 +53,14 @@ pub const MAX_AC_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// A file is served in reads of this size, never loaded whole.
 const STREAM_CHUNK: usize = 256 * 1024;
+/// The most digests one `POST /v1/cas/missing` looks up: each is a stat,
+/// and reads may be public, so the list is bounded like a body is.
+pub const MAX_MISSING_DIGESTS: usize = 4096;
+/// A `.tmp-` file under `ac/` or `cas/` older than this at boot is a PUT
+/// that crashed mid-write: swept before the quota counts the directory. A
+/// younger one may be a PUT of another server over the same directory and
+/// is left alone (and counted, since it holds disk).
+const TMP_SWEEP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 pub struct StoreServer {
     dir: PathBuf,
@@ -65,14 +73,17 @@ pub struct StoreServer {
 }
 
 /// A server over `dir` with its tokens (`None` read token: public reads;
-/// `None` write token: writes refused) and its byte quota. Counts what `dir`
-/// already holds, so a quota holds across restarts.
+/// `None` write token: writes refused) and its byte quota. Sweeps the stale
+/// temp files of crashed PUTs, then counts what `dir` already holds, so a
+/// quota holds across restarts and a crash costs no quota for good.
 pub(crate) fn state(
     dir: PathBuf,
     read_token: Option<String>,
     write_token: Option<String>,
     max_bytes: u64,
 ) -> Arc<StoreServer> {
+    sweep_stale_temps(&dir.join("ac"));
+    sweep_stale_temps(&dir.join("cas"));
     let used = bytes_under(&dir.join("ac")) + bytes_under(&dir.join("cas"));
     Arc::new(StoreServer {
         dir,
@@ -110,6 +121,34 @@ impl StoreServer {
 
     fn release(&self, len: u64) {
         self.used.fetch_sub(len, Ordering::Relaxed);
+    }
+}
+
+/// Whether `name` is a write-once aside file (`<key>.tmp-<tag>`).
+fn is_temp_name(name: &str) -> bool {
+    name.contains(".tmp-")
+}
+
+/// Removes every aside file under `dir` older than [`TMP_SWEEP_MIN_AGE`].
+fn sweep_stale_temps(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            sweep_stale_temps(&path);
+            continue;
+        }
+        if !is_temp_name(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_none_or(|age| age >= TMP_SWEEP_MIN_AGE);
+        if stale {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -246,19 +285,25 @@ fn admissible_entry(body: &[u8]) -> bool {
 /// Write-once publish: the bytes go to a temp file of this request's own and
 /// are hard-linked into place, so a reader never sees a partial entry and
 /// two writers of one key cannot mix: the link either creates the name or
-/// finds it taken (409), whatever the other writer is doing meanwhile.
+/// finds it taken (409), whatever the other writer is doing meanwhile. The
+/// temp name carries a random part (`integrity::temp_tag`), so nothing else
+/// with write access to the directory can plant a link at it beforehand.
 fn write_once(path: &Path, bytes: &[u8]) -> Result<(), StatusCode> {
+    let tmp = path.with_extension(format!("tmp-{}", oj_cache::integrity::temp_tag()));
+    write_once_via(path, &tmp, bytes)
+}
+
+/// [`write_once`] with the temp path chosen: the temp file is created new,
+/// never opened through whatever is at that path already.
+fn write_once_via(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), StatusCode> {
     if path.exists() {
         return Err(StatusCode::CONFLICT);
     }
     let parent = path.parent().ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     std::fs::create_dir_all(parent).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let linked = std::fs::hard_link(&tmp, path);
-    let _ = std::fs::remove_file(&tmp);
+    oj_cache::integrity::write_new(tmp, bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let linked = std::fs::hard_link(tmp, path);
+    let _ = std::fs::remove_file(tmp);
     match linked {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(StatusCode::CONFLICT),
@@ -482,6 +527,9 @@ async fn cas_missing(
     let Ok(req) = serde_json::from_slice::<MissingReq>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if req.digests.len() > MAX_MISSING_DIGESTS {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let mut missing: Vec<&String> = Vec::new();
     for digest in &req.digests {
         let present = match cas_path(&s, digest) {
@@ -944,6 +992,118 @@ mod quota_tests {
         assert_eq!(s.used_bytes(), 0);
         let (status, _) = call(&app, Method::HEAD, &blob_uri, Some("r"), Vec::new()).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    fn set_mtime(path: &Path, t: std::time::SystemTime) {
+        let f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(t))
+            .unwrap();
+    }
+
+    // A PUT that crashed mid-write leaves its temp file. At boot an old one
+    // is swept before the quota counts the directory; a fresh one may be
+    // another server's PUT in flight and is kept.
+    #[tokio::test]
+    async fn stale_temps_of_crashed_puts_are_swept_at_boot_and_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = entry("export const x = 1;");
+        {
+            let app = router(state(
+                dir.path().to_path_buf(),
+                None,
+                Some("w".into()),
+                u64::MAX,
+            ));
+            let uri = format!("/v1/ac/modules/{}", key(1));
+            let (status, _) = call(&app, Method::PUT, &uri, Some("w"), module.clone()).await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        let shard = dir.path().join("ac/modules/01");
+        let old = shard.join(format!("{}.tmp-1-0-abc", key(2)));
+        std::fs::write(&old, vec![b'x'; 1000]).unwrap();
+        set_mtime(
+            &old,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60),
+        );
+        let cas = dir.path().join("cas/ab");
+        std::fs::create_dir_all(&cas).unwrap();
+        let old_blob = cas.join(format!("{}.tmp-1-1-abc", key(0xab)));
+        std::fs::write(&old_blob, vec![b'y'; 500]).unwrap();
+        set_mtime(
+            &old_blob,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60),
+        );
+        let fresh = shard.join(format!("{}.tmp-1-2-abc", key(3)));
+        std::fs::write(&fresh, vec![b'z'; 10]).unwrap();
+        let s = state(dir.path().to_path_buf(), None, Some("w".into()), u64::MAX);
+        assert!(!old.exists(), "the old temp is swept");
+        assert!(!old_blob.exists(), "under cas/ too");
+        assert!(fresh.exists(), "a fresh temp is kept");
+        assert_eq!(s.used_bytes(), module.len() as u64 + 10);
+    }
+
+    // The temp file of a write is created new: a link planted at its name
+    // is refused, and its target is never written through.
+    #[test]
+    fn a_link_planted_at_the_temp_name_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        let path = dir
+            .path()
+            .join("ac/modules/01")
+            .join(format!("{}.json", key(1)));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let tmp = path.with_extension("tmp-planted");
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        assert_eq!(
+            write_once_via(&path, &tmp, b"poison"),
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert!(!path.exists(), "nothing was linked into place");
+        // The production name has a random part: pid, counter and tag.
+        let tag = oj_cache::integrity::temp_tag();
+        assert_eq!(tag.split('-').count(), 3, "{tag}");
+        assert!(write_once(&path, b"honest").is_ok());
+        assert_eq!(std::fs::read(&path).unwrap(), b"honest");
+    }
+
+    // The digest list of a missing query is bounded: one over the cap is a
+    // bad request, the cap itself is answered.
+    #[tokio::test]
+    async fn the_missing_query_takes_at_most_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path().to_path_buf(), None, None, u64::MAX));
+        let digests = |n: usize| -> Vec<u8> {
+            let list: Vec<String> = (0..n).map(|i| format!("{i:064x}")).collect();
+            serde_json::json!({ "digests": list })
+                .to_string()
+                .into_bytes()
+        };
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/v1/cas/missing",
+            None,
+            digests(MAX_MISSING_DIGESTS),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            answer["missing"].as_array().unwrap().len(),
+            MAX_MISSING_DIGESTS
+        );
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/v1/cas/missing",
+            None,
+            digests(MAX_MISSING_DIGESTS + 1),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
 

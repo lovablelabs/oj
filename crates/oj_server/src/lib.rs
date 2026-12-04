@@ -1757,7 +1757,7 @@ fn module_cache_config_salt(
 /// of the sources it was built from (`OJ_SOURCE_ID`, from the build
 /// script), so two builds of one version never serve each other's compiler
 /// output through a shared store.
-pub(crate) const fn tool_version() -> &'static str {
+pub const fn tool_version() -> &'static str {
     concat!(env!("CARGO_PKG_VERSION"), "+", env!("OJ_SOURCE_ID"))
 }
 
@@ -1770,25 +1770,33 @@ pub(crate) const fn tool_version() -> &'static str {
 /// plugin spread over many modules is served by the next release's
 /// manifest or version bump, as webpack's `buildDependencies` leaves it.
 fn hash_linked_packages(root: &Path, workspace: &Path, hasher: &mut blake3::Hasher) {
-    let modules = root.join("node_modules");
+    // The root's own node_modules and the workspace's (npm and yarn
+    // workspaces hoist a linked package above the app).
+    let mut dirs = vec![root.join("node_modules")];
+    if workspace != root {
+        dirs.push(workspace.join("node_modules"));
+    }
     let mut links: Vec<PathBuf> = Vec::new();
-    for entry in std::fs::read_dir(&modules).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let scoped = entry.file_name().to_string_lossy().starts_with('@');
-        if scoped && !path.is_symlink() {
-            links.extend(
-                std::fs::read_dir(&path)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| e.path()),
-            );
-        } else {
-            links.push(path);
+    for modules in dirs {
+        for entry in std::fs::read_dir(&modules).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let scoped = entry.file_name().to_string_lossy().starts_with('@');
+            if scoped && !path.is_symlink() {
+                links.extend(
+                    std::fs::read_dir(&path)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|e| e.path()),
+                );
+            } else {
+                links.push(path);
+            }
         }
     }
     links.retain(|p| p.is_symlink());
     links.sort();
+    links.dedup();
     for link in links {
         let Ok(target) = std::fs::canonicalize(&link) else {
             continue;
@@ -1965,7 +1973,7 @@ fn optimized_deps(
     let (include, exclude, entries) = oj_config::optimize_deps_lists(config);
     optimize::OptimizedDeps::prepare(
         root,
-        env!("CARGO_PKG_VERSION"),
+        tool_version(),
         optimize::OptimizeInput {
             no_discovery: config.optimize_deps.as_ref().and_then(|o| o.no_discovery),
             hold_until_crawl_end: config

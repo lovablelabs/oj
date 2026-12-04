@@ -483,8 +483,11 @@ fn par_map<T: Send>(files: &[PathBuf], f: impl Fn(&Path) -> Option<T> + Sync) ->
     out
 }
 
+/// Stamps the entry as used now. Written aside and renamed over, never
+/// opened in place: in a shared store a symlink planted at the touch file
+/// would otherwise be followed and its target truncated.
 fn touch(entry: &Path) {
-    let _ = fs::write(entry.join(TOUCH_FILE), b"");
+    let _ = integrity::atomic_write(&entry.join(TOUCH_FILE), b"");
 }
 
 #[cfg(test)]
@@ -1032,5 +1035,24 @@ mod tests {
                 .is_dir(),
             "within budget, nothing is evicted"
         );
+    }
+
+    // The touch file is rewritten in a directory other worktrees share: a
+    // symlink planted there is replaced, never followed to its target.
+    #[test]
+    fn touching_an_entry_never_follows_a_symlink() {
+        let fx = Fixture::new("touch-link");
+        let (out, _) = tree_outputs(&fx);
+        let outputs = [("routeTree.gen.ts", out.as_path())];
+        let key = fx.store().persist(&fx.inputs(), &outputs).unwrap();
+        let entry = fx.entry_dir("route-tree", &key);
+        let victim = fx.path("victim");
+        fs::write(&victim, b"precious").unwrap();
+        fs::remove_file(entry.join(TOUCH_FILE)).unwrap();
+        std::os::unix::fs::symlink(&victim, entry.join(TOUCH_FILE)).unwrap();
+        touch(&entry);
+        assert_eq!(fs::read(&victim).unwrap(), b"precious");
+        let meta = fs::symlink_metadata(entry.join(TOUCH_FILE)).unwrap();
+        assert!(meta.is_file(), "the link was replaced by a plain file");
     }
 }
