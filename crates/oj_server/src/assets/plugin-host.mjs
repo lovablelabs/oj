@@ -1168,7 +1168,7 @@ function transformRequestFor(c) {
       // BEFORE treating a leading `/` as root-relative (Vite's asSrc).
       let filePath = null;
       if (bareId.startsWith("/@fs/")) {
-        const p = bareId.slice(4);
+        const p = fsUrlPath(bareId.slice(4), root);
         if (existsSync(p)) filePath = p;
       } else if (isAbsolute(bareId) && existsSync(bareId)) {
         filePath = bareId;
@@ -2461,6 +2461,88 @@ let emitCounter = 0;
 // `chunkFileNames` before generateBundle so `this.getFileName(refId)` resolves.
 const transformEmitStore = new AsyncLocalStorage();
 
+// Patch the shared node:fs CJS object so what a plugin looks at during a
+// transform lands in the active read bucket: the files it reads or checks
+// for (readFile, exists, stat, access, realpath, open: a check's answer is an
+// input as much as a file's bytes) and the directories it lists (readdir,
+// opendir). A path is taken as node:fs takes it, a string, a file URL or a
+// Buffer, and a relative one is resolved against the cwd the call used, so
+// the server digests the right file from wherever it runs. A descriptor read
+// (readFileSync(fd)) is covered by the openSync that made the descriptor.
+// The host's own reads use named ESM imports bound before this patch, so
+// they are never recorded.
+(() => {
+  try {
+    const req = createRequire(import.meta.url);
+    const fsmod = req("fs");
+    const pathOf = (p) => {
+      if (typeof p === "string") return p;
+      if (p instanceof URL) return p.protocol === "file:" ? fileURLToPath(p) : null;
+      if (ArrayBuffer.isView(p)) return new TextDecoder().decode(p);
+      return null;
+    };
+    const record = (kind, p) => {
+      const bucket = transformReadStore.getStore();
+      if (!bucket) return;
+      const path = pathOf(p);
+      if (path == null) return;
+      const abs = pathResolve(path);
+      bucket[kind].add(abs);
+      // Claimed: every hook in flight learns this read went through the
+      // patch, so the engine's shared window (which cannot tell hooks
+      // apart) is not charged with it on anyone else's behalf.
+      patchedReads.at.set(kind + "\0" + abs, ++patchedReads.seq);
+    };
+    // open with a flag that writes makes bytes rather than depending on them
+    // (a plugin's log line during its transform is not an input): only an
+    // open that reads, or probes with no mode at all, is recorded.
+    const O_WRONLY = fsmod.constants?.O_WRONLY ?? 1;
+    const O_RDWR = fsmod.constants?.O_RDWR ?? 2;
+    const opensToRead = (flags) => {
+      if (flags == null || typeof flags === "function") return true;
+      if (typeof flags === "string") return flags.startsWith("r");
+      if (typeof flags === "number") return (flags & (O_WRONLY | O_RDWR)) === 0;
+      return false;
+    };
+    const wrap = (obj, name, kind, when = () => true) => {
+      const orig = obj?.[name];
+      if (typeof orig !== "function" || orig.__ojTraced) return;
+      const patched = function (...args) {
+        if (when(args[1])) record(kind, args[0]);
+        return orig.apply(this, args);
+      };
+      // realpathSync.native and the like ride on the function object.
+      Object.assign(patched, orig);
+      patched.__ojTraced = true;
+      obj[name] = patched;
+    };
+    for (const name of [
+      "readFileSync",
+      "readFile",
+      "existsSync",
+      "exists",
+      "statSync",
+      "stat",
+      "lstatSync",
+      "lstat",
+      "accessSync",
+      "access",
+      "realpathSync",
+      "realpath",
+    ])
+      wrap(fsmod, name, "files");
+    wrap(fsmod.realpathSync, "native", "files");
+    wrap(fsmod.realpath, "native", "files");
+    wrap(fsmod, "openSync", "files", opensToRead);
+    wrap(fsmod, "open", "files", opensToRead);
+    for (const name of ["readdirSync", "readdir", "opendirSync", "opendir"]) wrap(fsmod, name, "dirs");
+    const promises = fsmod.promises;
+    for (const name of ["readFile", "stat", "lstat", "access", "realpath"]) wrap(promises, name, "files");
+    wrap(promises, "open", "files", opensToRead);
+    for (const name of ["readdir", "opendir"]) wrap(promises, name, "dirs");
+  } catch {}
+})();
+
 // A minimal stand-in for Vite's `vite:css-post` plugin. UnoCSS (and similar)
 // look up a plugin named "vite:css-post" in `config.plugins` during their build
 // hook and call its `transform` with the CSS they generate, to route it into
@@ -2573,6 +2655,38 @@ function decoratePluginError(e, plugin, id) {
 
 const watchedFiles = new Set();
 const transformWatchStore = new AsyncLocalStorage();
+// What a plugin hook looks at during a transform (pulp P2 constructive
+// traces), `{ files, dirs }`: the files it reads or checks for and the
+// directories it lists. The dev server digests them into the cached entry so
+// a warm hit re-verifies them instead of serving output whose side inputs
+// changed. Recording happens by patching the node:fs module object above;
+// plugins that bind NAMED esm imports of node:fs bypass the patch (Deno's
+// syncBuiltinESMExports is a no-op) and are covered by the Rust TracingFs
+// ops layer instead.
+const transformReadStore = new AsyncLocalStorage();
+// Reads made through the patched node:fs, each with the sequence number of
+// its moment, so a transform's reply can list the reads any hook made that
+// way while it ran ("claimed"): the server charges a transform the engine
+// window's reads minus the claimed ones, which leaves only reads the patch
+// cannot see (a named esm import bound before it). Trimmed to what the
+// transforms still in flight can need.
+const patchedReads = { seq: 0, at: new Map(), active: new Set() };
+function claimedSince(since) {
+  const files = [];
+  const dirs = [];
+  for (const [key, seq] of patchedReads.at) {
+    if (seq <= since) continue;
+    const i = key.indexOf("\0");
+    (key.slice(0, i) === "dirs" ? dirs : files).push(key.slice(i + 1));
+  }
+  return { files, dirs };
+}
+function trimPatchedReads() {
+  if (patchedReads.at.size < 4096) return;
+  let oldest = patchedReads.seq;
+  for (const b of patchedReads.active) oldest = Math.min(oldest, b.since);
+  for (const [key, seq] of patchedReads.at) if (seq <= oldest) patchedReads.at.delete(key);
+}
 // Per-transform map of oj-resolved imports (spec -> id) the Rust side computes and
 // passes in, so a plugin's `this.resolve` during transform is a local lookup rather
 // than a host round-trip. ctx.resolve consults it first.
@@ -3528,11 +3642,39 @@ function knownModuleId(id, c = main) {
     return false;
   }
 }
+// The workspace an app belongs to, as the dev server's `workspace_of` finds
+// it: the farthest ancestor holding a node_modules dir, canonical.
+const workspaceRoots = new Map();
+function workspaceRootOf(root) {
+  let ws = workspaceRoots.get(root);
+  if (ws === undefined) {
+    ws = root;
+    for (let dir = dirname(root); ; dir = dirname(dir)) {
+      try {
+        if (statSync(join(dir, "node_modules")).isDirectory()) ws = dir;
+      } catch {}
+      if (dirname(dir) === dir) break;
+    }
+    try {
+      ws = realpathSync(ws);
+    } catch {}
+    workspaceRoots.set(root, ws);
+  }
+  return ws;
+}
+
+// The file behind the part of a `/@fs` url after `/@fs`: the dev server
+// serves in-workspace files outside the root as `/@fs/@mono/<rel>`.
+function fsUrlPath(afterFs, root) {
+  return afterFs.startsWith("/@mono/") ? join(workspaceRootOf(root), afterFs.slice("/@mono/".length)) : afterFs;
+}
+
 // Vite graph nodes carry the module's served URL beside its resolved id: HMR
 // update frames are built from `node.url`, and the client matches them against
 // the URLs it imported. A resolved id that names a plain app file maps to the
-// URL oj serves it at (root-relative, or /@fs for an outside-root file);
-// everything else (virtuals, queries, dependencies) keeps the id, as before.
+// URL oj serves it at (root-relative, `/@fs/@mono/<rel>` for an outside-root
+// file in the workspace, else `/@fs/<abs>`); everything else (virtuals,
+// queries, dependencies) keeps the id, as before.
 function applicationModuleUrl(id) {
   const file = String(id);
   if (!isAbsolute(file) || file.includes("?") || file.split(/[\\/]/).includes("node_modules")) return id;
@@ -3542,10 +3684,19 @@ function applicationModuleUrl(id) {
     return id;
   }
   const root = main.resolvedConfig?.root ?? initial.config?.root ?? process.cwd();
+  const outside = (rel) => rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel);
   const rel = relative(root, file);
-  return rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel)
-    ? `/@fs${file.replaceAll("\\", "/")}`
-    : `/${rel.replaceAll("\\", "/")}`;
+  if (!outside(rel)) return `/${rel.replaceAll("\\", "/")}`;
+  const ws = workspaceRootOf(root);
+  let real = file;
+  try {
+    real = realpathSync(file);
+  } catch {}
+  for (const candidate of [file, real]) {
+    const inWs = relative(ws, candidate);
+    if (!outside(inWs)) return `/@fs/@mono/${inWs.replaceAll("\\", "/")}`;
+  }
+  return `/@fs${file.replaceAll("\\", "/")}`;
 }
 // One per environment, as each Vite DevEnvironment has its own: `c` is the
 // container whose hooks it knows ids from.
@@ -6385,16 +6536,22 @@ async function transform(c, code, id, resolvedJson, phase, priorJson) {
       } else if (r.code != null && r.map === undefined) mapBroken ??= p.name ?? "?";
       updateModuleInfo(c, id, r);
     }
-    const result = () =>
-      JSON.stringify({
+    const result = () => {
+      const claimed = claimedSince(readBucket.since);
+      return JSON.stringify({
         code: current,
         watchFiles: [...bucket],
+        readFiles: [...readBucket.files],
+        readDirs: [...readBucket.dirs],
+        claimedFiles: claimed.files,
+        claimedDirs: claimed.dirs,
         maps,
         mapPlugins,
         mapBroken,
         moduleType: lowered ? "js" : null,
         emittedChunks: chunkBucket,
       });
+    };
     if (phase && phase !== "post" && phase !== "after-compile" && phase !== "normal-post") return result();
     const prior = c.moduleInfoCache.get(id);
     const info = makeModuleInfo(
@@ -6415,9 +6572,18 @@ async function transform(c, code, id, resolvedJson, phase, priorJson) {
       for (const { p, fn } of pluginsWithHook(c, "moduleParsed")) await fn.call(ctxFor(c, p), info);
     return result();
   };
-  return transformWatchStore.run(bucket, () =>
-    transformEmitStore.run(chunkBucket, () => transformResolveStore.run({ importer: id, map: resolveMap }, runLoop)),
-  );
+  const readBucket = { files: new Set(), dirs: new Set(), since: patchedReads.seq };
+  patchedReads.active.add(readBucket);
+  try {
+    return await transformWatchStore.run(bucket, () =>
+      transformEmitStore.run(chunkBucket, () =>
+        transformResolveStore.run({ importer: id, map: resolveMap }, () => transformReadStore.run(readBucket, runLoop)),
+      ),
+    );
+  } finally {
+    patchedReads.active.delete(readBucket);
+    trimPatchedReads();
+  }
 }
 
 async function replayModuleParsed(c, id) {
@@ -8575,6 +8741,16 @@ async function run(hook, args, c) {
       pats.push(...gate);
     }
     return JSON.stringify(pats);
+  }
+  if (hook === "getCollectsFromTransforms") {
+    // Plugins that gather state from every module's transform and serve it
+    // from a virtual (UnoCSS's uno.css, WindiCSS): the dev server compiles app
+    // modules each session for them instead of serving its persistent cache.
+    return String(
+      c.plugins.some(
+        (p) => p && typeof p.name === "string" && /^(unocss|windicss|vite-plugin-windicss)\b/.test(p.name),
+      ),
+    );
   }
   if (hook === "getHasLoad") {
     const has = c.plugins.some((p) => typeof hookHandler(p.load) === "function");

@@ -2766,7 +2766,7 @@ fn module_order(outputs: &[rolldown_common::Output]) -> HashMap<&str, usize> {
 
 /// Where the asset modules point.
 pub(crate) enum AssetMode {
-    /// The dev server's files: `/@oj-start/fs/<abs>`, workers on the dev
+    /// The dev server's files (`oj_server::start_dev_file_url`), workers on the dev
     /// pipeline. `css_urls` collects the linked stylesheets.
     Dev {
         css_urls: Arc<Mutex<LinkedSheets>>,
@@ -2784,8 +2784,6 @@ pub(crate) enum AssetMode {
         worker_chain: Vec<PathBuf>,
     },
 }
-
-pub(crate) const DEV_FS_BASE: &str = "/@oj-start/fs";
 
 /// The client's numeric `build.assetsInlineLimit` (its environment's own
 /// first; Vite's default 4096), the limit Vite's `shouldInline` reads.
@@ -2944,7 +2942,7 @@ impl StartAssetsPlugin {
     async fn url_for(&self, path: &Path) -> Result<String, String> {
         match &self.mode {
             AssetMode::Dev { url_base, .. } => {
-                Ok(format!("{url_base}{DEV_FS_BASE}{}", path.display()))
+                Ok(oj_server::start_dev_file_url(url_base, &self.root, path))
             }
             AssetMode::Build { emitter, .. } => emitter.emit(path).await,
         }

@@ -17,7 +17,7 @@ const REPORT_FILE: &str = "optimize-env-report.json";
 fn stamp_key() -> String {
     format!(
         "{}:{}",
-        env!("CARGO_PKG_VERSION"),
+        crate::tool_version(),
         blake3::hash(OPTIMIZE_ENV_JS.as_bytes()).to_hex()
     )
 }

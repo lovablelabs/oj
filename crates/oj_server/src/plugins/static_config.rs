@@ -235,7 +235,7 @@ pub(crate) fn read_static(
             .map(|options| serde_json::json!({ "options": options }))
             .unwrap_or(Value::Null),
     );
-    let _ = super::CONFIG_DEPS.set(vec![vite.to_path_buf()]);
+    super::extract::record_config_dependencies(vite, vec![vite.to_path_buf()]);
     Ok(out)
 }
 

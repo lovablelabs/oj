@@ -6623,6 +6623,7 @@ dependencies = [
 name = "oj_js"
 version = "0.5.3"
 dependencies = [
+ "async-trait",
  "deno_config",
  "deno_core",
  "deno_error",

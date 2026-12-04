@@ -472,8 +472,48 @@ fn outside_root_deps(root: &Path, deps: CssDeps) -> Vec<PathBuf> {
 /// `glob` with no node_modules and no dotfiles. `prune` is a subtree left
 /// out (already watched).
 pub(crate) fn css_dep_files(deps: CssDeps, prune: Option<&Path>) -> Vec<PathBuf> {
-    let mut out = deps.files;
-    for (dir, glob) in deps.dirs {
+    let mut files = deps.files;
+    expand_dir_deps(deps.dirs, prune, &mut files, &mut Vec::new());
+    files
+}
+
+/// A compile's deps as a persisted sheet's inputs.
+pub(crate) struct CssDepTrace {
+    /// The declared files and the `dir-dependency` expansions: the sheet's
+    /// graph imports, digested in its trace.
+    pub files: Vec<PathBuf>,
+    /// Every directory an expansion listed, the declared one and those
+    /// under it: a file added or removed there changes the expansion
+    /// without touching any file's bytes, so each is a listing row.
+    pub listed: Vec<PathBuf>,
+    /// What the engine's TracingFs window saw (see [`CssDeps`]).
+    pub read_files: Vec<PathBuf>,
+    pub read_dirs: Vec<PathBuf>,
+}
+
+/// [`css_dep_files`] keeping what the trace needs apart from the graph's
+/// imports: the directories the expansion walked and the isolate's reads.
+pub(crate) fn css_dep_trace(deps: CssDeps) -> CssDepTrace {
+    let mut files = deps.files;
+    let mut listed = Vec::new();
+    expand_dir_deps(deps.dirs, None, &mut files, &mut listed);
+    CssDepTrace {
+        files,
+        listed,
+        read_files: deps.read_files,
+        read_dirs: deps.read_dirs,
+    }
+}
+
+/// Appends the files each `(dir, glob)` matches to `out` and every
+/// directory walked on the way to `listed`.
+fn expand_dir_deps(
+    dirs: Vec<(PathBuf, String)>,
+    prune: Option<&Path>,
+    out: &mut Vec<PathBuf>,
+    listed: &mut Vec<PathBuf>,
+) {
+    for (dir, glob) in dirs {
         if prune.is_some_and(|p| dir.starts_with(p)) {
             continue;
         }
@@ -489,6 +529,7 @@ pub(crate) fn css_dep_files(deps: CssDeps, prune: Option<&Path>) -> Vec<PathBuf>
             let Ok(entries) = std::fs::read_dir(&at) else {
                 continue;
             };
+            listed.push(at);
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 if name.to_string_lossy().starts_with('.') || name == "node_modules" {
@@ -509,7 +550,6 @@ pub(crate) fn css_dep_files(deps: CssDeps, prune: Option<&Path>) -> Vec<PathBuf>
             }
         }
     }
-    out
 }
 
 pub(crate) enum EngineKind {
@@ -532,7 +572,11 @@ pub(crate) async fn lazy_engine(
         let root = &state.root;
         let registry = Some(state.engine_registry.clone());
         match kind {
-            EngineKind::Tailwind => CssEngine::tailwind(root, registry).await,
+            EngineKind::Tailwind => CssEngine::tailwind(root, registry).await.inspect(|engine| {
+                // A persisted sheet's trace needs what its PostCSS plugins
+                // read; a server without the store opens no window.
+                engine.set_trace_reads(state.persistent_cache);
+            }),
             EngineKind::Preprocess => CssEngine::preprocess(root, registry).await,
             EngineKind::Svelte => CssEngine::svelte(root, registry).await,
         }
@@ -595,6 +639,7 @@ mod tailwind_sheet_tests {
                 (base.clone(), "app/**/*.tsx".into()),
                 (root.join("src"), "**/*.tsx".into()),
             ],
+            ..CssDeps::default()
         };
         let mut got = outside_root_deps(&root, deps);
         got.sort();
@@ -606,6 +651,55 @@ mod tailwind_sheet_tests {
                 base.join("theme.css"),
             ]
         );
+    }
+
+    // The trace's view of the same deps: the expansion's files join the
+    // declared ones, every directory the expansion walked is listed (the
+    // declared one and those under it, never node_modules or a dotdir), and
+    // the isolate's reads stay apart from the graph's imports.
+    #[test]
+    fn css_dep_trace_keeps_the_listed_directories_and_the_reads_apart() {
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().canonicalize().unwrap();
+        let icons = base.join("icons");
+        for dir in [
+            icons.join("deep"),
+            icons.join("node_modules/x"),
+            icons.join(".cache"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for file in [
+            icons.join("a.svg"),
+            icons.join("deep/b.svg"),
+            icons.join("notes.md"),
+            icons.join("node_modules/x/c.svg"),
+            icons.join(".cache/d.svg"),
+            base.join("side.txt"),
+        ] {
+            std::fs::write(file, "").unwrap();
+        }
+        let trace = css_dep_trace(CssDeps {
+            files: vec![base.join("theme.css")],
+            dirs: vec![(icons.clone(), "**/*.svg".into())],
+            read_files: vec![base.join("side.txt")],
+            read_dirs: vec![base.clone()],
+        });
+        let mut files = trace.files;
+        files.sort();
+        assert_eq!(
+            files,
+            vec![
+                icons.join("a.svg"),
+                icons.join("deep/b.svg"),
+                base.join("theme.css")
+            ]
+        );
+        let mut listed = trace.listed;
+        listed.sort();
+        assert_eq!(listed, vec![icons.clone(), icons.join("deep")]);
+        assert_eq!(trace.read_files, vec![base.join("side.txt")]);
+        assert_eq!(trace.read_dirs, vec![base]);
     }
 
     #[test]

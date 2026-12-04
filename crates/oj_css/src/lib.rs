@@ -26,17 +26,18 @@ pub use compile::{
     scope_css_module, scope_css_module_opts, CssOutput,
 };
 pub use imports::{
-    inline_imports, inline_imports_collecting, inline_imports_preprocessing, inline_imports_with,
-    resolve_css_import, resolve_css_import_with,
+    inline_imports, inline_imports_collecting, inline_imports_preprocessing,
+    inline_imports_tracing, inline_imports_with, resolve_css_import, resolve_css_import_tracing,
+    resolve_css_import_with,
 };
 pub use lightning::LightningOptions;
 pub use modules::{css_modules_esm, is_css_module};
 pub use path::{node_modules_load_paths, normalize};
 pub use rebase::{rewrite_css_asset_urls, rewrite_css_image_set, rewrite_style_attribute_dev};
-pub use resolve::{CssModulesOptions, CssResolve, CssResolveConfig};
+pub use resolve::{CssModulesOptions, CssResolve, CssResolveConfig, Missing};
 pub use sass::{
-    compile_sass, compile_sass_collecting, compile_sass_opts, compile_sass_with, is_sass,
-    SassOptions,
+    compile_sass, compile_sass_collecting, compile_sass_opts, compile_sass_tracing,
+    compile_sass_with, is_sass, SassOptions,
 };
 pub use targets::browser_targets;
 #[cfg(not(target_arch = "wasm32"))]

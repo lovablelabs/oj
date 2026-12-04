@@ -208,9 +208,19 @@ pub fn start_dev_url_base(base: &str) -> String {
 }
 
 /// Where Start's unbundled dev serves a file (the Start bundles' fsBase),
-/// under `url_base` (see [`start_dev_url_base`]).
-pub fn start_dev_file_url(url_base: &str, file: &Path) -> String {
-    format!("{url_base}/@oj-start/fs{}", file.display())
+/// under `url_base` (see [`start_dev_url_base`]). In-root files get the
+/// worktree-independent `@ws/<rel>` form, so chunk bytes and css manifests
+/// are the same in every checkout; the dev server resolves `@ws/` against
+/// its own root. SSR and the client bundle both build URLs here, so they
+/// agree byte for byte. Out-of-root files keep the absolute form (correct,
+/// merely unshareable).
+pub fn start_dev_file_url(url_base: &str, root: &Path, file: &Path) -> String {
+    match file.strip_prefix(root) {
+        Ok(rel) if !rel.as_os_str().is_empty() => {
+            format!("{url_base}/@oj-start/fs/@ws/{}", rel.display())
+        }
+        _ => format!("{url_base}/@oj-start/fs{}", file.display()),
+    }
 }
 
 /// Vite's `?inline` stylesheet under Start dev: the module whose default
@@ -251,7 +261,7 @@ pub async fn start_dev_inline_style(
     }
     let dir = path.parent().unwrap_or(Path::new("/"));
     let css = try_rewrite_relative_urls(&css, dir, |file, suffix| {
-        start_dev_style_url(url_base, file, suffix, &*inputs.inline)
+        start_dev_style_url(url_base, inputs.root, file, suffix, &*inputs.inline)
     })?;
     let css = style_slot(slots, css, "normal").await?;
     Ok(format!(
@@ -265,11 +275,12 @@ pub async fn start_dev_inline_style(
 /// else its Start dev URL.
 pub fn start_dev_style_url(
     url_base: &str,
+    root: &Path,
     file: &Path,
     suffix: &str,
     inline: &InlineUrl<'_>,
 ) -> Result<String, String> {
-    let url = format!("{}{suffix}", start_dev_file_url(url_base, file));
+    let url = format!("{}{suffix}", start_dev_file_url(url_base, root, file));
     Ok(inline(file, &url)?.unwrap_or(url))
 }
 
@@ -391,11 +402,11 @@ mod tests {
             }
         };
         let url = |file: &Path, suffix: &str, limit: u64| {
-            start_dev_style_url("/", file, suffix, &under(limit)).unwrap()
+            start_dev_style_url("/", &dir, file, suffix, &under(limit)).unwrap()
         };
         let (svg, png) = (dir.join("dot.svg"), dir.join("dot.png"));
         let plain =
-            |file: &Path, suffix: &str| format!("{}{suffix}", start_dev_file_url("/", file));
+            |file: &Path, suffix: &str| format!("{}{suffix}", start_dev_file_url("/", &dir, file));
         assert_eq!(
             url(&svg, "", 4096),
             "data:image/svg+xml,%3csvg%3e%3c/svg%3e"

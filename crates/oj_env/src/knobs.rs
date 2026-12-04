@@ -28,6 +28,28 @@ pub struct Knobs {
 
     /// `OJ_CACHE_DIR`, when non-empty: the cache base instead of `<app>/.oj-cache`.
     pub cache_dir: Option<PathBuf>,
+    /// The shared oj store's base dir, `OJ_STORE_DIR`: `oj dev --store` sets it
+    /// (to the given DIR, else `$XDG_CACHE_HOME/oj/store`, else
+    /// `$HOME/.cache/oj/store`) for itself and every child, and `oj dev`
+    /// without the flag clears an inherited one for itself and its children.
+    /// Unset or empty, there is no shared store (`None`).
+    pub store_dir: Option<PathBuf>,
+    /// `OJ_STORE_REMOTE`, when non-empty: the remote store dev servers read
+    /// through (and push to under `store_push`).
+    pub store_remote: Option<String>,
+    /// `OJ_STORE_TOKEN`, when non-empty: the bearer the remote store gets.
+    pub store_token: Option<String>,
+    /// `OJ_STORE_PUSH` truthy: relocatable entries are pushed to the remote.
+    /// A pushed entry carries the module's source map with `sourcesContent`,
+    /// so this sends the app's own source to the substituter: push only to
+    /// one that is as private as the checkout.
+    pub store_push: bool,
+    /// `OJ_STORE_READ_TOKEN`, when non-empty: `oj store serve` requires it on
+    /// reads (unset = public reads).
+    pub store_read_token: Option<String>,
+    /// `OJ_STORE_WRITE_TOKEN`, when non-empty: `oj store serve` requires it on
+    /// writes (unset = writes refused).
+    pub store_write_token: Option<String>,
 
     /// `OJ_HMR_GATE` or `LOVABLE_DEV_SERVER` is `1` / `true`.
     pub hmr_gate: bool,
@@ -102,6 +124,14 @@ impl Knobs {
             cache_dir: get("OJ_CACHE_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
+            store_dir: get("OJ_STORE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            store_remote: var("OJ_STORE_REMOTE").filter(|v| !v.is_empty()),
+            store_token: var("OJ_STORE_TOKEN").filter(|v| !v.is_empty()),
+            store_push: truthy("OJ_STORE_PUSH"),
+            store_read_token: var("OJ_STORE_READ_TOKEN").filter(|v| !v.is_empty()),
+            store_write_token: var("OJ_STORE_WRITE_TOKEN").filter(|v| !v.is_empty()),
             hmr_gate: one_or_true("OJ_HMR_GATE") || one_or_true("LOVABLE_DEV_SERVER"),
             hmr_full_reload: var("OJ_HMR_FULL_RELOAD")
                 .or_else(|| var("LOVABLE_HMR_FULL_RELOAD"))
@@ -195,6 +225,24 @@ mod tests {
 
     fn knobs(vars: &[(&str, &str)]) -> super::Knobs {
         Env::from_vars(vars.iter().map(|(k, v)| (*k, *v))).knobs
+    }
+
+    #[test]
+    fn the_store_dir_is_the_variable_or_nothing() {
+        use std::path::Path;
+        assert_eq!(
+            knobs(&[("OJ_STORE_DIR", "/shared/oj")])
+                .store_dir
+                .as_deref(),
+            Some(Path::new("/shared/oj"))
+        );
+        // No default from the user's home: a plain `oj dev` shares nothing.
+        assert_eq!(
+            knobs(&[("XDG_CACHE_HOME", "/xdg"), ("HOME", "/home/u")]).store_dir,
+            None
+        );
+        assert_eq!(knobs(&[("OJ_STORE_DIR", "")]).store_dir, None);
+        assert_eq!(knobs(&[]).store_dir, None);
     }
 
     #[test]

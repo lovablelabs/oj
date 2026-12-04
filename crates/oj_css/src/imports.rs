@@ -11,8 +11,8 @@ use crate::path::{
     is_external, node_modules_load_paths, normalize, read_package_json, strip_query, with_ext,
 };
 use crate::rebase::DirRebase;
-use crate::resolve::CssResolve;
-use crate::sass::{compile_sass_collecting, is_sass, SassOptions};
+use crate::resolve::{CssResolve, Missing};
+use crate::sass::{compile_sass_tracing, is_sass, SassOptions};
 
 const IMPORT: &str = "@import";
 
@@ -53,6 +53,22 @@ pub fn inline_imports_collecting<'s>(
     inline_imports_preprocessing(source, file, resolve, None, &[], deps)
 }
 
+/// `inline_imports_collecting`, also appending to `missing` every path an
+/// `@import` was looked for at and not found before it resolved (the
+/// candidates ahead of the hit: `./x` and `./x.css` beside the importer
+/// before a package `x`, a load path's package directory that is not
+/// there), from the imported Sass files' own lookups too. A file created
+/// at one of them later changes what the sheet inlines.
+pub fn inline_imports_tracing<'s>(
+    source: &'s str,
+    file: &Path,
+    resolve: &CssResolve<'_>,
+    deps: &mut Vec<PathBuf>,
+    missing: &mut Missing,
+) -> Result<Cow<'s, str>, String> {
+    inline_imports_full(source, file, resolve, None, &[], deps, missing)
+}
+
 /// [`inline_imports_collecting`] with the environment's Sass options for an
 /// imported preprocessor file. Vite's postcss-import `load` compiles an
 /// imported `.scss` / `.sass` (`compileCSSPreprocessors`, with the
@@ -68,6 +84,26 @@ pub fn inline_imports_preprocessing<'s>(
     sass_load_paths: &[PathBuf],
     deps: &mut Vec<PathBuf>,
 ) -> Result<Cow<'s, str>, String> {
+    inline_imports_full(
+        source,
+        file,
+        resolve,
+        sass_additional_data,
+        sass_load_paths,
+        deps,
+        &mut Missing::default(),
+    )
+}
+
+fn inline_imports_full<'s>(
+    source: &'s str,
+    file: &Path,
+    resolve: &CssResolve<'_>,
+    sass_additional_data: Option<&str>,
+    sass_load_paths: &[PathBuf],
+    deps: &mut Vec<PathBuf>,
+    missing: &mut Missing,
+) -> Result<Cow<'s, str>, String> {
     if !source.contains(IMPORT) {
         return Ok(Cow::Borrowed(source));
     }
@@ -78,6 +114,7 @@ pub fn inline_imports_preprocessing<'s>(
         stack: Vec::new(),
         resolve,
         deps,
+        missing,
         inline: true,
         imported: HashMap::from([(normalize(file), HashSet::new())]),
         hashed: HashMap::new(),
@@ -96,6 +133,8 @@ struct Inliner<'a, 'r> {
     stack: Vec<PathBuf>,
     resolve: &'a CssResolve<'r>,
     deps: &'a mut Vec<PathBuf>,
+    /// Where an import was looked for and not found before it resolved.
+    missing: &'a mut Missing,
     /// Whether imports are inlined at all (`hoist_imports` only orders).
     inline: bool,
     /// postcss-import's `skipDuplicates` (its default): the files inlined
@@ -592,8 +631,13 @@ impl Inliner<'_, '_> {
                         {
                             // Normalized, like the absolute path Vite's
                             // resolver hands postcss-import.
-                            resolve_css_import_with(&import.spec, dir, self.resolve)?
-                                .map(|target| normalize(&target))
+                            resolve_css_import_tracing(
+                                &import.spec,
+                                dir,
+                                self.resolve,
+                                self.missing,
+                            )?
+                            .map(|target| normalize(&target))
                         }
                         _ => None,
                     };
@@ -662,7 +706,7 @@ impl Inliner<'_, '_> {
                     // postcss-import's `load` (Vite's) compiles a
                     // preprocessor file and inlines its CSS.
                     if is_sass(&target.to_string_lossy()) {
-                        child = compile_sass_collecting(
+                        child = compile_sass_tracing(
                             &child,
                             &SassOptions {
                                 load_dir: target.parent(),
@@ -671,6 +715,7 @@ impl Inliner<'_, '_> {
                                 resolve: *self.resolve,
                             },
                             self.deps,
+                            self.missing,
                         )
                         .map_err(|e| format!("@import {}: {e}", import.spec))?;
                     }
@@ -1231,6 +1276,7 @@ fn hoist_imports(css: &str) -> String {
         stack: Vec::new(),
         resolve: &CssResolve::default(),
         deps: &mut Vec::new(),
+        missing: &mut Missing::default(),
         inline: false,
         imported: HashMap::new(),
         hashed: HashMap::new(),
@@ -1403,16 +1449,38 @@ pub fn resolve_css_import_with(
     dir: &Path,
     resolve: &CssResolve<'_>,
 ) -> Result<Option<PathBuf>, String> {
+    resolve_css_import_tracing(spec, dir, resolve, &mut Missing::default())
+}
+
+/// `resolve_css_import_with`, appending to `missing` each path tried and
+/// not found before the answer, in the order Vite's resolver tries them:
+/// the public file, the file beside the importer (`x`, then `x.css`),
+/// then the packages. A package resolved through its `exports` map probes
+/// nothing of its own here (the resolver's lookups stay inside it).
+pub fn resolve_css_import_tracing(
+    spec: &str,
+    dir: &Path,
+    resolve: &CssResolve<'_>,
+    missing: &mut Missing,
+) -> Result<Option<PathBuf>, String> {
     let spec = strip_query(spec);
     let aliased = resolve.alias_spec(spec);
     let spec = match &aliased {
-        Some(a) if Path::new(a).is_absolute() => return Ok(first_css_file(Path::new(a))),
+        Some(a) if Path::new(a).is_absolute() => {
+            return Ok(first_css_file_probing(Path::new(a), missing));
+        }
         Some(a) => a.as_str(),
         None if spec.starts_with('/') => {
+            if let Some(public) = resolve.public_file(spec) {
+                return Ok(Some(public));
+            }
+            if let Some(public) = resolve.public_path(spec) {
+                missing.files.push(public);
+            }
             return Ok(resolve
-                .public_file(spec)
-                .or_else(|| resolve.root_path(spec).and_then(|p| first_css_file(&p)))
-                .or_else(|| first_css_file(Path::new(spec))));
+                .root_path(spec)
+                .and_then(|p| first_css_file_probing(&p, missing))
+                .or_else(|| first_css_file_probing(Path::new(spec), missing)));
         }
         None => spec,
     };
@@ -1428,7 +1496,7 @@ pub fn resolve_css_import_with(
     if spec.starts_with('#') {
         return exports_css_entry(spec, dir, resolve.production);
     }
-    if let Some(local) = first_css_file(&dir.join(spec)) {
+    if let Some(local) = first_css_file_probing(&dir.join(spec), missing) {
         return Ok(Some(local));
     }
     if spec.starts_with("./") || spec.starts_with("../") {
@@ -1440,7 +1508,7 @@ pub fn resolve_css_import_with(
     // there goes on to the lookup from the importer (rolldown's
     // vite_resolve_plugin.rs: resolve_bare_import, then resolve_raw).
     if let Some(root) = resolve.dedupe_root(spec) {
-        let from_root = package_css_file(spec, root, resolve.production).map_err(|e| {
+        let from_root = package_css_file(spec, root, resolve.production, missing).map_err(|e| {
             format!(
                 "cannot resolve @import \"{spec}\" from the root's copy of \"{}\" (resolve.dedupe): {e}",
                 oj_resolver::package_name(spec)
@@ -1450,27 +1518,34 @@ pub fn resolve_css_import_with(
             return Ok(from_root);
         }
     }
-    Ok(package_css_file(spec, dir, resolve.production).unwrap_or(None))
+    Ok(package_css_file(spec, dir, resolve.production, missing).unwrap_or(None))
 }
 
 /// A bare `spec` from the `node_modules` above `dir`; an error where the
-/// package's `exports` reject it.
-fn package_css_file(spec: &str, dir: &Path, production: bool) -> Result<Option<PathBuf>, String> {
+/// package's `exports` reject it. A `node_modules` level without the
+/// package is a missing directory: one installed there later wins.
+fn package_css_file(
+    spec: &str,
+    dir: &Path,
+    production: bool,
+    missing: &mut Missing,
+) -> Result<Option<PathBuf>, String> {
     let Some((pkg, rest)) = split_package_specifier(spec) else {
         return Ok(None);
     };
     for nm in node_modules_load_paths(dir) {
         let pkg_dir = nm.join(pkg);
         if !pkg_dir.is_dir() {
+            missing.dirs.push(pkg_dir);
             continue;
         }
         if read_package_json(&pkg_dir).is_some_and(|json| json.get("exports").is_some()) {
             return exports_css_entry(spec, dir, production);
         }
         if rest.is_empty() {
-            return Ok(package_css_entry(&pkg_dir));
+            return Ok(package_css_entry(&pkg_dir, missing));
         }
-        if let Some(file) = first_css_file(&pkg_dir.join(rest)) {
+        if let Some(file) = first_css_file_probing(&pkg_dir.join(rest), missing) {
             return Ok(Some(file));
         }
     }
@@ -1549,22 +1624,36 @@ fn exports_entry(
 
 /// A bare package import: the `style` / `main` entry when it is CSS, else
 /// `index.css`.
-fn package_css_entry(pkg_dir: &Path) -> Option<PathBuf> {
-    let from_fields = read_package_json(pkg_dir).and_then(|json| {
-        ["style", "main"]
-            .iter()
-            .filter_map(|field| json.get(field)?.as_str())
-            .flat_map(|entry| css_file_candidates(&pkg_dir.join(entry)))
-            .find(|c| c.is_file() && c.extension().is_some_and(|e| e == "css"))
-    });
-    from_fields.or_else(|| {
-        let idx = pkg_dir.join("index.css");
-        idx.is_file().then_some(idx)
-    })
+fn package_css_entry(pkg_dir: &Path, missing: &mut Missing) -> Option<PathBuf> {
+    let fields = read_package_json(pkg_dir)
+        .map(|json| {
+            ["style", "main"]
+                .iter()
+                .filter_map(|field| json.get(field)?.as_str())
+                .flat_map(|entry| css_file_candidates(&pkg_dir.join(entry)))
+                .filter(|c| c.extension().is_some_and(|e| e == "css"))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    for candidate in fields.into_iter().chain([pkg_dir.join("index.css")]) {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        missing.files.push(candidate);
+    }
+    None
 }
 
-fn first_css_file(base: &Path) -> Option<PathBuf> {
-    css_file_candidates(base).into_iter().find(|c| c.is_file())
+/// The first of `base`'s candidates that is a file, recording the ones
+/// ahead of it.
+fn first_css_file_probing(base: &Path, missing: &mut Missing) -> Option<PathBuf> {
+    for candidate in css_file_candidates(base) {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        missing.files.push(candidate);
+    }
+    None
 }
 
 /// `base`, then `base.css` when extensionless. Not `base/index.css`:
@@ -1708,6 +1797,79 @@ mod tests {
             sass_deps.contains(&base.join("_dep.scss")),
             "the partial is the dep: {sass_deps:?}"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // `@import "x"` answered by a package was looked for beside the importer
+    // first (`x`, `x.css`): those are the misses, in order, and so is a
+    // `node_modules` level without the package. A sheet created at one of
+    // them shadows the package; the misses of the found file's own imports
+    // are collected along, a Sass import's included.
+    #[test]
+    fn tracing_variants_report_the_candidates_ahead_of_each_hit() {
+        let base = std::env::temp_dir().join(format!("oj-css-misses-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("app/src");
+        let pkg = base.join("app/node_modules/x");
+        // A nearer node_modules level without the package: probed first.
+        std::fs::create_dir_all(src.join("node_modules")).unwrap();
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("package.json"), r#"{"name":"x","style":"x.css"}"#).unwrap();
+        std::fs::write(pkg.join("x.css"), ".pkg {}").unwrap();
+        std::fs::write(src.join("part.scss"), "@use \"vars\";\n.p { c: vars.$c; }").unwrap();
+        std::fs::write(src.join("_vars.scss"), "$c: 1;").unwrap();
+        let run = |spec: &str| {
+            let mut deps = Vec::new();
+            let mut missing = Missing::default();
+            let out = inline_imports_tracing(
+                &format!("@import \"{spec}\";\n@import \"./part.scss\";\n.a {{}}"),
+                &src.join("a.css"),
+                &CssResolve::default(),
+                &mut deps,
+                &mut missing,
+            )
+            .unwrap()
+            .into_owned();
+            (out, deps, missing)
+        };
+        let (out, deps, missing) = run("x");
+        assert!(out.contains(".pkg"), "{out}");
+        assert!(deps.contains(&pkg.join("x.css")), "{deps:?}");
+        let files = &missing.files;
+        let at = |p: PathBuf| {
+            files
+                .iter()
+                .position(|m| *m == p)
+                .unwrap_or_else(|| panic!("{} not in {files:?}", p.display()))
+        };
+        assert!(at(src.join("x")) < at(src.join("x.css")));
+        assert!(
+            missing.dirs.contains(&src.join("node_modules/x")),
+            "{:?}",
+            missing.dirs
+        );
+        assert!(
+            !files.contains(&pkg.join("x.css")) && !files.contains(&pkg.join("index.css")),
+            "the hit and what follows it are no misses: {files:?}"
+        );
+        // The Sass import's own lookup: `vars.scss` before the partial.
+        assert!(
+            files.contains(&src.join("vars.scss")) && !files.contains(&src.join("_vars.scss")),
+            "{files:?}"
+        );
+        // `./x` has no package fallback: the same two misses and no dirs.
+        let (_, _, relative) = run("./x");
+        assert_eq!(&relative.files[..2], &[src.join("x"), src.join("x.css")]);
+        assert!(relative.dirs.is_empty(), "{:?}", relative.dirs);
+        // Shadowed: the sheet beside the importer answers and the package is
+        // never looked at.
+        std::fs::write(src.join("x.css"), ".local {}").unwrap();
+        let (out, deps, missing) = run("x");
+        assert!(out.contains(".local") && !out.contains(".pkg"), "{out}");
+        assert!(deps.contains(&src.join("x.css")), "{deps:?}");
+        assert_eq!(missing.files.first(), Some(&src.join("x")));
+        assert!(!missing.files.iter().any(|p| p.starts_with(&pkg)));
+        assert!(missing.dirs.is_empty(), "{:?}", missing.dirs);
         let _ = std::fs::remove_dir_all(&base);
     }
 
