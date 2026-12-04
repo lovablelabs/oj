@@ -25,6 +25,7 @@ oj_js.workspace = true
 oj_stylex.workspace = true
 url = "2"
 regex = "1.11"
+glob = "0.3.4"
 anyhow.workspace = true
 clap.workspace = true
 tokio.workspace = true

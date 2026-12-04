@@ -73,6 +73,9 @@ pub struct OjConfig {
     /// absolute path), as Vite's createFilter takes them.
     pub assets_include: Option<Vec<serde_json::Value>>,
     pub legacy: Option<LegacyConfig>,
+    /// oj's own `package` section: the build of a published npm package in
+    /// tsdown's words (one object or a list of builds). See `package_builds`.
+    pub package: Option<PackageSection>,
     /// How many of a vite.config's plugins the plugin host would run, from
     /// extraction (not a config key). `Some(0)`: no host is needed.
     #[serde(skip)]
@@ -737,6 +740,82 @@ pub struct BuildConfig {
     pub license: Option<serde_json::Value>,
     /// Vite's `build.commonjsOptions`; rolldown handles CJS natively (warned about, ignored).
     pub commonjs_options: Option<serde_json::Value>,
+}
+
+/// The `package` section: one build, or a list of builds run in order (a
+/// package that ships a CLI beside its library, a second entry under a
+/// condition of its own).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum PackageSection {
+    // The list first: serde would read `[]` as a struct with every field
+    // defaulted, and an empty list must fail, not build `src/index.ts`.
+    Many(Vec<PackageConfig>),
+    One(Box<PackageConfig>),
+}
+
+/// One package build, tsdown's options by their tsdown names (the ones a
+/// `tsdown.config.ts` uses to publish a package); anything a function in
+/// tsdown's config would express is not here. Resolved by `package_builds`.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PackageConfig {
+    /// A label for the report when a package builds more than once.
+    pub name: Option<String>,
+    /// A file, a list (named by path from the common directory) or
+    /// `{ name: file }`; default `src/index.ts`.
+    pub entry: Option<LibEntry>,
+    /// `esm` (default), `cjs`, `iife`, `umd`; one or a list.
+    pub format: Option<StringOrList>,
+    pub out_dir: Option<String>,
+    /// `node` (default), `browser` or `neutral`.
+    pub platform: Option<String>,
+    /// Lowering targets, `false` for none; unset reads `engines.node`.
+    pub target: Option<BuildTarget>,
+    /// Default false.
+    pub minify: Option<BoolOrString>,
+    pub sourcemap: Option<BoolOrString>,
+    pub define: Option<BTreeMap<String, serde_json::Value>>,
+    /// Older spelling of `deps.neverBundle`.
+    pub external: Option<Vec<serde_json::Value>>,
+    /// Older spelling of `deps.alwaysBundle`.
+    pub no_external: Option<Vec<serde_json::Value>>,
+    pub deps: Option<PackageDeps>,
+    /// Files to copy into `outDir` after the build: paths, or
+    /// `{ from, to?, flatten?, rename? }`.
+    pub copy: Option<Vec<serde_json::Value>>,
+    /// Empty `outDir` first (default true).
+    pub clean: Option<bool>,
+    /// The iife/umd global.
+    pub global_name: Option<String>,
+    /// `.mjs`/`.cjs` whatever the package `type`; default true under `node`.
+    pub fixed_extension: Option<bool>,
+    /// A hash in chunk names (default true).
+    pub hash: Option<bool>,
+    /// Declarations: `true`, `false` or an options object; unset follows the
+    /// package.json (`types` or a `types` export condition).
+    pub dts: Option<serde_json::Value>,
+    /// rolldown output options as written; `entryFileNames` is read.
+    pub output_options: Option<serde_json::Value>,
+    /// The tsconfig the build resolves with.
+    pub tsconfig: Option<String>,
+    /// Default true.
+    pub treeshake: Option<bool>,
+}
+
+/// tsdown's `deps`: which dependencies the bundle keeps as imports.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PackageDeps {
+    /// Bundled even when the manifest lists them as dependencies.
+    pub always_bundle: Option<Vec<serde_json::Value>>,
+    /// External whatever the manifest says.
+    pub never_bundle: Option<Vec<serde_json::Value>>,
+    /// The node_modules packages allowed into the bundle (a list), `false`
+    /// for no check.
+    pub only_bundle: Option<serde_json::Value>,
+    /// Keep everything under node_modules external.
+    pub skip_node_modules_bundle: Option<bool>,
 }
 
 /// Vite's `build.lib.entry`: one path, a list (each named by its file stem), or

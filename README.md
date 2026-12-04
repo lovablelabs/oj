@@ -24,6 +24,18 @@ Vite/Rollup-style plugins run through a persistent Node plugin host. Drop an `oj
 A TypeScript config (including one that imports local `.ts` files) is loaded via Vite's own config loader when Vite is installed, or bundled with the app's esbuild otherwise. From a `vite.config` oj also adopts the app's `base`, `server.port`/`host`, `define`, and `resolve.alias` for any field its own config
 leaves unset, alias entries resolve alongside tsconfig `paths`, in both `oj dev` and `oj build`.
 
+## Packages
+
+`oj build` builds a published npm package from a `package` section in `oj.config.{json,ts,mjs,js}`, written in tsdown's words with tsdown's defaults, so a `tsdown.config.ts` ports key for key:
+
+```json
+{ "package": { "entry": ["src/index.ts", "src/model.ts"], "format": ["cjs", "esm"], "fixedExtension": false } }
+```
+
+That writes `dist/index.js`, `dist/index.cjs`, `dist/model.js` and `dist/model.cjs` for a `type: module` package. The entries are named by their path from the entries' common directory (`src/index.ts` and `src/cli/run.ts` are `index` and `cli/run`), or by the keys of an `entry` object. Defaults are tsdown's: `esm`, `dist`, platform `node`, no minify, no lowering unless `engines.node` names a floor, `clean`, a hash in chunk names, `.mjs`/`.cjs` unless `fixedExtension: false`. `dependencies`, `peerDependencies` and `optionalDependencies` stay imports (with every subpath) and devDependencies are bundled; `deps.alwaysBundle`, `deps.neverBundle` and `deps.onlyBundle` adjust that as in tsdown. `define`, `copy`, `sourcemap`, `globalName`, `platform`, `target`, `tsconfig` and `outputOptions.entryFileNames` are read; a list of sections builds a package twice (a library and its CLI, say), each with its own `clean`.
+
+A package build reads no vite.config beside it (that one configures the app); plugins come from `oj.plugins.mjs`, or from a config named with `--config`. Declarations (`dts`) are not written yet.
+
 ## Runtime env
 
 Normally an `import.meta.env` value is baked into the compiled code, so changing it means restarting the dev server. A runtime env key is read when the page loads instead. That helps when the dev server starts before its backend does (a preview whose database comes up later), or when it gets pointed at another backend while it runs.

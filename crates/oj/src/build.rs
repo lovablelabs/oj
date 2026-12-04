@@ -8018,6 +8018,54 @@ fn warn_unsupported_build_options(config: &oj_config::OjConfig) {
     }
 }
 
+/// The `package` section's builds, in order, each a library build under the
+/// config [`oj_config::package_builds`] derives (tsdown's defaults) with the
+/// command line's build flags over it.
+async fn build_packages(
+    root: &Path,
+    config: &oj_config::OjConfig,
+    mode: &str,
+    rolldown: &tokio::runtime::Handle,
+    cli: &CliOptions,
+) -> anyhow::Result<()> {
+    let builds = oj_config::package_builds(config, root)
+        .map_err(|e| anyhow::anyhow!("oj.config: {e}"))?
+        .unwrap_or_default();
+    for pkg in &builds {
+        let mut config = pkg.config.clone();
+        apply_cli_options(&mut config, cli);
+        let build_cfg = config.build.clone().unwrap_or_default();
+        let lib = build_cfg
+            .lib
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("package build without entries"))?;
+        let out = PathBuf::from(build_cfg.out_dir.as_deref().unwrap_or("dist"));
+        let out_dir = if out.is_absolute() {
+            out
+        } else {
+            root.join(out)
+        };
+        let minify = oj_config::build_minify(&config);
+        let sourcemap = oj_config::build_sourcemap(&config);
+        let app_env = build_app_env(root, &config, mode)?;
+        build_library(
+            root,
+            &out_dir,
+            &config,
+            lib,
+            &app_env,
+            minify,
+            sourcemap,
+            rolldown,
+            cli,
+            mode,
+            Some(pkg),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Vite runs its vite:terser plugin under `build.minify: "terser"` (and fails
 /// without the package); oj has no terser and minifies with oxc instead.
 fn terser_warning() -> &'static str {
@@ -8035,6 +8083,17 @@ pub async fn build(
         .with_context(|| format!("app root not found: {}", root.display()))?;
     if cli.watch {
         bail!("oj build --watch is not supported yet; run `oj build` again after changes, or use `oj dev`");
+    }
+    // An oj.config with a `package` section is a package build: tsdown's
+    // build of a published package, which reads no vite.config of its own
+    // accord (`--config` names one on purpose).
+    if cli.config.is_none() {
+        let mode = cli_mode.unwrap_or("production");
+        oj_env::check_mode(mode).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let own = oj_config::load_with(&root, "build", mode).map_err(|e| anyhow::anyhow!("{e}"))?;
+        if own.package.is_some() {
+            return build_packages(&root, &own, mode, rolldown, &cli).await;
+        }
     }
     // The plugin host's engine, before the config is read: a fresh evaluation
     // runs on it and the build's host takes the run over (the config and its
@@ -8138,7 +8197,7 @@ pub async fn build(
     // (build.ts resolves the lib's input ahead of `options.ssr`).
     if let Some(lib) = build_cfg.lib.clone() {
         return build_library(
-            &root, &out_dir, &config, lib, &app_env, minify, sourcemap, rolldown, &cli, mode,
+            &root, &out_dir, &config, lib, &app_env, minify, sourcemap, rolldown, &cli, mode, None,
         )
         .await;
     }
@@ -12075,19 +12134,29 @@ async fn build_library(
     rolldown: &tokio::runtime::Handle,
     cli: &CliOptions,
     mode: &str,
+    package: Option<&oj_config::PackageBuild>,
 ) -> anyhow::Result<()> {
     let is_production = app_env.is_production();
-    // Vite builds a library with the app's plugins, as any build.
-    let plugin_host = user_plugin_host(
-        cli.config.as_deref(),
-        root,
-        &normalize_base(config.base.as_deref().unwrap_or("/")),
-        &serde_json::json!(config.define),
-        &serde_json::json!(config.environments),
-        "client",
-        mode,
-    )
-    .await?;
+    // Vite builds a library with the app's plugins, as any build. A package
+    // build reads `oj.plugins.mjs` (or `--config`), never a vite.config that
+    // happens to sit beside it: that one configures the app, not the package.
+    let plugin_host = if package.is_some()
+        && cli.config.is_none()
+        && oj_server::plugins::plugins_file(root).is_none()
+    {
+        None
+    } else {
+        user_plugin_host(
+            cli.config.as_deref(),
+            root,
+            &normalize_base(config.base.as_deref().unwrap_or("/")),
+            &serde_json::json!(config.define),
+            &serde_json::json!(config.environments),
+            "client",
+            mode,
+        )
+        .await?
+    };
     install_build_resolvers(&plugin_host, root, config, "client");
     // The plugins' config() hooks' `define` and env changes, as for any build.
     let plugin_defines = plugin_config_defines(&plugin_host).await;
@@ -12158,6 +12227,11 @@ async fn build_library(
         (None, true) => None,
     };
     let js_ext = |fmt: &str| -> &'static str {
+        // A package takes tsdown's table (`fixedExtension`); a library Vite's
+        // `resolveOutputJsExtension`.
+        if let Some(pkg) = package {
+            return oj_config::js_extension(fmt, pkg_type_module, pkg.fixed_extension);
+        }
         if pkg_type_module {
             if matches!(fmt, "cjs" | "umd") {
                 "cjs"
@@ -12187,7 +12261,9 @@ async fn build_library(
             if multiple {
                 bail!("Multiple entry points are not supported when output formats include \"umd\" or \"iife\".");
             }
-            if lib.name.is_none() {
+            // tsdown leaves `globalName` to rolldown, which asks for one only
+            // when the bundle exports something.
+            if lib.name.is_none() && package.is_none() {
                 bail!("Option \"build.lib.name\" is required when output formats include \"umd\" or \"iife\".");
             }
         }
@@ -12218,6 +12294,9 @@ async fn build_library(
     // as to any build (Vite spreads them over its own output options).
     let externals = ro_external(ro_opts);
     let out_ov = ro_output_overrides(ro_opts);
+    // The node_modules packages a package build bundled, by name, for
+    // `deps.onlyBundle`.
+    let mut bundled_deps: std::collections::BTreeSet<String> = Default::default();
     let built: anyhow::Result<()> = async {
         for (i, fmt) in formats.iter().enumerate() {
             let format = match fmt.as_str() {
@@ -12230,10 +12309,21 @@ async fn build_library(
             // `name.js` / `name.cjs` for es and cjs, `name.umd.js` / `name.iife.js`
             // otherwise (Vite `resolveLibFilename`).
             let name_pattern = base_name.clone().unwrap_or_else(|| "[name]".to_string());
-            let entry_file = if matches!(fmt.as_str(), "es" | "esm" | "cjs") {
-                format!("{name_pattern}.{ext}")
+            let format_suffix = if matches!(fmt.as_str(), "es" | "esm" | "cjs") {
+                String::new()
             } else {
-                format!("{name_pattern}.{fmt}.{ext}")
+                format!(".{fmt}")
+            };
+            let entry_file = match package.and_then(|p| p.entry_file_names.clone()) {
+                Some(named) => named,
+                None => format!("{name_pattern}{format_suffix}.{ext}"),
+            };
+            // tsdown: `[name]{suffix}-[hash]` unless `hash: false`; Vite:
+            // `[name]-[hash]`.
+            let chunk_file = match package {
+                Some(p) if !p.hash => format!("[name]{format_suffix}.{ext}"),
+                Some(_) => format!("[name]{format_suffix}-[hash].{ext}"),
+                None => format!("[name]-[hash].{ext}"),
             };
             // An ES library keeps its whitespace so `/* @__PURE__ */` annotations
             // survive for the consumer's tree-shaking (Vite `codegen: false`).
@@ -12337,8 +12427,31 @@ async fn build_library(
                     top_level_var: Some(true),
                     // `output.name` is spread over `build.lib.name` in Vite.
                     name: out_ov.name.clone().or_else(|| lib.name.clone()),
-                    external: (!externals.is_empty())
-                        .then(|| rolldown::IsExternal::StringOrRegex(externals.clone())),
+                    // A package: tsdown's dependency rule, asked per
+                    // specifier; a library: the config's `external` list.
+                    external: match package {
+                        Some(p) => Some(package_externals(&p.externals)),
+                        None => (!externals.is_empty())
+                            .then(|| rolldown::IsExternal::StringOrRegex(externals.clone())),
+                    },
+                    // tsdown: `platform` as configured (`node` by default), and
+                    // `node` for the cjs file whatever it says; Vite: rolldown's
+                    // browser default.
+                    platform: package.map(|p| {
+                        if fmt == "cjs" {
+                            rolldown::Platform::Node
+                        } else {
+                            match p.platform {
+                                oj_config::PackagePlatform::Node => rolldown::Platform::Node,
+                                oj_config::PackagePlatform::Browser => rolldown::Platform::Browser,
+                                oj_config::PackagePlatform::Neutral => rolldown::Platform::Neutral,
+                            }
+                        }
+                    }),
+                    treeshake: package
+                        .and_then(|p| p.treeshake)
+                        .map(rolldown_common::TreeshakeOptions::Boolean)
+                        .unwrap_or_default(),
                     banner: addon_option(out_ov.banner.clone()),
                     footer: addon_option(out_ov.footer.clone()),
                     intro: addon_option(out_ov.intro.clone()),
@@ -12363,7 +12476,7 @@ async fn build_library(
                         rolldown_common::PreserveEntrySignatures::Strict,
                     ),
                     entry_filenames: Some(entry_file.into()),
-                    chunk_filenames: Some(format!("[name]-[hash].{ext}").into()),
+                    chunk_filenames: Some(chunk_file.into()),
                     asset_filenames: Some("[name].[ext]".to_string().into()),
                     code_splitting: matches!(fmt.as_str(), "umd" | "iife")
                         .then_some(rolldown_common::CodeSplittingMode::Bool(false)),
@@ -12383,15 +12496,23 @@ async fn build_library(
                     define: Some({
                         // `import.meta.env.BASE_URL` is the resolved base for a
                         // library build too (config.ts: `BASE_URL: resolvedBase`).
-                        let mut pairs = app_env.import_meta_env_defines(
-                            oj_env::get(),
-                            &env_delta,
-                            &vite_base_url(config.base.as_deref().unwrap_or("/")),
-                            false,
-                        );
+                        // A package (tsdown) defines nothing of Vite's: its
+                        // `import.meta.env` and `import.meta.hot` reads are the
+                        // consumer's to resolve.
+                        let mut pairs = if package.is_some() {
+                            Vec::new()
+                        } else {
+                            let mut pairs = app_env.import_meta_env_defines(
+                                oj_env::get(),
+                                &env_delta,
+                                &vite_base_url(config.base.as_deref().unwrap_or("/")),
+                                false,
+                            );
+                            pairs.push(import_meta_hot_define());
+                            pairs.push(("import.meta.env.*".into(), "undefined".into()));
+                            pairs
+                        };
                         pairs.push(node_env_identity_define());
-                        pairs.push(import_meta_hot_define());
-                        pairs.push(("import.meta.env.*".into(), "undefined".into()));
                         pairs.extend(oj_config::config_defines(config));
                         pairs.extend(oj_config::environment_defines(config, "client"));
                         pairs.extend(plugin_defines.iter().cloned());
@@ -12411,6 +12532,14 @@ async fn build_library(
             for asset in &output.assets {
                 if let rolldown_common::Output::Chunk(c) = asset {
                     emitted.push((c.filename.to_string(), c.code.len()));
+                    if package.is_some() {
+                        bundled_deps.extend(
+                            c.modules
+                                .keys
+                                .iter()
+                                .filter_map(|m| node_modules_package_of(m.as_ref())),
+                        );
+                    }
                 }
             }
         }
@@ -12471,7 +12600,39 @@ async fn build_library(
     }
     write_stylex_fallback(out_dir, stylex_css, &mut emitted)?;
 
-    println!("oj build (library): {}", out_dir.display());
+    match package {
+        Some(pkg) => {
+            // tsdown's `deps.onlyBundle`: a node_modules package in the bundle
+            // that the list does not name fails the build.
+            if let Some(allowed) = &pkg.only_bundle {
+                let strays: Vec<&String> = bundled_deps
+                    .iter()
+                    .filter(|dep| !allowed.iter().any(|p| p.matches(dep)))
+                    .collect();
+                if !strays.is_empty() {
+                    bail!(
+                        "oj build (package): {} bundled from node_modules but not in package.deps.onlyBundle; add {} there, declare {} as a dependency or peer dependency, or list {} under deps.neverBundle",
+                        strays.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "),
+                        if strays.len() == 1 { "it" } else { "them" },
+                        if strays.len() == 1 { "it" } else { "them" },
+                        if strays.len() == 1 { "it" } else { "them" },
+                    );
+                }
+            }
+            copy_package_files(pkg, &mut emitted)?;
+            if pkg.dts {
+                build_warning(
+                    "oj build (package): (!) `dts` is not written yet: the build emits no declaration files. Run `oj typecheck -p tsconfig.json --emitDeclarationOnly --outDir dist` for per-file declarations until it does."
+                        .to_string(),
+                );
+            }
+            match &pkg.label {
+                Some(label) => println!("oj build (package {label}): {}", out_dir.display()),
+                None => println!("oj build (package): {}", out_dir.display()),
+            }
+        }
+        None => println!("oj build (library): {}", out_dir.display()),
+    }
     print_build_report(
         &BuildReport {
             root,
@@ -12483,6 +12644,96 @@ async fn build_library(
         },
         &mut emitted,
     );
+    Ok(())
+}
+
+/// tsdown's dependency rule as rolldown's `external` function: the package
+/// build's [`oj_config::PackageExternals`], asked for the specifier as
+/// written and again for the resolved path.
+fn package_externals(externals: &oj_config::PackageExternals) -> rolldown::IsExternal {
+    let externals = Arc::new(externals.clone());
+    rolldown::IsExternal::Fn(Some(Arc::new(move |specifier, _importer, is_resolved| {
+        let external = externals.is_external(specifier, is_resolved);
+        Box::pin(async move { Ok(external) })
+    })))
+}
+
+/// The npm package a module under `node_modules` belongs to
+/// (`@scope/name` or `name`), from its path; None for the app's own module.
+fn node_modules_package_of(id: &str) -> Option<String> {
+    let id = id.replace('\\', "/");
+    let at = id.rfind("/node_modules/")?;
+    let rest = &id[at + "/node_modules/".len()..];
+    let name = oj_config::package_name_of_specifier(rest);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// tsdown's `copy`, after the bundle is written: a file goes to its
+/// destination, a directory with everything under it, a glob pattern each
+/// matching file (flattened under the destination unless `flatten: false`).
+fn copy_package_files(
+    pkg: &oj_config::PackageBuild,
+    emitted: &mut Vec<(String, usize)>,
+) -> anyhow::Result<()> {
+    fn copy_one(from: &Path, to: &Path, emitted: &mut Vec<(String, usize)>) -> anyhow::Result<()> {
+        if from.is_dir() {
+            fs::create_dir_all(to)?;
+            copy_public_dir(from, to)?;
+            return Ok(());
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let bytes = fs::copy(from, to)
+            .with_context(|| format!("copy {} to {}", from.display(), to.display()))?;
+        emitted.push((
+            to.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            bytes as usize,
+        ));
+        Ok(())
+    }
+    for entry in &pkg.copy {
+        let pattern = entry.from.to_string_lossy();
+        if pattern.contains(['*', '?', '[']) {
+            // The literal directory the pattern starts from: what a
+            // `flatten: false` copy keeps the matched files' paths under.
+            let glob_base: PathBuf = entry
+                .from
+                .components()
+                .take_while(|c| !c.as_os_str().to_string_lossy().contains(['*', '?', '[']))
+                .collect();
+            let mut any = false;
+            for file in glob::glob(&pattern)
+                .with_context(|| format!("package.copy: bad pattern {pattern}"))?
+                .flatten()
+            {
+                if !file.is_file() {
+                    continue;
+                }
+                any = true;
+                let base = file.file_name().map(PathBuf::from).unwrap_or_default();
+                let to = if entry.flatten {
+                    entry.dest_dir.join(&base)
+                } else {
+                    let rel = file.strip_prefix(&glob_base).unwrap_or(&base);
+                    entry.dest_dir.join(rel)
+                };
+                copy_one(&file, &to, emitted)?;
+            }
+            if !any {
+                build_warning(format!(
+                    "oj build (package): (!) copy: no file matches {pattern}"
+                ));
+            }
+            continue;
+        }
+        if !entry.from.exists() {
+            bail!("package.copy: {} does not exist", entry.from.display());
+        }
+        copy_one(&entry.from, &entry.to, emitted)?;
+    }
     Ok(())
 }
 
@@ -16023,6 +16274,236 @@ mod tests {
         .await
         .expect_err("umd needs build.lib.name");
         assert!(err.to_string().contains("build.lib.name"), "{err}");
+    }
+
+    /// A package root as the published packages look: a `type: module`
+    /// manifest with a dependency (`jose`, two subpaths) and a devDependency
+    /// (`tiny`), both installed, and two entries, one nested.
+    fn package_fixture(name: &str) -> PathBuf {
+        let root = scratch(name);
+        fs::create_dir_all(root.join("src/protocols/mcp")).unwrap();
+        fs::create_dir_all(root.join("node_modules/jose")).unwrap();
+        fs::create_dir_all(root.join("node_modules/tiny")).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"@x/pkg","type":"module","dependencies":{"jose":"^5"},"devDependencies":{"tiny":"*"},"exports":{".":{"types":"./dist/index.d.ts"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/jose/package.json"),
+            r#"{"name":"jose","type":"module","version":"5.0.0","exports":{".":"./index.js","./sub":"./sub.js"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/jose/index.js"),
+            "export const jose = 'JOSE_MAIN_BODY';\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/jose/sub.js"),
+            "export const sub = 'JOSE_SUB_BODY';\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/tiny/package.json"),
+            r#"{"name":"tiny","type":"module","version":"1.0.0","exports":"./index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/tiny/index.js"),
+            "export const tiny = 'TINY_BODY';\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/index.ts"),
+            "import { readFileSync } from \"node:fs\";\nimport { sub } from \"jose/sub\";\nimport { tiny } from \"tiny\";\nexport const readConfigFile = (p: string): string => readFileSync(p, \"utf8\") + sub + tiny;\nexport const version = __PKG_VERSION__;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/protocols/mcp/index.ts"),
+            "import { jose } from \"jose\";\nexport const protocol = jose;\n",
+        )
+        .unwrap();
+        // An app's vite.config beside the package: not the package's config,
+        // and never read (it would fail).
+        fs::write(
+            root.join("vite.config.mjs"),
+            "throw new Error('vite.config is not for a package build');\n",
+        )
+        .unwrap();
+        root
+    }
+
+    async fn build_root(root: &Path) -> anyhow::Result<()> {
+        build(
+            root.to_path_buf(),
+            Some("production"),
+            &tokio::runtime::Handle::current(),
+            CliOptions::default(),
+        )
+        .await
+    }
+
+    /// The `package` section builds as tsdown builds: entries named by their
+    /// path from the common directory, `.js`/`.cjs` under `fixedExtension:
+    /// false`, dependencies external with their subpaths, devDependencies
+    /// bundled, builtins kept, no minify, no `import.meta.env` rewrite, the
+    /// vite.config beside it ignored.
+    #[tokio::test]
+    async fn a_package_section_builds_with_tsdowns_names_extensions_and_dependency_rule() {
+        let root = package_fixture("pkg-dual");
+        fs::write(
+            root.join("oj.config.json"),
+            r#"{"package":{"entry":["src/index.ts","src/protocols/mcp/index.ts"],"format":["cjs","esm"],"fixedExtension":false,"define":{"__PKG_VERSION__":"\"1.2.3\""}}}"#,
+        )
+        .unwrap();
+        build_root(&root).await.expect("package build");
+        for f in [
+            "index.js",
+            "index.cjs",
+            "protocols/mcp/index.js",
+            "protocols/mcp/index.cjs",
+        ] {
+            assert!(root.join("dist").join(f).is_file(), "missing dist/{f}");
+        }
+        assert!(!root.join("dist/index2.js").exists(), "no stem collision");
+        let es = fs::read_to_string(root.join("dist/index.js")).unwrap();
+        assert!(es.contains("readFileSync"), "names kept, no minify:\n{es}");
+        assert!(
+            es.contains("from \"node:fs\""),
+            "a builtin stays an import:\n{es}"
+        );
+        assert!(
+            es.contains("from \"jose/sub\""),
+            "a dependency's subpath stays external:\n{es}"
+        );
+        assert!(
+            es.contains("TINY_BODY") && !es.contains("from \"tiny\""),
+            "a devDependency is bundled:\n{es}"
+        );
+        assert!(es.contains("\"1.2.3\""), "define applied:\n{es}");
+        assert!(!es.contains("JOSE_SUB_BODY"), "{es}");
+        let cjs = fs::read_to_string(root.join("dist/index.cjs")).unwrap();
+        assert!(
+            cjs.contains("require(\"jose/sub\")") && cjs.contains("require(\"node:fs\")"),
+            "{cjs}"
+        );
+        assert!(
+            cjs.contains("readFileSync"),
+            "cjs not minified either:\n{cjs}"
+        );
+        let nested = fs::read_to_string(root.join("dist/protocols/mcp/index.js")).unwrap();
+        assert!(
+            nested.contains("from \"jose\"") && !nested.contains("JOSE_MAIN_BODY"),
+            "{nested}"
+        );
+    }
+
+    /// `deps.alwaysBundle` inlines a dependency, `deps.neverBundle` keeps a
+    /// devDependency out, and `deps.onlyBundle` fails the build over a
+    /// node_modules package it does not name.
+    #[tokio::test]
+    async fn package_deps_lists_override_the_manifest_and_only_bundle_checks_the_bundle() {
+        let root = package_fixture("pkg-deps");
+        fs::write(
+            root.join("oj.config.json"),
+            r#"{"package":{"entry":"src/index.ts","fixedExtension":false,"define":{"__PKG_VERSION__":"0"},"deps":{"alwaysBundle":["jose"],"neverBundle":["tiny"]}}}"#,
+        )
+        .unwrap();
+        build_root(&root).await.expect("package build");
+        let es = fs::read_to_string(root.join("dist/index.js")).unwrap();
+        assert!(
+            es.contains("JOSE_SUB_BODY"),
+            "alwaysBundle covers the subpath:\n{es}"
+        );
+        assert!(
+            es.contains("from \"tiny\"") && !es.contains("TINY_BODY"),
+            "neverBundle:\n{es}"
+        );
+
+        fs::write(
+            root.join("oj.config.json"),
+            r#"{"package":{"entry":"src/index.ts","define":{"__PKG_VERSION__":"0"},"deps":{"onlyBundle":["other"]}}}"#,
+        )
+        .unwrap();
+        let err = build_root(&root)
+            .await
+            .expect_err("tiny is bundled but not allowed");
+        assert!(
+            err.to_string().contains("`tiny`") && err.to_string().contains("onlyBundle"),
+            "{err}"
+        );
+
+        fs::write(
+            root.join("oj.config.json"),
+            r#"{"package":{"entry":"src/index.ts","define":{"__PKG_VERSION__":"0"},"deps":{"onlyBundle":["tiny"]}}}"#,
+        )
+        .unwrap();
+        build_root(&root).await.expect("tiny is allowed");
+        assert!(
+            root.join("dist/index.mjs").is_file(),
+            "fixedExtension defaults on under node"
+        );
+    }
+
+    /// A list builds in order (the second with `clean: false` keeps the
+    /// first's files), `copy` runs after each, an iife takes `globalName`,
+    /// `minify` and `outputOptions.entryFileNames`, and the TS config form reads.
+    #[tokio::test]
+    async fn a_package_list_builds_in_order_and_an_iife_takes_its_name() {
+        let root = package_fixture("pkg-list");
+        fs::write(root.join("README.md"), "# pkg\n").unwrap();
+        fs::write(root.join("src/types.d.ts"), "export type T = 1;\n").unwrap();
+        fs::write(root.join("stale.txt"), "x").unwrap();
+        fs::create_dir_all(root.join("dist")).unwrap();
+        fs::write(root.join("dist/stale.js"), "old").unwrap();
+        fs::write(
+            root.join("oj.config.ts"),
+            "const version: string = \"9.9.9\";\nexport default { package: [\n  { entry: \"src/index.ts\", define: { __PKG_VERSION__: JSON.stringify(version) }, copy: [\"README.md\", { from: \"src/types.d.ts\", to: \"dist/types\" }] },\n  { name: \"workerd\", entry: { \"index.workerd\": \"src/index.ts\" }, clean: false, platform: \"browser\", define: { __PKG_VERSION__: \"0\" } },\n] };\n",
+        )
+        .unwrap();
+        build_root(&root).await.expect("package list build");
+        assert!(
+            !root.join("dist/stale.js").exists(),
+            "the first build cleans"
+        );
+        assert!(
+            root.join("dist/index.mjs").is_file(),
+            "node platform: .mjs by default"
+        );
+        assert!(
+            root.join("dist/index.workerd.js").is_file(),
+            "browser platform: .js, and clean: false kept the first build"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dist/README.md")).unwrap(),
+            "# pkg\n"
+        );
+        assert!(root.join("dist/types/types.d.ts").is_file());
+        let es = fs::read_to_string(root.join("dist/index.mjs")).unwrap();
+        assert!(es.contains("\"9.9.9\""), "the TS config's value:\n{es}");
+
+        let root = scratch("pkg-iife");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"sign-in","type":"module"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/global.ts"),
+            "const longVariableName = (a: number, b: number) => a + b;\n(globalThis as any).LovableID = { add: longVariableName };\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("oj.config.json"),
+            r#"{"package":{"entry":["src/global.ts"],"format":["iife"],"globalName":"LovableID","minify":true,"outputOptions":{"entryFileNames":"lovable.signin.js"},"dts":false,"target":false}}"#,
+        )
+        .unwrap();
+        build_root(&root).await.expect("iife build");
+        let js = fs::read_to_string(root.join("dist/lovable.signin.js")).unwrap();
+        assert!(!js.contains("longVariableName"), "minified:\n{js}");
+        assert!(!root.join("dist/global.iife.js").exists());
     }
 
     /// Vite's `bundleWorkerEntry`: a `?worker&inline` bundle is built under the
