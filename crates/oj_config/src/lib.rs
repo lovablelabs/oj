@@ -41,7 +41,8 @@ pub use optimize::{
 };
 pub use package::{
     common_directory, js_extension, named_entries, normalized_formats, package_builds,
-    package_name_of_specifier, CopyEntry, PackageBuild, PackageExternals, PackagePlatform, Pattern,
+    package_name_of_specifier, CopyEntry, PackageBuild, PackageExternals, PackagePlatform,
+    PackagePlugins, Pattern,
 };
 pub use resolve::{
     environment_dedupe, environment_extensions, environment_main_fields,

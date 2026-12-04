@@ -53,6 +53,20 @@ pub struct PackageBuild {
     pub only_bundle: Option<Vec<Pattern>>,
     /// `treeshake` as written; unset is rolldown's default (on).
     pub treeshake: Option<bool>,
+    /// `plugins`: the module the build's plugin host loads.
+    pub plugins: PackagePlugins,
+}
+
+/// Where a package build's plugins come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackagePlugins {
+    /// `oj.plugins.mjs` beside the config when there is one (or the command
+    /// line's `--config`).
+    Default,
+    /// `plugins: false`: none, whatever sits beside the config.
+    None,
+    /// `plugins: "<file>"`: that module, resolved against the root.
+    File(PathBuf),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,6 +355,26 @@ fn resolve_package(
         .and_then(|o| o.get("entryFileNames"))
         .and_then(|v| v.as_str())
         .map(String::from);
+    let plugins = match &p.plugins {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(true)) => {
+            PackagePlugins::Default
+        }
+        Some(serde_json::Value::Bool(false)) => PackagePlugins::None,
+        Some(serde_json::Value::String(file)) => {
+            let path = root.join(file);
+            if !path.is_file() {
+                return Err(format!(
+                    "package.plugins: `{file}` is not a file under the root"
+                ));
+            }
+            PackagePlugins::File(path)
+        }
+        Some(other) => {
+            return Err(format!(
+                "package.plugins: a plugins module path or false, found {other}"
+            ))
+        }
+    };
     let dts = match &p.dts {
         None | Some(serde_json::Value::Null) => manifest.is_some_and(manifest_has_types),
         Some(serde_json::Value::Bool(b)) => *b,
@@ -398,6 +432,7 @@ fn resolve_package(
             .cloned(),
         only_bundle,
         treeshake: p.treeshake,
+        plugins,
     })
 }
 
@@ -873,5 +908,46 @@ mod tests {
         );
         assert!(package_builds(&cfg(r#"{"package":[]}"#), root.path()).is_err());
         assert!(package_builds(&cfg(r#"{"package":{"platform":"deno"}}"#), root.path()).is_err());
+    }
+
+    #[test]
+    fn plugins_name_a_module_under_the_root_or_none() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"p","type":"module"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("build")).unwrap();
+        std::fs::write(
+            root.path().join("build/oj.plugins.cli.mjs"),
+            "export default [];\n",
+        )
+        .unwrap();
+        let builds = package_builds(
+            &cfg(
+                r#"{"package":[{"name":"lib"},{"name":"cli","plugins":"build/oj.plugins.cli.mjs","clean":false},{"name":"bare","plugins":false,"clean":false}]}"#,
+            ),
+            root.path(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(builds[0].plugins, PackagePlugins::Default);
+        assert_eq!(
+            builds[1].plugins,
+            PackagePlugins::File(root.path().join("build/oj.plugins.cli.mjs"))
+        );
+        assert_eq!(builds[2].plugins, PackagePlugins::None);
+        let err = package_builds(
+            &cfg(r#"{"package":{"plugins":"missing.mjs"}}"#),
+            root.path(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("package.plugins") && err.contains("missing.mjs"),
+            "{err}"
+        );
+        let err = package_builds(&cfg(r#"{"package":{"plugins":3}}"#), root.path()).unwrap_err();
+        assert!(err.contains("package.plugins"), "{err}");
     }
 }

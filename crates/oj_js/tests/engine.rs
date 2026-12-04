@@ -964,3 +964,26 @@ async fn a_spawn_of_the_own_executable_keeps_its_arguments() {
     assert_eq!(value["listed"], serde_json::json!(true), "{value}");
     assert_eq!(value["status"], serde_json::json!(0), "{value}");
 }
+
+/// A `.ts` module of the app's own (a plugins module's helper) loads with
+/// its types stripped, as Node 24 loads it.
+#[tokio::test]
+async fn a_typescript_module_of_the_app_loads_with_its_types_stripped() {
+    let root = app_root();
+    std::fs::create_dir_all(root.path().join("scripts")).unwrap();
+    std::fs::write(
+        root.path().join("scripts/plug.ts"),
+        "export const plugin = (name: string): { name: string } => ({ name: name as string });\nexport enum Kind { A = 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("job.mjs"),
+        "import { plugin, Kind } from \"./scripts/plug.ts\";\nexport default plugin(\"ts\").name + Kind.A;\n",
+    )
+    .unwrap();
+    let engine = engine(root.path());
+    let value = within(engine.eval(EvalInput::Path(PathBuf::from("job.mjs")), None))
+        .await
+        .unwrap();
+    assert_eq!(value, serde_json::json!("ts1"));
+}

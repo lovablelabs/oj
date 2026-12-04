@@ -834,6 +834,9 @@ pub struct PackageConfig {
     pub tsconfig: Option<String>,
     /// Default true.
     pub treeshake: Option<bool>,
+    /// The plugins module this build runs, a path from the root
+    /// (`oj.plugins.mjs` beside the config by default); `false` for none.
+    pub plugins: Option<serde_json::Value>,
 }
 
 /// tsdown's `deps`: which dependencies the bundle keeps as imports.

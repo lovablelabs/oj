@@ -7711,8 +7711,18 @@ type EarlyHosts = std::collections::HashMap<PathBuf, (String, Arc<PluginHost>)>;
 static EARLY_BUILD_HOSTS: std::sync::LazyLock<std::sync::Mutex<EarlyHosts>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Where a build's plugins come from.
+#[derive(Clone, Copy)]
+enum PluginsFrom<'a> {
+    /// `--config` when named, else `oj.plugins.mjs` beside the root, else a
+    /// vite.config (`oj_server::plugins::plugin_source`).
+    Probe(Option<&'a Path>),
+    /// A package build's own module (`package.plugins`).
+    File(&'a Path),
+}
+
 async fn user_plugin_host(
-    config_file: Option<&Path>,
+    plugins: PluginsFrom<'_>,
     root: &Path,
     base: &str,
     define: &serde_json::Value,
@@ -7726,12 +7736,18 @@ async fn user_plugin_host(
             return Ok(early.remove(root).map(|(_, host)| host));
         }
     }
-    let Some(source) = oj_server::plugins::plugin_source(root, config_file) else {
-        return Ok(None);
+    let source = match plugins {
+        PluginsFrom::File(p) => oj_server::plugins::PluginSource::OjPlugins(p.to_path_buf()),
+        PluginsFrom::Probe(config_file) => {
+            match oj_server::plugins::plugin_source(root, config_file) {
+                Some(source) => source,
+                None => return Ok(None),
+            }
+        }
     };
     let (file, plugins_format, label) = match source {
         oj_server::plugins::PluginSource::OjPlugins(p) => {
-            let label = p.file_name().unwrap().to_string_lossy().into_owned();
+            let label = p.strip_prefix(root).unwrap_or(&p).display().to_string();
             (p, "oj", label)
         }
         oj_server::plugins::PluginSource::ViteConfig(p) => (p, "vite", "vite.config".to_string()),
@@ -8149,7 +8165,7 @@ pub async fn build(
         "client"
     };
     let first_host = user_plugin_host(
-        cli.config.as_deref(),
+        PluginsFrom::Probe(cli.config.as_deref()),
         &root,
         &if host_env == "ssr" {
             config.base.clone().unwrap_or_else(|| "/".into())
@@ -8265,7 +8281,7 @@ pub async fn build(
     // Before the pages: their `order: "pre"` transformIndexHtml hooks run as
     // each page is read.
     let plugin_host = user_plugin_host(
-        cli.config.as_deref(),
+        PluginsFrom::Probe(cli.config.as_deref()),
         &root,
         &base,
         &serde_json::json!(config.define),
@@ -11032,7 +11048,7 @@ pub(crate) async fn build_ssr(
     let is_production = app_env.is_production();
     let ssr_base = vite_ssr_base_url(config.base.as_deref().unwrap_or("/"));
     let plugin_host = user_plugin_host(
-        cli.config.as_deref(),
+        PluginsFrom::Probe(cli.config.as_deref()),
         root,
         &ssr_base,
         &serde_json::json!(config.define),
@@ -11962,7 +11978,7 @@ async fn build_client_entry(
     let client_base = decoded_base(config.base.as_deref().unwrap_or("/"))?;
     let assets_dir = oj_config::build_assets_dir(config);
     let plugin_host = user_plugin_host(
-        cli.config.as_deref(),
+        PluginsFrom::Probe(cli.config.as_deref()),
         root,
         &client_base,
         &serde_json::json!(config.define),
@@ -12154,22 +12170,30 @@ async fn build_library(
     // Vite builds a library with the app's plugins, as any build. A package
     // build reads `oj.plugins.mjs` (or `--config`), never a vite.config that
     // happens to sit beside it: that one configures the app, not the package.
-    let plugin_host = if package.is_some()
-        && cli.config.is_none()
-        && oj_server::plugins::plugins_file(root).is_none()
-    {
-        None
-    } else {
-        user_plugin_host(
-            cli.config.as_deref(),
-            root,
-            &normalize_base(config.base.as_deref().unwrap_or("/")),
-            &serde_json::json!(config.define),
-            &serde_json::json!(config.environments),
-            "client",
-            mode,
-        )
-        .await?
+    // `package.plugins` names another module for one build, or none.
+    let package_plugins = package.map(|p| &p.plugins);
+    let plugin_host = match package_plugins {
+        Some(oj_config::PackagePlugins::None) => None,
+        Some(oj_config::PackagePlugins::Default)
+            if cli.config.is_none() && oj_server::plugins::plugins_file(root).is_none() =>
+        {
+            None
+        }
+        _ => {
+            user_plugin_host(
+                match package_plugins {
+                    Some(oj_config::PackagePlugins::File(file)) => PluginsFrom::File(file),
+                    _ => PluginsFrom::Probe(cli.config.as_deref()),
+                },
+                root,
+                &normalize_base(config.base.as_deref().unwrap_or("/")),
+                &serde_json::json!(config.define),
+                &serde_json::json!(config.environments),
+                "client",
+                mode,
+            )
+            .await?
+        }
     };
     install_build_resolvers(&plugin_host, root, config, "client");
     // The plugins' config() hooks' `define` and env changes, as for any build.
@@ -12434,11 +12458,18 @@ async fn build_library(
                     ),
                     cwd: Some(root.to_path_buf()),
                     dir: Some(out_dir.display().to_string()),
-                    resolve: rolldown_resolve_for(root, config, "client", is_production),
+                    // A package resolves as tsdown leaves rolldown to: the
+                    // platform.s own conditions and main fields, no `browser`
+                    // field map under `node`. A library takes Vite's client
+                    // resolve, as any Vite build.
+                    resolve: match package {
+                        Some(_) => None,
+                        None => rolldown_resolve_for(root, config, "client", is_production),
+                    },
                     tsconfig: build_tsconfig(config),
                     format: Some(format),
                     // Vite's `topLevelVar: true`, on every build's output.
-                    top_level_var: Some(true),
+                    top_level_var: package.is_none().then_some(true),
                     // `output.name` is spread over `build.lib.name` in Vite.
                     name: out_ov.name.clone().or_else(|| lib.name.clone()),
                     // A package: tsdown's dependency rule, asked per
@@ -12547,6 +12578,16 @@ async fn build_library(
                 if let rolldown_common::Output::Chunk(c) = asset {
                     emitted.push((c.filename.to_string(), c.code.len()));
                     if package.is_some() {
+                        // tsdown's shebang plugin: an entry whose code
+                        // starts with `#!` (a `bin`) is made executable.
+                        #[cfg(unix)]
+                        if c.is_entry && c.code.starts_with("#!") {
+                            use std::os::unix::fs::PermissionsExt;
+                            fs::set_permissions(
+                                out_dir.join(c.filename.as_str()),
+                                fs::Permissions::from_mode(0o755),
+                            )?;
+                        }
                         bundled_deps.extend(
                             c.modules
                                 .keys
@@ -16332,12 +16373,14 @@ mod tests {
         .unwrap();
         fs::write(
             root.join("node_modules/tiny/package.json"),
-            r#"{"name":"tiny","type":"module","version":"1.0.0","exports":"./index.js"}"#,
+            r#"{"name":"tiny","type":"module","version":"1.0.0","exports":"./index.js","browser":{"os":false}}"#,
         )
         .unwrap();
+        // `os` is a builtin under platform `node`; the `browser` field map
+        // (`false`) is a browser build's, which tsdown never applies.
         fs::write(
             root.join("node_modules/tiny/index.js"),
-            "export const tiny = 'TINY_BODY';\n",
+            "import { platform } from \"os\";\nexport const tiny = 'TINY_BODY' + platform();\n",
         )
         .unwrap();
         fs::write(
@@ -16406,6 +16449,10 @@ mod tests {
         assert!(
             es.contains("TINY_BODY") && !es.contains("from \"tiny\""),
             "a devDependency is bundled:\n{es}"
+        );
+        assert!(
+            es.contains("from \"os\""),
+            "the builtin a browser field maps away stays, as under platform node:\n{es}"
         );
         assert!(es.contains("\"1.2.3\""), "define applied:\n{es}");
         assert!(!es.contains("JOSE_SUB_BODY"), "{es}");
@@ -16799,6 +16846,148 @@ mod tests {
         let js = fs::read_to_string(root.join("dist/lovable.signin.js")).unwrap();
         assert!(!js.contains("longVariableName"), "minified:\n{js}");
         assert!(!root.join("dist/global.iife.js").exists());
+    }
+
+    /// Plugins per build: `oj.plugins.mjs` beside the config serves every
+    /// build that names none (a `\0` virtual module from resolveId/load, a
+    /// `config()` hook's define), `plugins: "<file>"` runs that module instead
+    /// (a resolveId swap of a relative import, a transform with
+    /// addWatchFile, a generateBundle that reads the bundle's `moduleIds` and
+    /// emits an asset by name), and `plugins: false` runs none.
+    #[tokio::test]
+    async fn package_plugins_come_from_the_default_module_the_one_named_or_none() {
+        let root = package_fixture("pkg-plugins");
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(
+            root.join("src/index.ts"),
+            "import { grpc } from \"./grpc\";\nimport nodes from \"virtual:mark\";\nimport { tiny } from \"tiny\";\nexport const version = __PKG_VERSION__;\nexport const mark = nodes;\nexport const transport = grpc + tiny;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/grpc.ts"),
+            "export const grpc = \"GRPC_REAL\";\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/grpc.unsupported.ts"),
+            "export const grpc = \"GRPC_UNSUPPORTED\";\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/plain.ts"),
+            "#!/usr/bin/env node\nexport const version = __PKG_VERSION__;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("oj.plugins.mjs"),
+            r#"export default [{
+  name: "mark",
+  config() { return { define: { __PKG_VERSION__: JSON.stringify("9.9.9") } }; },
+  resolveId: (id) => (id === "virtual:mark" ? "\0virtual:mark" : null),
+  load(id) { return id === "\0virtual:mark" ? "export default ['MARK_NODES'];" : null; },
+}];
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("build/oj.plugins.workerd.mjs"),
+            r#"import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import shared from "../oj.plugins.mjs";
+const unsupported = fileURLToPath(new URL("../src/grpc.unsupported.ts", import.meta.url));
+export default [
+  ...shared,
+  { name: "grpc-unsupported", resolveId: (source) => (source === "./grpc" ? unsupported : null) },
+  {
+    name: "notices",
+    transform(_code, id) {
+      if (id.endsWith("/src/index.ts")) this.addWatchFile(id);
+      return null;
+    },
+    generateBundle(_options, bundle) {
+      const names = new Set();
+      for (const chunk of Object.values(bundle)) {
+        for (const id of chunk.moduleIds ?? []) {
+          const at = id.lastIndexOf("/node_modules/");
+          if (at < 0) continue;
+          const dir = id.slice(0, at) + "/node_modules/" + id.slice(at + "/node_modules/".length).split("/")[0];
+          const manifest = JSON.parse(readFileSync(dir + "/package.json", "utf8"));
+          names.add(`${manifest.name}@${manifest.version}`);
+        }
+      }
+      this.emitFile({ type: "asset", fileName: "THIRD_PARTY_NOTICES", source: [...names].sort().join("\n") + "\n" });
+    },
+  },
+];
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("oj.config.json"),
+            r#"{"package":[
+  {"name":"lib","entry":["src/index.ts"],"format":["cjs","esm"],"fixedExtension":false,"dts":false},
+  {"name":"workerd","entry":{"index.workerd":"src/index.ts"},"format":"esm","fixedExtension":false,"dts":false,"clean":false,"plugins":"build/oj.plugins.workerd.mjs"},
+  {"name":"bare","entry":{"plain":"src/plain.ts"},"format":"esm","fixedExtension":false,"dts":false,"clean":false,"plugins":false}
+]}"#,
+        )
+        .unwrap();
+        build_root(&root).await.expect("package list with plugins");
+
+        for f in ["index.js", "index.cjs"] {
+            let js = fs::read_to_string(root.join("dist").join(f)).unwrap();
+            assert!(
+                js.contains("MARK_NODES") && !js.contains("from \"virtual:mark\""),
+                "{f}: the virtual module is inlined:\n{js}"
+            );
+            assert!(js.contains("\"9.9.9\""), "{f}: the config() define:\n{js}");
+            assert!(
+                js.contains("GRPC_REAL") && !js.contains("GRPC_UNSUPPORTED"),
+                "{f}: the default module has no swap:\n{js}"
+            );
+        }
+        let workerd = fs::read_to_string(root.join("dist/index.workerd.js")).unwrap();
+        assert!(
+            workerd.contains("GRPC_UNSUPPORTED") && !workerd.contains("GRPC_REAL"),
+            "the named module's resolveId swaps ./grpc:\n{workerd}"
+        );
+        assert!(
+            workerd.contains("MARK_NODES") && workerd.contains("\"9.9.9\""),
+            "the shared plugins run there too:\n{workerd}"
+        );
+        let notices = fs::read_to_string(root.join("dist/THIRD_PARTY_NOTICES"))
+            .expect("generateBundle's asset is written by its fileName");
+        assert_eq!(
+            notices, "tiny@1.0.0\n",
+            "moduleIds name the bundled devDependency, not the external one"
+        );
+        let plain = fs::read_to_string(root.join("dist/plain.js")).unwrap();
+        assert!(
+            plain.contains("__PKG_VERSION__") && !plain.contains("9.9.9"),
+            "`plugins: false` runs no plugin, the default module included:\n{plain}"
+        );
+        assert!(plain.starts_with("#!/usr/bin/env node\n"), "{plain}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(root.join("dist/plain.js"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o111,
+                0o111,
+                "a shebang entry is executable: {mode:o}"
+            );
+            let lib = fs::metadata(root.join("dist/index.js"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(lib & 0o111, 0, "the others are not: {lib:o}");
+        }
+        assert!(
+            root.join("dist/index.js").is_file(),
+            "the later builds kept the first's files (clean: false)"
+        );
     }
 
     /// Vite's `bundleWorkerEntry`: a `?worker&inline` bundle is built under the
