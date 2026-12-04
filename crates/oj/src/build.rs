@@ -16493,13 +16493,37 @@ mod tests {
         .unwrap();
         fs::write(
             root.join("tsconfig.json"),
-            r#"{"compilerOptions":{"target":"ES2022","module":"ESNext","moduleResolution":"bundler","strict":true,"declaration":true,"declarationMap":true,"skipLibCheck":true,"lib":["ES2022"],"types":[]},"include":["src","scripts"]}"#,
+            // `declarationDir` and `noEmitOnError` are the package's for
+            // tsc; the package build overrides both. Comments and a trailing
+            // comma, as tsc reads them.
+            "// the package's tsconfig\n{\"compilerOptions\":{\"target\":\"ES2022\",\"module\":\"ESNext\",\"moduleResolution\":\"bundler\",\"strict\":true,\"declaration\":true,\"declarationMap\":true,\"declarationDir\":\"types-out\",\"noEmitOnError\":true,\"skipLibCheck\":true,\"lib\":[\"ES2022\"],},\"include\":[\"src\",\"scripts\"]}",
+        )
+        .unwrap();
+        // An ambient declaration the tsconfig includes and nothing imports:
+        // part of the program all the same.
+        fs::write(
+            root.join("src/env.d.ts"),
+            "declare module \"*.txt\" { const text: string; export default text; }\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/banner.txt"), "hi").unwrap();
+        // An `@types` package under the root, included by default as tsc
+        // includes it: the project file sits in the root for that.
+        fs::create_dir_all(root.join("node_modules/@types/node")).unwrap();
+        fs::write(
+            root.join("node_modules/@types/node/package.json"),
+            r#"{"name":"@types/node","version":"1.0.0","types":"index.d.ts"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/@types/node/index.d.ts"),
+            "declare module \"node:fs\" { export function readFileSync(p: string, e: string): string; }\n",
         )
         .unwrap();
         fs::write(root.join("src/types.ts"), "export type Id = string & { __id: true };\nexport interface Options { retries: number }\n").unwrap();
         fs::write(
             root.join("src/util/index.ts"),
-            "export const twice = (n: number): number => n * 2;\n",
+            "import { readFileSync } from \"node:fs\";\nimport text from \"../banner.txt\";\nexport const twice = (n: number): number => n * 2;\nexport const banner = readFileSync(\"banner.txt\", \"utf8\");\nexport const greeting = text;\n",
         )
         .unwrap();
         fs::write(
@@ -16591,13 +16615,95 @@ mod tests {
         // cannot emit fails the build.
         fs::write(
             root.join("src/util/index.ts"),
-            "export const twice = (n: number): string => n * 2;\n",
+            "import { readFileSync } from \"node:fs\";\nimport text from \"../banner.txt\";\nexport const twice = (n: number): string => n * 2;\nexport const banner = readFileSync(\"banner.txt\", \"utf8\");\nexport const greeting = text;\n",
         )
         .unwrap();
         build_root(&root)
             .await
             .expect("declarations despite a type error, as under tsdown");
         assert!(root.join("dist/util/index.d.mts").is_file());
+        let util = fs::read_to_string(root.join("dist/util/index.d.mts")).unwrap();
+        assert!(
+            util.contains("banner: string"),
+            "`node:fs` resolved through @types/node under the root:\n{util}"
+        );
+        assert!(
+            util.contains("greeting: string"),
+            "the ambient `*.txt` module from the tsconfig's env.d.ts:\n{util}"
+        );
+        assert!(
+            !root.join("types-out").exists() && !root.join("dist/env.d.ts").exists(),
+            "declarationDir is the outDir's, and an ambient file is not emitted"
+        );
+        assert!(
+            !util.contains("sourceMappingURL"),
+            "a twin names no map:\n{util}"
+        );
+
+        // A JavaScript package that publishes hand-written types: nothing to
+        // emit, no failure.
+        let root = scratch("pkg-dts-js");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"@x/plain-js","type":"module","types":"./dist/index.d.ts"}"#,
+        )
+        .unwrap();
+        fs::write(root.join("src/index.js"), "export const a = 1;\n").unwrap();
+        fs::write(
+            root.join("src/index.d.ts"),
+            "export declare const a: number;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("oj.config.json"),
+            r#"{"package":{"entry":"src/index.js","copy":["src/index.d.ts"]}}"#,
+        )
+        .unwrap();
+        build_root(&root).await.expect("a JS package builds");
+        assert!(root.join("dist/index.mjs").is_file() && root.join("dist/index.d.ts").is_file());
+
+        // A module above the entries' common directory: its declaration
+        // would land above outDir, so the build refuses and leaves nothing.
+        let root = scratch("pkg-dts-outside");
+        fs::create_dir_all(root.join("src/cli")).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"@x/cli","type":"module"}"#,
+        )
+        .unwrap();
+        fs::write(root.join("src/util.ts"), "export const u = 1;\n").unwrap();
+        fs::write(
+            root.join("src/cli/main.ts"),
+            "export { u } from \"../util\";\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("oj.config.json"),
+            r#"{"package":{"entry":{"cli/main":"src/cli/main.ts"},"dts":true}}"#,
+        )
+        .unwrap();
+        let err = build_root(&root)
+            .await
+            .expect_err("a module outside the entries' directory");
+        assert!(
+            err.to_string().contains("`src/util.ts`")
+                && err
+                    .to_string()
+                    .contains("outside the entries' common directory `src/cli`")
+                || err
+                    .to_string()
+                    .contains("outside the entries' common directory src/cli"),
+            "{err}"
+        );
+        assert!(
+            !root.join("util.d.ts").exists(),
+            "the stray declaration is removed"
+        );
+        assert!(
+            root.join("dist/cli/main.mjs").is_file(),
+            "the JS was written before"
+        );
     }
 
     /// A list builds in order (the second with `clean: false` keeps the

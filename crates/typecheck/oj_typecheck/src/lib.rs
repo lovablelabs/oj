@@ -640,21 +640,26 @@ pub struct TscRun {
 /// a caller that drives tsc as a step of its own (a package build's
 /// declaration emit) and reports in its own words.
 pub fn tsc_captured(args: Vec<String>) -> TscRun {
-    let output = Arc::new(std::sync::Mutex::new(String::new()));
-    let written = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (out, wrote) = (Arc::clone(&output), Arc::clone(&written));
+    // One system for the process (the driver wants a `'static` one), its
+    // buffers emptied per run; runs take turns on them.
+    static SYS: std::sync::OnceLock<&'static CapturingSys> = std::sync::OnceLock::new();
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let sys: &'static CapturingSys = SYS.get_or_init(|| Box::leak(Box::new(CapturingSys::new())));
+    sys.output.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    sys.written
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     let status = std::thread::Builder::new()
         .name("tsc".to_string())
         .stack_size(TSC_STACK)
-        .spawn(move || {
-            let sys: &'static CapturingSys = Box::leak(Box::new(CapturingSys::new(out, wrote)));
-            execute::command_line(sys, args).status
-        })
+        .spawn(move || execute::command_line(sys, args).status)
         .expect("spawn the tsc thread")
         .join()
         .unwrap_or(tsc::ExitStatus::NotImplemented);
-    let output = std::mem::take(&mut *output.lock().unwrap_or_else(|e| e.into_inner()));
-    let written = std::mem::take(&mut *written.lock().unwrap_or_else(|e| e.into_inner()));
+    let output = std::mem::take(&mut *sys.output.lock().unwrap_or_else(|e| e.into_inner()));
+    let written = std::mem::take(&mut *sys.written.lock().unwrap_or_else(|e| e.into_inner()));
     TscRun {
         status: status as u8,
         output,
@@ -669,27 +674,30 @@ struct CapturingSys {
     inner: sys::OsSys,
     fs: Arc<dyn FS>,
     output: Arc<std::sync::Mutex<String>>,
+    written: Arc<std::sync::Mutex<Vec<String>>>,
     start: Instant,
 }
 
 impl CapturingSys {
-    fn new(
-        output: Arc<std::sync::Mutex<String>>,
-        written: Arc<std::sync::Mutex<Vec<String>>>,
-    ) -> Self {
+    fn new() -> Self {
+        let output = Arc::new(std::sync::Mutex::new(String::new()));
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
         let real: &'static dyn FS = Box::leak(Box::new(bundled::wrap_fs(osvfs::fs())));
         let fs = tsrs_vfs::wrapvfs::wrap(
             real,
             tsrs_vfs::wrapvfs::Replacements {
-                write_file: Some(Box::new(move |path: &str, data: &str| {
-                    let result = real.write_file(path, data);
-                    if result.is_ok() {
-                        written
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(path.to_string());
+                write_file: Some(Box::new({
+                    let written = Arc::clone(&written);
+                    move |path: &str, data: &str| {
+                        let result = real.write_file(path, data);
+                        if result.is_ok() {
+                            written
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(path.to_string());
+                        }
+                        result
                     }
-                    result
                 })),
                 ..Default::default()
             },
@@ -698,6 +706,7 @@ impl CapturingSys {
             inner: sys::new_system(),
             fs: Arc::new(fs),
             output,
+            written,
             start: Instant::now(),
         }
     }
