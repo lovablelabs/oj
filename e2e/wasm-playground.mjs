@@ -80,11 +80,17 @@ server.stdout.on("data", (d) => {
 server.stderr.on("data", (d) => {
   serverLog += d;
 });
+// The probed port was free when probed; the wasm and cargo builds above
+// run for minutes before the server binds it, and oj moves to the next port
+// when something else took it meanwhile. The port is read from the banner.
+let port = PORT;
 let up = false;
 const deadline = Date.now() + 60_000;
 while (!up && Date.now() < deadline && server.exitCode === null) {
+  const banner = serverLog.match(/http:\/\/localhost:(\d+)\//);
+  if (banner) port = Number(banner[1]);
   try {
-    up = (await fetch(`http://localhost:${PORT}/`)).ok;
+    up = (await fetch(`http://localhost:${port}/`)).ok;
   } catch {}
   if (!up) await sleep(250);
 }
@@ -102,7 +108,7 @@ try {
   // A navigation after the initial goto is a browser reload: the one event
   // that resets the editor to the sample and explains a reverted assertion.
   page.on("load", () => console.log(`  page load at +${Date.now() - t0}ms`));
-  await page.goto(`http://localhost:${PORT}/`, { waitUntil: "domcontentloaded" });
+  await page.goto(`http://localhost:${port}/`, { waitUntil: "domcontentloaded" });
 
   // The front pane changes identity on every double-buffer swap; frameLocator
   // re-resolves the selector on each use.
