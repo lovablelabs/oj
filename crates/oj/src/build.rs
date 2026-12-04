@@ -8085,14 +8085,28 @@ pub async fn build(
         bail!("oj build --watch is not supported yet; run `oj build` again after changes, or use `oj dev`");
     }
     // An oj.config with a `package` section is a package build: tsdown's
-    // build of a published package, which reads no vite.config of its own
-    // accord (`--config` names one on purpose).
-    if cli.config.is_none() {
-        let mode = cli_mode.unwrap_or("production");
-        oj_env::check_mode(mode).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let own = oj_config::load_with(&root, "build", mode).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // build of a published package, which adopts no vite.config of its own
+    // accord (a `--config` file lends it its plugins, nothing else).
+    {
+        let mut mode = cli_mode.unwrap_or("production").to_string();
+        oj_env::check_mode(&mode).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut own =
+            oj_config::load_with(&root, "build", &mode).map_err(|e| anyhow::anyhow!("{e}"))?;
         if own.package.is_some() {
-            return build_packages(&root, &own, mode, rolldown, &cli).await;
+            // The config's own `mode` when the command line names none, as
+            // load_build_config reads it: the config and the `.env.<mode>`
+            // files are read again under it.
+            if let Some(m) = own
+                .mode
+                .clone()
+                .filter(|m| cli_mode.is_none() && *m != mode)
+            {
+                oj_env::check_mode(&m).map_err(|e| anyhow::anyhow!("{e}"))?;
+                own =
+                    oj_config::load_with(&root, "build", &m).map_err(|e| anyhow::anyhow!("{e}"))?;
+                mode = m;
+            }
+            return build_packages(&root, &own, &mode, rolldown, &cli).await;
         }
     }
     // The plugin host's engine, before the config is read: a fresh evaluation
@@ -12610,6 +12624,12 @@ async fn build_library(
                     .filter(|dep| !allowed.iter().any(|p| p.matches(dep)))
                     .collect();
                 if !strays.is_empty() {
+                    // tsdown fails in generateBundle, before anything is
+                    // written; the bundle is on disk here, so what this build
+                    // wrote goes, lest a `publish` after the failure ship it.
+                    for (file, _) in &emitted {
+                        let _ = fs::remove_file(out_dir.join(file));
+                    }
                     bail!(
                         "oj build (package): {} bundled from node_modules but not in package.deps.onlyBundle; add {} there, declare {} as a dependency or peer dependency, or list {} under deps.neverBundle",
                         strays.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "),
@@ -12619,7 +12639,7 @@ async fn build_library(
                     );
                 }
             }
-            copy_package_files(pkg, &mut emitted)?;
+            copy_package_files(pkg, out_dir, &mut emitted)?;
             if pkg.dts {
                 build_warning(
                     "oj build (package): (!) `dts` is not written yet: the build emits no declaration files. Run `oj typecheck -p tsconfig.json --emitDeclarationOnly --outDir dist` for per-file declarations until it does."
@@ -12669,10 +12689,12 @@ fn node_modules_package_of(id: &str) -> Option<String> {
 }
 
 /// tsdown's `copy`, after the bundle is written: a file goes to its
-/// destination, a directory with everything under it, a glob pattern each
-/// matching file (flattened under the destination unless `flatten: false`).
+/// destination under the outDir the build wrote to (or the entry's `to`),
+/// a directory with everything under it, a glob pattern each matching file
+/// (flattened under the destination unless `flatten: false`).
 fn copy_package_files(
     pkg: &oj_config::PackageBuild,
+    out_dir: &Path,
     emitted: &mut Vec<(String, usize)>,
 ) -> anyhow::Result<()> {
     fn copy_one(from: &Path, to: &Path, emitted: &mut Vec<(String, usize)>) -> anyhow::Result<()> {
@@ -12694,45 +12716,43 @@ fn copy_package_files(
         ));
         Ok(())
     }
+    let root = &pkg.root;
     for entry in &pkg.copy {
-        let pattern = entry.from.to_string_lossy();
-        if pattern.contains(['*', '?', '[']) {
-            // The literal directory the pattern starts from: what a
-            // `flatten: false` copy keeps the matched files' paths under.
-            let glob_base: PathBuf = entry
-                .from
-                .components()
-                .take_while(|c| !c.as_os_str().to_string_lossy().contains(['*', '?', '[']))
-                .collect();
+        if entry.is_glob() {
+            // The pattern is relative to the root, so the root itself is
+            // escaped: a `[` or `*` in its path is a character, not a glob.
+            let pattern = format!(
+                "{}/{}",
+                glob::Pattern::escape(&root.to_string_lossy()),
+                entry.from
+            );
             let mut any = false;
             for file in glob::glob(&pattern)
-                .with_context(|| format!("package.copy: bad pattern {pattern}"))?
-                .flatten()
+                .with_context(|| format!("package.copy: bad pattern {}", entry.from))?
             {
+                let file = file.with_context(|| format!("package.copy: reading {}", entry.from))?;
                 if !file.is_file() {
                     continue;
                 }
                 any = true;
-                let base = file.file_name().map(PathBuf::from).unwrap_or_default();
-                let to = if entry.flatten {
-                    entry.dest_dir.join(&base)
-                } else {
-                    let rel = file.strip_prefix(&glob_base).unwrap_or(&base);
-                    entry.dest_dir.join(rel)
-                };
+                let rel = file.strip_prefix(root).unwrap_or(&file);
+                let to = entry.destination(rel, root, out_dir);
                 copy_one(&file, &to, emitted)?;
             }
             if !any {
                 build_warning(format!(
-                    "oj build (package): (!) copy: no file matches {pattern}"
+                    "oj build (package): (!) copy: no file matches {}",
+                    entry.from
                 ));
             }
             continue;
         }
-        if !entry.from.exists() {
-            bail!("package.copy: {} does not exist", entry.from.display());
+        let from = root.join(&entry.from);
+        if !from.exists() {
+            bail!("package.copy: {} does not exist", from.display());
         }
-        copy_one(&entry.from, &entry.to, emitted)?;
+        let to = entry.destination(Path::new(&entry.from), root, out_dir);
+        copy_one(&from, &to, emitted)?;
     }
     Ok(())
 }
@@ -16433,6 +16453,10 @@ mod tests {
             err.to_string().contains("`tiny`") && err.to_string().contains("onlyBundle"),
             "{err}"
         );
+        assert!(
+            !root.join("dist/index.mjs").exists(),
+            "the disallowed bundle does not stay on disk"
+        );
 
         fs::write(
             root.join("oj.config.json"),
@@ -16454,12 +16478,15 @@ mod tests {
         let root = package_fixture("pkg-list");
         fs::write(root.join("README.md"), "# pkg\n").unwrap();
         fs::write(root.join("src/types.d.ts"), "export type T = 1;\n").unwrap();
+        fs::create_dir_all(root.join("docs/sub")).unwrap();
+        fs::write(root.join("docs/a.md"), "a").unwrap();
+        fs::write(root.join("docs/sub/b.md"), "b").unwrap();
         fs::write(root.join("stale.txt"), "x").unwrap();
         fs::create_dir_all(root.join("dist")).unwrap();
         fs::write(root.join("dist/stale.js"), "old").unwrap();
         fs::write(
             root.join("oj.config.ts"),
-            "const version: string = \"9.9.9\";\nexport default { package: [\n  { entry: \"src/index.ts\", define: { __PKG_VERSION__: JSON.stringify(version) }, copy: [\"README.md\", { from: \"src/types.d.ts\", to: \"dist/types\" }] },\n  { name: \"workerd\", entry: { \"index.workerd\": \"src/index.ts\" }, clean: false, platform: \"browser\", define: { __PKG_VERSION__: \"0\" } },\n] };\n",
+            "const version: string = \"9.9.9\";\nexport default { package: [\n  { entry: \"src/index.ts\", define: { __PKG_VERSION__: JSON.stringify(version) }, copy: [\"README.md\", { from: \"src/types.d.ts\", to: \"dist/types\" }, { from: \"docs/**/*.md\", flatten: false }] },\n  { name: \"workerd\", entry: { \"index.workerd\": \"src/index.ts\" }, clean: false, platform: \"browser\", define: { __PKG_VERSION__: \"0\" } },\n] };\n",
         )
         .unwrap();
         build_root(&root).await.expect("package list build");
@@ -16480,8 +16507,40 @@ mod tests {
             "# pkg\n"
         );
         assert!(root.join("dist/types/types.d.ts").is_file());
+        assert!(
+            root.join("dist/a.md").is_file(),
+            "a glob's file at the top goes under the destination"
+        );
+        assert!(
+            root.join("dist/sub/b.md").is_file(),
+            "flatten: false keeps the directories past the first"
+        );
         let es = fs::read_to_string(root.join("dist/index.mjs")).unwrap();
         assert!(es.contains("\"9.9.9\""), "the TS config's value:\n{es}");
+
+        // `--outDir` moves the bundle and the copies without a `to` with it;
+        // an explicit `to` stays where it was written.
+        build(
+            root.clone(),
+            Some("production"),
+            &tokio::runtime::Handle::current(),
+            CliOptions {
+                out: Some(PathBuf::from("build")),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("package list build under --outDir");
+        for f in [
+            "index.mjs",
+            "index.workerd.js",
+            "README.md",
+            "a.md",
+            "sub/b.md",
+        ] {
+            assert!(root.join("build").join(f).is_file(), "missing build/{f}");
+        }
+        assert!(root.join("dist/types/types.d.ts").is_file() && !root.join("build/types").exists());
 
         let root = scratch("pkg-iife");
         fs::create_dir_all(root.join("src")).unwrap();

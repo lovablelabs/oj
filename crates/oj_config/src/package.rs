@@ -23,6 +23,9 @@ use std::path::{Component, Path, PathBuf};
 pub struct PackageBuild {
     /// `name`: the label the report prints for a package that builds twice.
     pub label: Option<String>,
+    /// The package root the config was read from; `copy` paths resolve
+    /// against it.
+    pub root: PathBuf,
     /// The library build's config: `build.lib` with the named entries and
     /// the normalized formats, `build.outDir`, `build.minify`, `build.target`,
     /// `build.sourcemap`, `build.emptyOutDir` (tsdown's `clean`), `define`,
@@ -30,8 +33,8 @@ pub struct PackageBuild {
     pub config: OjConfig,
     pub platform: PackagePlatform,
     pub externals: PackageExternals,
-    /// `copy`, resolved to absolute `(from, to)` pairs (a glob stays a
-    /// pattern in `from`; the build expands it).
+    /// `copy`, one entry per `from`, as written: the build resolves them
+    /// against the root and the outDir it writes to (`--outDir` included).
     pub copy: Vec<CopyEntry>,
     /// A hash in chunk names (`[name]-[hash].js`), tsdown's default.
     pub hash: bool,
@@ -175,20 +178,55 @@ pub fn package_name_of_specifier(specifier: &str) -> &str {
     first
 }
 
-/// A `copy` entry resolved against the package root: `from` a file, a
-/// directory or a glob pattern, `to` the destination path of that entry
-/// (tsdown's `resolveCopyEntry`: the file's base name under `to`, or under
-/// `outDir` when `to` is not given; `flatten: false` keeps the directories
-/// below the first one; `rename` names the copy).
+/// A `copy` entry as written: `from` a file, a directory or a glob pattern
+/// relative to the root, `to` a directory relative to the root (the outDir
+/// when not given), `flatten: false` keeping a file's directories below
+/// the first one, `rename` naming the copy. [`CopyEntry::destination`]
+/// applies tsdown's `resolveCopyEntry` to one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyEntry {
-    pub from: PathBuf,
-    pub to: PathBuf,
+    pub from: String,
+    pub to: Option<String>,
     pub flatten: bool,
     pub rename: Option<String>,
-    /// `to` as written, or `outDir`: where `from`'s copies go (a glob's
-    /// files each take their own base name under it).
-    pub dest_dir: PathBuf,
+}
+
+impl CopyEntry {
+    /// Whether `from` is a glob pattern (tested on the path as written, so
+    /// a root with `[` or `*` in it changes nothing).
+    pub fn is_glob(&self) -> bool {
+        self.from.contains(['*', '?', '['])
+    }
+
+    /// The directory copies of this entry go under: `to` under the root,
+    /// else `out_dir`.
+    pub fn dest_dir(&self, root: &Path, out_dir: &Path) -> PathBuf {
+        match &self.to {
+            Some(to) => root.join(to),
+            None => out_dir.to_path_buf(),
+        }
+    }
+
+    /// Where `file` (a path relative to the root: `from` itself, or one a
+    /// glob matched) is copied to. rollup-plugin-copy's rule, tsdown's:
+    /// flattened, or at the top, the file goes straight under the
+    /// destination; otherwise its directories past the first come along.
+    pub fn destination(&self, file: &Path, root: &Path, out_dir: &Path) -> PathBuf {
+        let dest_dir = self.dest_dir(root, out_dir);
+        let base = file
+            .file_name()
+            .map(|b| b.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+        let dest_folder = if self.flatten || dir.as_os_str().is_empty() {
+            dest_dir
+        } else {
+            let mut comps = dir.components();
+            comps.next();
+            dest_dir.join(comps.as_path())
+        };
+        dest_folder.join(self.rename.clone().unwrap_or(base))
+    }
 }
 
 /// The package builds of `config`, in order; `None` when the config has no
@@ -231,11 +269,6 @@ fn resolve_package(
         }
     };
     let out_dir = p.out_dir.clone().unwrap_or_else(|| "dist".into());
-    let out_dir_abs = if Path::new(&out_dir).is_absolute() {
-        PathBuf::from(&out_dir)
-    } else {
-        root.join(&out_dir)
-    };
 
     // tsdown's `target`: as written, `false` for none, unset reads the
     // package's `engines.node` floor; nothing else is lowered.
@@ -294,7 +327,7 @@ fn resolve_package(
         })
         .unwrap_or_default();
 
-    let copy = copy_entries(p.copy.as_ref(), root, &out_dir_abs)?;
+    let copy = copy_entries(p.copy.as_ref())?;
 
     let fixed_extension = p
         .fixed_extension
@@ -340,6 +373,7 @@ fn resolve_package(
 
     Ok(PackageBuild {
         label: p.name.clone(),
+        root: root.to_path_buf(),
         config,
         platform,
         externals: PackageExternals {
@@ -523,11 +557,7 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn copy_entries(
-    copy: Option<&Vec<serde_json::Value>>,
-    root: &Path,
-    out_dir: &Path,
-) -> Result<Vec<CopyEntry>, String> {
+fn copy_entries(copy: Option<&Vec<serde_json::Value>>) -> Result<Vec<CopyEntry>, String> {
     let mut out = Vec::new();
     for entry in copy.into_iter().flatten() {
         let (froms, to, flatten, rename): (Vec<String>, Option<String>, bool, Option<String>) =
@@ -561,35 +591,15 @@ fn copy_entries(
                     ))
                 }
             };
-        let dest_dir = to
-            .as_deref()
-            .map(|t| root.join(t))
-            .unwrap_or_else(|| out_dir.to_path_buf());
         for from in froms {
-            let rel = PathBuf::from(&from);
-            let abs = root.join(&rel);
-            let base = rel
-                .file_name()
-                .map(|b| b.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let dir = rel.parent().map(Path::to_path_buf).unwrap_or_default();
-            // rollup-plugin-copy's rule: flattened, or at the top, the file
-            // goes straight under the destination; otherwise its directories
-            // past the first come along.
-            let dest_folder = if flatten || dir.as_os_str().is_empty() {
-                dest_dir.clone()
-            } else {
-                let mut comps = dir.components();
-                comps.next();
-                dest_dir.join(comps.as_path())
-            };
-            let to = dest_folder.join(rename.clone().unwrap_or(base));
+            if from.is_empty() {
+                return Err("package.copy: an empty `from`".into());
+            }
             out.push(CopyEntry {
-                from: abs,
-                to,
+                from,
+                to: to.clone(),
                 flatten,
                 rename: rename.clone(),
-                dest_dir: dest_dir.clone(),
             });
         }
     }
@@ -705,6 +715,17 @@ mod tests {
         };
         assert!(skip.is_external("/abs/node_modules/lodash/index.js", true));
         assert!(!skip.is_external("/abs/src/a.ts", true));
+        // A RegExp written as a string, with JS's escaped slash.
+        let escaped = Pattern::from_value(&serde_json::json!(
+            "/^@lovable\\.dev\\/vite-tanstack-config/"
+        ))
+        .unwrap();
+        assert!(escaped.matches("@lovable.dev/vite-tanstack-config/vite"));
+        assert!(!escaped.matches("@lovable.devx/vite-tanstack-config"));
+        assert!(
+            matches!(Pattern::from_value(&serde_json::json!("/plain")).unwrap(), Pattern::Name(n) if n == "/plain"),
+            "a lone slash is a name, not a RegExp"
+        );
     }
 
     #[test]
@@ -787,8 +808,36 @@ mod tests {
         assert!(!b.externals.is_external("parse5", false));
         assert!(b.externals.is_external("react/jsx-runtime", false));
         assert_eq!(b.copy.len(), 2);
-        assert_eq!(b.copy[0].to, root.path().join("dist/README.md"));
-        assert_eq!(b.copy[1].to, root.path().join("dist/types/types.d.ts"));
+        assert_eq!(b.root, root.path());
+        let (r, out) = (root.path(), root.path().join("build"));
+        assert_eq!(
+            b.copy[0].destination(Path::new("README.md"), r, &out),
+            out.join("README.md"),
+            "no `to`: the outDir the build writes to"
+        );
+        assert_eq!(
+            b.copy[1].destination(Path::new("src/types.d.ts"), r, &out),
+            r.join("dist/types/types.d.ts")
+        );
+        let deep = CopyEntry {
+            from: "src/a/b/c.txt".into(),
+            to: None,
+            flatten: false,
+            rename: Some("d.txt".into()),
+        };
+        assert_eq!(
+            deep.destination(Path::new("src/a/b/c.txt"), r, &out),
+            out.join("a/b/d.txt"),
+            "flatten: false keeps the directories past the first; rename names the copy"
+        );
+        assert!(
+            !deep.is_glob()
+                && CopyEntry {
+                    from: "src/**/*.d.ts".into(),
+                    ..deep.clone()
+                }
+                .is_glob()
+        );
 
         // A list is several builds, each its own clean setting.
         let config = cfg(

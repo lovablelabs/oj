@@ -745,13 +745,46 @@ pub struct BuildConfig {
 /// The `package` section: one build, or a list of builds run in order (a
 /// package that ships a CLI beside its library, a second entry under a
 /// condition of its own).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone)]
 pub enum PackageSection {
-    // The list first: serde would read `[]` as a struct with every field
-    // defaulted, and an empty list must fail, not build `src/index.ts`.
     Many(Vec<PackageConfig>),
     One(Box<PackageConfig>),
+}
+
+// By hand rather than `untagged`: an object is one build and a list several,
+// decided by the JSON's own shape, so a wrong value inside a section fails
+// with serde's message for that key (`package.clean: invalid type ...`),
+// not with "did not match any variant". (Untagged would also read `[]` as
+// a struct with every field defaulted.)
+impl<'de> Deserialize<'de> for PackageSection {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value {
+            serde_json::Value::Array(items) => items
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    serde_json::from_value::<PackageConfig>(item)
+                        .map_err(|e| D::Error::custom(format!("package[{i}]: {e}")))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(PackageSection::Many),
+            serde_json::Value::Object(_) => serde_json::from_value::<PackageConfig>(value)
+                .map(|p| PackageSection::One(Box::new(p)))
+                .map_err(|e| D::Error::custom(format!("package: {e}"))),
+            other => Err(D::Error::custom(format!(
+                "package: expected an object or a list of objects, found {}",
+                match other {
+                    serde_json::Value::Null => "null",
+                    serde_json::Value::Bool(_) => "a boolean",
+                    serde_json::Value::Number(_) => "a number",
+                    serde_json::Value::String(_) => "a string",
+                    _ => "something else",
+                }
+            ))),
+        }
+    }
 }
 
 /// One package build, tsdown's options by their tsdown names (the ones a
