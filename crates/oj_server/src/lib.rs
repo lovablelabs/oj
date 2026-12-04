@@ -46,6 +46,7 @@ use assets_serve::*;
 mod rewrite;
 pub mod store_remote;
 pub mod store_server;
+pub mod store_verify;
 use rewrite::*;
 mod deps;
 use deps::*;
@@ -366,6 +367,10 @@ pub struct DevServer {
     /// disk, relocatable ones in the shared per-user store, so a restart, a
     /// second worktree or a fresh sandbox serves them without compiling.
     pub store: bool,
+    /// `oj store verify`: every persistent hit is recompiled and compared
+    /// with the entry it would have served. Nothing to do with the store
+    /// off. See [`store_verify`].
+    pub verify: bool,
     /// `import.meta.env` keys served at request time ([`runtime_env`]).
     pub runtime_env: Option<RuntimeEnvConfig>,
     /// The runtime the dep optimizer's rolldown runs on (see
@@ -383,10 +388,17 @@ struct ServerState {
     workspace_root_dir: PathBuf,
     /// The oj store is on (`oj dev --store`): compiled modules persist.
     persistent_cache: bool,
+    /// Every persistent hit is recompiled and compared ([`DevServer::verify`]).
+    verify_hits: bool,
+    /// What verification found this session.
+    verification: Mutex<store_verify::Verification>,
     /// The `--config` file the server was started with, if any.
     config_file: Option<PathBuf>,
     cache: PersistentCache,
-    cache_writes: tokio::sync::mpsc::Sender<(String, Arc<CachedModule>)>,
+    /// Entries on their way to disk: `(disk key, served url, module)`.
+    cache_writes: tokio::sync::mpsc::Sender<(String, String, Arc<CachedModule>)>,
+    /// Entries sent to the writer and not yet on disk ([`BuiltApp::flush_store`]).
+    pending_writes: Arc<std::sync::atomic::AtomicUsize>,
     /// A plugin collects state from every app module's transform and serves
     /// it from a virtual (UnoCSS's `uno.css`): an app module served from the
     /// persistent cache would be state it never saw, so app modules compile
@@ -898,9 +910,52 @@ pub struct BuiltApp {
     watch_tx: std::sync::mpsc::Sender<WatchMsg>,
     watch_ready: tokio::sync::watch::Receiver<bool>,
     typecheck: Option<Arc<typecheck::Typecheck>>,
+    /// The server's state, for what the store's commands read off a
+    /// session: the crawl's end, the writer's backlog, verification.
+    state: Arc<ServerState>,
 }
 
 impl BuiltApp {
+    /// Resolves once the eager crawl has compiled the whole graph (at once
+    /// with `lazy`, which crawls nothing).
+    pub async fn crawled(&self) {
+        let _ = self.state.crawl_done.clone().wait_for(|done| *done).await;
+    }
+
+    /// Resolves once every entry handed to the store's writer is on disk
+    /// (and queued for the substituter, with pushes on), or after `within`.
+    /// Returns whether the backlog drained.
+    pub async fn flush_store(&self, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while self
+            .state
+            .pending_writes
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    }
+
+    /// The modules the eager crawl served, as the graph holds them.
+    pub fn served_modules(&self) -> usize {
+        crawl::served_module_paths(&self.state).len()
+    }
+
+    /// What hit verification found this session ([`DevServer::verify`]).
+    pub fn verification(&self) -> store_verify::Verification {
+        self.state.verification.lock().unwrap().clone()
+    }
+
+    /// The substituter this server reads through, if any.
+    pub fn remote_store(&self) -> Option<Arc<store_remote::RemoteStore>> {
+        self.state.remote_store.clone()
+    }
+
     /// The Vite-protocol socket's keepalive interval for sockets that
     /// connect from now on (none: no pings), over `OJ_HMR_PING_MS`.
     pub fn set_hmr_ping(&self, ping: Option<Duration>) {
@@ -2014,7 +2069,7 @@ fn optimized_deps(
 /// Plugin server events, the cache writer thread and the file watcher.
 fn spawn_state_tasks(
     state: &Arc<ServerState>,
-    mut write_rx: tokio::sync::mpsc::Receiver<(String, Arc<CachedModule>)>,
+    mut write_rx: tokio::sync::mpsc::Receiver<(String, String, Arc<CachedModule>)>,
     watch_rx: std::sync::mpsc::Receiver<WatchMsg>,
     watch_ready: tokio::sync::watch::Sender<bool>,
 ) {
@@ -2058,7 +2113,7 @@ fn spawn_state_tasks(
     if state.persistent_cache {
         let state = Arc::clone(state);
         std::thread::spawn(move || {
-            while let Some((key, module)) = write_rx.blocking_recv() {
+            while let Some((key, url, module)) = write_rx.blocking_recv() {
                 // Disk gets the worktree-independent form (ws:/mono:
                 // relative metadata paths); memory keeps the absolute one.
                 let stored = module.relocated_for_store(&state.root, &state.workspace_root_dir);
@@ -2067,16 +2122,19 @@ fn spawn_state_tasks(
                 // this checkout's alone.
                 if names_checkout(&stored, &[&state.root, &state.workspace_root_dir]) {
                     state.cache.put_local(&key, &stored);
-                    continue;
-                }
-                state.cache.put(&key, &stored);
-                // Push relocatable entries to the remote substituter (queued,
-                // never blocking this thread on the network).
-                if let Some(remote) = &state.remote_store {
-                    if stored.is_relocatable() {
-                        remote.push_module(&key, &stored);
+                } else {
+                    state.cache.put(&key, &stored);
+                    // Push relocatable entries to the remote substituter
+                    // (queued, never blocking this thread on the network).
+                    if let Some(remote) = &state.remote_store {
+                        if stored.is_relocatable() {
+                            remote.push_module(&key, &stored, &url);
+                        }
                     }
                 }
+                state
+                    .pending_writes
+                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             }
         });
     }
@@ -2713,7 +2771,8 @@ impl DevServer {
         let (reload_tx, _) = broadcast::channel::<String>(64);
         let (crawl_tx, crawl_rx) = tokio::sync::watch::channel(false);
         let (watch_tx, watch_rx) = std::sync::mpsc::channel::<WatchMsg>();
-        let (write_tx, write_rx) = tokio::sync::mpsc::channel::<(String, Arc<CachedModule>)>(65536);
+        let (write_tx, write_rx) =
+            tokio::sync::mpsc::channel::<(String, String, Arc<CachedModule>)>(65536);
         let (watch_ready_tx, watch_ready) = tokio::sync::watch::channel(false);
         let public_dir = oj_config::public_dir(&config, &root);
         let css_resolve = oj_css::CssResolveConfig {
@@ -2779,6 +2838,9 @@ impl DevServer {
             ssr_external_resolver: Arc::new(ssr_external_resolver(&root, &config)),
             ssr_aliases: oj_config::resolve_alias(&config, "ssr"),
             persistent_cache: self.store,
+            verify_hits: self.store && self.verify,
+            verification: Mutex::new(store_verify::Verification::default()),
+            pending_writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             config_file: config_file.clone(),
             cache: if !self.store {
                 // Nothing is read from or written to it: no salt to compute
@@ -3061,8 +3123,10 @@ impl DevServer {
         let watch_feed = state.watch_feed.clone();
         let typecheck = state.typecheck.clone();
         let base = state.base.clone();
+        let verify_state = Arc::clone(&state);
         let (router, route_hook, dev_headers) = build_router(state, &server_cfg, &hmr.ws_path);
         Ok(BuiltApp {
+            state: verify_state,
             router,
             route_hook,
             dev_headers,

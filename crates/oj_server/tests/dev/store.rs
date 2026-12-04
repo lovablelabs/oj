@@ -264,6 +264,7 @@ async fn a_css_import_edited_between_sessions_is_a_miss() {
         ),
         ("src/vars.css", ":root { --c: red; }\n"),
     ]);
+    app.settle();
     let session = || async {
         let server = crate::serve(dev(&app)).await;
         server.text("/src/index.css").await
@@ -1347,4 +1348,296 @@ async fn a_file_added_under_a_postcss_dir_dependency_between_sessions_is_a_miss(
         second.contains(".icons-2"),
         "the entry with the old listing was served:\n{second}"
     );
+}
+
+// ---- `oj store verify`: rebuild and compare ----
+
+fn verifying(app: &App) -> oj_server::DevServer {
+    oj_server::DevServer {
+        verify: true,
+        ..dev(app)
+    }
+}
+
+/// A transform whose output carries a fresh random stamp: the same inputs
+/// never compile to the same bytes twice.
+const STAMPING_PLUGIN: &str = r#"export default {
+  plugins: [{
+    name: "stamping",
+    transform(code, id) {
+      if (!id.split("?")[0].endsWith("/src/main.ts")) return null;
+      return { code: code + "\n// stamp " + Math.random() + "\n", map: null };
+    },
+  }],
+};
+"#;
+
+fn stamped_app(marker: &str) -> App {
+    App::new(&[
+        ("vite.config.mjs", STAMPING_PLUGIN),
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "src/main.ts",
+            &format!("export const main = \"{marker}\";\n"),
+        ),
+    ])
+}
+
+// Under verification a second session recompiles every hit and compares:
+// a pure app reproduces, every module is counted, nothing diverges, and
+// the store keeps one entry per module.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verifying_session_recompiles_every_hit_and_a_pure_app_reproduces() {
+    let marker = "verify-pure-store";
+    let app = app(marker);
+    {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/main.ts").await;
+        server.text("/src/util.ts").await;
+        assert!(server.built.flush_store(Duration::from_secs(10)).await);
+        assert_eq!(
+            server.built.verification(),
+            oj_server::store_verify::Verification::default(),
+            "a session without the flag verifies nothing"
+        );
+    }
+    assert_eq!(shared_entries(marker).len(), 2);
+    let server = crate::serve(verifying(&app)).await;
+    assert!(server.text("/src/main.ts").await.contains(marker));
+    assert!(server.text("/src/util.ts").await.contains(marker));
+    let found = server.built.verification();
+    assert_eq!(found.checked, 2, "both hits were recompiled");
+    assert!(found.diverged.is_empty(), "{found:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        shared_entries(marker).len(),
+        2,
+        "a verified hit writes no second entry"
+    );
+}
+
+// An impure transform diverges: the module is reported with the plugins
+// that ran, the fresh output is served, the entry on disk stands, and the
+// recompile is not persisted beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_impure_transform_is_reported_served_fresh_and_not_persisted_again() {
+    let marker = "verify-impure-store";
+    let app = stamped_app(marker);
+    let first = {
+        let server = crate::serve(dev(&app)).await;
+        let text = server.text("/src/main.ts").await;
+        assert!(text.contains("// stamp 0."), "{text}");
+        assert!(server.built.flush_store(Duration::from_secs(10)).await);
+        text
+    };
+    assert_eq!(shared_entries(marker).len(), 1);
+    let second = {
+        let server = crate::serve(verifying(&app)).await;
+        let text = server.text("/src/main.ts").await;
+        let found = server.built.verification();
+        assert_eq!(found.checked, 1);
+        assert_eq!(found.diverged.len(), 1, "{found:?}");
+        let d = &found.diverged[0];
+        assert_eq!(d.url, "/src/main.ts");
+        assert!(
+            d.detail.starts_with("code differs from line "),
+            "{}",
+            d.detail
+        );
+        assert!(d.plugins.iter().any(|p| p == "stamping"), "{:?}", d.plugins);
+        text
+    };
+    assert_ne!(second, first, "the fresh output is what is served");
+    assert!(second.contains(marker));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let entries = shared_entries(marker);
+    assert_eq!(entries.len(), 1, "the divergent recompile was persisted");
+    let stored: oj_cache::CachedModule =
+        serde_json::from_slice(&std::fs::read(&entries[0]).unwrap()).unwrap();
+    assert!(
+        first.contains(
+            stored
+                .code
+                .trim_end_matches('\n')
+                .rsplit("// stamp ")
+                .next()
+                .unwrap()
+        ),
+        "the entry on disk is the first session's"
+    );
+    // A plain third session serves the entry, as every other session would.
+    let server = crate::serve(dev(&app)).await;
+    assert_eq!(server.text("/src/main.ts").await, first);
+}
+
+// Verification counts what the store served: under a collector plugin app
+// modules compile each session, so there is nothing to compare.
+#[tokio::test(flavor = "multi_thread")]
+async fn verification_counts_only_what_the_store_served() {
+    let marker = "verify-collector-store";
+    let app = App::new(&[
+        (
+            "vite.config.mjs",
+            r#"export default {
+  plugins: [{ name: "unocss:collector", transform() { return null; } }],
+};
+"#,
+        ),
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "src/main.ts",
+            &format!("export const main = \"{marker}\";\n"),
+        ),
+    ]);
+    {
+        let server = crate::serve(dev(&app)).await;
+        assert!(server.text("/src/main.ts").await.contains(marker));
+        assert!(server.built.flush_store(Duration::from_secs(10)).await);
+    }
+    let server = crate::serve(verifying(&app)).await;
+    assert!(server.text("/src/main.ts").await.contains(marker));
+    let found = server.built.verification();
+    assert_eq!(found.checked, 0, "nothing was served from the store");
+    assert!(found.diverged.is_empty());
+}
+
+// A flush resolves once every entry handed to the writer is on disk: what
+// a verify run (and a test) relies on instead of sleeping.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_flush_resolves_once_every_entry_is_on_disk() {
+    let marker = "verify-flush-store";
+    let app = app(marker);
+    let files: Vec<(String, String)> = (0..24)
+        .map(|i| {
+            (
+                format!("src/m{i}.ts"),
+                format!("export const m{i} = \"{marker}-{i}\";\n"),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    app.write(&refs);
+    let server = crate::serve(dev(&app)).await;
+    assert!(
+        server.built.flush_store(Duration::ZERO).await,
+        "nothing compiled: nothing to wait for"
+    );
+    for i in 0..24 {
+        server.text(&format!("/src/m{i}.ts")).await;
+    }
+    assert!(server.built.flush_store(Duration::from_secs(10)).await);
+    assert_eq!(
+        shared_entries(&format!("{marker}-")).len(),
+        24,
+        "every entry is on disk the moment the flush returns"
+    );
+}
+
+fn verify_request(app: &App) -> oj_server::store_verify::VerifyRequest {
+    oj_server::store_verify::VerifyRequest {
+        root: app.root.clone(),
+        config: None,
+        mode: None,
+        rolldown: tokio::runtime::Handle::current(),
+    }
+}
+
+// The command's run, in process: two sessions on the store. A pure app
+// passes with every module served and checked; an impure one fails and
+// names the module.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verify_run_passes_a_pure_app_and_fails_an_impure_one() {
+    let pure = app("verify-run-pure-store");
+    let run = oj_server::store_verify::run(verify_request(&pure))
+        .await
+        .expect("the run completes");
+    assert_eq!(run.compiled, 2, "{run}");
+    assert!(run.persisted, "{run}");
+    assert_eq!(run.modules, 2, "{run}");
+    assert_eq!(run.verification.checked, 2, "{run}");
+    assert_eq!(run.unshared(), 0, "{run}");
+    assert!(run.passed(), "{run}");
+    assert!(run.wire.is_empty());
+    let text = run.to_string();
+    assert!(
+        text.contains(
+            "second session: 2 modules, 2 served from the store and recompiled, 0 compiled afresh"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("every hit reproduced"), "{text}");
+
+    let impure = stamped_app("verify-run-impure-store");
+    let run = oj_server::store_verify::run(verify_request(&impure))
+        .await
+        .expect("the run completes");
+    assert!(!run.passed(), "{run}");
+    assert_eq!(run.verification.checked, 1, "{run}");
+    assert_eq!(run.verification.diverged.len(), 1, "{run}");
+    assert_eq!(run.verification.diverged[0].url, "/src/main.ts");
+    assert_eq!(
+        run.verification.diverged[0].plugins,
+        vec!["stamping".to_string()]
+    );
+    let text = run.to_string();
+    assert!(
+        text.contains("diverged: /src/main.ts: code differs from line"),
+        "{text}"
+    );
+    assert!(text.contains("(plugins: stamping)"), "{text}");
+    assert!(text.ends_with("1 modules did not reproduce\n"), "{text}");
+}
+
+// A run on an app the store cannot share passes, and says it checked
+// nothing rather than claiming a reproduction it never tested.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verify_run_with_nothing_shared_says_so() {
+    let app = App::new(&[
+        (
+            "vite.config.mjs",
+            r#"export default {
+  plugins: [{ name: "unocss:collector", transform() { return null; } }],
+};
+"#,
+        ),
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "src/main.ts",
+            "export const main = \"verify-run-unshared\";\n",
+        ),
+    ]);
+    let run = oj_server::store_verify::run(verify_request(&app))
+        .await
+        .expect("the run completes");
+    assert!(run.passed(), "{run}");
+    assert_eq!(run.verification.checked, 0, "{run}");
+    assert_eq!(run.unshared(), run.modules, "{run}");
+    assert!(run.to_string().contains("nothing to verify"), "{run}");
+}
+
+// A root that is not there is an error, not a run of two sessions on the
+// current directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verify_run_on_a_missing_root_is_an_error() {
+    let err = oj_server::store_verify::run(oj_server::store_verify::VerifyRequest {
+        root: std::path::PathBuf::from("/nonexistent/oj-verify-root"),
+        config: None,
+        mode: None,
+        rolldown: tokio::runtime::Handle::current(),
+    })
+    .await
+    .expect_err("no root, no run");
+    assert!(err.to_string().contains("app root not found"), "{err}");
 }

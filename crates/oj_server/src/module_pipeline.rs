@@ -200,12 +200,13 @@ pub(crate) async fn ensure_module_as(
             None => None,
         };
         if let Some(module) = hit {
-            if verify_hit_sampled() {
-                // Trust but verify: recompile this hit anyway and compare
+            if state.verify_hits {
+                // `oj store verify`: recompile this hit anyway and compare
                 // below. A divergence means a plugin produced different
                 // output from identical keyed-and-traced inputs, impurity
-                // the key cannot see, and names itself in the log instead
-                // of poisoning caches silently.
+                // the key cannot see, and is reported by module instead of
+                // poisoning caches silently.
+                state.verification.lock().unwrap().checked += 1;
                 verify_against = Some(Arc::clone(&module));
             } else {
                 memory_put(state, url, &key, &module);
@@ -499,12 +500,27 @@ pub(crate) async fn ensure_module_as(
     } else {
         (key, imports_stamp > 0)
     };
+    // A hit that recompiled differently from identical inputs: the fresh
+    // output is served, the entry on disk stands (it is what every other
+    // session serves; the divergence is the finding), and nothing of this
+    // compile is persisted or pushed under the key.
+    let mut diverged = false;
     if let Some(prev) = &verify_against {
-        if prev.code != module.code {
+        if let Some(detail) = crate::store_verify::differences(prev, &module) {
+            diverged = true;
+            let plugins = match &state.plugins {
+                Some(host) => host.plugin_names().await,
+                None => Vec::new(),
+            };
             eprintln!(
-                "oj: cache verify: {url} recompiled differently from identical inputs; \
+                "oj: store verify: {url} recompiled differently from identical inputs ({detail}); \
 a plugin is impure (reads env, network or time the key cannot see). Serving the fresh output."
             );
+            state
+                .verification
+                .lock()
+                .unwrap()
+                .record(url, detail, plugins);
         }
     }
     store_module(
@@ -512,7 +528,7 @@ a plugin is impure (reads env, network or time the key cannot see). Serving the 
         url,
         &key,
         &module,
-        session_only(stamped) || trace_unsettled,
+        session_only(stamped) || trace_unsettled || diverged,
     );
     if state.plugins_use_module_parsed && !is_dep && !is_server {
         state.parsed_fired.lock().unwrap().insert(key);
@@ -616,24 +632,6 @@ fn memory_hit(
     Some(module)
 }
 
-/// `OJ_VERIFY_HITS`: the share (0..=1) of persistent hits that are recompiled
-/// and compared anyway. Off (0) by default; CI can run at 1.
-fn verify_hit_sampled() -> bool {
-    let p = oj_env::get().knobs.verify_hits;
-    if p <= 0.0 {
-        return false;
-    }
-    if p >= 1.0 {
-        return true;
-    }
-    // Cheap process-local sampling; cryptographic quality is irrelevant here.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    (now % 10_000) as f64 / 10_000.0 < p
-}
-
 /// `session_only`: the entry is this session's alone (its key carries HMR
 /// import stamps, which a later session starts over; or a plugin collects
 /// state from app transforms), so it is kept in memory and never persisted.
@@ -651,9 +649,24 @@ fn store_module(
     let inlines_assets =
         module.kind == "css" && !module.imports.is_empty() && module.code.contains("data:");
     if state.persistent_cache && !session_only && !inlines_assets {
-        let _ = state
+        // Counted before the send: the writer decrements after the write, so
+        // a flush that reads zero knows the entry is on disk.
+        state
+            .pending_writes
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if state
             .cache_writes
-            .try_send((state.cache.disk_key(key), Arc::clone(module)));
+            .try_send((
+                state.cache.disk_key(key),
+                url.to_string(),
+                Arc::clone(module),
+            ))
+            .is_err()
+        {
+            state
+                .pending_writes
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
     memory_put(state, url, key, module);
     register_in_graph(state, url, module);

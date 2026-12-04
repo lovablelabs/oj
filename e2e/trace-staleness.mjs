@@ -8,7 +8,7 @@
 // miss. This runs the exact scenario: serve v1, warm-restart (still v1, from
 // cache), edit the side file, warm-restart again, and demand v2.
 
-import { spawn, execSync } from "node:child_process";
+import { spawn, execSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -114,10 +114,15 @@ try {
   const first = await bootAndFetch();
   assert.ok(first.includes('"v1"') || first.includes("v1"), `cold boot bakes v1: ${first.slice(0, 200)}`);
 
-  // Warm boot under the verifier: hits recompile and compare; a pure plugin
-  // must produce no divergence and identical output.
-  const warm = await bootAndFetch({ OJ_VERIFY_HITS: "1" });
+  // Warm boot: still v1, from the cache.
+  const warm = await bootAndFetch();
   assert.ok(warm.includes("v1"), "unchanged side file: warm boot still serves v1 (from cache)");
+  // The store's own check: a second session hits every entry, recompiles
+  // it and compares; a pure plugin reproduces.
+  const verify = spawnSync(oj, ["store", "verify", app], { env, encoding: "utf8" });
+  assert.equal(verify.status, 0, `oj store verify failed:\n${verify.stdout}${verify.stderr}`);
+  assert.match(verify.stdout, /every hit reproduced/, verify.stdout);
+  assert.match(verify.stdout, /0 compiled afresh/, verify.stdout);
 
   fs.writeFileSync(path.join(app, "extra.txt"), "v2");
   const after = await bootAndFetch();

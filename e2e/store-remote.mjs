@@ -149,6 +149,11 @@ try {
     body: entry("export const probe = 2;"),
   });
   assert.equal(r.status, 409, "AC entries are write-once");
+  assert.match(
+    r.headers.get("oj-store-digest") ?? "",
+    /^[0-9a-f]{64}$/,
+    "a 409 names the bytes the key holds, so a pusher can tell a lost race from a divergence",
+  );
   r = await fetch(`${base}/v1/ac/modules/${key}`);
   assert.deepEqual(await r.json(), JSON.parse(probe1), "the first write is what reads back");
   r = await fetch(`${base}/v1/ac/modules/${key}`, { method: "DELETE" });

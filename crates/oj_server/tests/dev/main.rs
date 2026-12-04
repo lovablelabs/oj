@@ -192,6 +192,25 @@ impl App {
         app
     }
 
+    /// Backdates every file under the root by a second, so a session that
+    /// boots right after the fixture was written never finds an input saved
+    /// within the compile's racy-mtime margin (such an entry is kept out of
+    /// the store on purpose).
+    pub fn settle(&self) {
+        fn walk(dir: &Path, at: std::time::SystemTime) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, at);
+                } else if let Ok(file) = std::fs::File::options().append(true).open(&path) {
+                    let _ = file.set_modified(at);
+                }
+            }
+        }
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        walk(&self.root, at);
+    }
+
     pub fn write(&self, files: &[(&str, &str)]) {
         for (rel, body) in files {
             let path = self.root.join(rel);
@@ -219,6 +238,7 @@ impl App {
             typecheck: false,
             mode: None,
             store: false,
+            verify: false,
             runtime_env: None,
             // The test's own runtime.
             rolldown: tokio::runtime::Handle::current(),

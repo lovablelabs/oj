@@ -50,9 +50,6 @@ pub struct Knobs {
     /// `OJ_STORE_WRITE_TOKEN`, when non-empty: `oj store serve` requires it on
     /// writes (unset = writes refused).
     pub store_write_token: Option<String>,
-    /// `OJ_VERIFY_HITS` in `0..=1`: the share of persistent module-cache hits
-    /// recompiled and compared anyway (`0` = off).
-    pub verify_hits: f64,
 
     /// `OJ_HMR_GATE` or `LOVABLE_DEV_SERVER` is `1` / `true`.
     pub hmr_gate: bool,
@@ -135,10 +132,6 @@ impl Knobs {
             store_push: truthy("OJ_STORE_PUSH"),
             store_read_token: var("OJ_STORE_READ_TOKEN").filter(|v| !v.is_empty()),
             store_write_token: var("OJ_STORE_WRITE_TOKEN").filter(|v| !v.is_empty()),
-            verify_hits: var("OJ_VERIFY_HITS")
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .filter(|v| !v.is_nan())
-                .map_or(0.0, |v| v.clamp(0.0, 1.0)),
             hmr_gate: one_or_true("OJ_HMR_GATE") || one_or_true("LOVABLE_DEV_SERVER"),
             hmr_full_reload: var("OJ_HMR_FULL_RELOAD")
                 .or_else(|| var("LOVABLE_HMR_FULL_RELOAD"))
@@ -250,16 +243,6 @@ mod tests {
         );
         assert_eq!(knobs(&[("OJ_STORE_DIR", "")]).store_dir, None);
         assert_eq!(knobs(&[]).store_dir, None);
-    }
-
-    #[test]
-    fn verify_hits_is_a_clamped_share() {
-        assert_eq!(knobs(&[]).verify_hits, 0.0);
-        assert_eq!(knobs(&[("OJ_VERIFY_HITS", "0.25")]).verify_hits, 0.25);
-        assert_eq!(knobs(&[("OJ_VERIFY_HITS", "7")]).verify_hits, 1.0);
-        assert_eq!(knobs(&[("OJ_VERIFY_HITS", "-1")]).verify_hits, 0.0);
-        assert_eq!(knobs(&[("OJ_VERIFY_HITS", "NaN")]).verify_hits, 0.0);
-        assert_eq!(knobs(&[("OJ_VERIFY_HITS", "x")]).verify_hits, 0.0);
     }
 
     #[test]

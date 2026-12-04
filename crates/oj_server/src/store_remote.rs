@@ -149,13 +149,36 @@ pub struct RemoteStore {
     in_flight: tokio::sync::Semaphore,
     /// Fire-and-forget pushes run on their own small thread to keep the
     /// cache writer thread off the network. The channel is bounded by
-    /// entries; `queued_bytes` bounds it by size.
-    push_tx: std::sync::mpsc::SyncSender<(String, Vec<u8>)>,
+    /// entries; `queued_bytes` bounds it by size. An item is the module's
+    /// label (its served url, for a person), the PUT url and the body.
+    push_tx: std::sync::mpsc::SyncSender<(String, String, Vec<u8>)>,
     queued_bytes: AtomicUsize,
+    /// Pushes queued and not yet answered, dropped or given up on.
+    pending_pushes: AtomicUsize,
     /// Pushes that never left: queue full, or the breaker open. Logged once.
     dropped: AtomicUsize,
     drop_logged: AtomicBool,
+    /// Pushes the substituter refused because it already held OTHER bytes
+    /// under the key: a second compile of the same inputs that did not
+    /// reproduce the first, seen from the wire. The first
+    /// [`DIVERGENCES_KEPT`] are kept by label; the count keeps going.
+    diverged: Mutex<Vec<Divergence>>,
+    diverged_count: AtomicUsize,
 }
+
+/// A push that lost its key to other bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Divergence {
+    /// The module's served url.
+    pub label: String,
+    /// blake3 of the entry this server compiled.
+    pub ours: String,
+    /// blake3 of the entry the substituter holds.
+    pub theirs: String,
+}
+
+/// Divergence records kept in memory; past this only the count grows.
+pub const DIVERGENCES_KEPT: usize = 64;
 
 impl RemoteStore {
     /// From `OJ_STORE_REMOTE` (+ `OJ_STORE_TOKEN`, `OJ_STORE_PUSH`): None
@@ -191,7 +214,7 @@ impl RemoteStore {
             .build()
             .ok()?;
         let (push_tx, push_rx) =
-            std::sync::mpsc::sync_channel::<(String, Vec<u8>)>(tuning.queue_entries);
+            std::sync::mpsc::sync_channel::<(String, String, Vec<u8>)>(tuning.queue_entries);
         let store = Arc::new(RemoteStore {
             base,
             token,
@@ -202,8 +225,11 @@ impl RemoteStore {
             in_flight: tokio::sync::Semaphore::new(MAX_IN_FLIGHT),
             push_tx,
             queued_bytes: AtomicUsize::new(0),
+            pending_pushes: AtomicUsize::new(0),
             dropped: AtomicUsize::new(0),
             drop_logged: AtomicBool::new(false),
+            diverged: Mutex::new(Vec::new()),
+            diverged_count: AtomicUsize::new(0),
         });
         if store.push {
             let pusher = Arc::clone(&store);
@@ -212,7 +238,7 @@ impl RemoteStore {
                     .enable_all()
                     .build()
                     .expect("push runtime");
-                while let Ok((url, body)) = push_rx.recv() {
+                while let Ok((label, url, body)) = push_rx.recv() {
                     pusher.queued_bytes.fetch_sub(body.len(), Ordering::Relaxed);
                     // A remote that is not answering reads is not sent
                     // writes either: the queue drains instead of piling up
@@ -220,19 +246,89 @@ impl RemoteStore {
                     // the probe slot belongs to a fetch, which reports back.)
                     if pusher.held_open() {
                         pusher.drop_push();
+                        pusher.pending_pushes.fetch_sub(1, Ordering::AcqRel);
                         continue;
                     }
+                    let ours = blake3::hash(&body).to_hex().to_string();
                     let req = pusher
                         .authed(pusher.client.put(&url))
                         .timeout(PUSH_TIMEOUT)
                         .body(body);
-                    // Best-effort: 409 means someone else already published
-                    // this key, which is success; errors only cost sharing.
-                    let _ = rt.block_on(async { req.send().await });
+                    // Best-effort: errors only cost sharing. A 409 means
+                    // someone else published this key first, which is
+                    // success when they published the same bytes; the
+                    // server says which bytes it holds, and other bytes
+                    // under the same key are a finding (see `Divergence`).
+                    let answer = rt.block_on(async { req.send().await });
+                    if let Ok(resp) = answer {
+                        if resp.status() == reqwest::StatusCode::CONFLICT {
+                            let theirs = resp
+                                .headers()
+                                .get(crate::store_server::DIGEST_HEADER)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            if let Some(theirs) = theirs {
+                                if theirs != ours {
+                                    pusher.diverged(label, ours, theirs);
+                                }
+                            }
+                        }
+                    }
+                    pusher.pending_pushes.fetch_sub(1, Ordering::AcqRel);
                 }
             });
         }
         Some(store)
+    }
+
+    /// A push the substituter refused with other bytes under the key.
+    fn diverged(&self, label: String, ours: String, theirs: String) {
+        self.diverged_count.fetch_add(1, Ordering::Relaxed);
+        let mut kept = self.diverged.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.iter().any(|d| d.label == label) {
+            return;
+        }
+        eprintln!(
+            "oj: store: {label}: {} already holds other bytes under this key (ours {}, theirs {}); \
+a compile of the same inputs did not reproduce, and the first write stands",
+            self.base,
+            &ours[..ours.len().min(12)],
+            &theirs[..theirs.len().min(12)]
+        );
+        if kept.len() < DIVERGENCES_KEPT {
+            kept.push(Divergence {
+                label,
+                ours,
+                theirs,
+            });
+        }
+    }
+
+    /// The pushes refused with other bytes under their key, by label, the
+    /// first [`DIVERGENCES_KEPT`] of them.
+    pub fn divergences(&self) -> Vec<Divergence> {
+        self.diverged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Every push refused with other bytes under its key, repeats included.
+    pub fn diverged_count(&self) -> usize {
+        self.diverged_count.load(Ordering::Relaxed)
+    }
+
+    /// Resolves once every queued push has been answered, dropped or given
+    /// up on, or after `within`; returns whether the queue drained.
+    pub async fn flush(&self, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while self.pending_pushes.load(Ordering::Acquire) > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
     }
 
     /// Whether the remote is left alone right now: the breaker is open and
@@ -382,7 +478,9 @@ impl RemoteStore {
     /// Queue a stored-form entry for push. Called from the cache writer
     /// thread; never blocks on the network, and never waits on the queue:
     /// a full queue drops the entry.
-    pub fn push_module(&self, key: &str, stored: &CachedModule) {
+    /// Queues `stored` for the substituter under `key`; `label` is the
+    /// module's served url, what a finding about the push names.
+    pub fn push_module(&self, key: &str, stored: &CachedModule, label: &str) {
         if !self.push {
             return;
         }
@@ -400,7 +498,13 @@ impl RemoteStore {
             return;
         }
         let len = body.len();
-        if self.push_tx.try_send((url, body)).is_err() {
+        self.pending_pushes.fetch_add(1, Ordering::AcqRel);
+        if self
+            .push_tx
+            .try_send((label.to_string(), url, body))
+            .is_err()
+        {
+            self.pending_pushes.fetch_sub(1, Ordering::AcqRel);
             self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
             self.drop_push();
         }
@@ -431,7 +535,7 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    fn key(n: u8) -> String {
+    pub(super) fn key(n: u8) -> String {
         format!("{n:02x}").repeat(32)
     }
 
@@ -515,7 +619,7 @@ mod tests {
         );
 
         // A push lands, asynchronously, under the write token.
-        remote.push_module(&key(3), &good);
+        remote.push_module(&key(3), &good, "/src/m3.ts");
         let deadline = Instant::now() + Duration::from_secs(10);
         while stored(&client, &base, &key(3)).await.as_ref() != Some(&good) {
             assert!(Instant::now() < deadline, "the push never landed");
@@ -523,15 +627,15 @@ mod tests {
         }
         // A second push of the key is a conflict the pusher swallows: the
         // first write stands.
-        remote.push_module(&key(3), &poison);
+        remote.push_module(&key(3), &poison, "/src/m3.ts");
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(stored(&client, &base, &key(3)).await.as_ref(), Some(&good));
 
         // Without the token nothing is pushed; without `push` nothing is sent.
         let anonymous = RemoteStore::connect(&base, None, true).unwrap();
-        anonymous.push_module(&key(4), &good);
+        anonymous.push_module(&key(4), &good, "/src/m4.ts");
         let reader = RemoteStore::connect(&base, Some("w".into()), false).unwrap();
-        reader.push_module(&key(5), &good);
+        reader.push_module(&key(5), &good, "/src/m5.ts");
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
             stored(&client, &base, &key(4)).await,
@@ -552,6 +656,7 @@ mod breaker_tests {
     //! The budget a remote is held to on the request path: strikes for not
     //! answering and for answering slowly, the cooldown and the probe, the
     //! bound on the push queue, and the cap on a fetched body.
+    use super::tests::key;
     use super::*;
     use axum::extract::State;
     use axum::http::StatusCode;
@@ -572,6 +677,15 @@ mod breaker_tests {
         /// GETs being answered right now, and the most there ever were.
         in_flight: AtomicUsize,
         most_in_flight: AtomicUsize,
+        /// What a PUT is refused with: None answers 201; Some("") a bare
+        /// 409; Some(digest) a 409 naming the bytes the key holds.
+        conflict: Mutex<Option<String>>,
+    }
+
+    impl Stub {
+        fn conflict_with(&self, digest: Option<&str>) {
+            *self.conflict.lock().unwrap() = digest.map(str::to_string);
+        }
     }
 
     async fn stand_in() -> (String, Arc<Stub>) {
@@ -596,13 +710,21 @@ mod breaker_tests {
                 }
             }
         }
-        async fn on_put(State(s): State<Arc<Stub>>) -> StatusCode {
+        async fn on_put(State(s): State<Arc<Stub>>) -> axum::response::Response {
             let delay = s.put_delay_ms.load(Ordering::Relaxed);
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
             s.puts.fetch_add(1, Ordering::Relaxed);
-            StatusCode::CREATED
+            match s.conflict.lock().unwrap().clone() {
+                None => StatusCode::CREATED.into_response(),
+                Some(digest) if digest.is_empty() => StatusCode::CONFLICT.into_response(),
+                Some(digest) => (
+                    StatusCode::CONFLICT,
+                    [(crate::store_server::DIGEST_HEADER, digest)],
+                )
+                    .into_response(),
+            }
         }
         let app = axum::Router::new()
             .route("/v1/ac/modules/{key}", get(on_get).put(on_put))
@@ -745,7 +867,7 @@ mod breaker_tests {
         assert!(remote.tripped());
         stub.delay_ms.store(0, Ordering::Relaxed);
         for i in 0..10u8 {
-            remote.push_module(&format!("{i:02x}").repeat(32), &module);
+            remote.push_module(&format!("{i:02x}").repeat(32), &module, "/src/m.ts");
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
@@ -767,7 +889,7 @@ mod breaker_tests {
         stub.put_delay_ms.store(40, Ordering::Relaxed);
         let remote = RemoteStore::connect_with(&base, Some("w".into()), true, tuning).unwrap();
         for i in 0..32u8 {
-            remote.push_module(&format!("{i:02x}").repeat(32), &module);
+            remote.push_module(&format!("{i:02x}").repeat(32), &module, "/src/m.ts");
         }
         let dropped = remote.dropped_pushes();
         assert!(
@@ -928,5 +1050,153 @@ mod breaker_tests {
         let most = stub.most_in_flight.load(Ordering::Relaxed);
         assert!(most <= MAX_IN_FLIGHT, "{most} fetches in flight at once");
         assert!(most > 1, "the fetches did run concurrently: {most}");
+    }
+
+    fn digest_of(module: &CachedModule) -> String {
+        blake3::hash(&serde_json::to_vec(module).unwrap())
+            .to_hex()
+            .to_string()
+    }
+
+    // A 409 naming the same bytes is a race this pusher lost, and nothing
+    // is recorded. One naming other bytes is a compile of the same inputs
+    // that did not reproduce: counted on every refusal, recorded once per
+    // module, with both digests.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_push_refused_with_the_same_bytes_is_nothing_and_other_bytes_are_a_finding() {
+        let (base, stub) = stand_in().await;
+        let remote = RemoteStore::connect(&base, Some("w".into()), true).unwrap();
+        let module = CachedModule {
+            code: "export const a = 1;".into(),
+            ..Default::default()
+        };
+        let ours = digest_of(&module);
+
+        stub.conflict_with(Some(&ours));
+        remote.push_module(&key(1), &module, "/src/a.ts");
+        assert!(remote.flush(Duration::from_secs(10)).await);
+        assert_eq!(stub.puts.load(Ordering::Relaxed), 1);
+        assert_eq!(remote.diverged_count(), 0, "the same bytes lost a race");
+        assert!(remote.divergences().is_empty());
+
+        let theirs = "f".repeat(64);
+        stub.conflict_with(Some(&theirs));
+        remote.push_module(&key(1), &module, "/src/a.ts");
+        remote.push_module(&key(1), &module, "/src/a.ts");
+        remote.push_module(&key(2), &module, "/src/b.ts");
+        assert!(remote.flush(Duration::from_secs(10)).await);
+        assert_eq!(remote.diverged_count(), 3, "every refusal counts");
+        assert_eq!(
+            remote.divergences(),
+            vec![
+                Divergence {
+                    label: "/src/a.ts".into(),
+                    ours: ours.clone(),
+                    theirs: theirs.clone(),
+                },
+                Divergence {
+                    label: "/src/b.ts".into(),
+                    ours,
+                    theirs,
+                },
+            ],
+            "one record per module, in the order found"
+        );
+    }
+
+    // A substituter that answers 409 without saying what it holds (an
+    // older one) is read as a lost race: no finding without the evidence.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conflict_without_a_digest_is_read_as_a_lost_race() {
+        let (base, stub) = stand_in().await;
+        let remote = RemoteStore::connect(&base, Some("w".into()), true).unwrap();
+        let module = CachedModule {
+            code: "export const a = 1;".into(),
+            ..Default::default()
+        };
+        stub.conflict_with(Some(""));
+        remote.push_module(&key(1), &module, "/src/a.ts");
+        assert!(remote.flush(Duration::from_secs(10)).await);
+        assert_eq!(stub.puts.load(Ordering::Relaxed), 1);
+        assert_eq!(remote.diverged_count(), 0);
+        assert!(remote.divergences().is_empty());
+    }
+
+    // Records are bounded (a fleet-wide impurity would otherwise fill
+    // memory with one record per module); the count is not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn divergence_records_are_capped_and_the_count_is_not() {
+        let (base, stub) = stand_in().await;
+        let remote = RemoteStore::connect(&base, Some("w".into()), true).unwrap();
+        let module = CachedModule {
+            code: "export const a = 1;".into(),
+            ..Default::default()
+        };
+        stub.conflict_with(Some(&"e".repeat(64)));
+        let extra = 5;
+        for i in 0..DIVERGENCES_KEPT + extra {
+            remote.push_module(&key(1), &module, &format!("/src/m{i}.ts"));
+        }
+        assert!(remote.flush(Duration::from_secs(20)).await);
+        assert_eq!(remote.diverged_count(), DIVERGENCES_KEPT + extra);
+        let kept = remote.divergences();
+        assert_eq!(kept.len(), DIVERGENCES_KEPT);
+        assert_eq!(kept[0].label, "/src/m0.ts");
+        assert_eq!(
+            kept[DIVERGENCES_KEPT - 1].label,
+            format!("/src/m{}.ts", DIVERGENCES_KEPT - 1)
+        );
+    }
+
+    // A flush waits for the pushes in flight, within its bound: the slow
+    // ones are still counted when it gives up and drained when it returns.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flush_waits_out_the_queue_and_gives_up_on_time() {
+        let (base, stub) = stand_in().await;
+        let remote = RemoteStore::connect(&base, Some("w".into()), true).unwrap();
+        assert!(
+            remote.flush(Duration::ZERO).await,
+            "nothing queued: nothing to wait for"
+        );
+        stub.put_delay_ms.store(400, Ordering::Relaxed);
+        let module = CachedModule {
+            code: "export const a = 1;".into(),
+            ..Default::default()
+        };
+        remote.push_module(&key(1), &module, "/src/a.ts");
+        remote.push_module(&key(2), &module, "/src/b.ts");
+        assert!(
+            !remote.flush(Duration::from_millis(50)).await,
+            "two pushes of 400 ms each are not done in 50 ms"
+        );
+        assert!(remote.flush(Duration::from_secs(10)).await);
+        assert_eq!(stub.puts.load(Ordering::Relaxed), 2);
+        assert!(
+            remote.flush(Duration::ZERO).await,
+            "drained once, drained still"
+        );
+    }
+
+    // A push that never leaves (push off, a body over the limit) holds no
+    // flush. (One without a token leaves and is refused by the server: that
+    // is the pinned-entry test's case.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pushes_that_never_leave_hold_no_flush() {
+        let (base, stub) = stand_in().await;
+        let module = CachedModule {
+            code: "export const a = 1;".into(),
+            ..Default::default()
+        };
+        let reader = RemoteStore::connect(&base, Some("w".into()), false).unwrap();
+        reader.push_module(&key(1), &module, "/src/a.ts");
+        assert!(reader.flush(Duration::ZERO).await);
+        let huge = CachedModule {
+            code: "x".repeat(MAX_ENTRY_BYTES),
+            ..Default::default()
+        };
+        let remote = RemoteStore::connect(&base, Some("w".into()), true).unwrap();
+        remote.push_module(&key(1), &huge, "/src/huge.ts");
+        assert!(remote.flush(Duration::ZERO).await);
+        assert_eq!(stub.puts.load(Ordering::Relaxed), 0, "nothing was sent");
     }
 }

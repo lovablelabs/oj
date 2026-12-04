@@ -42,6 +42,7 @@ pub async fn ssr_dev(
         typecheck,
         mode: None,
         store: false,
+        verify: false,
         runtime_env: None,
         rolldown,
     }

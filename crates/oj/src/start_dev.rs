@@ -379,6 +379,7 @@ pub async fn start_dev(
             typecheck,
             mode: Some(mode.clone()),
             store,
+            verify: false,
             runtime_env: None,
             rolldown: rolldown.clone(),
         };

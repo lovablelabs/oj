@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! GET    /v1/ac/{ns}/{key}   action-cache entry (modules: the CachedModule JSON)
-//! PUT    /v1/ac/{ns}/{key}   write-once: 201, or 409 if present
+//! PUT    /v1/ac/{ns}/{key}   write-once: 201, or 409 if present (with the
+//!                            held entry's blake3 in `oj-store-digest`)
 //! DELETE /v1/ac/{ns}/{key}   operator purge (write token): 204, or 404
 //! GET    /v1/cas/{blake3}    content-addressed blob
 //! HEAD   /v1/cas/{blake3}
@@ -56,6 +57,11 @@ const STREAM_CHUNK: usize = 256 * 1024;
 /// The most digests one `POST /v1/cas/missing` looks up: each is a stat,
 /// and reads may be public, so the list is bounded like a body is.
 pub const MAX_MISSING_DIGESTS: usize = 4096;
+/// The header a 409 carries: blake3 of the entry the key already holds. A
+/// pusher compares it with its own body's digest: the same bytes lost a
+/// race, which is nothing; other bytes under the same key mean a compile
+/// of the same inputs did not reproduce, which it reports.
+pub const DIGEST_HEADER: &str = "oj-store-digest";
 /// A `.tmp-` file under `ac/` or `cas/` older than this at boot is a PUT
 /// that crashed mid-write: swept before the quota counts the directory. A
 /// younger one may be a PUT of another server over the same directory and
@@ -70,6 +76,9 @@ pub struct StoreServer {
     max_bytes: u64,
     /// What they hold now: counted on boot, kept by every PUT and DELETE.
     used: AtomicU64,
+    /// Entry PUTs refused because the key held OTHER bytes: each is a
+    /// second compile of the same inputs that did not reproduce the first.
+    diverged: AtomicU64,
 }
 
 /// A server over `dir` with its tokens (`None` read token: public reads;
@@ -91,6 +100,7 @@ pub(crate) fn state(
         write_token,
         max_bytes,
         used: AtomicU64::new(used),
+        diverged: AtomicU64::new(0),
     })
 }
 
@@ -98,6 +108,12 @@ impl StoreServer {
     /// Bytes the store holds, as the quota sees them.
     pub(crate) fn used_bytes(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
+    }
+
+    /// Entry PUTs refused because the key held other bytes.
+    #[cfg(test)]
+    pub(crate) fn diverged_writes(&self) -> u64 {
+        self.diverged.load(Ordering::Relaxed)
     }
 
     /// Takes `len` bytes of quota, or none when they would not fit.
@@ -411,10 +427,33 @@ async fn ac_put(
     if !admissible_entry(&body) {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     }
-    match store(&s, path, body).await {
+    match store(&s, path.clone(), body.clone()).await {
         Ok(()) => StatusCode::CREATED.into_response(),
+        Err(StatusCode::CONFLICT) => conflict(&s, &path, &body, &ns, &key).await,
         Err(code) => code.into_response(),
     }
+}
+
+/// The 409 of an entry PUT: with the digest of what the key holds, so the
+/// pusher can tell a lost race from other bytes. Other bytes are counted
+/// and logged here too: the operator of a substituter sees which keys the
+/// fleet does not reproduce. A key purged between the refusal and this
+/// read answers a bare 409.
+async fn conflict(s: &StoreServer, path: &Path, body: &[u8], ns: &str, key: &str) -> Response {
+    let Ok(held) = tokio::fs::read(path).await else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    let theirs = blake3::hash(body).to_hex().to_string();
+    let ours = blake3::hash(&held).to_hex().to_string();
+    if theirs != ours {
+        s.diverged.fetch_add(1, Ordering::Relaxed);
+        eprintln!(
+            "oj store: {ns}/{key}: a second writer sent other bytes (held {}, sent {}); the first write stands",
+            &ours[..12],
+            &theirs[..12]
+        );
+    }
+    (StatusCode::CONFLICT, [(DIGEST_HEADER, ours)]).into_response()
 }
 
 async fn ac_delete(
@@ -1109,6 +1148,7 @@ mod quota_tests {
 
 #[cfg(test)]
 mod race_tests {
+    use super::tests::{entry, key};
     use super::*;
     use axum::body::Body;
     use axum::http::{Method, Request};
@@ -1189,6 +1229,191 @@ mod race_tests {
         assert_eq!(
             app.oneshot(request).await.unwrap().status(),
             StatusCode::CREATED
+        );
+    }
+
+    /// [`call`] with the response headers.
+    async fn call_with_headers(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        body: Vec<u8>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, headers, bytes.to_vec())
+    }
+
+    fn digest_of(bytes: &[u8]) -> String {
+        blake3::hash(bytes).to_hex().to_string()
+    }
+
+    fn digest_header(headers: &HeaderMap) -> Option<String> {
+        headers
+            .get(DIGEST_HEADER)
+            .map(|v| v.to_str().unwrap().to_string())
+    }
+
+    // A refused write says which bytes the key holds: the same bytes are a
+    // lost race and count for nothing; other bytes are a compile that did
+    // not reproduce, counted on the server too, and the first write stands.
+    #[tokio::test]
+    async fn a_second_writer_is_told_which_bytes_the_key_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = state(dir.path().to_path_buf(), None, Some("w".into()), u64::MAX);
+        let app = router(Arc::clone(&server));
+        let uri = format!("/v1/ac/modules/{}", key(7));
+        let first = entry("export const x = 1;");
+        let (status, headers, _) =
+            call_with_headers(&app, Method::PUT, &uri, Some("w"), first.clone()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            digest_header(&headers),
+            None,
+            "a first write has nothing to compare with"
+        );
+
+        let (status, headers, _) =
+            call_with_headers(&app, Method::PUT, &uri, Some("w"), first.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            digest_header(&headers).as_deref(),
+            Some(digest_of(&first).as_str()),
+            "the same bytes lost a race"
+        );
+        assert_eq!(server.diverged_writes(), 0, "a lost race is no divergence");
+
+        let other = entry("export const x = 2;");
+        let (status, headers, _) =
+            call_with_headers(&app, Method::PUT, &uri, Some("w"), other.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            digest_header(&headers).as_deref(),
+            Some(digest_of(&first).as_str()),
+            "the digest is the HELD entry's, not the refused body's"
+        );
+        assert_eq!(server.diverged_writes(), 1);
+        let (status, _, body) = call_with_headers(&app, Method::GET, &uri, None, Vec::new()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, first, "the first write stands");
+
+        let (status, _, _) = call_with_headers(&app, Method::PUT, &uri, Some("w"), other).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            server.diverged_writes(),
+            2,
+            "every refusal with other bytes counts"
+        );
+    }
+
+    // A full quota changes nothing about a conflict: the key is held, so the
+    // answer is the 409 with the digest, never a 507.
+    #[tokio::test]
+    async fn a_conflict_under_a_full_quota_still_names_the_held_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = entry("export const x = 1;");
+        let server = state(
+            dir.path().to_path_buf(),
+            None,
+            Some("w".into()),
+            first.len() as u64,
+        );
+        let app = router(Arc::clone(&server));
+        let uri = format!("/v1/ac/modules/{}", key(8));
+        let (status, _, _) =
+            call_with_headers(&app, Method::PUT, &uri, Some("w"), first.clone()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, headers, _) = call_with_headers(
+            &app,
+            Method::PUT,
+            &uri,
+            Some("w"),
+            entry("export const x = 22;"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            digest_header(&headers).as_deref(),
+            Some(digest_of(&first).as_str())
+        );
+        assert_eq!(server.diverged_writes(), 1);
+        assert_eq!(
+            server.used_bytes(),
+            first.len() as u64,
+            "a refused write takes no quota"
+        );
+    }
+
+    // Blobs are addressed by their bytes: a second PUT of a digest can only
+    // carry the same bytes (or be refused as a mismatch), so there is
+    // nothing to compare and no header.
+    #[tokio::test]
+    async fn a_blob_written_twice_is_no_divergence() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = state(dir.path().to_path_buf(), None, Some("w".into()), u64::MAX);
+        let app = router(Arc::clone(&server));
+        let blob = b"hello store".to_vec();
+        let uri = format!("/v1/cas/{}", digest_of(&blob));
+        let (status, _, _) =
+            call_with_headers(&app, Method::PUT, &uri, Some("w"), blob.clone()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, headers, _) =
+            call_with_headers(&app, Method::PUT, &uri, Some("w"), blob).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(digest_header(&headers), None);
+        assert_eq!(server.diverged_writes(), 0);
+    }
+
+    // The digest comes from the file as it is: an operator's purge between
+    // two writers leaves the second a bare 409 (or a 201 once the key is
+    // free), never a digest of nothing.
+    #[tokio::test]
+    async fn a_purged_key_is_free_again_and_the_count_keeps_its_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = state(dir.path().to_path_buf(), None, Some("w".into()), u64::MAX);
+        let app = router(Arc::clone(&server));
+        let uri = format!("/v1/ac/modules/{}", key(9));
+        let first = entry("export const x = 1;");
+        let other = entry("export const x = 2;");
+        call_with_headers(&app, Method::PUT, &uri, Some("w"), first).await;
+        let (status, _, _) =
+            call_with_headers(&app, Method::PUT, &uri, Some("w"), other.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _, _) =
+            call_with_headers(&app, Method::DELETE, &uri, Some("w"), Vec::new()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, headers, _) =
+            call_with_headers(&app, Method::PUT, &uri, Some("w"), other.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "a purged key takes the next write"
+        );
+        assert_eq!(digest_header(&headers), None);
+        let (status, headers, _) =
+            call_with_headers(&app, Method::PUT, &uri, Some("w"), other.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            digest_header(&headers).as_deref(),
+            Some(digest_of(&other).as_str())
+        );
+        assert_eq!(
+            server.diverged_writes(),
+            1,
+            "the one refusal with other bytes"
         );
     }
 }
