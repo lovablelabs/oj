@@ -40,8 +40,8 @@ pub use optimize::{
     optimize_deps_needs_interop,
 };
 pub use package::{
-    js_extension, named_entries, normalized_formats, package_builds, package_name_of_specifier,
-    CopyEntry, PackageBuild, PackageExternals, PackagePlatform, Pattern,
+    common_directory, js_extension, named_entries, normalized_formats, package_builds,
+    package_name_of_specifier, CopyEntry, PackageBuild, PackageExternals, PackagePlatform, Pattern,
 };
 pub use resolve::{
     environment_dedupe, environment_extensions, environment_main_fields,

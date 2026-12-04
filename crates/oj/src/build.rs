@@ -12639,13 +12639,18 @@ async fn build_library(
                     );
                 }
             }
-            copy_package_files(pkg, out_dir, &mut emitted)?;
             if pkg.dts {
-                build_warning(
-                    "oj build (package): (!) `dts` is not written yet: the build emits no declaration files. Run `oj typecheck -p tsconfig.json --emitDeclarationOnly --outDir dist` for per-file declarations until it does."
-                        .to_string(),
-                );
+                package_dts::emit_declarations(
+                    pkg,
+                    root,
+                    out_dir,
+                    &entries,
+                    &formats,
+                    pkg_type_module,
+                    &mut emitted,
+                )?;
             }
+            copy_package_files(pkg, out_dir, &mut emitted)?;
             match &pkg.label {
                 Some(label) => println!("oj build (package {label}): {}", out_dir.display()),
                 None => println!("oj build (package): {}", out_dir.display()),
@@ -14928,6 +14933,7 @@ fn build_manifest_with_workers(
 pub(crate) mod built_url;
 pub(crate) mod bundle_graph;
 mod html_tags;
+pub(crate) mod package_dts;
 pub(crate) mod vite_preload;
 
 use built_url::{BuiltUrls, HostKind, PageUrls, UrlHost, UrlKind};
@@ -16468,6 +16474,130 @@ mod tests {
             root.join("dist/index.mjs").is_file(),
             "fixedExtension defaults on under node"
         );
+    }
+
+    /// `dts` writes TypeScript's per-file declarations beside the JS, rooted
+    /// at the entries' common directory: `.d.ts` beside `.js`, and for a
+    /// `.cjs` or `.mjs` file a `.d.cts` / `.d.mts` twin whose relative
+    /// specifiers point at the twins. `dts.compilerOptions` wins over the
+    /// tsconfig (no declaration maps here).
+    #[tokio::test]
+    async fn dts_writes_per_file_declarations_with_a_twin_per_js_extension() {
+        let root = scratch("pkg-dts");
+        fs::create_dir_all(root.join("src/protocols/mcp")).unwrap();
+        fs::create_dir_all(root.join("src/util")).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"@x/typed","type":"module","exports":{".":{"types":"./dist/index.d.ts"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"target":"ES2022","module":"ESNext","moduleResolution":"bundler","strict":true,"declaration":true,"declarationMap":true,"skipLibCheck":true,"lib":["ES2022"],"types":[]},"include":["src","scripts"]}"#,
+        )
+        .unwrap();
+        fs::write(root.join("src/types.ts"), "export type Id = string & { __id: true };\nexport interface Options { retries: number }\n").unwrap();
+        fs::write(
+            root.join("src/util/index.ts"),
+            "export const twice = (n: number): number => n * 2;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/index.ts"),
+            "import type { Options } from \"./types\";\nexport * from \"./util\";\nexport type { Id } from \"./types.js\";\nexport function run(options: Options): Promise<import(\"./types\").Id> { return Promise.resolve(String(options.retries) as import(\"./types\").Id); }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/protocols/mcp/index.ts"),
+            "import type { Id } from \"../../types\";\nexport const protocol = (id: Id): string => id;\n",
+        )
+        .unwrap();
+        // Included by the tsconfig, reached by no entry: not emitted.
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        fs::write(root.join("scripts/dev.ts"), "export const dev = 1;\n").unwrap();
+        fs::write(
+            root.join("oj.config.json"),
+            r#"{"package":{"entry":["src/index.ts","src/protocols/mcp/index.ts"],"format":["cjs","esm"],"fixedExtension":false,"dts":{"compilerOptions":{"declarationMap":false}}}}"#,
+        )
+        .unwrap();
+        build_root(&root).await.expect("dts build");
+        for f in [
+            "index.js",
+            "index.cjs",
+            "index.d.ts",
+            "index.d.cts",
+            "types.d.ts",
+            "types.d.cts",
+            "util/index.d.ts",
+            "util/index.d.cts",
+            "protocols/mcp/index.d.ts",
+            "protocols/mcp/index.d.cts",
+        ] {
+            assert!(root.join("dist").join(f).is_file(), "missing dist/{f}");
+        }
+        assert!(
+            !root.join("dist/dev.d.ts").exists() && !root.join("dist/scripts").exists(),
+            "only what the entries reach"
+        );
+        assert!(
+            !root.join("dist/index.d.ts.map").exists(),
+            "dts.compilerOptions.declarationMap: false"
+        );
+        assert!(
+            !root.join("dist/index.d.mts").exists(),
+            "no .mjs file, so no .d.mts"
+        );
+        let dts = fs::read_to_string(root.join("dist/index.d.ts")).unwrap();
+        assert!(
+            dts.contains("from \"./types.js\"") && dts.contains("from \"./util/index.js\""),
+            "node16 wants the file named in an ES module:\n{dts}"
+        );
+        let cts = fs::read_to_string(root.join("dist/index.d.cts")).unwrap();
+        assert!(cts.contains("from \"./types.cjs\""), "{cts}");
+        assert!(
+            cts.contains("from \"./types.cjs\"") && !cts.contains("types.js"),
+            "{cts}"
+        );
+        assert!(
+            cts.contains("from \"./util/index.cjs\""),
+            "a directory import names its index:\n{cts}"
+        );
+        assert!(
+            cts.contains("import(\"./types.cjs\")"),
+            "import types too:\n{cts}"
+        );
+        let nested = fs::read_to_string(root.join("dist/protocols/mcp/index.d.cts")).unwrap();
+        assert!(nested.contains("from \"../../types.cjs\""), "{nested}");
+
+        // ESM only under tsdown's default extension: `.d.mts` alone.
+        fs::write(
+            root.join("oj.config.json"),
+            r#"{"package":{"entry":"src/index.ts","dts":{"compilerOptions":{"declarationMap":false}}}}"#,
+        )
+        .unwrap();
+        build_root(&root).await.expect("esm-only dts build");
+        assert!(root.join("dist/index.mjs").is_file() && root.join("dist/index.d.mts").is_file());
+        assert!(
+            !root.join("dist/index.d.ts").exists(),
+            "no plain .js, so the .d.ts tree goes"
+        );
+        let mts = fs::read_to_string(root.join("dist/index.d.mts")).unwrap();
+        assert!(
+            mts.contains("from \"./types.mjs\"") && mts.contains("from \"./util/index.mjs\""),
+            "{mts}"
+        );
+
+        // A type error does not hold the declarations back; a config that
+        // cannot emit fails the build.
+        fs::write(
+            root.join("src/util/index.ts"),
+            "export const twice = (n: number): string => n * 2;\n",
+        )
+        .unwrap();
+        build_root(&root)
+            .await
+            .expect("declarations despite a type error, as under tsdown");
+        assert!(root.join("dist/util/index.d.mts").is_file());
     }
 
     /// A list builds in order (the second with `clean: false` keeps the

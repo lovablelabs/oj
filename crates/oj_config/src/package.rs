@@ -45,6 +45,9 @@ pub struct PackageBuild {
     pub entry_file_names: Option<String>,
     /// `dts`: declarations asked for (`true` or an object).
     pub dts: bool,
+    /// `dts.compilerOptions`: TypeScript options over the tsconfig's for the
+    /// declaration emit (`declarationMap: false`, say).
+    pub dts_compiler_options: Option<serde_json::Map<String, serde_json::Value>>,
     /// `deps.onlyBundle`: the dependencies allowed into the bundle from
     /// node_modules; `None` for no check.
     pub only_bundle: Option<Vec<Pattern>>,
@@ -387,6 +390,12 @@ fn resolve_package(
         fixed_extension,
         entry_file_names,
         dts,
+        dts_compiler_options: p
+            .dts
+            .as_ref()
+            .and_then(|d| d.get("compilerOptions"))
+            .and_then(|c| c.as_object())
+            .cloned(),
         only_bundle,
         treeshake: p.treeshake,
     })
@@ -497,7 +506,7 @@ pub fn named_entries(
         ));
     }
     let absolute: Vec<PathBuf> = files.iter().map(|f| normalize(&root.join(f))).collect();
-    let base = lowest_common_directory(&absolute);
+    let base = common_directory(&absolute);
     let mut out = BTreeMap::new();
     for (file, abs) in files.iter().zip(&absolute) {
         let rel = abs.strip_prefix(&base).unwrap_or(abs);
@@ -521,8 +530,9 @@ pub fn named_entries(
 }
 
 /// The deepest directory holding every path (tsdown's
-/// `lowestCommonAncestor`); one path's own directory.
-fn lowest_common_directory(paths: &[PathBuf]) -> PathBuf {
+/// `lowestCommonAncestor`); one path's own directory. The paths are
+/// absolute and already free of `.` and `..` segments.
+pub fn common_directory(paths: &[PathBuf]) -> PathBuf {
     let mut common: Option<Vec<Component>> = None;
     for p in paths {
         let dir: Vec<Component> = p
