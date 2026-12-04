@@ -1,85 +1,164 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Raphael Amorim
 
-//! The oj store's wire (pulp P3): a deliberately boring six-endpoint HTTP
-//! substituter, shaped like Metro's store and Nix's substituters had a child.
+//! The oj store's wire (pulp P3): a deliberately boring HTTP substituter,
+//! shaped like Metro's store and Nix's substituters had a child.
 //!
 //! ```text
-//! GET  /v1/ac/{ns}/{key}   action-cache entry (modules: the CachedModule JSON)
-//! PUT  /v1/ac/{ns}/{key}   write-once: 201, or 409 if present
-//! GET  /v1/cas/{blake3}    content-addressed blob
-//! HEAD /v1/cas/{blake3}
-//! PUT  /v1/cas/{blake3}    write-once; body must match its digest
-//! POST /v1/cas/missing     {"digests":[..]} -> {"missing":[..]}
+//! GET    /v1/ac/{ns}/{key}   action-cache entry (modules: the CachedModule JSON)
+//! PUT    /v1/ac/{ns}/{key}   write-once: 201, or 409 if present
+//! DELETE /v1/ac/{ns}/{key}   operator purge (write token): 204, or 404
+//! GET    /v1/cas/{blake3}    content-addressed blob
+//! HEAD   /v1/cas/{blake3}
+//! PUT    /v1/cas/{blake3}    write-once; body must match its digest
+//! DELETE /v1/cas/{blake3}    operator purge (write token): 204, or 404
+//! POST   /v1/cas/missing     {"digests":[..]} -> {"missing":[..]}
 //! ```
 //!
 //! Write-once entries and split read/write tokens are the CREEP lesson
 //! (CVE-2025-36852): in a shared first-write-wins cache with one credential,
 //! anyone who can open a PR can poison what main will later hit. Here a PUT
 //! can never replace, untrusted consumers hold read-only tokens, and a bad
-//! entry costs one key.
+//! entry costs one key. Write-once also means the first writer wins for
+//! good, so an operator holding the write token can DELETE a key (the one
+//! way an entry ever leaves) and let the next honest push take it.
+//!
+//! What a write token can do is bounded three ways: an AC body must be a
+//! `CachedModule` that passes `is_relocatable` (an entry no client would
+//! ever admit is never stored), a CAS body must hash to its name, and the
+//! store as a whole has a byte quota (`max_bytes`): a PUT that would take it
+//! over answers 507 and writes nothing.
 //!
 //! Auth: `OJ_STORE_READ_TOKEN` (unset = public reads) and
-//! `OJ_STORE_WRITE_TOKEN` (unset = writes refused), both bearer tokens.
+//! `OJ_STORE_WRITE_TOKEN` (unset = writes refused), both bearer tokens,
+//! compared in constant time. Entries are not signed: the write token is
+//! the trust boundary (see `store_remote`).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use futures_util::stream;
+use tokio::io::AsyncReadExt;
 
-const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
-const MAX_AC_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_AC_BYTES: usize = 16 * 1024 * 1024;
+/// The byte quota `oj store serve` applies when none is given.
+pub const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// A file is served in reads of this size, never loaded whole.
+const STREAM_CHUNK: usize = 256 * 1024;
 
 pub struct StoreServer {
     dir: PathBuf,
     read_token: Option<String>,
     write_token: Option<String>,
+    /// The most bytes `ac/` and `cas/` together may hold.
+    max_bytes: u64,
+    /// What they hold now: counted on boot, kept by every PUT and DELETE.
+    used: AtomicU64,
 }
 
 /// A server over `dir` with its tokens (`None` read token: public reads;
-/// `None` write token: writes refused).
+/// `None` write token: writes refused) and its byte quota. Counts what `dir`
+/// already holds, so a quota holds across restarts.
 pub(crate) fn state(
     dir: PathBuf,
     read_token: Option<String>,
     write_token: Option<String>,
+    max_bytes: u64,
 ) -> Arc<StoreServer> {
+    let used = bytes_under(&dir.join("ac")) + bytes_under(&dir.join("cas"));
     Arc::new(StoreServer {
         dir,
         read_token,
         write_token,
+        max_bytes,
+        used: AtomicU64::new(used),
     })
 }
 
-/// The six endpoints over `state`.
+impl StoreServer {
+    /// Bytes the store holds, as the quota sees them.
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    /// Takes `len` bytes of quota, or none when they would not fit.
+    fn reserve(&self, len: u64) -> Result<(), StatusCode> {
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            if used.saturating_add(len) > self.max_bytes {
+                return Err(StatusCode::INSUFFICIENT_STORAGE);
+            }
+            match self.used.compare_exchange_weak(
+                used,
+                used + len,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(now) => used = now,
+            }
+        }
+    }
+
+    fn release(&self, len: u64) {
+        self.used.fetch_sub(len, Ordering::Relaxed);
+    }
+}
+
+/// The size of every regular file under `dir` (0 for a dir that is not there).
+fn bytes_under(dir: &Path) -> u64 {
+    let mut total = 0;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            total += bytes_under(&path);
+        } else if let Ok(meta) = entry.metadata() {
+            total += meta.len();
+        }
+    }
+    total
+}
+
+/// The endpoints over `state`.
 pub(crate) fn router(state: Arc<StoreServer>) -> Router {
     Router::new()
-        .route("/v1/ac/{ns}/{key}", get(ac_get).put(ac_put))
-        .route("/v1/cas/{hash}", get(cas_get).head(cas_head).put(cas_put))
+        .route(
+            "/v1/ac/{ns}/{key}",
+            get(ac_get).put(ac_put).delete(ac_delete),
+        )
+        .route(
+            "/v1/cas/{hash}",
+            get(cas_get).head(cas_head).put(cas_put).delete(cas_delete),
+        )
         .route("/v1/cas/missing", post(cas_missing))
         // axum's default body limit is 2 MiB, under both of ours.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BLOB_BYTES))
         .with_state(state)
 }
 
-pub async fn serve(dir: PathBuf, host: &str, port: u16) -> Result<(), String> {
+pub async fn serve(dir: PathBuf, host: &str, port: u16, max_bytes: u64) -> Result<(), String> {
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let state = state(
         dir,
         oj_env::get().knobs.store_read_token.clone(),
         oj_env::get().knobs.store_write_token.clone(),
+        max_bytes,
     );
-    std::fs::create_dir_all(&state.dir).map_err(|e| e.to_string())?;
     let app = router(Arc::clone(&state));
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("bind {addr}: {e}"))?;
     eprintln!(
-        "oj store: serving {} on http://{addr} (reads {}, writes {})",
+        "oj store: serving {} on http://{addr} (reads {}, writes {}, {} of {} MiB used)",
         state.dir.display(),
         if state.read_token.is_some() {
             "token"
@@ -91,6 +170,8 @@ pub async fn serve(dir: PathBuf, host: &str, port: u16) -> Result<(), String> {
         } else {
             "DISABLED"
         },
+        state.used_bytes() >> 20,
+        state.max_bytes >> 20,
     );
     axum::serve(listener, app).await.map_err(|e| e.to_string())
 }
@@ -103,20 +184,27 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
+/// Token equality that takes the same time whatever the first differing
+/// byte is, so a caller cannot grow a guess one byte at a time. Only the
+/// length is answered early, and the length of a token is no secret.
+pub(crate) fn same_token(given: &str, expected: &str) -> bool {
+    let (a, b) = (given.as_bytes(), expected.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn presents(headers: &HeaderMap, token: Option<&str>) -> bool {
+    matches!((bearer(headers), token), (Some(b), Some(t)) if same_token(b, t))
+}
+
 fn can_read(s: &StoreServer, headers: &HeaderMap) -> bool {
-    match &s.read_token {
-        None => true,
-        // The write token also reads: a pusher must be able to probe.
-        Some(t) => {
-            let b = bearer(headers);
-            b == Some(t.as_str())
-                || (s.write_token.as_deref().is_some() && b == s.write_token.as_deref())
-        }
-    }
+    // The write token also reads: a pusher must be able to probe.
+    s.read_token.is_none()
+        || presents(headers, s.read_token.as_deref())
+        || presents(headers, s.write_token.as_deref())
 }
 
 fn can_write(s: &StoreServer, headers: &HeaderMap) -> bool {
-    matches!((&s.write_token, bearer(headers)), (Some(t), Some(b)) if b == t)
+    presents(headers, s.write_token.as_deref())
 }
 
 fn valid_hex(s: &str, len: usize) -> bool {
@@ -146,6 +234,15 @@ fn cas_path(s: &StoreServer, hash: &str) -> Option<PathBuf> {
     valid_hex(hash, 64).then(|| s.dir.join("cas").join(&hash[..2]).join(hash))
 }
 
+/// Whether an AC body is an entry some client could admit: a `CachedModule`
+/// nothing in which pins a checkout. `modules` is the only namespace with a
+/// shape today; the others take the same gate until they have their own.
+fn admissible_entry(body: &[u8]) -> bool {
+    body.len() <= MAX_AC_BYTES
+        && serde_json::from_slice::<oj_cache::CachedModule>(body)
+            .is_ok_and(|module| module.is_relocatable())
+}
+
 /// Write-once publish: the bytes go to a temp file of this request's own and
 /// are hard-linked into place, so a reader never sees a partial entry and
 /// two writers of one key cannot mix: the link either creates the name or
@@ -156,8 +253,8 @@ fn write_once(path: &Path, bytes: &[u8]) -> Result<(), StatusCode> {
     }
     let parent = path.parent().ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     std::fs::create_dir_all(parent).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
     std::fs::write(&tmp, bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let linked = std::fs::hard_link(&tmp, path);
@@ -167,6 +264,77 @@ fn write_once(path: &Path, bytes: &[u8]) -> Result<(), StatusCode> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(StatusCode::CONFLICT),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
+}
+
+/// `write_once` under the quota and off the runtime: a key the store
+/// already holds is a conflict whatever the quota says (its bytes are
+/// counted already); otherwise the bytes are reserved first, written on the
+/// blocking pool, and given back when nothing landed.
+async fn store(s: &StoreServer, path: PathBuf, body: Bytes) -> Result<(), StatusCode> {
+    if tokio::fs::metadata(&path).await.is_ok() {
+        return Err(StatusCode::CONFLICT);
+    }
+    let len = body.len() as u64;
+    s.reserve(len)?;
+    let written = tokio::task::spawn_blocking(move || write_once(&path, &body))
+        .await
+        .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR));
+    if written.is_err() {
+        s.release(len);
+    }
+    written
+}
+
+/// Removes `path` and gives its bytes back to the quota: 204, or 404.
+async fn purge(s: &StoreServer, path: PathBuf) -> StatusCode {
+    let removed = tokio::task::spawn_blocking(move || {
+        let len = std::fs::metadata(&path).ok()?.len();
+        std::fs::remove_file(&path).ok()?;
+        Some(len)
+    })
+    .await
+    .ok()
+    .flatten();
+    match removed {
+        Some(len) => {
+            s.release(len);
+            StatusCode::NO_CONTENT
+        }
+        None => StatusCode::NOT_FOUND,
+    }
+}
+
+/// The file at `path` as a streamed body, or 404. Only the open is awaited
+/// here; the reads run as the client takes the bytes.
+async fn file_body(path: &Path, content_type: &'static str, immutable: bool) -> Response {
+    let Ok(file) = tokio::fs::File::open(path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let len = file.metadata().await.ok().map(|m| m.len());
+    let chunks = stream::unfold(file, |mut file| async move {
+        let mut buf = vec![0u8; STREAM_CHUNK];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, std::io::Error>(Bytes::from(buf)), file))
+            }
+            Err(e) => Some((Err(e), file)),
+        }
+    });
+    let mut response = Body::from_stream(chunks).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+    if let Some(len) = len {
+        headers.insert(header::CONTENT_LENGTH, len.into());
+    }
+    if immutable {
+        headers.insert(
+            header::CACHE_CONTROL,
+            "public, max-age=31536000, immutable".parse().unwrap(),
+        );
+    }
+    response
 }
 
 async fn ac_get(
@@ -180,10 +348,7 @@ async fn ac_get(
     let Some(path) = ac_path(&s, &ns, &key) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    match std::fs::read(&path) {
-        Ok(bytes) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
+    file_body(&path, "application/json", false).await
 }
 
 async fn ac_put(
@@ -198,13 +363,27 @@ async fn ac_put(
     let Some(path) = ac_path(&s, &ns, &key) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if body.len() > MAX_AC_BYTES || serde_json::from_slice::<serde_json::Value>(&body).is_err() {
+    if !admissible_entry(&body) {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     }
-    match write_once(&path, &body) {
+    match store(&s, path, body).await {
         Ok(()) => StatusCode::CREATED.into_response(),
         Err(code) => code.into_response(),
     }
+}
+
+async fn ac_delete(
+    State(s): State<Arc<StoreServer>>,
+    AxPath((ns, key)): AxPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !can_write(&s, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(path) = ac_path(&s, &ns, &key) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    purge(&s, path).await.into_response()
 }
 
 async fn cas_get(
@@ -218,17 +397,7 @@ async fn cas_get(
     let Some(path) = cas_path(&s, &hash) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    match std::fs::read(&path) {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, "application/octet-stream"),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
+    file_body(&path, "application/octet-stream", true).await
 }
 
 async fn cas_head(
@@ -239,10 +408,12 @@ async fn cas_head(
     if !can_read(&s, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match cas_path(&s, &hash) {
-        Some(path) if path.is_file() => StatusCode::OK.into_response(),
-        Some(_) => StatusCode::NOT_FOUND.into_response(),
-        None => StatusCode::BAD_REQUEST.into_response(),
+    let Some(path) = cas_path(&s, &hash) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match tokio::fs::metadata(&path).await {
+        Ok(meta) if meta.is_file() => StatusCode::OK.into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -262,16 +433,37 @@ async fn cas_put(
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     // CAS self-verification: the name IS the digest, so a tampered or
-    // corrupted upload cannot land under an honest name.
-    if blake3::hash(&body).to_hex().to_string() != hash {
+    // corrupted upload cannot land under an honest name. Hashing 64 MiB is
+    // real work, so it runs off the runtime too.
+    let digest = {
+        let body = body.clone();
+        tokio::task::spawn_blocking(move || blake3::hash(&body).to_hex().to_string())
+            .await
+            .unwrap_or_default()
+    };
+    if digest != hash {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     }
-    match write_once(&path, &body) {
+    match store(&s, path, body).await {
         Ok(()) => StatusCode::CREATED.into_response(),
         // A CAS conflict is success by definition: identical content.
         Err(StatusCode::CONFLICT) => StatusCode::OK.into_response(),
         Err(code) => code.into_response(),
     }
+}
+
+async fn cas_delete(
+    State(s): State<Arc<StoreServer>>,
+    AxPath(hash): AxPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !can_write(&s, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(path) = cas_path(&s, &hash) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    purge(&s, path).await.into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -290,11 +482,16 @@ async fn cas_missing(
     let Ok(req) = serde_json::from_slice::<MissingReq>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let missing: Vec<&String> = req
-        .digests
-        .iter()
-        .filter(|h| !matches!(cas_path(&s, h), Some(p) if p.is_file()))
-        .collect();
+    let mut missing: Vec<&String> = Vec::new();
+    for digest in &req.digests {
+        let present = match cas_path(&s, digest) {
+            Some(path) => tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file()),
+            None => false,
+        };
+        if !present {
+            missing.push(digest);
+        }
+    }
     (
         [(header::CONTENT_TYPE, "application/json")],
         serde_json::json!({ "missing": missing }).to_string(),
@@ -312,11 +509,19 @@ mod tests {
     use axum::http::{Method, Request};
     use tower::ServiceExt;
 
-    fn key(n: u8) -> String {
+    pub(super) fn key(n: u8) -> String {
         format!("{n:02x}").repeat(32)
     }
 
-    async fn call(
+    pub(super) fn entry(code: &str) -> Vec<u8> {
+        serde_json::to_vec(&oj_cache::CachedModule {
+            code: code.into(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    pub(super) async fn call(
         app: &Router,
         method: Method,
         uri: &str,
@@ -354,8 +559,13 @@ mod tests {
     #[tokio::test]
     async fn names_that_are_no_digest_or_namespace_are_refused_and_write_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let app = router(state(dir.path().to_path_buf(), None, Some("w".into())));
-        let module = serde_json::to_vec(&oj_cache::CachedModule::default()).unwrap();
+        let app = router(state(
+            dir.path().to_path_buf(),
+            None,
+            Some("w".into()),
+            u64::MAX,
+        ));
+        let module = entry("");
         for uri in [
             format!("/v1/ac/modules/{}", &key(1)[..63]),
             format!("/v1/ac/modules/{}X", &key(1)[..63]),
@@ -370,6 +580,8 @@ mod tests {
             assert_eq!(put, StatusCode::BAD_REQUEST, "PUT {uri}");
             let (get, _) = call(&app, Method::GET, &uri, None, Vec::new()).await;
             assert_eq!(get, StatusCode::BAD_REQUEST, "GET {uri}");
+            let (del, _) = call(&app, Method::DELETE, &uri, Some("w"), Vec::new()).await;
+            assert_eq!(del, StatusCode::BAD_REQUEST, "DELETE {uri}");
         }
         assert!(
             files_under(dir.path()).is_empty(),
@@ -385,13 +597,10 @@ mod tests {
             dir.path().to_path_buf(),
             Some("r".into()),
             Some("w".into()),
+            u64::MAX,
         ));
         let uri = format!("/v1/ac/modules/{}", key(3));
-        let module = serde_json::to_vec(&oj_cache::CachedModule {
-            code: "export const x = 1;".into(),
-            ..Default::default()
-        })
-        .unwrap();
+        let module = entry("export const x = 1;");
         let (status, _) = call(&app, Method::PUT, &uri, None, module.clone()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "no token");
         let (status, _) = call(&app, Method::PUT, &uri, Some("r"), module.clone()).await;
@@ -402,11 +611,7 @@ mod tests {
         );
         let (status, _) = call(&app, Method::PUT, &uri, Some("w"), module.clone()).await;
         assert_eq!(status, StatusCode::CREATED);
-        let other = serde_json::to_vec(&oj_cache::CachedModule {
-            code: "export const x = 2;".into(),
-            ..Default::default()
-        })
-        .unwrap();
+        let other = entry("export const x = 2;");
         let (status, _) = call(&app, Method::PUT, &uri, Some("w"), other).await;
         assert_eq!(status, StatusCode::CONFLICT, "write once");
         let (status, _) = call(&app, Method::GET, &uri, None, Vec::new()).await;
@@ -427,17 +632,14 @@ mod tests {
             "a body that is no entry is refused before the key is looked at"
         );
         let fresh = format!("/v1/ac/modules/{}", key(4));
-        let (status, _) = call(&app, Method::PUT, &fresh, Some("w"), b"not json".to_vec()).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "an entry is JSON");
-        let (status, _) = call(
-            &app,
-            Method::PUT,
-            &fresh,
-            Some("w"),
-            vec![b'['; MAX_AC_BYTES + 1],
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "bounded");
+        for (body, why) in [
+            (b"not json".to_vec(), "an entry is JSON"),
+            (b"{\"probe\":1}".to_vec(), "an entry is a CachedModule"),
+            (vec![b'['; MAX_AC_BYTES + 1], "bounded"),
+        ] {
+            let (status, _) = call(&app, Method::PUT, &fresh, Some("w"), body).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{why}");
+        }
         let (status, _) = call(&app, Method::GET, &fresh, Some("r"), Vec::new()).await;
         assert_eq!(
             status,
@@ -446,10 +648,68 @@ mod tests {
         );
     }
 
+    // The server applies the client's admission gate too: an entry that
+    // names a checkout could never be served anywhere, so it is never
+    // stored, and a planted one cannot take a key from an honest push.
+    #[tokio::test]
+    async fn an_entry_that_pins_a_checkout_is_refused_by_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(
+            dir.path().to_path_buf(),
+            None,
+            Some("w".into()),
+            u64::MAX,
+        ));
+        let uri = format!("/v1/ac/modules/{}", key(7));
+        let pinned = [
+            oj_cache::CachedModule {
+                code: "import x from \"/@fs//other/checkout/x.js\";".into(),
+                imports: vec!["/@fs//other/checkout/x.js".into()],
+                ..Default::default()
+            },
+            oj_cache::CachedModule {
+                code: "export {};".into(),
+                watch_files: vec!["/other/checkout/tailwind.config.ts".into()],
+                ..Default::default()
+            },
+            oj_cache::CachedModule {
+                code: "export {};".into(),
+                require_map: vec![("sib".into(), "/@oj-pkg/6162".into())],
+                ..Default::default()
+            },
+        ];
+        for module in &pinned {
+            let body = serde_json::to_vec(module).unwrap();
+            let (status, _) = call(&app, Method::PUT, &uri, Some("w"), body).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{module:?}");
+        }
+        let (status, _) = call(&app, Method::GET, &uri, None, Vec::new()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "the key is still free");
+        assert_eq!(app_state_used(dir.path()), 0, "nothing was stored");
+        let relocatable = oj_cache::CachedModule {
+            code: "import x from \"/@fs/@mono/packages/x.js\";".into(),
+            imports: vec!["/@fs/@mono/packages/x.js".into()],
+            fs_allow: vec!["ws:node_modules/dep".into()],
+            ..Default::default()
+        };
+        let body = serde_json::to_vec(&relocatable).unwrap();
+        let (status, _) = call(&app, Method::PUT, &uri, Some("w"), body).await;
+        assert_eq!(status, StatusCode::CREATED, "an honest push takes it");
+    }
+
+    fn app_state_used(dir: &Path) -> u64 {
+        bytes_under(&dir.join("ac")) + bytes_under(&dir.join("cas"))
+    }
+
     #[tokio::test]
     async fn blobs_are_named_by_their_digest() {
         let dir = tempfile::tempdir().unwrap();
-        let app = router(state(dir.path().to_path_buf(), None, Some("w".into())));
+        let app = router(state(
+            dir.path().to_path_buf(),
+            None,
+            Some("w".into()),
+            u64::MAX,
+        ));
         let bytes = b"chunk bytes".to_vec();
         let digest = blake3::hash(&bytes).to_hex().to_string();
         let wrong = format!("/v1/cas/{}", key(5));
@@ -484,6 +744,207 @@ mod tests {
         let (status, _) = call(&app, Method::PUT, &right, None, Vec::new()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
+
+    // The largest blob the wire takes goes in and comes back whole, through
+    // the blocking pool and the streamed body rather than one read on the
+    // runtime.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_largest_blob_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(
+            dir.path().to_path_buf(),
+            None,
+            Some("w".into()),
+            MAX_BLOB_BYTES as u64,
+        );
+        let app = router(Arc::clone(&s));
+        let bytes: Vec<u8> = (0..MAX_BLOB_BYTES).map(|i| (i % 251) as u8).collect();
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        let uri = format!("/v1/cas/{digest}");
+        let (status, _) = call(&app, Method::PUT, &uri, Some("w"), bytes.clone()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(s.used_bytes(), MAX_BLOB_BYTES as u64);
+        let (status, body) = call(&app, Method::GET, &uri, None, Vec::new()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body == bytes, "the blob came back changed");
+        let mut over = bytes.clone();
+        over.push(0);
+        let over_digest = blake3::hash(&over).to_hex().to_string();
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            &format!("/v1/cas/{over_digest}"),
+            Some("w"),
+            over,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn tokens_compare_whole_and_in_constant_time() {
+        assert!(same_token("secret", "secret"));
+        assert!(!same_token("secret", "secreT"));
+        assert!(!same_token("secre", "secret"));
+        assert!(!same_token("secrets", "secret"));
+        assert!(!same_token("", "secret"));
+        assert!(same_token("", ""));
+        // The fold visits every byte: a difference anywhere, not only in
+        // the first byte, is found, and no early return exists to time.
+        let expected = "a".repeat(64);
+        for i in 0..64 {
+            let mut guess = expected.clone().into_bytes();
+            guess[i] = b'b';
+            assert!(!same_token(std::str::from_utf8(&guess).unwrap(), &expected));
+        }
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    //! What a write token can fill: the byte quota over `ac/` and `cas/`,
+    //! counted on boot and kept by every write and purge.
+    use super::tests::{call, entry, key};
+    use super::*;
+    use axum::http::Method;
+
+    #[tokio::test]
+    async fn a_put_over_the_quota_is_refused_and_counts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = entry("export const x = 1;");
+        let quota = module.len() as u64 * 2 + 1;
+        let s = state(dir.path().to_path_buf(), None, Some("w".into()), quota);
+        let app = router(Arc::clone(&s));
+        assert_eq!(s.used_bytes(), 0);
+        for n in [1, 2] {
+            let uri = format!("/v1/ac/modules/{}", key(n));
+            let (status, _) = call(&app, Method::PUT, &uri, Some("w"), module.clone()).await;
+            assert_eq!(status, StatusCode::CREATED, "entry {n} fits");
+            assert_eq!(s.used_bytes(), module.len() as u64 * n as u64);
+        }
+        let third = format!("/v1/ac/modules/{}", key(3));
+        let (status, _) = call(&app, Method::PUT, &third, Some("w"), module.clone()).await;
+        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(
+            s.used_bytes(),
+            module.len() as u64 * 2,
+            "a refused write takes no quota"
+        );
+        let (status, _) = call(&app, Method::GET, &third, None, Vec::new()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "and lands nothing");
+        // A blob is under the same quota as an entry.
+        let blob = b"x".to_vec();
+        let digest = blake3::hash(&blob).to_hex().to_string();
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            &format!("/v1/cas/{digest}"),
+            Some("w"),
+            blob,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "one byte still fits");
+        assert_eq!(s.used_bytes(), quota);
+        // A write that is a conflict costs nothing: the bytes already count.
+        let first = format!("/v1/ac/modules/{}", key(1));
+        let (status, _) = call(&app, Method::PUT, &first, Some("w"), module.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(s.used_bytes(), quota);
+    }
+
+    #[tokio::test]
+    async fn the_quota_counts_what_the_dir_already_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = entry("export const x = 1;");
+        {
+            let s = state(dir.path().to_path_buf(), None, Some("w".into()), u64::MAX);
+            let app = router(s);
+            let uri = format!("/v1/ac/modules/{}", key(1));
+            let (status, _) = call(&app, Method::PUT, &uri, Some("w"), module.clone()).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let blob = b"blob".to_vec();
+            let digest = blake3::hash(&blob).to_hex().to_string();
+            let (status, _) = call(
+                &app,
+                Method::PUT,
+                &format!("/v1/cas/{digest}"),
+                Some("w"),
+                blob,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        // A file outside ac/ and cas/ (the local store's own entries, when
+        // the server is pointed at the per-user dir) is not the wire's.
+        std::fs::create_dir_all(dir.path().join("v1/modules")).unwrap();
+        std::fs::write(dir.path().join("v1/modules/local.json"), b"x".repeat(100)).unwrap();
+        let restarted = state(dir.path().to_path_buf(), None, Some("w".into()), u64::MAX);
+        assert_eq!(restarted.used_bytes(), module.len() as u64 + 4);
+        let full = state(
+            dir.path().to_path_buf(),
+            None,
+            Some("w".into()),
+            module.len() as u64 + 4,
+        );
+        let app = router(full);
+        let uri = format!("/v1/ac/modules/{}", key(2));
+        let (status, _) = call(&app, Method::PUT, &uri, Some("w"), module).await;
+        assert_eq!(
+            status,
+            StatusCode::INSUFFICIENT_STORAGE,
+            "a restart does not reset the quota"
+        );
+    }
+
+    // The one way an entry leaves: an operator with the write token purges
+    // the key, its bytes go back to the quota, and the next push takes it.
+    #[tokio::test]
+    async fn a_purge_frees_the_key_and_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = entry("export const x = 1;");
+        let s = state(
+            dir.path().to_path_buf(),
+            Some("r".into()),
+            Some("w".into()),
+            module.len() as u64,
+        );
+        let app = router(Arc::clone(&s));
+        let uri = format!("/v1/ac/modules/{}", key(1));
+        let (status, _) = call(&app, Method::PUT, &uri, Some("w"), module.clone()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        for token in [None, Some("r")] {
+            let (status, _) = call(&app, Method::DELETE, &uri, token, Vec::new()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{token:?} cannot purge");
+        }
+        let (status, _) = call(&app, Method::GET, &uri, Some("r"), Vec::new()).await;
+        assert_eq!(status, StatusCode::OK, "still there");
+        let (status, _) = call(&app, Method::DELETE, &uri, Some("w"), Vec::new()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(s.used_bytes(), 0);
+        let (status, _) = call(&app, Method::GET, &uri, Some("r"), Vec::new()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(&app, Method::DELETE, &uri, Some("w"), Vec::new()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "purged once");
+        let better = entry("export const x = 2;");
+        let (status, _) = call(&app, Method::PUT, &uri, Some("w"), better.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "the key is free again");
+        let (_, body) = call(&app, Method::GET, &uri, Some("r"), Vec::new()).await;
+        assert_eq!(body, better);
+        // Blobs purge the same way.
+        let (status, _) = call(&app, Method::DELETE, &uri, Some("w"), Vec::new()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let blob = b"blob".to_vec();
+        let digest = blake3::hash(&blob).to_hex().to_string();
+        let blob_uri = format!("/v1/cas/{digest}");
+        let (status, _) = call(&app, Method::PUT, &blob_uri, Some("w"), blob).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(s.used_bytes(), 4);
+        let (status, _) = call(&app, Method::DELETE, &blob_uri, Some("w"), Vec::new()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(s.used_bytes(), 0);
+        let (status, _) = call(&app, Method::HEAD, &blob_uri, Some("r"), Vec::new()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 }
 
 #[cfg(test)]
@@ -494,12 +955,13 @@ mod race_tests {
     use tower::ServiceExt;
 
     // Two sandboxes pushing one key at once, many times over: exactly one
-    // write is created, the rest are conflicts, and what is stored is one
-    // writer's whole body, never a mix.
+    // write is created, the rest are conflicts, what is stored is one
+    // writer's whole body, never a mix, and the quota counts that one body.
     #[tokio::test(flavor = "multi_thread")]
     async fn racing_puts_of_one_key_create_it_once_and_whole() {
         let dir = tempfile::tempdir().unwrap();
-        let app = router(state(dir.path().to_path_buf(), None, Some("w".into())));
+        let s = state(dir.path().to_path_buf(), None, Some("w".into()), u64::MAX);
+        let app = router(Arc::clone(&s));
         let key = "ab".repeat(32);
         let uri = format!("/v1/ac/modules/{key}");
         let bodies: Vec<Vec<u8>> = (0..24)
@@ -540,6 +1002,11 @@ mod race_tests {
         assert!(
             bodies.contains(&stored),
             "the stored entry is no writer's body"
+        );
+        assert_eq!(
+            s.used_bytes(),
+            stored.len() as u64,
+            "the losers gave their bytes back"
         );
         let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("ac/modules/ab"))
             .unwrap()

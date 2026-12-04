@@ -3458,6 +3458,157 @@ fn salt_settings(root: &Path) -> oj_resolver::ResolveSettings {
     }
 }
 
+// Entries name in-workspace files outside the root by their `/@fs/@mono/<rel>`
+// url, expanded against the reader's workspace: two roots at different
+// depths of their workspaces must not share a key, however alike their files.
+#[test]
+fn module_cache_salt_covers_the_roots_place_in_its_workspace() {
+    fn at(label: &str, depth: &str) -> PathBuf {
+        let mono = std::env::temp_dir().join(format!("oj-salt-pos-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&mono);
+        let app = mono.join(depth);
+        std::fs::create_dir_all(mono.join("node_modules")).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("package.json"), br#"{"name":"app"}"#).unwrap();
+        std::fs::write(app.join("package-lock.json"), br#"{"lockfileVersion":3}"#).unwrap();
+        app
+    }
+    let (shallow, deep) = (at("a", "app"), at("b", "packages/web/app"));
+    let settings = |root: &Path| oj_resolver::ResolveSettings {
+        alias: vec![],
+        ..salt_settings(root)
+    };
+    assert_ne!(
+        module_cache_config_salt(&shallow, &settings(&shallow), None),
+        module_cache_config_salt(&deep, &settings(&deep), None),
+        "the root's position in the workspace is an input"
+    );
+    let twin = at("c", "app");
+    assert_eq!(
+        module_cache_config_salt(&shallow, &settings(&shallow), None),
+        module_cache_config_salt(&twin, &settings(&twin), None),
+        "the same position in another checkout salts alike"
+    );
+}
+
+// A package linked into node_modules from outside any registry layout (a
+// workspace plugin, `npm link`) changes without a lockfile change: its
+// manifest and entry files are in the salt by content. A registry install
+// reached through a link (pnpm's `.pnpm`) is the lockfile's.
+#[cfg(unix)]
+#[test]
+fn module_cache_salt_covers_linked_packages_by_content() {
+    let root = salt_fixture("linked");
+    let settings = salt_settings(&root);
+    let base = module_cache_config_salt(&root, &settings, None);
+    let outside = root
+        .parent()
+        .unwrap()
+        .join(format!("oj-salt-linked-pkg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(
+        outside.join("package.json"),
+        br#"{"name":"my-plugin","main":"index.js","exports":{".":"./index.js","./extra":"./extra.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(outside.join("index.js"), b"export default 1\n").unwrap();
+    std::fs::write(outside.join("extra.js"), b"export const x = 1\n").unwrap();
+    let modules = root.join("node_modules");
+    std::fs::create_dir_all(&modules).unwrap();
+    std::os::unix::fs::symlink(&outside, modules.join("my-plugin")).unwrap();
+    let linked = module_cache_config_salt(&root, &settings, None);
+    assert_ne!(base, linked, "a linked package joins the salt");
+    std::fs::write(outside.join("index.js"), b"export default 2\n").unwrap();
+    let edited = module_cache_config_salt(&root, &settings, None);
+    assert_ne!(linked, edited, "its entry file by content");
+    std::fs::write(outside.join("extra.js"), b"export const x = 2\n").unwrap();
+    assert_ne!(
+        edited,
+        module_cache_config_salt(&root, &settings, None),
+        "every exports target by content"
+    );
+    // A pnpm-style link into the registry layout is not read.
+    let registry = modules.join(".pnpm/reg@1.0.0/node_modules/reg");
+    std::fs::create_dir_all(&registry).unwrap();
+    std::fs::write(
+        registry.join("package.json"),
+        br#"{"name":"reg","main":"index.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(registry.join("index.js"), b"1").unwrap();
+    std::os::unix::fs::symlink(&registry, modules.join("reg")).unwrap();
+    let with_registry = module_cache_config_salt(&root, &settings, None);
+    std::fs::write(registry.join("index.js"), b"2").unwrap();
+    assert_eq!(
+        with_registry,
+        module_cache_config_salt(&root, &settings, None),
+        "a registry install's bytes are the lockfile's to describe"
+    );
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+// Patch files are in the dependency epoch by content, never by the patches
+// directory's mtime (which differs per checkout).
+#[test]
+fn lockfile_hash_covers_patch_files_by_content_not_mtime() {
+    fn fixture(label: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("oj-salt-patches-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("patches")).unwrap();
+        std::fs::write(root.join("package-lock.json"), br#"{"lockfileVersion":3}"#).unwrap();
+        std::fs::write(root.join("patches/dep+1.0.0.patch"), b"--- a\n+++ b\n").unwrap();
+        root
+    }
+    let hash = |root: &Path| {
+        let mut hasher = blake3::Hasher::new();
+        optimize::hash_lockfiles(root, &mut hasher);
+        hasher.finalize().to_hex().to_string()
+    };
+    let a = fixture("a");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let b = fixture("b");
+    assert_eq!(hash(&a), hash(&b), "same patches, other mtimes: one epoch");
+    std::fs::write(b.join("patches/dep+1.0.0.patch"), b"--- a\n+++ c\n").unwrap();
+    assert_ne!(hash(&a), hash(&b), "a patch's content is the epoch's");
+}
+
+#[test]
+fn the_tool_version_carries_a_source_id() {
+    let (version, id) = tool_version().split_once('+').expect("version+source id");
+    assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(id.len(), 16, "{id}");
+    assert!(id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+}
+
+// An entry's `/@fs/@mono/<rel>` import must name a file in the READER's
+// workspace: another layout (a hoisted vs an isolated install) is a miss,
+// never a hit whose import 404s.
+#[test]
+fn mono_imports_must_exist_in_the_readers_workspace() {
+    let ws = std::env::temp_dir().join(format!("oj-ipv-mono-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    let root = ws.join("app");
+    std::fs::create_dir_all(ws.join("packages/ui")).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(ws.join("packages/ui/x.ts"), "export {}\n").unwrap();
+    let dc = Mutex::new(DirCache::new());
+    assert!(!imports_a_plugin_virtual(
+        &["/@fs/@mono/packages/ui/x.ts".to_string()],
+        &root,
+        &ws,
+        &dc
+    ));
+    assert!(imports_a_plugin_virtual(
+        &["/@fs/@mono/packages/ui/gone.ts?import".to_string()],
+        &root,
+        &ws,
+        &dc
+    ));
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
 #[test]
 fn module_cache_salt_is_worktree_independent() {
     let a = salt_fixture("wt-a");
@@ -3684,6 +3835,7 @@ fn imports_a_plugin_virtual_flags_only_missing_fs_paths() {
     assert!(!imports_a_plugin_virtual(
         &["/src/real.ts".to_string()],
         r,
+        r,
         &dc
     ));
     assert!(!imports_a_plugin_virtual(
@@ -3693,6 +3845,7 @@ fn imports_a_plugin_virtual_flags_only_missing_fs_paths() {
             "https://cdn/x.js".to_string()
         ],
         r,
+        r,
         &dc,
     ));
     assert!(imports_a_plugin_virtual(
@@ -3701,15 +3854,18 @@ fn imports_a_plugin_virtual_flags_only_missing_fs_paths() {
             "/Users/nope/x.wyw-in-js.css".to_string()
         ],
         r,
+        r,
         &dc,
     ));
     assert!(imports_a_plugin_virtual(
         &["/src/gone.css".to_string()],
         r,
+        r,
         &dc
     ));
     assert!(!imports_a_plugin_virtual(
         &["/src/real.ts?import".to_string()],
+        r,
         r,
         &dc
     ));

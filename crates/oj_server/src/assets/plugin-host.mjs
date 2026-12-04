@@ -2461,30 +2461,79 @@ let emitCounter = 0;
 // `chunkFileNames` before generateBundle so `this.getFileName(refId)` resolves.
 const transformEmitStore = new AsyncLocalStorage();
 
-// Patch the shared node:fs CJS object so plugin reads during a transform land
-// in the active read bucket. The host's own reads use named ESM imports bound
-// before this patch, so they are never recorded.
+// Patch the shared node:fs CJS object so what a plugin looks at during a
+// transform lands in the active read bucket: the files it reads or checks
+// for (readFile, exists, stat, access, realpath, open: a check's answer is an
+// input as much as a file's bytes) and the directories it lists (readdir,
+// opendir). A path is taken as node:fs takes it, a string, a file URL or a
+// Buffer, and a relative one is resolved against the cwd the call used, so
+// the server digests the right file from wherever it runs. A descriptor read
+// (readFileSync(fd)) is covered by the openSync that made the descriptor.
+// The host's own reads use named ESM imports bound before this patch, so
+// they are never recorded.
 (() => {
   try {
     const req = createRequire(import.meta.url);
     const fsmod = req("fs");
-    const record = (p) => {
-      const bucket = transformReadStore.getStore();
-      if (bucket && typeof p === "string") bucket.add(p);
+    const pathOf = (p) => {
+      if (typeof p === "string") return p;
+      if (p instanceof URL) return p.protocol === "file:" ? fileURLToPath(p) : null;
+      if (ArrayBuffer.isView(p)) return new TextDecoder().decode(p);
+      return null;
     };
-    const wrap = (obj, name, pathArg) => {
-      const orig = obj[name];
+    const record = (kind, p) => {
+      const bucket = transformReadStore.getStore();
+      if (!bucket) return;
+      const path = pathOf(p);
+      if (path != null) bucket[kind].add(pathResolve(path));
+    };
+    // open with a flag that writes makes bytes rather than depending on them
+    // (a plugin's log line during its transform is not an input): only an
+    // open that reads, or probes with no mode at all, is recorded.
+    const O_WRONLY = fsmod.constants?.O_WRONLY ?? 1;
+    const O_RDWR = fsmod.constants?.O_RDWR ?? 2;
+    const opensToRead = (flags) => {
+      if (flags == null || typeof flags === "function") return true;
+      if (typeof flags === "string") return flags.startsWith("r");
+      if (typeof flags === "number") return (flags & (O_WRONLY | O_RDWR)) === 0;
+      return false;
+    };
+    const wrap = (obj, name, kind, when = () => true) => {
+      const orig = obj?.[name];
       if (typeof orig !== "function" || orig.__ojTraced) return;
       const patched = function (...args) {
-        record(args[pathArg]);
+        if (when(args[1])) record(kind, args[0]);
         return orig.apply(this, args);
       };
+      // realpathSync.native and the like ride on the function object.
+      Object.assign(patched, orig);
       patched.__ojTraced = true;
       obj[name] = patched;
     };
-    wrap(fsmod, "readFileSync", 0);
-    wrap(fsmod, "readFile", 0);
-    if (fsmod.promises) wrap(fsmod.promises, "readFile", 0);
+    for (const name of [
+      "readFileSync",
+      "readFile",
+      "existsSync",
+      "exists",
+      "statSync",
+      "stat",
+      "lstatSync",
+      "lstat",
+      "accessSync",
+      "access",
+      "realpathSync",
+      "realpath",
+    ])
+      wrap(fsmod, name, "files");
+    wrap(fsmod.realpathSync, "native", "files");
+    wrap(fsmod.realpath, "native", "files");
+    wrap(fsmod, "openSync", "files", opensToRead);
+    wrap(fsmod, "open", "files", opensToRead);
+    for (const name of ["readdirSync", "readdir", "opendirSync", "opendir"]) wrap(fsmod, name, "dirs");
+    const promises = fsmod.promises;
+    for (const name of ["readFile", "stat", "lstat", "access", "realpath"]) wrap(promises, name, "files");
+    wrap(promises, "open", "files", opensToRead);
+    for (const name of ["readdir", "opendir"]) wrap(promises, name, "dirs");
   } catch {}
 })();
 
@@ -2600,12 +2649,14 @@ function decoratePluginError(e, plugin, id) {
 
 const watchedFiles = new Set();
 const transformWatchStore = new AsyncLocalStorage();
-// Files a plugin hook READS during a transform (pulp P2 constructive traces):
-// the dev server digests them into the cached entry so a warm hit re-verifies
-// them instead of serving output whose side inputs changed. Recording happens
-// by patching the node:fs module object below; plugins that bind NAMED esm
-// imports of node:fs bypass the patch (Deno's syncBuiltinESMExports is a
-// no-op) and are covered by the Rust TracingFs ops layer instead.
+// What a plugin hook looks at during a transform (pulp P2 constructive
+// traces), `{ files, dirs }`: the files it reads or checks for and the
+// directories it lists. The dev server digests them into the cached entry so
+// a warm hit re-verifies them instead of serving output whose side inputs
+// changed. Recording happens by patching the node:fs module object above;
+// plugins that bind NAMED esm imports of node:fs bypass the patch (Deno's
+// syncBuiltinESMExports is a no-op) and are covered by the Rust TracingFs
+// ops layer instead.
 const transformReadStore = new AsyncLocalStorage();
 // Per-transform map of oj-resolved imports (spec -> id) the Rust side computes and
 // passes in, so a plugin's `this.resolve` during transform is a local lookup rather
@@ -6460,7 +6511,8 @@ async function transform(c, code, id, resolvedJson, phase, priorJson) {
       JSON.stringify({
         code: current,
         watchFiles: [...bucket],
-        readFiles: [...readBucket],
+        readFiles: [...readBucket.files],
+        readDirs: [...readBucket.dirs],
         maps,
         mapPlugins,
         mapBroken,
@@ -6487,7 +6539,7 @@ async function transform(c, code, id, resolvedJson, phase, priorJson) {
       for (const { p, fn } of pluginsWithHook(c, "moduleParsed")) await fn.call(ctxFor(c, p), info);
     return result();
   };
-  const readBucket = new Set();
+  const readBucket = { files: new Set(), dirs: new Set() };
   return transformWatchStore.run(bucket, () =>
     transformEmitStore.run(chunkBucket, () =>
       transformResolveStore.run({ importer: id, map: resolveMap }, () => transformReadStore.run(readBucket, runLoop)),
@@ -8656,7 +8708,9 @@ async function run(hook, args, c) {
     // from a virtual (UnoCSS's uno.css, WindiCSS): the dev server compiles app
     // modules each session for them instead of serving its persistent cache.
     return String(
-      c.plugins.some((p) => p && typeof p.name === "string" && /^(unocss|windicss|vite-plugin-windicss)\b/.test(p.name)),
+      c.plugins.some(
+        (p) => p && typeof p.name === "string" && /^(unocss|windicss|vite-plugin-windicss)\b/.test(p.name),
+      ),
     );
   }
   if (hook === "getHasLoad") {

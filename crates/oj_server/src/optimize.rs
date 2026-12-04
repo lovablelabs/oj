@@ -194,9 +194,8 @@ struct DepLedger {
 }
 
 impl DepLedger {
-    /// The ledger under `dir`: in the shared oj store when there is one, so
-    /// worktrees share URLs, else in the app's cache (outside the deps dir,
-    /// so clearing pre-bundles keeps it). `None` when it cannot be written.
+    /// The ledger under `dir`, the shared oj store's, so worktrees share
+    /// URLs. `None` when it cannot be written.
     fn open(dir: PathBuf, deps: PathBuf) -> Option<Self> {
         std::fs::create_dir_all(&dir).ok()?;
         let fresh = format!("{}-{}", session_timestamp(), std::process::id());
@@ -208,11 +207,12 @@ impl DepLedger {
         (!epoch.is_empty()).then_some(Self { dir, epoch, deps })
     }
 
-    fn for_app(root: &Path, deps: &Path) -> Option<Self> {
+    /// The store's ledger for an app's `deps` dir. Without the store there
+    /// is no ledger: a session mints its own versions (Vite's
+    /// sessionTimestamp) and never re-reads a bundle to vouch for its bytes.
+    fn in_store(deps: &Path) -> Option<Self> {
         Self::open(
-            oj_cache::store::store_root()
-                .map(|store| store.join("dep-ledger"))
-                .unwrap_or_else(|| oj_cache::cache_root(root).join("dep-ledger")),
+            oj_cache::store::store_root()?.join("dep-ledger"),
             deps.to_path_buf(),
         )
     }
@@ -870,10 +870,15 @@ impl OptimizedDeps {
         input: OptimizeInput,
         host: Option<Arc<crate::plugins::PluginHost>>,
         rolldown: &tokio::runtime::Handle,
+        store: bool,
     ) -> Self {
         let dir = oj_cache::cache_root(root).join("deps");
         let hash = lockfile_hash(root, version, &input);
-        let ledger = DepLedger::for_app(root, &dir);
+        let ledger = if store {
+            DepLedger::in_store(&dir)
+        } else {
+            None
+        };
         let epoch = ledger
             .as_ref()
             .map_or_else(session_timestamp, |l| l.epoch.clone());
@@ -1458,7 +1463,9 @@ const LOCKFILES: &[(&str, Option<&str>)] = &[
 ];
 
 /// Fold every lockfile in the nearest ancestor directory that has one (Vite's
-/// lookupFile), plus its patch-package dir mtime, into `hasher`.
+/// lookupFile), plus the patch files beside it by name and content (Vite
+/// hashes the patches dir's mtime, which differs per checkout and would keep
+/// two worktrees of one app from sharing a single entry), into `hasher`.
 pub(crate) fn hash_lockfiles(root: &Path, hasher: &mut blake3::Hasher) {
     let mut dir = Some(root);
     while let Some(d) = dir {
@@ -1469,14 +1476,7 @@ pub(crate) fn hash_lockfiles(root: &Path, hasher: &mut blake3::Hasher) {
                 hasher.update(name.as_bytes());
                 hasher.update(&bytes);
                 if let Some(patches) = patches {
-                    if let Ok(meta) = std::fs::metadata(d.join(patches)) {
-                        if meta.is_dir() {
-                            if let Ok(mtime) = meta.modified() {
-                                hasher.update(b"\0p");
-                                hasher.update(format!("{mtime:?}").as_bytes());
-                            }
-                        }
-                    }
+                    hash_patch_files(&d.join(patches), hasher);
                 }
             }
         }
@@ -1484,6 +1484,27 @@ pub(crate) fn hash_lockfiles(root: &Path, hasher: &mut blake3::Hasher) {
             return;
         }
         dir = d.parent();
+    }
+}
+
+/// The files of a patch directory (`patches/`, patch-package's and pnpm's),
+/// sorted by name, each with its content.
+fn hash_patch_files(dir: &Path, hasher: &mut blake3::Hasher) {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    for file in files {
+        if let Ok(bytes) = std::fs::read(&file) {
+            hasher.update(b"\0p");
+            hasher.update(file.file_name().unwrap_or_default().as_encoded_bytes());
+            hasher.update(b"\0");
+            hasher.update(&bytes);
+        }
     }
 }
 
@@ -1951,12 +1972,17 @@ mod tests {
         let installed = key();
         assert_ne!(bare, installed, "node_modules/.package-lock.json");
 
-        // patch-package: a `patches/` directory next to an npm lockfile is part
-        // of the key (Vite's checkPatchesDir), so re-patching a dep re-bundles.
+        // patch-package: the patch files next to an npm lockfile are part of
+        // the key by content (Vite's checkPatchesDir keys the dir's mtime),
+        // so re-patching a dep re-bundles and an empty dir changes nothing.
         std::fs::create_dir_all(root.join("patches")).unwrap();
+        assert_eq!(installed, key(), "an empty patches dir is no input");
+        std::fs::write(root.join("patches/dep+1.0.0.patch"), "--- a\n+++ b\n").unwrap();
         let patched = key();
-        assert_ne!(installed, patched, "patches dir");
+        assert_ne!(installed, patched, "a patch file");
         assert_eq!(patched, key(), "deterministic while nothing changes");
+        std::fs::write(root.join("patches/dep+1.0.0.patch"), "--- a\n+++ c\n").unwrap();
+        assert_ne!(patched, key(), "a patch's content");
     }
 
     #[test]

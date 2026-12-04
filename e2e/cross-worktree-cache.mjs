@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { rmrf } from "./util.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.join(here, "..");
@@ -24,9 +25,12 @@ execSync("cargo build -p oj", { cwd: repo, stdio: "inherit" });
 // One isolated shared store for this test run.
 const store = fs.mkdtempSync(path.join(os.tmpdir(), "oj-xwt-store-"));
 const modulesDir = path.join(store, "v1", "modules");
+// Every temp dir this run makes, removed at exit.
+const tempDirs = [store];
 
 function makeApp(label) {
   const app = fs.mkdtempSync(path.join(os.tmpdir(), `oj-xwt-${label}-`));
+  tempDirs.push(app);
   fs.mkdirSync(path.join(app, "src"), { recursive: true });
   fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({ name: "xwt", version: "1.0.0" }));
   fs.writeFileSync(path.join(app, "package-lock.json"), JSON.stringify({ lockfileVersion: 3 }));
@@ -136,9 +140,6 @@ async function serveAndFetch(app, port) {
     try {
       proc.kill("SIGKILL");
     } catch {}
-    try {
-      execSync(`lsof -ti:${port} -sTCP:LISTEN | xargs -r kill -9`);
-    } catch {}
     await sleep(500);
   }
 }
@@ -180,5 +181,6 @@ try {
   failed = true;
   console.error(`FAIL: ${err.message}`);
 } finally {
+  for (const dir of tempDirs) await rmrf(dir);
   process.exit(failed ? 1 : 0);
 }

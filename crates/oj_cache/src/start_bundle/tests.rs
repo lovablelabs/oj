@@ -1524,3 +1524,133 @@ fn keyed_by_files_tells_missing_from_empty_and_keeps_file_boundaries() {
     assert_ne!(ab_c, a_bc, "contents keep their file boundaries");
     assert_eq!(a_bc, key(), "the same inputs key the same");
 }
+
+// Sandboxes run their app at one path (say /app) over one shared store. Two
+// of them are two processes with one root hash: with one pin file between
+// them, the second's pin named only its own generation, and the first's
+// chunks were swept from under its running server.
+#[test]
+fn two_servers_at_one_root_path_keep_their_own_pins() {
+    let shared = shared_base("same-path");
+    let fx = Fixture::new("same-path");
+    let local_a = shared.join("sandbox-a/.oj-cache/start-bundle");
+    let local_b = shared.join("sandbox-b/.oj-cache/start-bundle");
+    let store_a = StartBundleStore::at_dirs(
+        &fx.root,
+        shared.join("start-bundle"),
+        local_a,
+        SHARED_KEEP_GENERATIONS,
+        "0.0.1-test",
+        VerifyMode::Standard,
+        "development",
+    );
+    // B is another process: its own pin session.
+    let store_b = StartBundleStore::at_dirs(
+        &fx.root,
+        shared.join("start-bundle"),
+        local_b,
+        SHARED_KEEP_GENERATIONS,
+        "0.0.1-test",
+        VerifyMode::Standard,
+        "development",
+    )
+    .pin_session("other-process");
+    assert_ne!(store_a.pin_id, store_b.pin_id);
+    assert_eq!(
+        store_a.pin_id.split('-').next(),
+        store_b.pin_id.split('-').next(),
+        "one root hash"
+    );
+
+    let (key_a, pinned_a) = store_a.persist(&fx.start).unwrap();
+    // B churns one more generation than the window holds, each a distinct
+    // closure, while A serves its generation live.
+    for i in 0..=SHARED_KEEP_GENERATIONS {
+        fx.write_module("a.tsx", &format!("export const a = {i} + 1000;"));
+        fx.write_build(&format!("bundle-b{i}"));
+        store_b.persist(&fx.start).unwrap();
+    }
+    store_b.join_eviction();
+    store_b.prune(DEFAULT_PRUNE_BUDGET_BYTES);
+
+    assert!(
+        shared.join("start-bundle").join(&key_a).is_dir(),
+        "A's generation survives B's window"
+    );
+    for (name, chunk) in pinned_a.chunks() {
+        assert!(chunk.path.is_file(), "A's chunk {name} was swept");
+    }
+    let pins = fs::read_dir(shared.join("start-bundle").join(PINS_DIR))
+        .unwrap()
+        .count();
+    assert_eq!(pins, 2, "one pin per process");
+
+    // A idle for a long time refreshes its pin without persisting.
+    let pin_a = shared
+        .join("start-bundle")
+        .join(PINS_DIR)
+        .join(&store_a.pin_id);
+    let old = SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+    set_mtime(&pin_a, old);
+    store_a.refresh_pin();
+    let age = fs::metadata(&pin_a).unwrap().modified().unwrap();
+    assert!(age.duration_since(old).unwrap() > Duration::from_secs(24 * 60 * 60));
+    assert_eq!(fs::read_to_string(&pin_a).unwrap().trim(), key_a);
+}
+
+// The window counts the generations of one salt: another app (here another
+// mode) churning through the shared dir never evicts this one's generations,
+// pinned or not. The byte budget is what bounds the directory as a whole.
+#[test]
+fn the_generation_window_is_per_salt() {
+    let shared = shared_base("window-salt");
+    let a = Fixture::new("window-salt-a");
+    let b = Fixture::new("window-salt-b");
+    let store_a = split_store_at(&a.root, &shared, 2);
+    let (key_a, _) = store_a.persist(&a.start).unwrap();
+    // A is gone: no pin protects its generation.
+    let _ = fs::remove_file(
+        shared
+            .join("start-bundle")
+            .join(PINS_DIR)
+            .join(&store_a.pin_id),
+    );
+    let local_b = crate::cache_root(&b.root).join("start-bundle");
+    let store_b = StartBundleStore::at_dirs(
+        &b.root,
+        shared.join("start-bundle"),
+        local_b,
+        2,
+        "0.0.1-test",
+        VerifyMode::Standard,
+        "staging",
+    );
+    for i in 0..4 {
+        b.write_module("a.tsx", &format!("export const a = {i};"));
+        b.write_build(&format!("bundle-b{i}"));
+        store_b.persist(&b.start).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    store_b.join_eviction();
+    assert!(
+        shared.join("start-bundle").join(&key_a).is_dir(),
+        "another salt's window leaves A's generation alone"
+    );
+    let own = fs::read_dir(shared.join("start-bundle"))
+        .unwrap()
+        .flatten()
+        .filter(is_generation_dir)
+        .filter(|e| read_manifest(&e.path()).is_some_and(|m| m.salt_id == store_b.salt_id()))
+        .count();
+    assert_eq!(own, 2, "B's own window holds");
+    // The same churn under A's salt does evict it.
+    let store_b_dev = split_store_at(&b.root, &shared, 2);
+    for i in 0..4 {
+        b.write_module("a.tsx", &format!("export const a = {i} + 50;"));
+        b.write_build(&format!("bundle-b-dev{i}"));
+        store_b_dev.persist(&b.start).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    store_b_dev.join_eviction();
+    assert!(!shared.join("start-bundle").join(&key_a).is_dir());
+}

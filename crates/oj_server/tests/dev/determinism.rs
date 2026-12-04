@@ -405,9 +405,30 @@ async fn the_store_changes_no_bytes() {
         let server = crate::serve(dev(&without, false)).await;
         snapshot(&server, &without, marker).await
     };
+    // Dep URL versions are the one planned difference: the store's ledger
+    // derives them from the bundle's bytes, a server without it from its
+    // session, as Vite does.
+    let unversioned = |s: &str| {
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some(i) = rest.find("?v=") {
+            out.push_str(&rest[..i + 3]);
+            rest = &rest[i + 3..];
+            let end = rest
+                .find(|c: char| !c.is_ascii_hexdigit())
+                .unwrap_or(rest.len());
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+        out
+    };
     for (((url, a), (_, b)), (_, c)) in stored.iter().zip(&hits).zip(&fresh) {
         assert_eq!(a, b, "{url}: the hit differs from the compile it stored");
-        assert_eq!(a, c, "{url}: the store's bytes differ from a plain compile");
+        assert_eq!(
+            unversioned(a),
+            unversioned(c),
+            "{url}: the store's bytes differ from a plain compile"
+        );
     }
 }
 

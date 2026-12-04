@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { rmrf } from "./util.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.join(here, "..");
@@ -54,6 +55,24 @@ function entriesUnder(root) {
   return n;
 }
 const storeEntries = () => entriesUnder(path.join(store, "v1", "modules"));
+// Every file under a dir: the store's bundles, codegen and bytecode included.
+function filesUnder(root) {
+  let n = 0;
+  const walk = (dir) => {
+    let ents;
+    try {
+      ents = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of ents) {
+      if (e.isDirectory()) walk(path.join(dir, e.name));
+      else n++;
+    }
+  };
+  walk(root);
+  return n;
+}
 const appEntries = () => entriesUnder(path.join(app, ".oj-cache"));
 
 async function runAndCount(args, runEnv = env) {
@@ -84,9 +103,6 @@ async function runAndCount(args, runEnv = env) {
     try {
       proc.kill("SIGKILL");
     } catch {}
-    try {
-      execSync(`lsof -ti:${port} -sTCP:LISTEN | xargs -r kill -9`);
-    } catch {}
     await sleep(500);
   }
 }
@@ -97,20 +113,23 @@ try {
   assert.ok(withStore.store > 0, `--store=DIR must persist module entries into DIR (got ${withStore.store})`);
   assert.equal(withStore.app, 0, `relocatable entries belong to the store, not the app (got ${withStore.app})`);
 
-  // Without the flag the store is off, even with OJ_STORE_DIR pointing at one.
+  // Without the flag the store is off, even with OJ_STORE_DIR pointing at one:
+  // no module entry, and nothing else under the store either (the inherited
+  // variable is cleared for the server and its children).
   const without = await runAndCount([], { ...env, OJ_STORE_DIR: store });
   assert.equal(
     without.store + without.app,
     0,
     `without --store nothing persists (got ${without.store + without.app} entries)`,
   );
+  assert.equal(filesUnder(store), 0, "without --store nothing lands under the store dir");
 
-  console.log(
-    `PASS store-flag (--store wrote ${withStore.store} entries to the store, 0 to the app; without it 0)`,
-  );
+  console.log(`PASS store-flag (--store wrote ${withStore.store} entries to the store, 0 to the app; without it 0)`);
 } catch (err) {
   failed = true;
   console.error(`FAIL store-flag: ${err.message}`);
 } finally {
+  await rmrf(app);
+  await rmrf(store);
   process.exit(failed ? 1 : 0);
 }

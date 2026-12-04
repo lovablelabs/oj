@@ -3,7 +3,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod config_extract;
 pub mod integrity;
@@ -185,6 +184,17 @@ pub struct TraceRow {
     pub digest: String,
 }
 
+/// A trace row's tag (`glob:`, `dir:`) and what follows it; a plain path
+/// has no tag.
+fn split_row_tag(entry: &str) -> (&'static str, String) {
+    for tag in ["glob:", "dir:"] {
+        if let Some(inner) = entry.strip_prefix(tag) {
+            return (tag, inner.to_string());
+        }
+    }
+    ("", entry.to_string())
+}
+
 impl CachedModule {
     /// The on-disk form: absolute paths under `root` become `ws:<rel>` so the
     /// stored artifact means the same thing in every worktree. Fields it
@@ -195,12 +205,10 @@ impl CachedModule {
     pub fn relocated_for_store(&self, root: &Path, workspace: &Path) -> CachedModule {
         let mut out = self.clone();
         let relocate = |entry: &mut String| {
-            // Glob rows carry their pattern behind a `glob:` tag; the inner
-            // pattern relocates like a path.
-            let (prefix, inner) = match entry.strip_prefix("glob:") {
-                Some(inner) => ("glob:", inner.to_string()),
-                None => ("", entry.clone()),
-            };
+            // Glob rows carry their pattern behind a `glob:` tag and listed
+            // directories theirs behind `dir:`; the inner path relocates
+            // like any other.
+            let (prefix, inner) = split_row_tag(entry);
             if let Some(rel) = crate::store::rel_key(root, Path::new(&inner)) {
                 *entry = format!("{prefix}ws:{rel}");
             } else if let Some(rel) = crate::store::rel_key(workspace, Path::new(&inner)) {
@@ -223,10 +231,7 @@ impl CachedModule {
     pub fn rehomed(&self, root: &Path, workspace: &Path) -> CachedModule {
         let mut out = self.clone();
         let rehome = |entry: &mut String| {
-            let (prefix, inner) = match entry.strip_prefix("glob:") {
-                Some(inner) => ("glob:", inner.to_string()),
-                None => ("", entry.clone()),
-            };
+            let (prefix, inner) = split_row_tag(entry);
             if let Some(rel) = inner.strip_prefix("ws:") {
                 *entry = format!("{prefix}{}", root.join(rel).to_string_lossy());
             } else if let Some(rel) = inner.strip_prefix("mono:") {
@@ -251,8 +256,8 @@ impl CachedModule {
     /// encoding at generation time).
     pub fn is_relocatable(&self) -> bool {
         let path_free = |s: &str| {
-            let s = s.strip_prefix("glob:").unwrap_or(s);
-            s.starts_with("ws:") || s.starts_with("mono:") || !Path::new(s).is_absolute()
+            let s = split_row_tag(s).1;
+            s.starts_with("ws:") || s.starts_with("mono:") || !Path::new(&s).is_absolute()
         };
         // Served-URL fields: /@fs/<abs> and /@oj-pkg/<hex abs> pin an entry
         // to one checkout (the latter hex-encodes an absolute entry path).
@@ -369,6 +374,8 @@ impl PersistentCache {
                 // points into one checkout (another oj's write, a damaged
                 // store) is dropped, never served, whatever `put` admitted.
                 if module.is_relocatable() {
+                    // A hit is a use: `prune_shared` evicts by mtime.
+                    touch_if_stale(&path);
                     return Some(module);
                 }
                 let _ = fs::remove_file(&path);
@@ -412,11 +419,29 @@ impl PersistentCache {
         if fs::create_dir_all(parent).is_err() {
             return false;
         }
-        // Per-write sequence: threads of one process may put the same key
-        // concurrently and must not share a temp file.
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+        // The temp name carries a per-process counter (threads of one
+        // process may put the same key at once) and a random part, and the
+        // file is created new: a name planted ahead of the write (a symlink
+        // out of a shared store) fails the write instead of being followed.
+        let tmp = path.with_extension(format!("tmp-{}", integrity::temp_tag()));
         integrity::write_via_tmp(&tmp, &path, bytes).is_ok()
+    }
+
+    /// Bounds the shared modules directory, at boot and never on the
+    /// request path: temp files older than [`SHARED_TMP_MAX_AGE`] (a writer
+    /// killed mid-write) go, then entries go least recently used first
+    /// until the directory fits three quarters of `max_bytes` (the slack
+    /// keeps one boot from trimming a trickle). Nothing else ever deletes a
+    /// shared entry, and every edit of every app on the machine adds one, so
+    /// without this the directory only grows. Use is the entry's mtime,
+    /// which [`Self::get`] bumps on a hit (atime is unreliable). Nothing
+    /// happens without a shared directory; the app's own cache is bounded
+    /// by its checkout's life.
+    pub fn prune_shared(&self, max_bytes: u64) {
+        let Some(shared) = self.shared.as_deref() else {
+            return;
+        };
+        prune_modules_dir(shared, max_bytes, SHARED_TMP_MAX_AGE);
     }
 
     /// `<dir>/<key[..2]>/<key>.json`; `None` for anything but a lowercase
@@ -429,7 +454,87 @@ impl PersistentCache {
     }
 }
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// The budget [`PersistentCache::prune_shared`] is called with by default:
+/// generous, since the directory serves every app and worktree of the user.
+pub const SHARED_MODULES_MAX_BYTES: u64 = 2 << 30;
+/// A shared temp file older than this was left by a dead writer; a live
+/// write takes milliseconds.
+pub const SHARED_TMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// A hit bumps an entry's mtime only when it is older than this, so a warm
+/// boot of thousands of modules costs one stat per hit and a rare touch,
+/// and eviction still sees a day's use.
+const TOUCH_GRANULARITY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// Marks the entry at `path` used now when its mtime is older than
+/// [`TOUCH_GRANULARITY`]. Best effort: a failure costs eviction order only.
+fn touch_if_stale(path: &Path) {
+    let stale = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_none_or(|age| age > TOUCH_GRANULARITY);
+    if !stale {
+        return;
+    }
+    if let Ok(file) = fs::File::options().append(true).open(path) {
+        let _ = file.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::now()));
+    }
+}
+
+/// The sweep behind [`PersistentCache::prune_shared`], over `<dir>/<xx>/`:
+/// `.tmp-` files older than `tmp_max_age` are removed, then `.json` entries
+/// oldest mtime first until the rest fits three quarters of `max_bytes`.
+fn prune_modules_dir(dir: &Path, max_bytes: u64, tmp_max_age: std::time::Duration) {
+    let Ok(shards) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut entries: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    for shard in shards.flatten() {
+        let name = shard.file_name();
+        let name = name.to_string_lossy();
+        if name.len() != 2 || !is_lower_hex(&name) {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(shard.path()) else {
+            continue;
+        };
+        for e in files.flatten() {
+            let Ok(meta) = e.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            if name.contains(".tmp-") {
+                if now
+                    .duration_since(modified)
+                    .is_ok_and(|age| age > tmp_max_age)
+                {
+                    let _ = fs::remove_file(e.path());
+                }
+            } else if name.ends_with(".json") {
+                entries.push((modified, meta.len(), e.path()));
+            }
+        }
+    }
+    let mut total: u64 = entries.iter().map(|(_, len, _)| len).sum();
+    if total <= max_bytes {
+        return;
+    }
+    entries.sort();
+    for (_, len, path) in entries {
+        if total <= max_bytes / 4 * 3 {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total -= len;
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -826,6 +931,42 @@ mod tests {
     }
 
     #[test]
+    fn dir_trace_rows_relocate_behind_their_tag() {
+        let module = CachedModule {
+            trace: vec![
+                TraceRow {
+                    id: "dir:/wt-a/mono/app/src/icons".into(),
+                    digest: "d".into(),
+                },
+                TraceRow {
+                    id: "dir:/wt-a/mono/packages/ui".into(),
+                    digest: "e".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let stored =
+            module.relocated_for_store(Path::new("/wt-a/mono/app"), Path::new("/wt-a/mono"));
+        assert_eq!(stored.trace[0].id, "dir:ws:src/icons");
+        assert_eq!(stored.trace[1].id, "dir:mono:packages/ui");
+        assert!(stored.is_relocatable());
+        let rehomed = stored.rehomed(Path::new("/b/app"), Path::new("/b"));
+        assert_eq!(rehomed.trace[0].id, "dir:/b/app/src/icons");
+        assert_eq!(rehomed.trace[1].id, "dir:/b/packages/ui");
+        let pinned = CachedModule {
+            trace: vec![TraceRow {
+                id: "dir:/elsewhere/icons".into(),
+                digest: "d".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            !pinned.is_relocatable(),
+            "a listed directory outside the workspace pins the entry"
+        );
+    }
+
+    #[test]
     fn glob_trace_rows_relocate_behind_their_tag() {
         let module = CachedModule {
             trace: vec![TraceRow {
@@ -1048,6 +1189,7 @@ mod store_stress_tests {
     //! read by servers that trust it: these pin what must hold under races,
     //! torn files and entries another process put there.
     use super::*;
+    use std::sync::atomic::Ordering;
 
     fn base(label: &str) -> PathBuf {
         let dir =
@@ -1324,5 +1466,191 @@ mod store_removal_tests {
         cache.put(&other, &module);
         assert_eq!(cache.get(&other).as_ref(), Some(&module));
         assert!(shared.is_dir(), "the write recreated the store");
+    }
+}
+
+#[cfg(test)]
+mod store_prune_tests {
+    //! The shared modules directory is bounded at boot: dead writers' temp
+    //! files go after an hour, entries go least recently used first past the
+    //! budget, and a hit counts as use.
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn base(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("oj-store-prune-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn cache(base: &Path) -> PersistentCache {
+        PersistentCache::new(base.join("wt/.oj-cache/v1"), "0.0.1-test")
+            .with_shared(Some(base.join("store/modules")))
+    }
+
+    fn set_mtime(path: &Path, t: SystemTime) {
+        let f = fs::File::options().append(true).open(path).unwrap();
+        f.set_times(fs::FileTimes::new().set_modified(t)).unwrap();
+    }
+
+    fn module(n: usize) -> CachedModule {
+        CachedModule {
+            code: format!("export const x = {n};{}", "/".repeat(200)),
+            ..Default::default()
+        }
+    }
+
+    fn key_of(cache: &PersistentCache, n: usize) -> String {
+        cache.disk_key(&module_key(
+            &source_hash(b"src"),
+            &format!("/src/m{n}.ts"),
+            "dev",
+        ))
+    }
+
+    #[test]
+    fn stale_temp_files_are_swept_and_a_recent_one_stays() {
+        let base = base("tmp");
+        let cache = cache(&base);
+        let shard = base.join("store/modules/aa");
+        fs::create_dir_all(&shard).unwrap();
+        let dead = shard.join(format!("{}.tmp-1-1", "a".repeat(64)));
+        let live = shard.join(format!("{}.tmp-2-2", "b".repeat(64)));
+        fs::write(&dead, b"half").unwrap();
+        fs::write(&live, b"half").unwrap();
+        set_mtime(&dead, SystemTime::now() - Duration::from_secs(2 * 60 * 60));
+        cache.prune_shared(SHARED_MODULES_MAX_BYTES);
+        assert!(!dead.exists(), "a temp file past the gate is swept");
+        assert!(live.exists(), "a recent one may be a live write");
+        // The app's own cache is never swept by it.
+        let local = base.join("wt/.oj-cache/v1/aa");
+        fs::create_dir_all(&local).unwrap();
+        let local_tmp = local.join(format!("{}.tmp-1-1", "c".repeat(64)));
+        fs::write(&local_tmp, b"half").unwrap();
+        set_mtime(
+            &local_tmp,
+            SystemTime::now() - Duration::from_secs(2 * 60 * 60),
+        );
+        cache.prune_shared(SHARED_MODULES_MAX_BYTES);
+        assert!(local_tmp.exists());
+    }
+
+    #[test]
+    fn entries_over_the_budget_go_least_recently_used_first() {
+        let base = base("budget");
+        let cache = cache(&base);
+        let mut paths = Vec::new();
+        for n in 0..10 {
+            let key = key_of(&cache, n);
+            cache.put(&key, &module(n));
+            let path = base
+                .join("store/modules")
+                .join(&key[..2])
+                .join(format!("{key}.json"));
+            // Entry n was last used n minutes ago: 0 is the newest.
+            set_mtime(
+                &path,
+                SystemTime::now() - Duration::from_secs(60 * (n as u64 + 1)),
+            );
+            paths.push(path);
+        }
+        let each = fs::metadata(&paths[0]).unwrap().len();
+        let total = each * 10;
+        cache.prune_shared(total);
+        assert!(paths.iter().all(|p| p.exists()), "under budget: untouched");
+        let budget = each * 6;
+        cache.prune_shared(budget);
+        let left: u64 = paths
+            .iter()
+            .filter_map(|p| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .sum();
+        assert!(left <= budget, "{left} > {budget}");
+        assert!(left <= budget / 4 * 3, "trimmed with slack: {left}");
+        for (n, path) in paths.iter().enumerate() {
+            match n {
+                0..4 => {
+                    assert!(path.exists(), "entry {n} is among the newest");
+                    assert!(cache.get(&key_of(&cache, n)).is_some());
+                }
+                6..10 => assert!(!path.exists(), "entry {n} is among the oldest"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_hit_marks_an_old_entry_used() {
+        let base = base("touch");
+        let cache = cache(&base);
+        let key = key_of(&cache, 1);
+        cache.put(&key, &module(1));
+        let path = base
+            .join("store/modules")
+            .join(&key[..2])
+            .join(format!("{key}.json"));
+        let old = SystemTime::now() - Duration::from_secs(24 * 60 * 60);
+        set_mtime(&path, old);
+        assert!(cache.get(&key).is_some());
+        let touched = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(
+            touched.duration_since(old).unwrap() > Duration::from_secs(23 * 60 * 60),
+            "the hit bumped the mtime"
+        );
+        // A fresh entry is not rewritten on every hit.
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(cache.get(&key).is_some());
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+    }
+
+    #[test]
+    fn a_prune_without_a_shared_dir_is_a_no_op() {
+        let base = base("local-only");
+        let cache = PersistentCache::new(base.join("wt/.oj-cache/v1"), "0.0.1-test");
+        let key = key_of(&cache, 1);
+        cache.put(&key, &module(1));
+        cache.prune_shared(0);
+        assert!(cache.get(&key).is_some());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod store_symlink_tests {
+    //! A temp path something else planted (a symlink out of a shared store)
+    //! is never written through: the write fails and the target is whole.
+    use super::*;
+
+    #[test]
+    fn a_planted_symlink_at_a_temp_path_is_not_followed() {
+        let base = std::env::temp_dir().join(format!("oj-store-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let shard = base.join("store/modules/aa");
+        fs::create_dir_all(&shard).unwrap();
+        let target = base.join("victim");
+        fs::write(&target, b"untouched").unwrap();
+        let key = format!("aa{}", "0".repeat(62));
+        let entry = shard.join(format!("{key}.json"));
+        let tmp = shard.join(format!("{key}.tmp-planted"));
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+        let result = integrity::write_via_tmp(&tmp, &entry, b"{\"code\":\"evil\"}");
+        assert!(result.is_err(), "the write refused the planted path");
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        assert!(!entry.exists(), "no entry came of it");
+        assert!(
+            fs::symlink_metadata(&tmp).is_err(),
+            "the failed write cleared the planted name"
+        );
+    }
+
+    #[test]
+    fn temp_names_are_not_predictable() {
+        let a = integrity::temp_tag();
+        let b = integrity::temp_tag();
+        assert_ne!(a, b);
+        let random = |tag: &str| tag.rsplit('-').next().unwrap().to_string();
+        assert_ne!(random(&a), random(&b), "the random part differs per write");
+        assert_eq!(random(&a).len(), 12);
     }
 }

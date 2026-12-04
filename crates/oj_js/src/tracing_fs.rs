@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Raphael Amorim
 
-//! A [`FileSystem`] wrapper that records content reads (pulp P2): the one
-//! seam every fs binding style crosses — `Deno.*` ops, `node:fs` CJS, and
-//! named ESM imports alike — so plugin reads the JS-level interposition
-//! cannot see still land in the trace. Delegates every operation verbatim;
-//! recording happens on `open` with read intent and on the `read_file`
-//! family (RealFs overrides the trait's open-routed defaults).
+//! A [`FileSystem`] wrapper that records what a plugin looked at (pulp P2):
+//! the one seam every fs binding style crosses — `Deno.*` ops, `node:fs` CJS,
+//! and named ESM imports alike — so plugin reads the JS-level interposition
+//! cannot see still land in the trace. Delegates every operation verbatim.
+//! Content reads (`open` with read intent, the `read_file` family) and
+//! existence checks (`stat`, `lstat`, `exists`, `realpath`, `read_link`,
+//! `is_file`, `is_dir`) are file rows: a check's answer is as much an input
+//! as a file's bytes, and the row's semantics already cover both directions
+//! (a missing file is a digest-less row, a present one its digest).
+//! Directory listings (`read_dir`) are directory rows, kept apart because
+//! their digest is of the listing, not of any bytes.
 //!
 //! Generated against deno_fs 0.169.0's trait surface; `cargo test
 //! -p oj_js tracing_fs` carries a coverage guard that fails when a
@@ -39,40 +44,127 @@ use deno_runtime::deno_permissions::CheckedPathBuf;
 /// interleave on one isolate, so Rust-side attribution is impossible — the
 /// JS-side AsyncLocalStorage buckets carry the precise attribution, and this
 /// log is the safety net for reads they cannot see).
+///
+/// Off by default: a host whose outputs are never persisted (no store) opens
+/// no window, and a read then costs one relaxed atomic load, no lock.
 #[derive(Debug, Default)]
 pub struct ReadLog {
-    windows: Mutex<std::collections::HashMap<u64, std::collections::HashSet<PathBuf>>>,
+    windows: Mutex<std::collections::HashMap<u64, Window>>,
     next: std::sync::atomic::AtomicU64,
+    /// Windows open now: the hot path's cheap "nothing to do" check.
+    open: std::sync::atomic::AtomicUsize,
+    enabled: std::sync::atomic::AtomicBool,
+}
+
+/// The window id `begin` hands out while tracing is off: nothing to finish.
+const NO_WINDOW: u64 = u64::MAX;
+
+/// What one open window has seen so far.
+#[derive(Debug, Default)]
+struct Window {
+    files: std::collections::HashSet<PathBuf>,
+    dirs: std::collections::HashSet<PathBuf>,
+}
+
+/// What a window saw by the time it was finished: files whose bytes or
+/// existence the isolate looked at, and directories it listed. Paths are
+/// absolute (a relative one is resolved against the process cwd when it is
+/// recorded, the cwd the isolate's op used).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Reads {
+    pub files: Vec<PathBuf>,
+    pub dirs: Vec<PathBuf>,
+}
+
+impl Reads {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.dirs.is_empty()
+    }
+}
+
+/// A recorded path, as the trace rows tell them apart.
+#[derive(Clone, Copy)]
+enum Kind {
+    File,
+    Dir,
 }
 
 impl ReadLog {
+    /// Whether windows open at all. Only a server that persists what the
+    /// plugins produce needs the trace; everyone else keeps the fast path.
+    pub fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn begin(&self) -> u64 {
+        if !self.enabled.load(std::sync::atomic::Ordering::Acquire) {
+            return NO_WINDOW;
+        }
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.windows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, Default::default());
+        let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        windows.insert(id, Default::default());
+        self.open
+            .store(windows.len(), std::sync::atomic::Ordering::Release);
         id
     }
 
-    pub fn finish(&self, id: u64) -> Vec<PathBuf> {
-        self.windows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id)
-            .map(|set| set.into_iter().collect())
-            .unwrap_or_default()
+    pub fn finish(&self, id: u64) -> Reads {
+        if id == NO_WINDOW {
+            return Reads::default();
+        }
+        let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = windows.remove(&id);
+        self.open
+            .store(windows.len(), std::sync::atomic::Ordering::Release);
+        seen.map(|w| Reads {
+            files: w.files.into_iter().collect(),
+            dirs: w.dirs.into_iter().collect(),
+        })
+        .unwrap_or_default()
     }
 
+    /// A file whose bytes or existence the isolate looked at.
     fn record(&self, path: &Path) {
+        self.record_as(Kind::File, path);
+    }
+
+    /// A directory the isolate listed.
+    fn record_dir(&self, path: &Path) {
+        self.record_as(Kind::Dir, path);
+    }
+
+    fn record_as(&self, kind: Kind, path: &Path) {
+        if self.open.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return;
+        }
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
         if windows.is_empty() {
             return;
         }
-        for set in windows.values_mut() {
-            set.insert(path.to_path_buf());
+        // The op resolved a relative path against the process cwd; the
+        // server that digests the row may run from another directory.
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            match std::env::current_dir() {
+                Ok(cwd) => cwd.join(path),
+                Err(_) => path.to_path_buf(),
+            }
+        };
+        for w in windows.values_mut() {
+            match kind {
+                Kind::File => w.files.insert(path.clone()),
+                Kind::Dir => w.dirs.insert(path.clone()),
+            };
         }
     }
+}
+
+/// Whether an open reads the file or probes it: a write-only or append
+/// open makes bytes rather than depending on them (a plugin's log line
+/// during its transform is not an input of its output).
+fn looks_at(options: &OpenOptions) -> bool {
+    options.read || !(options.write || options.append)
 }
 
 #[derive(Debug)]
@@ -88,6 +180,10 @@ impl TracingFs {
 
     fn record(&self, path: &Path) {
         self.log.record(path);
+    }
+
+    fn record_dir(&self, path: &Path) {
+        self.log.record_dir(path);
     }
 }
 
@@ -110,7 +206,7 @@ impl FileSystem for TracingFs {
     }
 
     fn open_sync(&self, path: &CheckedPath, options: OpenOptions) -> FsResult<Rc<dyn File>> {
-        if options.read {
+        if looks_at(&options) {
             self.record(path.as_ref());
         }
         self.inner.open_sync(path, options)
@@ -121,7 +217,7 @@ impl FileSystem for TracingFs {
         path: CheckedPathBuf,
         options: OpenOptions,
     ) -> FsResult<Rc<dyn File>> {
-        if options.read {
+        if looks_at(&options) {
             self.record(path.as_ref());
         }
         self.inner.open_async(path, options).await
@@ -223,18 +319,22 @@ impl FileSystem for TracingFs {
     }
 
     fn stat_sync(&self, path: &CheckedPath) -> FsResult<FsStat> {
+        self.record(path.as_ref());
         self.inner.stat_sync(path)
     }
 
     async fn stat_async(&self, path: CheckedPathBuf) -> FsResult<FsStat> {
+        self.record(path.as_ref());
         self.inner.stat_async(path).await
     }
 
     fn lstat_sync(&self, path: &CheckedPath) -> FsResult<FsStat> {
+        self.record(path.as_ref());
         self.inner.lstat_sync(path)
     }
 
     async fn lstat_async(&self, path: CheckedPathBuf) -> FsResult<FsStat> {
+        self.record(path.as_ref());
         self.inner.lstat_async(path).await
     }
 
@@ -247,18 +347,22 @@ impl FileSystem for TracingFs {
     }
 
     fn realpath_sync(&self, path: &CheckedPath) -> FsResult<PathBuf> {
+        self.record(path.as_ref());
         self.inner.realpath_sync(path)
     }
 
     async fn realpath_async(&self, path: CheckedPathBuf) -> FsResult<PathBuf> {
+        self.record(path.as_ref());
         self.inner.realpath_async(path).await
     }
 
     fn read_dir_sync(&self, path: &CheckedPath) -> FsResult<Vec<FsDirEntry>> {
+        self.record_dir(path.as_ref());
         self.inner.read_dir_sync(path)
     }
 
     async fn read_dir_async(&self, path: CheckedPathBuf) -> FsResult<FsReadDirRc> {
+        self.record_dir(path.as_ref());
         self.inner.read_dir_async(path).await
     }
 
@@ -305,10 +409,12 @@ impl FileSystem for TracingFs {
     }
 
     fn read_link_sync(&self, path: &CheckedPath) -> FsResult<PathBuf> {
+        self.record(path.as_ref());
         self.inner.read_link_sync(path)
     }
 
     async fn read_link_async(&self, path: CheckedPathBuf) -> FsResult<PathBuf> {
+        self.record(path.as_ref());
         self.inner.read_link_async(path).await
     }
 
@@ -407,18 +513,22 @@ impl FileSystem for TracingFs {
     }
 
     fn is_file_sync(&self, path: &CheckedPath) -> bool {
+        self.record(path.as_ref());
         self.inner.is_file_sync(path)
     }
 
     fn is_dir_sync(&self, path: &CheckedPath) -> bool {
+        self.record(path.as_ref());
         self.inner.is_dir_sync(path)
     }
 
     fn exists_sync(&self, path: &CheckedPath) -> bool {
+        self.record(path.as_ref());
         self.inner.exists_sync(path)
     }
 
     async fn exists_async(&self, path: CheckedPathBuf) -> FsResult<bool> {
+        self.record(path.as_ref());
         self.inner.exists_async(path).await
     }
 
@@ -441,17 +551,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_log_that_is_off_opens_no_window_and_records_nothing() {
+        let log = ReadLog::default();
+        let id = log.begin();
+        log.record(Path::new("/one.txt"));
+        assert!(log.finish(id).is_empty(), "off by default: no window");
+        assert_eq!(log.open.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(log.windows.lock().unwrap().is_empty());
+        log.set_enabled(true);
+        let id = log.begin();
+        log.record(Path::new("/two.txt"));
+        assert_eq!(log.finish(id).files, vec![PathBuf::from("/two.txt")]);
+        assert_eq!(
+            log.open.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "the counter follows the windows"
+        );
+    }
+
+    #[test]
     fn reads_are_charged_to_every_open_window_and_only_then() {
         let log = ReadLog::default();
+        log.set_enabled(true);
         // No window open: recording is a no-op (the hot steady-state).
         log.record(Path::new("/idle.txt"));
         let a = log.begin();
         log.record(Path::new("/one.txt"));
         let b = log.begin();
         log.record(Path::new("/two.txt"));
-        let got_a = log.finish(a);
+        let got_a = log.finish(a).files;
         log.record(Path::new("/three.txt"));
-        let got_b = log.finish(b);
+        let got_b = log.finish(b).files;
         assert!(got_a.contains(&PathBuf::from("/one.txt")));
         assert!(
             got_a.contains(&PathBuf::from("/two.txt")),
@@ -479,6 +609,7 @@ mod tests {
         std::fs::write(&file, b"hello").unwrap();
 
         let log = Arc::new(ReadLog::default());
+        log.set_enabled(true);
         let fs = TracingFs::new(log.clone());
         let id = log.begin();
         let checked = CheckedPathBuf::unsafe_new(file.clone());
@@ -486,7 +617,7 @@ mod tests {
             .read_file_sync(&checked.as_checked_path(), OpenOptions::read())
             .unwrap();
         assert_eq!(&*read, b"hello", "delegation is verbatim");
-        let seen = log.finish(id);
+        let seen = log.finish(id).files;
         assert!(
             seen.contains(&file),
             "the read landed in the window: {seen:?}"
@@ -503,8 +634,101 @@ mod tests {
         .unwrap();
         let seen = log.finish(id);
         assert!(
-            !seen.contains(&out),
+            !seen.files.contains(&out),
             "write-only open is not a content read"
         );
+        assert!(seen.dirs.is_empty());
+    }
+
+    /// A temp dir of this test's own, with a file in it.
+    fn scratch(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("oj-tracingfs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("input.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        (dir, file)
+    }
+
+    #[test]
+    fn a_directory_listing_is_a_directory_row_not_a_file_row() {
+        use deno_runtime::deno_permissions::CheckedPathBuf;
+        let (dir, file) = scratch("readdir");
+        let log = Arc::new(ReadLog::default());
+        log.set_enabled(true);
+        let fs = TracingFs::new(log.clone());
+        let id = log.begin();
+        let checked = CheckedPathBuf::unsafe_new(dir.clone());
+        let entries = fs.read_dir_sync(&checked.as_checked_path()).unwrap();
+        assert_eq!(entries.len(), 1, "delegation is verbatim");
+        let seen = log.finish(id);
+        assert_eq!(seen.dirs, vec![dir.clone()]);
+        assert!(
+            !seen.files.contains(&dir) && !seen.files.contains(&file),
+            "a listing names no file: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn existence_checks_are_file_rows() {
+        use deno_runtime::deno_permissions::CheckedPathBuf;
+        let (dir, file) = scratch("exists");
+        let missing = dir.join("absent.txt");
+        let log = Arc::new(ReadLog::default());
+        log.set_enabled(true);
+        let fs = TracingFs::new(log.clone());
+        let id = log.begin();
+        let present = CheckedPathBuf::unsafe_new(file.clone());
+        let absent = CheckedPathBuf::unsafe_new(missing.clone());
+        assert!(fs.exists_sync(&present.as_checked_path()));
+        assert!(!fs.exists_sync(&absent.as_checked_path()));
+        assert!(fs.stat_sync(&absent.as_checked_path()).is_err());
+        let link = dir.join("input.lnk");
+        let checked_link = CheckedPathBuf::unsafe_new(link.clone());
+        fs.lstat_sync(&checked_link.as_checked_path()).ok();
+        fs.realpath_sync(&present.as_checked_path()).unwrap();
+        assert!(fs.is_file_sync(&present.as_checked_path()));
+        // An open that probes without reading or writing is a check too
+        // (RealFs refuses the mode-less open; the probe was still made).
+        let probe = CheckedPathBuf::unsafe_new(dir.join("probe.txt"));
+        let mut options = OpenOptions::read();
+        options.read = false;
+        fs.open_sync(&probe.as_checked_path(), options).ok();
+        let seen = log.finish(id);
+        for p in [&file, &missing, &link, &dir.join("probe.txt")] {
+            assert!(seen.files.contains(p), "{p:?} not in {seen:?}");
+        }
+        assert!(seen.dirs.is_empty(), "a check lists nothing: {seen:?}");
+    }
+
+    #[test]
+    fn a_relative_path_is_recorded_against_the_process_cwd() {
+        let log = ReadLog::default();
+        log.set_enabled(true);
+        let id = log.begin();
+        log.record(Path::new("package.json"));
+        log.record_dir(Path::new("src"));
+        let seen = log.finish(id);
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(seen.files, vec![cwd.join("package.json")]);
+        assert_eq!(seen.dirs, vec![cwd.join("src")]);
+    }
+
+    #[test]
+    fn checks_and_listings_cost_nothing_with_no_window_open() {
+        use deno_runtime::deno_permissions::CheckedPathBuf;
+        let (dir, file) = scratch("idle");
+        let log = Arc::new(ReadLog::default());
+        log.set_enabled(true);
+        let fs = TracingFs::new(log.clone());
+        let checked_dir = CheckedPathBuf::unsafe_new(dir.clone());
+        let checked_file = CheckedPathBuf::unsafe_new(file.clone());
+        fs.read_dir_sync(&checked_dir.as_checked_path()).unwrap();
+        fs.exists_sync(&checked_file.as_checked_path());
+        fs.stat_sync(&checked_file.as_checked_path()).unwrap();
+        assert!(log.windows.lock().unwrap().is_empty(), "nothing was kept");
+        // The next window starts empty: nothing leaked from the idle period.
+        let id = log.begin();
+        assert!(log.finish(id).is_empty());
     }
 }

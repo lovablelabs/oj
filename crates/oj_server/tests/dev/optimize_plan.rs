@@ -281,9 +281,14 @@ async fn a_vanished_versioned_dep_file_is_outdated_not_missing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_session_reuses_dep_urls_only_for_the_same_bytes() {
     crate::require_fixture!("vite");
+    // The ledger lives in the store: a cold session without it mints anew.
     let app = plain_esm_app();
     let session = || async {
-        let server = app.serve().await;
+        let server = crate::serve(oj_server::DevServer {
+            store: true,
+            ..app.dev()
+        })
+        .await;
         let urls = dep_urls(&server.text("/main.js").await);
         for url in &urls {
             assert_eq!(server.get(url).await.status, 200, "{url}");
@@ -302,7 +307,11 @@ async fn a_cold_session_reuses_dep_urls_only_for_the_same_bytes() {
         "node_modules/plain-esm/index.js",
         "export const hi = () => 2;\n",
     )]);
-    let server = app.serve().await;
+    let server = crate::serve(oj_server::DevServer {
+        store: true,
+        ..app.dev()
+    })
+    .await;
     // The plan's URLs are the earlier ones until the commit finds the bytes
     // moved; then every URL moves and the page reloads onto new ones.
     let deadline = Instant::now() + Duration::from_secs(30);

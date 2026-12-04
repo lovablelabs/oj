@@ -12,25 +12,110 @@
 //! scratch scripts that resolve bare imports relative to where they live,
 //! per-root pointer state (`current` files, memo maps), and any artifact
 //! that still embeds the app root.
+//!
+//! The store is a trust boundary: every oj on the machine serves what it
+//! finds there without recompiling. So the directory has to be this user's
+//! alone, as sshd treats `~/.ssh`: one owned by someone else, or writable by
+//! the group or the world, is refused for the whole process, and one oj
+//! creates is private (mode 0700).
 
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Bumped when the layout of the shared store changes shape; an older layout
 /// is simply a different directory, never misread.
 pub const STORE_VERSION: u32 = 1;
 
 /// The shared store directory, or `None` when the store is off (no
-/// `OJ_STORE_DIR`, which `oj dev --store` sets for itself and every child),
-/// in which case callers fall back to the per-app `cache_root` and lose
-/// sharing, never correctness.
+/// `OJ_STORE_DIR`, which `oj dev --store` sets for itself and every child)
+/// or refused (see [`trusted_store_root_in`]), in which case callers fall
+/// back to the per-app `cache_root` and lose sharing, never correctness.
+/// Decided once per process: the env is a snapshot, and the directory's
+/// ownership is checked when it is first used, not on every call.
 pub fn store_root() -> Option<PathBuf> {
-    store_root_in(oj_env::get().knobs.store_dir.as_deref())
+    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    ROOT.get_or_init(|| trusted_store_root_in(oj_env::get().knobs.store_dir.as_deref()))
+        .clone()
 }
 
 /// [`store_root`] with the base dir given: the version segment is appended,
-/// mirroring `cache_root`.
+/// mirroring `cache_root`. Pure: no check of what is on disk.
 pub fn store_root_in(base: Option<&Path>) -> Option<PathBuf> {
     Some(base?.join(format!("v{STORE_VERSION}")))
+}
+
+/// [`store_root_in`] for a directory about to be used: the base and the
+/// version directory inside it are created private when missing, and an
+/// existing one must be a directory this user owns that nobody else can
+/// write (on Unix; elsewhere only its existence is checked). Anything else
+/// is refused with one line on stderr, and the store is off: a directory
+/// another user can write is one they can plant entries and symlinks in.
+pub fn trusted_store_root_in(base: Option<&Path>) -> Option<PathBuf> {
+    let base = base?;
+    let versioned = store_root_in(Some(base))?;
+    for dir in [base, versioned.as_path()] {
+        if let Err(reason) = ensure_private_dir(dir) {
+            eprintln!(
+                "oj: store: {} {reason}; the store is off for this process",
+                dir.display()
+            );
+            return None;
+        }
+    }
+    Some(versioned)
+}
+
+/// Creates `dir` with mode 0700 when it is missing (its parents with the
+/// process umask, like any cache dir), then checks what is there.
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(dir).is_err() {
+        if let Some(parent) = dir.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        // Losing the creation to another oj of this user is fine: the
+        // check below sees what it made.
+        let _ = builder.create(dir);
+    }
+    let meta = fs::metadata(dir).map_err(|e| format!("cannot be read ({e})"))?;
+    if !meta.is_dir() {
+        return Err("is not a directory".to_string());
+    }
+    check_private(&meta)
+}
+
+#[cfg(unix)]
+fn check_private(meta: &fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let uid = unsafe { geteuid() };
+    if meta.uid() != uid {
+        return Err(format!(
+            "is owned by uid {}, not this user (uid {uid})",
+            meta.uid()
+        ));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "is writable by others (mode {:o})",
+            meta.mode() & 0o777
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_private(_meta: &fs::Metadata) -> Result<(), String> {
+    Ok(())
 }
 
 /// Root-relative identity for a path under `root`, with forward slashes on
@@ -168,6 +253,88 @@ mod tests {
         assert_eq!(
             salt_key(a_root, a_ws, Path::new("/wt-a/mono2/x.ts")),
             "/wt-a/mono2/x.ts"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod trust_tests {
+    //! The store directory is refused unless it is this user's alone.
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn base(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("oj-store-trust-{}-{label}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_missing_store_is_created_private() {
+        let base = base("create");
+        let root = trusted_store_root_in(Some(&base.join("nested/store"))).unwrap();
+        assert_eq!(root, base.join("nested/store/v1"));
+        for dir in [base.join("nested/store"), root] {
+            let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{} is private", dir.display());
+        }
+    }
+
+    #[test]
+    fn a_store_others_can_write_is_refused_and_everything_stays_local() {
+        let base = base("world-writable");
+        let store = base.join("store");
+        fs::create_dir_all(&store).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(trusted_store_root_in(Some(&store)), None, "world-writable");
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(trusted_store_root_in(Some(&store)), None, "group-writable");
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+        let root = trusted_store_root_in(Some(&store)).unwrap();
+        // The version dir inside is checked the same way.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            trusted_store_root_in(Some(&store)),
+            None,
+            "v1 world-writable"
+        );
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(trusted_store_root_in(Some(&store)), Some(root.clone()));
+
+        // What a refusal means for the module cache: the shared half is off,
+        // reads and writes go to the app's own cache.
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o777)).unwrap();
+        let shared = trusted_store_root_in(Some(&store)).map(|r| r.join("modules"));
+        let cache = crate::PersistentCache::new(base.join("app/.oj-cache/v1"), "0.0.1-test")
+            .with_shared(shared);
+        let key = cache.disk_key(&crate::module_key(
+            &crate::source_hash(b"src"),
+            "/src/a.ts",
+            "dev",
+        ));
+        let module = crate::CachedModule {
+            code: "export const x = 1;".into(),
+            ..Default::default()
+        };
+        cache.put(&key, &module);
+        assert_eq!(cache.get(&key).as_ref(), Some(&module));
+        assert!(base.join("app/.oj-cache/v1").join(&key[..2]).is_dir());
+        assert!(!root.join("modules").exists(), "nothing reached the store");
+    }
+
+    #[test]
+    fn a_file_or_a_symlink_in_the_stores_place_is_refused() {
+        let base = base("not-a-dir");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("file"), b"").unwrap();
+        assert_eq!(trusted_store_root_in(Some(&base.join("file"))), None);
+        // A symlink to a directory of this user is a directory of this user.
+        fs::create_dir_all(base.join("real")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        assert_eq!(
+            trusted_store_root_in(Some(&base.join("link"))),
+            Some(base.join("link/v1"))
         );
     }
 }

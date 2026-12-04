@@ -30,8 +30,9 @@ pub struct Knobs {
     pub cache_dir: Option<PathBuf>,
     /// The shared oj store's base dir, `OJ_STORE_DIR`: `oj dev --store` sets it
     /// (to the given DIR, else `$XDG_CACHE_HOME/oj/store`, else
-    /// `$HOME/.cache/oj/store`) for itself and every child. Unset or empty,
-    /// there is no shared store (`None`).
+    /// `$HOME/.cache/oj/store`) for itself and every child, and `oj dev`
+    /// without the flag clears an inherited one for itself and its children.
+    /// Unset or empty, there is no shared store (`None`).
     pub store_dir: Option<PathBuf>,
     /// `OJ_STORE_REMOTE`, when non-empty: the remote store dev servers read
     /// through (and push to under `store_push`).
@@ -39,6 +40,9 @@ pub struct Knobs {
     /// `OJ_STORE_TOKEN`, when non-empty: the bearer the remote store gets.
     pub store_token: Option<String>,
     /// `OJ_STORE_PUSH` truthy: relocatable entries are pushed to the remote.
+    /// A pushed entry carries the module's source map with `sourcesContent`,
+    /// so this sends the app's own source to the substituter: push only to
+    /// one that is as private as the checkout.
     pub store_push: bool,
     /// `OJ_STORE_READ_TOKEN`, when non-empty: `oj store serve` requires it on
     /// reads (unset = public reads).

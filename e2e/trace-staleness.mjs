@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { rmrf } from "./util.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.join(here, "..");
@@ -40,6 +41,11 @@ fs.writeFileSync(path.join(app, "named.txt"), "n1");
 fs.mkdirSync(path.join(app, "globbed"));
 fs.writeFileSync(path.join(app, "globbed", "a.ts"), "export const a = 1;\n");
 fs.writeFileSync(path.join(app, "glob.tsx"), `export const mods = import.meta.glob("./globbed/*.ts");\n`);
+// A third module whose plugin output comes from a directory listing and an
+// existence check, neither of which reads a byte.
+fs.mkdirSync(path.join(app, "icons"));
+fs.writeFileSync(path.join(app, "icons", "a.svg"), "<svg/>");
+fs.writeFileSync(path.join(app, "dir.tsx"), `export const shape: string = "__ICONS__/__FLAG__";\n`);
 // A plugin that reads TWO side files the cache key knows nothing about:
 // extra.txt through the default node:fs import (the JS-level patched module
 // object sees it) and named.txt through a NAMED esm import (invisible to the
@@ -56,6 +62,15 @@ export default [
       const extra = fsmod.readFileSync(${JSON.stringify(path.join(app, "extra.txt"))}, "utf8").trim();
       const named = namedRead(${JSON.stringify(path.join(app, "named.txt"))}, "utf8").trim();
       return { code: code.replace("__EXTRA__", extra).replace("__NAMED__", named), map: null };
+    },
+  },
+  {
+    name: "listing-and-check",
+    transform(code, id) {
+      if (!id.split("?")[0].endsWith("dir.tsx")) return null;
+      const icons = fsmod.readdirSync(${JSON.stringify(path.join(app, "icons"))}).length;
+      const flag = fsmod.existsSync(${JSON.stringify(path.join(app, "flag.txt"))}) ? "flag" : "noflag";
+      return { code: code.replace("__ICONS__", String(icons)).replace("__FLAG__", flag), map: null };
     },
   },
 ];
@@ -89,9 +104,6 @@ async function bootAndFetch(extraEnv = {}, url = "/main.tsx") {
     } catch {}
     try {
       proc.kill("SIGKILL");
-    } catch {}
-    try {
-      execSync(`lsof -ti:${port} -sTCP:LISTEN | xargs -r kill -9`);
     } catch {}
     await sleep(500);
   }
@@ -152,12 +164,33 @@ try {
     `deleted file under the glob must drop out on a warm boot: ${glob3.slice(0, 300)}`,
   );
 
+  // Directory rows and existence checks: a plugin that lists a directory or
+  // checks for a file reads no bytes, and still bakes the answer in.
+  const dir1 = await bootAndFetch({}, "/dir.tsx");
+  assert.ok(dir1.includes("1/noflag"), `cold boot counts one icon and no flag: ${dir1.slice(0, 200)}`);
+  const dirWarm = await bootAndFetch({}, "/dir.tsx");
+  assert.ok(dirWarm.includes("1/noflag"), "unchanged listing and absence still serve");
+  fs.writeFileSync(path.join(app, "icons", "b.svg"), "<svg/>");
+  const dir2 = await bootAndFetch({}, "/dir.tsx");
+  assert.ok(
+    dir2.includes("2/noflag"),
+    `a file added under a listed directory must re-transform on a warm boot: ${dir2.slice(0, 200)}`,
+  );
+  fs.writeFileSync(path.join(app, "flag.txt"), "");
+  const dir3 = await bootAndFetch({}, "/dir.tsx");
+  assert.ok(
+    dir3.includes("2/flag"),
+    `a file created after a transform checked for it must re-transform on a warm boot: ${dir3.slice(0, 200)}`,
+  );
+
   console.log(
-    "PASS trace-staleness (warm hit, default-import edit re-transforms, NAMED-import edit re-transforms via TracingFs, no stale serve on delete, verifier clean on pure hits, glob add+delete re-expand)",
+    "PASS trace-staleness (warm hit, default-import edit re-transforms, NAMED-import edit re-transforms via TracingFs, no stale serve on delete, verifier clean on pure hits, glob add+delete re-expand, listed dir add and existence check re-transform)",
   );
 } catch (err) {
   failed = true;
   console.error(`FAIL trace-staleness: ${err.message}`);
 } finally {
+  await rmrf(app);
+  await rmrf(store);
   process.exit(failed ? 1 : 0);
 }

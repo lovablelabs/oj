@@ -1349,6 +1349,13 @@ impl PluginHost {
         Ok(host)
     }
 
+    /// Whether transforms open TracingFs windows (the constructive trace a
+    /// persisted entry is verified by). Off, a read in the isolates costs
+    /// one atomic load; a server without the store has no use for the rows.
+    pub fn set_trace_reads(&self, on: bool) {
+        self.core.read_log.set_enabled(on);
+    }
+
     pub async fn transform(
         &self,
         code: &str,
@@ -1386,23 +1393,27 @@ impl PluginHost {
         ))
     }
 
-    /// The host's reply with the reads the TracingFs window saw folded in:
-    /// one no plugin answered (no reply) read nothing of its own.
+    /// The host's reply with what the TracingFs window saw folded in, files
+    /// into `reads` and listings into `read_dirs`, each sorted and deduped
+    /// with the host's own buckets: one no plugin answered (no reply) read
+    /// nothing of its own.
     fn with_fs_reads(
         raw: Option<String>,
         code: &str,
-        fs_reads: Vec<std::path::PathBuf>,
+        fs_reads: oj_js::tracing_fs::Reads,
     ) -> HostTransform {
         let had_reply = raw.is_some();
         let mut t = HostTransform::parse(raw, code);
         if had_reply {
-            t.reads.extend(
-                fs_reads
-                    .into_iter()
-                    .map(|p| p.to_string_lossy().into_owned()),
-            );
+            let strings = |paths: Vec<std::path::PathBuf>| {
+                paths.into_iter().map(|p| p.to_string_lossy().into_owned())
+            };
+            t.reads.extend(strings(fs_reads.files));
             t.reads.sort();
             t.reads.dedup();
+            t.read_dirs.extend(strings(fs_reads.dirs));
+            t.read_dirs.sort();
+            t.read_dirs.dedup();
         }
         t
     }
@@ -3883,9 +3894,13 @@ pub struct HostTransform {
     /// (vite:oxc's strip returns `"js"`): rolldown then runs no TypeScript
     /// transform of its own over the lowered code.
     pub module_type: Option<String>,
-    /// Side files the transform hooks read (pulp P2): the host's
-    /// per-hook `readFiles` plus the TracingFs window, sorted and deduped.
+    /// Side files the transform hooks read or checked for (pulp P2): the
+    /// host's per-hook `readFiles` plus the TracingFs window, sorted and
+    /// deduped. Absolute paths; a missing file is one the hooks looked for.
     pub reads: Vec<String>,
+    /// Directories the transform hooks listed (`readDirs` plus the window's
+    /// listings): an entry added or removed under one changes the output.
+    pub read_dirs: Vec<String>,
 }
 
 impl HostTransform {
@@ -3912,6 +3927,7 @@ impl HostTransform {
             self.module_type = next.module_type;
         }
         self.reads.extend(next.reads);
+        self.read_dirs.extend(next.read_dirs);
     }
 
     /// A reply that is not the host's JSON is the code itself; none leaves
@@ -3954,6 +3970,7 @@ impl HostTransform {
                 .map(str::to_string),
             chunks: emitted_chunks(&v),
             reads: str_array("readFiles"),
+            read_dirs: str_array("readDirs"),
             module_type: v
                 .get("moduleType")
                 .and_then(|n| n.as_str())

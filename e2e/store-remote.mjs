@@ -7,7 +7,9 @@
 // pushes; worktree B, with an EMPTY local store at a different absolute
 // path, serves A's exact bytes via the remote and back-fills its local
 // store — plus the protocol's contract: write-once (409), token gating
-// (401), and CAS self-verification (422 on digest mismatch).
+// (401), the server's admission gate (422 for a body no client could admit),
+// an operator purge (DELETE under the write token), and CAS
+// self-verification (422 on digest mismatch).
 
 import { spawn, execSync } from "node:child_process";
 import fs from "node:fs";
@@ -15,10 +17,11 @@ import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { rmrf } from "./util.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.join(here, "..");
-const oj = path.join(repo, "target", "debug", "oj");
+const oj = path.join(process.env.CARGO_TARGET_DIR || path.join(repo, "target"), "debug", "oj");
 const SRV_PORT = 5398;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -26,9 +29,12 @@ execSync("cargo build -p oj", { cwd: repo, stdio: "inherit" });
 
 const WRITE_TOKEN = "e2e-write-secret";
 const srvDir = fs.mkdtempSync(path.join(os.tmpdir(), "oj-remote-srv-"));
+// Every temp dir this run makes, removed at exit.
+const tempDirs = [srvDir];
 
 function makeApp(label) {
   const app = fs.mkdtempSync(path.join(os.tmpdir(), `oj-remote-${label}-`));
+  tempDirs.push(app);
   fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({ name: "rw", version: "1.0.0" }));
   fs.writeFileSync(path.join(app, "package-lock.json"), JSON.stringify({ lockfileVersion: 3 }));
   fs.writeFileSync(
@@ -85,9 +91,6 @@ async function devAndFetch(app, store, port, extraEnv) {
     try {
       proc.kill("SIGKILL");
     } catch {}
-    try {
-      execSync(`lsof -ti:${port} -sTCP:LISTEN | xargs -r kill -9`);
-    } catch {}
     await sleep(400);
   }
 }
@@ -117,24 +120,45 @@ try {
 
   // ---- protocol contract ----
   const hex = (s) => s.padEnd(64, "0");
-  // AC: write without token refused; write-once; read back.
+  // AC: write without token refused; a body no client could admit refused;
+  // write-once; read back; purge under the write token frees the key.
   const key = hex("ab");
-  let r = await fetch(`${base}/v1/ac/modules/${key}`, { method: "PUT", body: "{}" });
+  const entry = (code, extra = {}) =>
+    JSON.stringify({ code, map_json: null, imports: [], is_boundary: false, ...extra });
+  const probe1 = entry("export const probe = 1;");
+  const authed = { authorization: `Bearer ${WRITE_TOKEN}` };
+  let r = await fetch(`${base}/v1/ac/modules/${key}`, { method: "PUT", body: probe1 });
   assert.equal(r.status, 401, "AC PUT without token must be refused");
   r = await fetch(`${base}/v1/ac/modules/${key}`, {
     method: "PUT",
-    headers: { authorization: `Bearer ${WRITE_TOKEN}` },
+    headers: authed,
     body: JSON.stringify({ probe: 1 }),
   });
+  assert.equal(r.status, 422, "an AC body must be a CachedModule");
+  r = await fetch(`${base}/v1/ac/modules/${key}`, {
+    method: "PUT",
+    headers: authed,
+    body: entry("export {};", { imports: ["/@fs//other/checkout/x.js"] }),
+  });
+  assert.equal(r.status, 422, "an entry that pins a checkout is refused by the server");
+  r = await fetch(`${base}/v1/ac/modules/${key}`, { method: "PUT", headers: authed, body: probe1 });
   assert.equal(r.status, 201, "first AC PUT publishes");
   r = await fetch(`${base}/v1/ac/modules/${key}`, {
     method: "PUT",
-    headers: { authorization: `Bearer ${WRITE_TOKEN}` },
-    body: JSON.stringify({ probe: 2 }),
+    headers: authed,
+    body: entry("export const probe = 2;"),
   });
   assert.equal(r.status, 409, "AC entries are write-once");
   r = await fetch(`${base}/v1/ac/modules/${key}`);
-  assert.deepEqual(await r.json(), { probe: 1 }, "the first write is what reads back");
+  assert.deepEqual(await r.json(), JSON.parse(probe1), "the first write is what reads back");
+  r = await fetch(`${base}/v1/ac/modules/${key}`, { method: "DELETE" });
+  assert.equal(r.status, 401, "a purge takes the write token");
+  r = await fetch(`${base}/v1/ac/modules/${key}`, { method: "DELETE", headers: authed });
+  assert.equal(r.status, 204, "an operator purges a key");
+  r = await fetch(`${base}/v1/ac/modules/${key}`);
+  assert.equal(r.status, 404, "a purged key is gone");
+  r = await fetch(`${base}/v1/ac/modules/${key}`, { method: "PUT", headers: authed, body: probe1 });
+  assert.equal(r.status, 201, "and free to take again");
 
   // CAS: digest mismatch refused; publish + HEAD + missing.
   const blob = "hello store";
@@ -166,6 +190,7 @@ try {
   const appB = makeApp("b");
   const storeA = fs.mkdtempSync(path.join(os.tmpdir(), "oj-remote-storeA-"));
   const storeB = fs.mkdtempSync(path.join(os.tmpdir(), "oj-remote-storeB-"));
+  tempDirs.push(storeA, storeB);
 
   const bodyA = await devAndFetch(appA, storeA, 5396, {
     OJ_STORE_REMOTE: base,
@@ -184,7 +209,7 @@ try {
   assert.ok(countEntries(path.join(storeB, "v1", "modules")) > 0, "the read-through must back-fill B's local store");
 
   console.log(
-    `PASS store-remote (write-once 409, tokens 401, CAS 422, A pushed ${pushed} entries, B served A's bytes from the wire and back-filled locally)`,
+    `PASS store-remote (write-once 409, tokens 401, admission 422, purge 204, CAS 422, A pushed ${pushed} entries, B served A's bytes from the wire and back-filled locally)`,
   );
 } catch (err) {
   failed = true;
@@ -196,8 +221,6 @@ try {
   try {
     srv.kill("SIGKILL");
   } catch {}
-  try {
-    execSync(`lsof -ti:${SRV_PORT} -sTCP:LISTEN | xargs -r kill -9`);
-  } catch {}
+  for (const dir of tempDirs) await rmrf(dir);
   process.exit(failed ? 1 : 0);
 }

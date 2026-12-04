@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { rmrf } from "./util.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.join(here, "..");
@@ -23,10 +24,13 @@ execSync("cargo build -p oj", { cwd: repo, stdio: "inherit" });
 
 const store = fs.mkdtempSync(path.join(os.tmpdir(), "oj-concurrent-store-"));
 const modulesDir = path.join(store, "v1", "modules");
+// Every temp dir this run makes, removed at exit.
+const tempDirs = [store];
 const MODULES = 24;
 
 function makeApp(label) {
   const app = fs.mkdtempSync(path.join(os.tmpdir(), `oj-concurrent-${label}-`));
+  tempDirs.push(app);
   fs.mkdirSync(path.join(app, "src"), { recursive: true });
   fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({ name: "concurrent", version: "1.0.0" }));
   fs.writeFileSync(path.join(app, "package-lock.json"), JSON.stringify({ lockfileVersion: 3 }));
@@ -43,7 +47,10 @@ function makeApp(label) {
     imports.push(`import { m${i} } from "./m${i}";`);
   }
   fs.writeFileSync(path.join(app, "src", "base.ts"), `export const base: string = "base";\n`);
-  fs.writeFileSync(path.join(app, "src", "main.ts"), `${imports.join("\n")}\nconsole.log(${Array.from({ length: MODULES }, (_, i) => `m${i}`).join(", ")});\n`);
+  fs.writeFileSync(
+    path.join(app, "src", "main.ts"),
+    `${imports.join("\n")}\nconsole.log(${Array.from({ length: MODULES }, (_, i) => `m${i}`).join(", ")});\n`,
+  );
   return app;
 }
 
@@ -88,9 +95,6 @@ function kill(server) {
   } catch {}
   try {
     server.proc.kill("SIGKILL");
-  } catch {}
-  try {
-    execSync(`lsof -ti:${server.port} -sTCP:LISTEN | xargs -r kill -9`);
   } catch {}
 }
 
@@ -165,5 +169,6 @@ try {
 } finally {
   for (const s of servers) kill(s);
   await sleep(300);
+  for (const dir of tempDirs) await rmrf(dir);
   process.exit(failed ? 1 : 0);
 }

@@ -245,6 +245,83 @@ async fn a_config_edit_between_sessions_is_a_miss() {
     );
 }
 
+// A stylesheet inlines the files it `@import`s: inputs of its entry that
+// change without the sheet's own bytes. An edit to one between sessions is
+// a miss that serves the new content, never the old inlined bytes; the
+// unchanged sheet still hits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_css_import_edited_between_sessions_is_a_miss() {
+    let marker = "css-import-store";
+    let app = App::new(&[
+        (
+            "index.html",
+            "<!doctype html><link rel=\"stylesheet\" href=\"/src/index.css\">",
+        ),
+        (
+            "src/index.css",
+            &format!("@import \"./vars.css\";\n.{marker} {{ color: var(--c); }}\n"),
+        ),
+        ("src/vars.css", ":root { --c: red; }\n"),
+    ]);
+    let session = || async {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/index.css").await
+    };
+    let first = session().await;
+    assert!(first.contains("red"), "{first}");
+    let before = wait_for_entries(marker, 1).await.len();
+    assert_eq!(session().await, first, "unchanged imports hit");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(shared_entries(marker).len(), before, "a hit writes nothing");
+    app.write(&[("src/vars.css", ":root { --c: blue; }\n")]);
+    let second = session().await;
+    assert!(
+        second.contains("blue") && !second.contains("red"),
+        "the sheet's old import was served:\n{second}"
+    );
+}
+
+// The nearest tsconfig decides a file's class-field semantics, and the key
+// carries the decision: an edit to a nested tsconfig between sessions is a
+// miss with the new output, not a hit under the old settings.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_tsconfig_edit_between_sessions_is_a_miss() {
+    let marker = "nested-tsconfig-store";
+    let app = App::new(&[
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "src/tsconfig.json",
+            r#"{"compilerOptions":{"target":"ES2022","useDefineForClassFields":false}}"#,
+        ),
+        (
+            "src/main.ts",
+            &format!("export class Box {{ label = \"{marker}\"; }}\n"),
+        ),
+    ]);
+    let session = || async {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/main.ts").await
+    };
+    let first = session().await;
+    wait_for_entries(marker, 1).await;
+    assert_eq!(session().await, first, "unchanged settings hit");
+    app.write(&[(
+        "src/tsconfig.json",
+        r#"{"compilerOptions":{"target":"ES2022","useDefineForClassFields":true}}"#,
+    )]);
+    // What a restart does: the compiler's tsconfig lookups start over.
+    oj_compiler::tsconfig::clear_cache();
+    let second = session().await;
+    assert_ne!(
+        second, first,
+        "the nested tsconfig's new semantics were not served"
+    );
+    assert!(second.contains(marker));
+}
+
 /// A checkout laid out as a workspace: a hoisted `node_modules` above the
 /// app, as pnpm and yarn workspaces leave it. `App::new`'s dir is the
 /// workspace; the app the server runs is `mono/app` under it.
@@ -446,6 +523,33 @@ async fn checkouts_bundling_the_same_dependency_mint_the_same_urls() {
     };
     assert_eq!(urls_other.len(), urls_a.len());
     assert!(server.text(&urls_other[0]).await.contains("2"));
+}
+
+// Without the store there is no ledger: each session mints its own dep
+// versions, as Vite's sessionTimestamp does, and never re-reads a bundle to
+// vouch for its bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_store_each_session_mints_its_own_dep_urls() {
+    let app = dep_app("dep-urls-no-store", "export const dep = 1;\n");
+    let session = || async {
+        let server = crate::serve(app.dev()).await;
+        committed_dep_urls(&server, &app).await
+    };
+    let first = session().await;
+    // A warm restart keeps the manifest's versions, as Vite's does; a cold
+    // one (the deps cache cleared) has no ledger to vouch for the bytes.
+    assert_eq!(session().await, first, "a warm restart keeps its versions");
+    std::fs::remove_dir_all(oj_cache::cache_root(&app.root).join("deps")).unwrap();
+    let second = session().await;
+    assert_eq!(first.len(), second.len());
+    assert_ne!(
+        first, second,
+        "a cold session without the store reused a version"
+    );
+    assert!(
+        !oj_cache::cache_root(&app.root).join("dep-ledger").exists(),
+        "a ledger was written without the store"
+    );
 }
 
 // An `import.meta.glob` expansion is a store entry's input too: a file added
@@ -788,5 +892,163 @@ async fn an_oj_plugins_file_edit_between_sessions_is_a_miss() {
     assert!(
         second.contains(&format!("two-{marker}")),
         "the entry of the old plugin file was served:\n{second}"
+    );
+}
+
+// Tracing coverage
+
+/// Dates `rel` a while back: a side input written in the seconds before a
+/// compile counts as written under it (the racy mtime window), and the
+/// entry is not persisted. The fixtures here are older than that.
+fn settle(app: &App, rel: &str) {
+    std::fs::File::open(app.root.join(rel))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(10))
+        .unwrap();
+}
+
+/// A config whose plugin lists a directory during `transform` and bakes the
+/// entry count in: a route or icon enumerator's shape.
+const LISTING_PLUGIN: &str = r#"import fs from "node:fs";
+const here = new URL(".", import.meta.url).pathname;
+export default {
+  plugins: [{
+    name: "icon-count",
+    transform(code, id) {
+      if (!id.split("?")[0].endsWith("/src/main.ts")) return null;
+      const count = fs.readdirSync(here + "icons").length;
+      return { code: code.replace("__COUNT__", String(count)), map: null };
+    },
+  }],
+};
+"#;
+
+// A directory the plugin listed is an input of the entry: the listing is
+// traced as a directory row, and a file added under it between sessions is
+// a miss, so the next session counts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_added_under_a_listed_directory_between_sessions_is_a_miss() {
+    let marker = "listed-dir-store";
+    let app = App::new(&[
+        ("vite.config.mjs", LISTING_PLUGIN),
+        ("icons/a.svg", "<svg/>"),
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "src/main.ts",
+            &format!("export const icons = \"__COUNT__-{marker}\";\n"),
+        ),
+    ]);
+    settle(&app, "icons");
+    let session = || async {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/main.ts").await
+    };
+    let first = session().await;
+    assert!(first.contains(&format!("\"1-{marker}\"")), "{first}");
+    wait_for_entries(marker, 1).await;
+    app.write(&[("icons/b.svg", "<svg/>")]);
+    let second = session().await;
+    assert!(
+        second.contains(&format!("\"2-{marker}\"")),
+        "the entry with the old listing was served:\n{second}"
+    );
+}
+
+/// A config whose plugin checks for a side file during `transform` without
+/// reading it: the check's answer picks the output.
+const FLAG_PLUGIN: &str = r#"import fs from "node:fs";
+const here = new URL(".", import.meta.url).pathname;
+export default {
+  plugins: [{
+    name: "flag-check",
+    transform(code, id) {
+      if (!id.split("?")[0].endsWith("/src/main.ts")) return null;
+      const flag = fs.existsSync(here + "flag.txt") ? "a" : "b";
+      return { code: code.replace("__FLAG__", flag), map: null };
+    },
+  }],
+};
+"#;
+
+// An existence check is a file row with the read's meaning: the file the
+// plugin looked for and did not find is a digest-less row, and a session
+// that finds it is a miss.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_created_after_a_transform_checked_for_it_is_a_miss() {
+    let marker = "flag-check-store";
+    let app = App::new(&[
+        ("vite.config.mjs", FLAG_PLUGIN),
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "src/main.ts",
+            &format!("export const flag = \"__FLAG__-{marker}\";\n"),
+        ),
+    ]);
+    let session = || async {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/main.ts").await
+    };
+    let first = session().await;
+    assert!(first.contains(&format!("\"b-{marker}\"")), "{first}");
+    wait_for_entries(marker, 1).await;
+    app.write(&[("flag.txt", "")]);
+    let second = session().await;
+    assert!(
+        second.contains(&format!("\"a-{marker}\"")),
+        "the entry built without the flag was served after it appeared:\n{second}"
+    );
+}
+
+/// A config whose plugin reads its side file by a file URL, as a module
+/// next to its own source does (`new URL("./x", import.meta.url)`).
+const URL_THEME_PLUGIN: &str = r#"import fs from "node:fs";
+export default {
+  plugins: [{
+    name: "url-theme",
+    transform(code, id) {
+      if (!id.split("?")[0].endsWith("/src/main.ts")) return null;
+      const theme = fs.readFileSync(new URL("./theme.txt", import.meta.url), "utf8").trim();
+      return { code: code.replace("__THEME__", theme), map: null };
+    },
+  }],
+};
+"#;
+
+// A read by URL is traced like one by path: the file's edit between
+// sessions is a miss.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_file_read_by_url_and_edited_between_sessions_is_a_miss() {
+    let marker = "url-theme-store";
+    let app = App::new(&[
+        ("vite.config.mjs", URL_THEME_PLUGIN),
+        ("theme.txt", "dark\n"),
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/main.ts\"></script>",
+        ),
+        (
+            "src/main.ts",
+            &format!("export const theme = \"__THEME__-{marker}\";\n"),
+        ),
+    ]);
+    settle(&app, "theme.txt");
+    let session = || async {
+        let server = crate::serve(dev(&app)).await;
+        server.text("/src/main.ts").await
+    };
+    let first = session().await;
+    assert!(first.contains(&format!("\"dark-{marker}\"")), "{first}");
+    wait_for_entries(marker, 1).await;
+    app.write(&[("theme.txt", "light\n")]);
+    let second = session().await;
+    assert!(
+        second.contains(&format!("\"light-{marker}\"")),
+        "the entry built from the old file was served:\n{second}"
     );
 }

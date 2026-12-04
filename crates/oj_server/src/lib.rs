@@ -311,7 +311,11 @@ pub fn prepare_cache_root(root: &Path) {
     let budget = match oj_env::get().knobs.code_cache_max_bytes {
         Some(0) => None,
         Some(bytes) => Some(bytes),
-        None => Some(oj_js::code_cache::DEFAULT_MAX_BYTES),
+        // One directory for every app and worktree under the store: a
+        // budget sized for an app alone would have each boot evict the rest.
+        None => Some(oj_js::code_cache::default_max_bytes(
+            oj_cache::store::store_root().is_some(),
+        )),
     };
     std::thread::spawn(move || {
         let cache = oj_js::code_cache::FsCodeCache::new(current);
@@ -1662,7 +1666,19 @@ fn module_cache_config_salt(
     // internal consistency, not realpath identity.
     let workspace = oj_cache::store::workspace_root(root);
     let mut hasher = blake3::Hasher::new();
+    // The root's own place in the workspace: entries name in-workspace files
+    // outside the root by their `/@fs/@mono/<rel>` url, which a reader
+    // expands against ITS workspace, so two checkouts whose roots sit at
+    // different depths (a stray `node_modules` above one of them) must not
+    // share a key.
+    hasher.update(b"\0pos=");
+    hasher.update(
+        oj_cache::store::rel_key(&workspace, root)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
     optimize::hash_lockfiles(root, &mut hasher);
+    hash_linked_packages(root, &workspace, &mut hasher);
     // Every tsconfig at the root, not the top one alone: the resolver follows
     // `references` and `extends`, and Vite's template keeps `paths` in
     // tsconfig.app.json.
@@ -1735,6 +1751,94 @@ fn module_cache_config_salt(
         hasher.update(oj_cache::store::salt_key(root, &workspace, file).as_bytes());
     }
     format!("cfg={}", hasher.finalize().to_hex())
+}
+
+/// The persistent cache's tool identity: the package version and a digest
+/// of the sources it was built from (`OJ_SOURCE_ID`, from the build
+/// script), so two builds of one version never serve each other's compiler
+/// output through a shared store.
+pub(crate) const fn tool_version() -> &'static str {
+    concat!(env!("CARGO_PKG_VERSION"), "+", env!("OJ_SOURCE_ID"))
+}
+
+/// Packages linked into `node_modules` from outside any registry layout (a
+/// workspace package, `npm link`, a `file:` dependency): a plugin among
+/// them changes without a lockfile or manifest change, so each one's
+/// manifest and the files it names as entries are salted by content. A
+/// registry install (pnpm's `.pnpm` links, a plain directory) is the
+/// lockfile's to describe. Other files of a linked package are not read: a
+/// plugin spread over many modules is served by the next release's
+/// manifest or version bump, as webpack's `buildDependencies` leaves it.
+fn hash_linked_packages(root: &Path, workspace: &Path, hasher: &mut blake3::Hasher) {
+    let modules = root.join("node_modules");
+    let mut links: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(&modules).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let scoped = entry.file_name().to_string_lossy().starts_with('@');
+        if scoped && !path.is_symlink() {
+            links.extend(
+                std::fs::read_dir(&path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path()),
+            );
+        } else {
+            links.push(path);
+        }
+    }
+    links.retain(|p| p.is_symlink());
+    links.sort();
+    for link in links {
+        let Ok(target) = std::fs::canonicalize(&link) else {
+            continue;
+        };
+        if target.components().any(|c| c.as_os_str() == "node_modules") {
+            continue;
+        }
+        let Ok(manifest) = std::fs::read(target.join("package.json")) else {
+            continue;
+        };
+        hasher.update(b"\0link=");
+        hasher.update(oj_cache::store::salt_key(root, workspace, &link).as_bytes());
+        hasher.update(&manifest);
+        for entry in manifest_entry_files(&manifest) {
+            if let Ok(bytes) = std::fs::read(target.join(&entry)) {
+                hasher.update(b"\0");
+                hasher.update(entry.as_bytes());
+                hasher.update(&bytes);
+            }
+        }
+    }
+}
+
+/// The relative files a package manifest names as entries: `main`,
+/// `module` and every string leaf under `exports`, at most 32.
+fn manifest_entry_files(manifest: &[u8]) -> Vec<String> {
+    fn leaves(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(s) if s.starts_with("./") || !s.contains('/') => {
+                out.push(s.trim_start_matches("./").to_string());
+            }
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Object(map) => map.values().for_each(|v| leaves(v, out)),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| leaves(v, out)),
+            _ => {}
+        }
+    }
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(manifest) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for key in ["main", "module", "exports"] {
+        if let Some(value) = json.get(key) {
+            leaves(value, &mut out);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out.truncate(32);
+    out
 }
 
 /// Whether a stored entry's code or sourcemap names one of `dirs` as a path:
@@ -1847,6 +1951,7 @@ fn fs_allow_list(
     set
 }
 
+#[allow(clippy::too_many_arguments)]
 fn optimized_deps(
     root: &Path,
     config: &oj_config::OjConfig,
@@ -1855,6 +1960,7 @@ fn optimized_deps(
     host: Option<Arc<plugins::PluginHost>>,
     plugin_names: Vec<String>,
     rolldown: &tokio::runtime::Handle,
+    store: bool,
 ) -> optimize::OptimizedDeps {
     let (include, exclude, entries) = oj_config::optimize_deps_lists(config);
     optimize::OptimizedDeps::prepare(
@@ -1893,6 +1999,7 @@ fn optimized_deps(
         },
         host,
         rolldown,
+        store,
     )
 }
 
@@ -1928,7 +2035,19 @@ fn spawn_state_tasks(
             }
         });
     }
-    {
+    if let Some(host) = &state.plugins {
+        host.set_trace_reads(state.persistent_cache);
+    }
+    // The shared modules directory's budget, once per boot and off its
+    // path: stale temp files of killed processes, then the oldest entries
+    // past the budget.
+    if state.persistent_cache {
+        let st = Arc::clone(state);
+        std::thread::spawn(move || st.cache.prune_shared(oj_cache::SHARED_MODULES_MAX_BYTES));
+    }
+    // Without the store nothing is ever sent (`store_module` checks first):
+    // no writer thread, and the channel's sender simply outlives it.
+    if state.persistent_cache {
         let state = Arc::clone(state);
         std::thread::spawn(move || {
             while let Some((key, module)) = write_rx.blocking_recv() {
@@ -2653,36 +2772,42 @@ impl DevServer {
             ssr_aliases: oj_config::resolve_alias(&config, "ssr"),
             persistent_cache: self.store,
             config_file: config_file.clone(),
-            cache: PersistentCache::new(oj_cache::cache_root(&root), env!("CARGO_PKG_VERSION"))
-                // Relocatable entries go to the shared per-user store, where
-                // worktree B hits what worktree A compiled; pinned entries
-                // (/@fs imports and friends) stay in this app's cache.
-                .with_shared(oj_cache::store::store_root().map(|s| s.join("modules")))
-                .with_salt_extra(&installed.digest)
-                // Everything else that shapes compiled output: the plugin
-                // chain and its options (config graph, lockfile epoch), the
-                // resolver config, tsconfig paths. A config edit is a clean
-                // miss, never a stale hit.
-                .with_salt_extra(&module_cache_config_salt(
-                    &root,
-                    &client_settings(&config),
-                    plugins::vite_config_file(&root, config_file.as_deref()).as_deref(),
-                ))
-                // A cached compile embeds the JSX runtime import; a changed
-                // importSource/runtime must not serve the old module.
-                .with_salt_extra(&format!("jsx={jsx:?}"))
-                // A cached module embeds its asset URLs (origin, base,
-                // inlined svgs).
-                .with_salt_extra(&format!(
-                    "asset-urls={:?}:{:?}:{:?}",
-                    config.server.as_ref().and_then(|s| s.origin.as_deref()),
-                    config.base,
-                    config.build.as_ref().map(|b| (
-                        b.assets_inline_limit,
-                        b.assets_inline_limit_envs.as_ref(),
-                        b.assets_inline_limit_fn,
-                    )),
-                )),
+            cache: if !self.store {
+                // Nothing is read from or written to it: no salt to compute
+                // (the config graph, every tsconfig, the lockfile by content).
+                PersistentCache::new(oj_cache::cache_root(&root), tool_version())
+            } else {
+                PersistentCache::new(oj_cache::cache_root(&root), tool_version())
+                    // Relocatable entries go to the shared per-user store, where
+                    // worktree B hits what worktree A compiled; pinned entries
+                    // (/@fs imports and friends) stay in this app's cache.
+                    .with_shared(oj_cache::store::store_root().map(|s| s.join("modules")))
+                    .with_salt_extra(&installed.digest)
+                    // Everything else that shapes compiled output: the plugin
+                    // chain and its options (config graph, lockfile epoch), the
+                    // resolver config, tsconfig paths. A config edit is a clean
+                    // miss, never a stale hit.
+                    .with_salt_extra(&module_cache_config_salt(
+                        &root,
+                        &client_settings(&config),
+                        plugins::vite_config_file(&root, config_file.as_deref()).as_deref(),
+                    ))
+                    // A cached compile embeds the JSX runtime import; a changed
+                    // importSource/runtime must not serve the old module.
+                    .with_salt_extra(&format!("jsx={jsx:?}"))
+                    // A cached module embeds its asset URLs (origin, base,
+                    // inlined svgs).
+                    .with_salt_extra(&format!(
+                        "asset-urls={:?}:{:?}:{:?}",
+                        config.server.as_ref().and_then(|s| s.origin.as_deref()),
+                        config.base,
+                        config.build.as_ref().map(|b| (
+                            b.assets_inline_limit,
+                            b.assets_inline_limit_envs.as_ref(),
+                            b.assets_inline_limit_fn,
+                        )),
+                    ))
+            },
             cache_writes: write_tx,
             plugins_use_module_parsed: caps.use_module_parsed,
             collector_plugins: caps.collects_from_transforms,
@@ -2825,6 +2950,7 @@ impl DevServer {
                 plugin_host.clone(),
                 plugin_names,
                 &self.rolldown,
+                self.store,
             )),
             optimize_view: {
                 let (_include, exclude, _entries) = oj_config::optimize_deps_lists(&config);

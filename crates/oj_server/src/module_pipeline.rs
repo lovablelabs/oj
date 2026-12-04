@@ -178,9 +178,21 @@ pub(crate) async fn ensure_module_as(
     let mut verify_against: Option<Arc<CachedModule>> = None;
     if state.persistent_cache && !session_only(false) {
         let disk_key = state.cache.disk_key(&key);
-        let hit = match persistent_hit(state, &disk_key, is_dep, imports_stamp) {
+        // Entry reads, trace re-digests and glob listings are disk work:
+        // off the async workers, which keep answering other requests.
+        let local = {
+            let (st, dk) = (Arc::clone(state), disk_key.clone());
+            tokio::task::spawn_blocking(move || persistent_hit(&st, &dk, is_dep, imports_stamp))
+                .await
+                .ok()
+                .flatten()
+        };
+        let hit = match local {
             Some(module) => Some(module),
-            None => remote_hit(state, &disk_key, is_dep, imports_stamp).await,
+            // A stamped key is this session's alone (never persisted, by
+            // anyone): nothing to ask a substituter for.
+            None if imports_stamp == 0 => remote_hit(state, &disk_key, is_dep, imports_stamp).await,
+            None => None,
         };
         if let Some(module) = hit {
             if verify_hit_sampled() {
@@ -272,6 +284,7 @@ pub(crate) async fn ensure_module_as(
                 .await?;
         transformed.watch_files.extend(normal.watch_files);
         transformed.read_files.extend(normal.read_files);
+        transformed.read_dirs.extend(normal.read_dirs);
         normal.code
     } else {
         source
@@ -377,26 +390,54 @@ pub(crate) async fn ensure_module_as(
             // Constructive trace: digest every side file the plugin read, so
             // a warm hit can prove those inputs unchanged. The module's own
             // source is already in the key; host scratch is oj's machinery.
-            let own = file.to_string_lossy();
-            let scratch = oj_cache::cache_base(&state.root);
-            module.trace = transformed
-                .read_files
-                .iter()
-                .filter(|p| p.as_str() != own && !Path::new(p.as_str()).starts_with(&scratch))
-                // A file the plugin looked for and did not find is an input too
-                // (it took a fallback): its row has no digest, and a warm hit
-                // that finds the file is a miss.
-                .map(|p| {
-                    trace_unsettled |= modified_since(Path::new(p), compile_started);
-                    oj_cache::TraceRow {
-                        id: p.clone(),
-                        digest: std::fs::read(p)
-                            .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
-                            .unwrap_or_default(),
-                    }
-                })
-                .collect();
-            module.trace.extend(glob_rows);
+            // Nothing is persisted without the store: no rows, no digests.
+            // The compile's own rows (a sheet's inlined files) come first.
+            if state.persistent_cache {
+                let own = file.to_string_lossy();
+                let scratch = oj_cache::cache_base(&state.root);
+                let plugin_rows: Vec<oj_cache::TraceRow> = transformed
+                    .read_files
+                    .iter()
+                    .filter(|p| p.as_str() != own && !Path::new(p.as_str()).starts_with(&scratch))
+                    // A file the plugin looked for and did not find is an input
+                    // too (it took a fallback): its row has no digest, and a
+                    // warm hit that finds the file is a miss.
+                    .map(|p| {
+                        trace_unsettled |= modified_since(Path::new(p), compile_started);
+                        oj_cache::TraceRow {
+                            id: p.clone(),
+                            digest: std::fs::read(p)
+                                .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
+                                .unwrap_or_default(),
+                        }
+                    })
+                    .collect();
+                module.trace.extend(plugin_rows);
+                // A directory a hook listed: its row digests the names in
+                // it, so a file added or removed under it is a miss.
+                module.trace.extend(
+                    transformed
+                        .read_dirs
+                        .iter()
+                        .filter(|p| !Path::new(p.as_str()).starts_with(&scratch))
+                        .map(|p| {
+                            trace_unsettled |= modified_since(Path::new(p), compile_started);
+                            oj_cache::TraceRow {
+                                id: format!("dir:{p}"),
+                                digest: dir_listing_digest(Path::new(p)),
+                            }
+                        }),
+                );
+                module.trace.extend(glob_rows);
+            }
+            // A sheet's rows (the files it inlined) were digested by the
+            // compile: one saved while it ran is this session's alone too.
+            if module.kind == "css" {
+                trace_unsettled |= module
+                    .trace
+                    .iter()
+                    .any(|row| modified_since(Path::new(&row.id), compile_started));
+            }
             Arc::new(module)
         }
         Ok(Err(err)) => {
@@ -607,10 +648,69 @@ fn store_module(
 /// Whether `file` was written at or after `since`: a side file a transform
 /// read with an mtime no older than the compile may have been read before
 /// that write. A file that is not there was not written.
+/// Whether `file` may have changed at or after `since`. An mtime is only as
+/// fine as its filesystem: on a mount that keeps whole seconds (some
+/// network and overlay mounts, FAT) a write just after `since` is stamped
+/// below it. Such a stamp has no sub-second part, and one within the two
+/// seconds before `since` then counts as racy, as git treats an index entry
+/// stamped in the commit's second; a stamp with nanoseconds compares
+/// exactly, so a fresh checkout (every file written moments before the
+/// first boot) persists as it should.
 fn modified_since(file: &Path, since: std::time::SystemTime) -> bool {
-    std::fs::metadata(file)
-        .and_then(|m| m.modified())
-        .is_ok_and(|mtime| mtime >= since)
+    let Ok(mtime) = std::fs::metadata(file).and_then(|m| m.modified()) else {
+        return false;
+    };
+    if mtime >= since {
+        return true;
+    }
+    let whole_second = mtime
+        .duration_since(std::time::UNIX_EPOCH)
+        .is_ok_and(|d| d.subsec_nanos() == 0);
+    whole_second && mtime + RACY_MTIME_WINDOW >= since
+}
+
+/// The digest of a directory's listing (its entry names, sorted), for a
+/// `dir:` trace row; empty when the directory cannot be read, which a hit
+/// treats as "looked for, not there".
+fn dir_listing_digest(dir: &Path) -> String {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return String::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    blake3::hash(names.join("\n").as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+/// The coarsest mtime granularity a store may sit on (FAT, some NFS and
+/// virtiofs mounts round to 1 s or 2 s).
+const RACY_MTIME_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The files a sheet pulled in (`@import`s inlined into its output, Sass
+/// partials, PostCSS dependencies) as constructive-trace rows: inputs of the
+/// entry that change without the sheet's own bytes, so a warm hit re-digests
+/// them. The sheet itself is in the key already.
+fn css_trace_rows(sheet: &Path, deps: &[PathBuf]) -> Vec<oj_cache::TraceRow> {
+    let mut files: Vec<PathBuf> = deps
+        .iter()
+        .map(|p| normalize(p))
+        .filter(|p| p != sheet)
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+        .into_iter()
+        .map(|file| oj_cache::TraceRow {
+            digest: std::fs::read(&file)
+                .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
+                .unwrap_or_default(),
+            id: file.to_string_lossy().into_owned(),
+        })
+        .collect()
 }
 
 async fn file_stamp(file: &Path) -> Option<FileStamp> {
@@ -807,7 +907,7 @@ pub(crate) fn served_map_sources(root: &Path, map: String) -> String {
     let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&map) else {
         return map;
     };
-    let canonical = std::fs::canonicalize(root).ok();
+    let canonical = canonical_root(root);
     let Some(sources) = json.get_mut("sources").and_then(|s| s.as_array_mut()) else {
         return map;
     };
@@ -829,6 +929,19 @@ pub(crate) fn served_map_sources(root: &Path, map: String) -> String {
     } else {
         map
     }
+}
+
+/// `canonicalize(root)`, once per root: a plugin map is rewritten per module
+/// and the root does not move while a server runs.
+fn canonical_root(root: &Path) -> Option<PathBuf> {
+    static ROOTS: std::sync::Mutex<Option<HashMap<PathBuf, Option<PathBuf>>>> =
+        std::sync::Mutex::new(None);
+    let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+    roots
+        .get_or_insert_with(HashMap::new)
+        .entry(root.to_path_buf())
+        .or_insert_with(|| std::fs::canonicalize(root).ok())
+        .clone()
 }
 
 /// The affirmative patterns a module's globs expand, resolved as the compile
@@ -1040,26 +1153,32 @@ fn persistent_hit(
     // plugin-served virtual of the session that compiled it, or a file that
     // moved since (`./Foo` to `Foo/index.tsx` on a branch switch, the
     // importer untouched). A compile resolves it anew; the hit would 404.
-    let needs_retransform =
-        !is_dep && imports_a_plugin_virtual(&module.imports, &state.root, &state.dir_cache);
+    let needs_retransform = !is_dep
+        && imports_a_plugin_virtual(
+            &module.imports,
+            &state.root,
+            &state.workspace_root_dir,
+            &state.dir_cache,
+        );
     // Constructive-trace verification: every side input recorded at build
     // time must still digest the same, or the entry is a miss. File rows
     // re-hash the file (unreadable counts as changed); glob rows re-expand
     // the pattern against THIS worktree. Empty for plugin-less, glob-less
     // modules, which cost nothing.
-    let trace_stale = module
-        .trace
-        .iter()
-        .any(|row| match row.id.strip_prefix("glob:") {
-            Some(pattern) => {
-                glob_listing_digest(&state.root, &state.workspace_root_dir, pattern) != row.digest
-            }
-            None => match std::fs::read(&row.id) {
-                Ok(bytes) => blake3::hash(&bytes).to_hex().to_string() != row.digest,
-                // Looked for and not found at compile time: still not there.
-                Err(_) => !row.digest.is_empty(),
-            },
-        });
+    let trace_stale = module.trace.iter().any(|row| {
+        if let Some(pattern) = row.id.strip_prefix("glob:") {
+            return glob_listing_digest(&state.root, &state.workspace_root_dir, pattern)
+                != row.digest;
+        }
+        if let Some(dir) = row.id.strip_prefix("dir:") {
+            return dir_listing_digest(Path::new(dir)) != row.digest;
+        }
+        match std::fs::read(&row.id) {
+            Ok(bytes) => blake3::hash(&bytes).to_hex().to_string() != row.digest,
+            // Looked for and not found at compile time: still not there.
+            Err(_) => !row.digest.is_empty(),
+        }
+    });
     (!needs_retransform && !trace_stale).then_some(module)
 }
 
@@ -1069,15 +1188,21 @@ fn persistent_hit(
 /// same admission path as a local hit: rehome, the stamp check, the
 /// plugin-virtual check, and trace verification against this worktree.
 async fn remote_hit(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     disk_key: &str,
     is_dep: bool,
     imports_stamp: u64,
 ) -> Option<Arc<CachedModule>> {
     let remote = state.remote_store.as_ref()?;
     let stored = remote.fetch_module(disk_key).await?;
-    state.cache.put(disk_key, &stored);
-    persistent_hit(state, disk_key, is_dep, imports_stamp)
+    let (st, dk) = (Arc::clone(state), disk_key.to_string());
+    tokio::task::spawn_blocking(move || {
+        st.cache.put(&dk, &stored);
+        persistent_hit(&st, &dk, is_dep, imports_stamp)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// A disk hit skipped the plugin chain, so its `moduleParsed` never fired on
@@ -1105,6 +1230,8 @@ pub(crate) struct Transformed {
     pub(crate) watch_files: Vec<String>,
     /// Side files the plugin hooks read, for the entry's trace.
     read_files: Vec<String>,
+    /// Directories the plugin hooks listed, for the entry's trace.
+    read_dirs: Vec<String>,
     maps: Vec<String>,
 }
 
@@ -1131,6 +1258,7 @@ pub(crate) async fn plugin_transform_phase(
 ) -> Result<Transformed, String> {
     let untouched = |code| Transformed {
         read_files: Vec::new(),
+        read_dirs: Vec::new(),
         code,
         watch_files: Vec::new(),
         maps: Vec::new(),
@@ -1164,6 +1292,7 @@ pub(crate) async fn plugin_transform_phase(
             code: t.code,
             watch_files: t.watch_files,
             read_files: t.reads,
+            read_dirs: t.read_dirs,
             maps: t.maps,
         }),
         // Vite fails the request with the plugin's error (code frame in the
@@ -1597,6 +1726,11 @@ impl CompileJob {
             None => oj_css::compile_css_dev(&self.url, &self.source, dev_sourcemap, &resolve)?,
         };
         let dep_imports = css_dep_imports(state, &self.file, &self.css.deps);
+        let trace = if state.persistent_cache {
+            css_trace_rows(&self.file, &self.css.deps)
+        } else {
+            Vec::new()
+        };
         // A CSS module's class map changes on edit, so it cannot self-accept
         // (Vite's css-analysis): the update climbs to the importing component.
         let is_css_module = self.css.exports.is_some();
@@ -1609,6 +1743,7 @@ impl CompileJob {
             kind: "css".into(),
             imports: dep_imports,
             css_exports: self.css.exports.unwrap_or_default(),
+            trace,
             ..code_module(output.css)
         })
     }
@@ -2730,6 +2865,66 @@ pub(crate) fn interop_node_builtins(source: &str, file: &Path) -> Option<String>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn modified_since_counts_the_racy_seconds_before_the_compile() {
+        let dir = std::env::temp_dir().join(format!("oj-racy-mtime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("side.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let now = std::time::SystemTime::now();
+        let set = |ago: std::time::Duration, back: bool| {
+            let at = if back { now - ago } else { now + ago };
+            std::fs::File::open(&file)
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        };
+        let s = std::time::Duration::from_secs;
+        let whole = |t: std::time::SystemTime| {
+            let secs = t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            std::time::SystemTime::UNIX_EPOCH + s(secs)
+        };
+        let at = |t: std::time::SystemTime| {
+            std::fs::File::open(&file).unwrap().set_modified(t).unwrap();
+        };
+        set(s(10), true);
+        assert!(!super::modified_since(&file, now), "an old file is settled");
+        // A fine-grained stamp just before the compile: settled (a fresh
+        // checkout is written moments before its first boot).
+        let fine = now - std::time::Duration::from_millis(300);
+        assert!(
+            fine.duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+                != 0
+        );
+        at(fine);
+        assert!(
+            !super::modified_since(&file, now),
+            "nanoseconds compare exactly"
+        );
+        at(whole(now - s(1)));
+        assert!(
+            super::modified_since(&file, now),
+            "a whole-second stamp in the second before the compile is racy"
+        );
+        at(whole(now - s(10)));
+        assert!(
+            !super::modified_since(&file, now),
+            "an old whole-second stamp is settled"
+        );
+        set(s(0), false);
+        assert!(super::modified_since(&file, now), "at the compile's start");
+        set(s(5), false);
+        assert!(super::modified_since(&file, now), "after it");
+        assert!(
+            !super::modified_since(&dir.join("missing.txt"), now),
+            "a missing file is not a racy write"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::{for_url_variants, graph_url, import_node, sheet_url};
     use std::path::PathBuf;
 

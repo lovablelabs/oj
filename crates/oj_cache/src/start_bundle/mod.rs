@@ -36,7 +36,10 @@ pub const DEFAULT_PRUNE_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 /// long editing session cannot accumulate one generation per save.
 pub const KEEP_GENERATIONS: usize = 8;
 /// The shared store serves every worktree and app on the machine, so its
-/// generation window is wider than a single app's.
+/// generation window is wider than a single app's. Either window counts
+/// the generations of one salt (one app, mode, tool version and config),
+/// so one app's churn never evicts another's; the boot-time budget prune
+/// bounds the directory as a whole.
 pub const SHARED_KEEP_GENERATIONS: usize = 32;
 /// Cold-worktree probe: with no per-root `current`, try this many of the most
 /// recently used shared generations' closures as key predictions.
@@ -57,9 +60,9 @@ const CLOSURE_FILE: &str = "closure.json";
 const MEMO_FILE: &str = "memo.json";
 const MANIFEST_FILE: &str = "manifest.json";
 const CURRENT_FILE: &str = "current";
-/// Per-root pin files inside the shared dir: `pins/<hash(root)>` names the
-/// generation that root currently serves, so one worktree's eviction can
-/// never delete blobs another running server reads live.
+/// Pin files inside the shared dir: `pins/<hash(root)>-<session>` names the
+/// generation a running process at that root serves, so one worktree's
+/// eviction can never delete blobs another running server reads live.
 const PINS_DIR: &str = "pins";
 /// A pin whose file has not been refreshed for this long belongs to a
 /// worktree that is gone (deleted checkout, abandoned sandbox): eviction may
@@ -321,8 +324,7 @@ impl StartBundleStore {
         // Canonical, so rolldown's realpath ids and macOS /var symlink
         // spellings both relativize.
         let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let pin_id =
-            blake3::hash(root_canon.as_os_str().as_encoded_bytes()).to_hex()[..16].to_string();
+        let pin_id = pin_id_for(&root_canon, process_pin_session());
         Self {
             root: root_canon,
             root_spelled: root.to_path_buf(),
@@ -336,6 +338,24 @@ impl StartBundleStore {
             ),
             verify,
             sweeper: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// This store pinning under `session` instead of the process's own id:
+    /// what a second server at this root in another process would hold.
+    /// Tests stand two sandboxes up in one process with it.
+    pub fn pin_session(mut self, session: &str) -> Self {
+        self.pin_id = pin_id_for(&self.root, session);
+        self
+    }
+
+    /// Rewrites this process's pin for the generation it serves (the root's
+    /// `current`), so a server that has not persisted or restored for a
+    /// while still holds its blobs past [`PIN_MAX_AGE`]. Cheap; a caller
+    /// with a long-lived server calls it on a timer.
+    pub fn refresh_pin(&self) {
+        if let Some(key) = read_current(&self.local) {
+            self.write_current(&key);
         }
     }
 
@@ -735,6 +755,25 @@ impl StartBundleStore {
             .take(cap)
             .collect()
     }
+}
+
+/// The pin file name of `root` under `session`: the root's hash, so pins of
+/// one checkout sort together, and the session, so two processes at the
+/// same path (sandboxes run their app at one path over one store) never
+/// share a pin. Sharing one, the second process's pin named only its own
+/// generation and the first's lost its protection, and eviction swept the
+/// blobs from under a running server.
+fn pin_id_for(root: &Path, session: &str) -> String {
+    let root = &blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex()[..16];
+    format!("{root}-{session}")
+}
+
+/// This process's pin session: random, made once. Every store of this
+/// process (one per persist) rewrites the same pin file, so a process leaves
+/// one pin behind, which ages out after [`PIN_MAX_AGE`].
+fn process_pin_session() -> &'static str {
+    static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SESSION.get_or_init(integrity::random_tag)
 }
 
 /// A generation dir: anything in the store dir but the blob store, the pins

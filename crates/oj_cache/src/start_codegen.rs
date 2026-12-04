@@ -196,11 +196,13 @@ impl StartCodegenStore {
     /// to `entry`. Losing the rename to a concurrent writer of the same key is
     /// fine: that entry holds the same content.
     fn publish_entry(&self, key: &str, entry: &Path, outputs: &[(&str, &Path)]) -> Option<()> {
+        // A fresh staging dir under an unpredictable name, created rather
+        // than reused, so nothing planted at the path is written through.
         let tmp = self
             .dir
-            .join(format!(".tmp-{}-{}", key.get(..16)?, std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).ok()?;
+            .join(format!(".tmp-{}-{}", key.get(..16)?, integrity::temp_tag()));
+        fs::create_dir_all(&self.dir).ok()?;
+        fs::create_dir(&tmp).ok()?;
         if stage_entry(&tmp, outputs).is_none() {
             let _ = fs::remove_dir_all(&tmp);
             return None;
@@ -394,7 +396,7 @@ fn stage_entry(tmp: &Path, outputs: &[(&str, &Path)]) -> Option<()> {
     let mut manifest: HashMap<String, ExpectedFile> = HashMap::new();
     for (name, src) in outputs {
         let bytes = fs::read(src).ok()?;
-        fs::write(tmp.join(name), &bytes).ok()?;
+        integrity::write_new(&tmp.join(name), &bytes).ok()?;
         manifest.insert((*name).to_string(), ExpectedFile::of(&bytes));
     }
     write_entry_manifest(tmp, &manifest).ok()

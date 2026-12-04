@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::integrity;
+
 use super::memo::{build_memo, read_memo, verified_digests, write_memo};
 use super::{
     hash_file, par_map, read_chunk_index, read_closure, read_css_urls, read_manifest, touch,
@@ -132,24 +134,32 @@ impl StartBundleStore {
         ids: &[String],
         globs: &str,
     ) -> Option<()> {
+        // A fresh staging dir under an unpredictable name, created (not
+        // reused) so nothing planted at the path is written through, and
+        // every file in it created new.
         let tmp = self
             .dir
-            .join(format!(".tmp-{}-{}", key.get(..16)?, std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).ok()?;
+            .join(format!(".tmp-{}-{}", key.get(..16)?, integrity::temp_tag()));
+        fs::create_dir_all(&self.dir).ok()?;
+        fs::create_dir(&tmp).ok()?;
+        let copy = |name: &str| {
+            fs::read(start_dir.join(name))
+                .and_then(|bytes| integrity::write_new(&tmp.join(name), &bytes))
+                .is_ok()
+        };
         let staged = ARTIFACTS
             .into_iter()
             .filter(|name| *name != GLOB_SCOPES_FILE)
-            .all(|name| fs::copy(start_dir.join(name), tmp.join(name)).is_ok())
-            && fs::write(tmp.join(GLOB_SCOPES_FILE), globs).is_ok()
+            .all(copy)
+            && integrity::write_new(&tmp.join(GLOB_SCOPES_FILE), globs.as_bytes()).is_ok()
             && serde_json::to_vec(ids)
-                .is_ok_and(|bytes| fs::write(tmp.join(CLOSURE_FILE), bytes).is_ok());
+                .is_ok_and(|bytes| integrity::write_new(&tmp.join(CLOSURE_FILE), &bytes).is_ok());
         if !staged {
             let _ = fs::remove_dir_all(&tmp);
             return None;
         }
         let bytes = serde_json::to_vec(manifest).ok()?;
-        if fs::write(tmp.join(MANIFEST_FILE), bytes).is_err() {
+        if integrity::write_new(&tmp.join(MANIFEST_FILE), &bytes).is_err() {
             let _ = fs::remove_dir_all(&tmp);
             return None;
         }
@@ -187,14 +197,20 @@ fn store_chunk_blobs(
 
 /// Copies `src` to `blobs/<hash>` via a `.tmp-` file and rename. A failed
 /// rename still succeeds when a racing writer already committed the blob.
+/// The temp file is created new under an unpredictable name, never opened
+/// through a path something else put there first.
 fn write_blob(src: &Path, blobs: &Path, hash: &str) -> bool {
     let blob = blobs.join(hash);
     let tmp = blobs.join(format!(
         ".tmp-{}-{}",
         hash.get(..16).unwrap_or(hash),
-        std::process::id()
+        integrity::temp_tag()
     ));
-    if fs::copy(src, &tmp).is_err() {
+    let copied = fs::File::open(src).and_then(|mut from| {
+        let mut to = integrity::open_new(&tmp)?;
+        std::io::copy(&mut from, &mut to).map(|_| ())
+    });
+    if copied.is_err() {
         let _ = fs::remove_file(&tmp);
         return false;
     }

@@ -61,11 +61,12 @@ impl StartBundleStore {
         let prev = self.sweeper.lock().ok().and_then(|mut s| s.take());
         let dir = self.dir.clone();
         let protected = self.protected_keys();
+        let salt_id = self.salt_id();
         let handle = std::thread::spawn(move || {
             if let Some(prev) = prev {
                 let _ = prev.join();
             }
-            enforce_window_blocking(&dir, max_generations, &protected);
+            enforce_window_blocking(&dir, &salt_id, max_generations, &protected);
         });
         if let Ok(mut slot) = self.sweeper.lock() {
             *slot = Some(handle);
@@ -224,8 +225,13 @@ fn evict_oldest(
     }
 }
 
-fn enforce_window_blocking(dir: &Path, max_generations: usize, protected: &HashSet<String>) {
-    let evicted = rename_aside_overflow(dir, protected, max_generations);
+fn enforce_window_blocking(
+    dir: &Path,
+    salt_id: &str,
+    max_generations: usize,
+    protected: &HashSet<String>,
+) {
+    let evicted = rename_aside_overflow(dir, salt_id, protected, max_generations);
     if evicted.is_empty() {
         return;
     }
@@ -243,10 +249,14 @@ fn enforce_window_blocking(dir: &Path, max_generations: usize, protected: &HashS
     }
 }
 
-/// Renames the oldest generations beyond the window to `.tmp-evict-` dirs
-/// and returns them. A protected generation is never a candidate.
+/// Renames the oldest generations of this salt beyond the window to
+/// `.tmp-evict-` dirs and returns them. A protected generation is never a
+/// candidate, and a generation of another salt (another app, mode or
+/// config in the shared dir) is neither counted nor touched: its own
+/// store's window sizes it, and the budget prune bounds them all.
 fn rename_aside_overflow(
     dir: &Path,
+    salt_id: &str,
     protected: &HashSet<String>,
     max_generations: usize,
 ) -> Vec<PathBuf> {
@@ -257,6 +267,9 @@ fn rename_aside_overflow(
     let mut kept = 0;
     for e in entries.flatten() {
         if !is_generation_dir(&e) {
+            continue;
+        }
+        if !read_manifest(&e.path()).is_some_and(|m| m.salt_id == salt_id) {
             continue;
         }
         if protected.contains(e.file_name().to_string_lossy().as_ref()) {

@@ -12,10 +12,18 @@ pub(crate) type DirCache = std::collections::HashMap<
 pub(crate) fn imports_a_plugin_virtual(
     imports: &[String],
     root: &Path,
+    workspace: &Path,
     dir_cache: &Mutex<DirCache>,
 ) -> bool {
     imports.iter().any(|imp| {
         let p = imp.split('?').next().unwrap_or(imp);
+        // An in-workspace file outside the root is named relative to the
+        // workspace that compiled it; the reader's workspace may be laid
+        // out otherwise (a hoisted vs an isolated install), so the file
+        // must be where this server would look for it.
+        if let Some(rel) = p.strip_prefix("/@fs/@mono/") {
+            return !is_file_cached(dir_cache, &workspace.join(rel));
+        }
         if !p.starts_with('/') || p.starts_with("/@") || p.contains("://") {
             return false;
         }
