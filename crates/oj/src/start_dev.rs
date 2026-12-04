@@ -3857,7 +3857,8 @@ fn run_script_process(
     what: &str,
 ) -> anyhow::Result<()> {
     let exe = std::env::current_exe().map_err(|e| anyhow::anyhow!("oj executable path: {e}"))?;
-    let mut child = std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    command
         .arg("start-script")
         .env("OJ_PARENT_PID", std::process::id().to_string())
         .arg(script)
@@ -3868,7 +3869,8 @@ fn run_script_process(
             oj_server::plugins::PARENT_PID_ENV,
             std::process::id().to_string(),
         )
-        .stdin(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::piped());
+    let mut child = oj_server::plugins::without_core_dumps(&mut command)
         .spawn()
         .map_err(|e| anyhow::anyhow!("could not run {what}: {e}"))?;
     oj_server::boot_phase(&format!("{what}: child {} spawned", child.id()));
