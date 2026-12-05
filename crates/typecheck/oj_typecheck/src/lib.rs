@@ -625,3 +625,128 @@ fn slash(path: &Path) -> String {
     let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
     text.replace('\\', "/")
 }
+
+/// What one [`tsc_captured`] run did: tsc's exit status, everything it
+/// printed (diagnostics, `--listFiles` output), and the files it wrote, in
+/// order, as tsc spelled their paths.
+#[derive(Debug, Default)]
+pub struct TscRun {
+    pub status: u8,
+    pub output: String,
+    pub written: Vec<String>,
+}
+
+/// [`tsc`] with its output and its writes captured instead of printed: for
+/// a caller that drives tsc as a step of its own (a package build's
+/// declaration emit) and reports in its own words.
+pub fn tsc_captured(args: Vec<String>) -> TscRun {
+    // One system for the process (the driver wants a `'static` one), its
+    // buffers emptied per run; runs take turns on them.
+    static SYS: std::sync::OnceLock<&'static CapturingSys> = std::sync::OnceLock::new();
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let sys: &'static CapturingSys = SYS.get_or_init(|| Box::leak(Box::new(CapturingSys::new())));
+    sys.output.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    sys.written
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    let status = std::thread::Builder::new()
+        .name("tsc".to_string())
+        .stack_size(TSC_STACK)
+        .spawn(move || execute::command_line(sys, args).status)
+        .expect("spawn the tsc thread")
+        .join()
+        .unwrap_or(tsc::ExitStatus::NotImplemented);
+    let output = std::mem::take(&mut *sys.output.lock().unwrap_or_else(|e| e.into_inner()));
+    let written = std::mem::take(&mut *sys.written.lock().unwrap_or_else(|e| e.into_inner()));
+    TscRun {
+        status: status as u8,
+        output,
+        written,
+    }
+}
+
+/// The OS system with tsc's output kept in a string and every file write
+/// recorded; the file system, the lib path, the environment and the
+/// content-mapper process are the real system's.
+struct CapturingSys {
+    inner: sys::OsSys,
+    fs: Arc<dyn FS>,
+    output: Arc<std::sync::Mutex<String>>,
+    written: Arc<std::sync::Mutex<Vec<String>>>,
+    start: Instant,
+}
+
+impl CapturingSys {
+    fn new() -> Self {
+        let output = Arc::new(std::sync::Mutex::new(String::new()));
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let real: &'static dyn FS = Box::leak(Box::new(bundled::wrap_fs(osvfs::fs())));
+        let fs = tsrs_vfs::wrapvfs::wrap(
+            real,
+            tsrs_vfs::wrapvfs::Replacements {
+                write_file: Some(Box::new({
+                    let written = Arc::clone(&written);
+                    move |path: &str, data: &str| {
+                        let result = real.write_file(path, data);
+                        if result.is_ok() {
+                            written
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(path.to_string());
+                        }
+                        result
+                    }
+                })),
+                ..Default::default()
+            },
+        );
+        CapturingSys {
+            inner: sys::new_system(),
+            fs: Arc::new(fs),
+            output,
+            written,
+            start: Instant::now(),
+        }
+    }
+}
+
+impl tsc::System for CapturingSys {
+    fn fs(&self) -> Arc<dyn FS> {
+        Arc::clone(&self.fs)
+    }
+    fn default_library_path(&self) -> &str {
+        tsc::System::default_library_path(&self.inner)
+    }
+    fn get_current_directory(&self) -> &str {
+        tsc::System::get_current_directory(&self.inner)
+    }
+    fn write(&self, text: &str) {
+        self.output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_str(text);
+    }
+    fn flush(&self) {}
+    fn write_output_is_tty(&self) -> bool {
+        false
+    }
+    fn get_environment_variable(&self, name: &str) -> Option<String> {
+        tsc::System::get_environment_variable(&self.inner, name)
+    }
+    fn spawn(
+        &self,
+        command: &[String],
+        dir: &str,
+        stderr: Option<Box<dyn std::io::Write + Send>>,
+    ) -> Result<tsc::ReadWriteCloser, String> {
+        tsc::System::spawn(&self.inner, command, dir, stderr)
+    }
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn since_start(&self) -> Duration {
+        self.start.elapsed()
+    }
+}

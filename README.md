@@ -24,6 +24,20 @@ Vite/Rollup-style plugins run through a persistent Node plugin host. Drop an `oj
 A TypeScript config (including one that imports local `.ts` files) is loaded via Vite's own config loader when Vite is installed, or bundled with the app's esbuild otherwise. From a `vite.config` oj also adopts the app's `base`, `server.port`/`host`, `define`, and `resolve.alias` for any field its own config
 leaves unset, alias entries resolve alongside tsconfig `paths`, in both `oj dev` and `oj build`.
 
+## Packages
+
+`oj build` builds a published npm package from a `package` section in `oj.config.{json,ts,mjs,js}`, written in tsdown's words with tsdown's defaults, so a `tsdown.config.ts` ports key for key:
+
+```json
+{ "package": { "entry": ["src/index.ts", "src/model.ts"], "format": ["cjs", "esm"], "fixedExtension": false } }
+```
+
+That writes `dist/index.js`, `dist/index.cjs`, `dist/model.js` and `dist/model.cjs` for a `type: module` package. The entries are named by their path from the entries' common directory (`src/index.ts` and `src/cli/run.ts` are `index` and `cli/run`), or by the keys of an `entry` object. Defaults are tsdown's: `esm`, `dist`, platform `node`, no minify, no lowering unless `engines.node` names a floor, `clean`, a hash in chunk names, `.mjs`/`.cjs` unless `fixedExtension: false`. `dependencies`, `peerDependencies` and `optionalDependencies` stay imports (with every subpath) and devDependencies are bundled; `deps.alwaysBundle`, `deps.neverBundle` and `deps.onlyBundle` adjust that as in tsdown. `define`, `copy`, `sourcemap`, `globalName`, `platform`, `target`, `tsconfig` and `outputOptions.entryFileNames` are read; a list of sections builds a package twice (a library and its CLI, say), each with its own `clean`.
+
+`dts` (on when the package.json publishes types) writes TypeScript's per-file declarations on oj's built-in tsc, rooted at the entries' common directory so `dist/index.d.ts` sits beside `dist/index.js`, with `dts.compilerOptions` over the tsconfig's; the tsconfig's own `.d.ts` files join the program and the `@types` packages under the root are included unless the tsconfig names `types`. Beside a `.cjs` or `.mjs` file each declaration is written again as `.d.cts` or `.d.mts` with its relative specifiers retargeted, so a dual package's `require` types resolve. A type error is reported and holds no declaration back, as under tsdown.
+
+A package build reads no vite.config beside it (that one configures the app); plugins come from `oj.plugins.mjs`, or from a config named with `--config`. A build in a list names its own module with `plugins: "oj.plugins.cli.mjs"` (a path from the root) or runs none with `plugins: false`, where a `tsdown.config.ts` lists a `plugins` array per build; the hooks a published package leans on run as in Vite: a `resolveId` that answers a `\0virtual:` id or swaps a relative import for another file, `load`, `transform` with `this.addWatchFile`, a `config()` hook's `define`, and a `generateBundle` that reads each chunk's `moduleIds` and emits an asset by `fileName`. The plugins module may import a `.ts` helper of the package's own (its types are stripped, as Node 24 strips them). An entry whose code starts with `#!` (a `bin`) is written executable, as tsdown writes it. The plugins module may import a `.ts` helper of the package's own (its types are stripped, as Node 24 strips them). An entry whose code starts with `#!` (a `bin`) is written executable, as tsdown writes it.
+
 ## Runtime env
 
 Normally an `import.meta.env` value is baked into the compiled code, so changing it means restarting the dev server. A runtime env key is read when the page loads instead. That helps when the dev server starts before its backend does (a preview whose database comes up later), or when it gets pointed at another backend while it runs.

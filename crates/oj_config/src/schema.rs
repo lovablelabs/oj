@@ -73,6 +73,9 @@ pub struct OjConfig {
     /// absolute path), as Vite's createFilter takes them.
     pub assets_include: Option<Vec<serde_json::Value>>,
     pub legacy: Option<LegacyConfig>,
+    /// oj's own `package` section: the build of a published npm package in
+    /// tsdown's words (one object or a list of builds). See `package_builds`.
+    pub package: Option<PackageSection>,
     /// How many of a vite.config's plugins the plugin host would run, from
     /// extraction (not a config key). `Some(0)`: no host is needed.
     #[serde(skip)]
@@ -737,6 +740,118 @@ pub struct BuildConfig {
     pub license: Option<serde_json::Value>,
     /// Vite's `build.commonjsOptions`; rolldown handles CJS natively (warned about, ignored).
     pub commonjs_options: Option<serde_json::Value>,
+}
+
+/// The `package` section: one build, or a list of builds run in order (a
+/// package that ships a CLI beside its library, a second entry under a
+/// condition of its own).
+#[derive(Debug, Clone)]
+pub enum PackageSection {
+    Many(Vec<PackageConfig>),
+    One(Box<PackageConfig>),
+}
+
+// By hand rather than `untagged`: an object is one build and a list several,
+// decided by the JSON's own shape, so a wrong value inside a section fails
+// with serde's message for that key (`package.clean: invalid type ...`),
+// not with "did not match any variant". (Untagged would also read `[]` as
+// a struct with every field defaulted.)
+impl<'de> Deserialize<'de> for PackageSection {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value {
+            serde_json::Value::Array(items) => items
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    serde_json::from_value::<PackageConfig>(item)
+                        .map_err(|e| D::Error::custom(format!("package[{i}]: {e}")))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(PackageSection::Many),
+            serde_json::Value::Object(_) => serde_json::from_value::<PackageConfig>(value)
+                .map(|p| PackageSection::One(Box::new(p)))
+                .map_err(|e| D::Error::custom(format!("package: {e}"))),
+            other => Err(D::Error::custom(format!(
+                "package: expected an object or a list of objects, found {}",
+                match other {
+                    serde_json::Value::Null => "null",
+                    serde_json::Value::Bool(_) => "a boolean",
+                    serde_json::Value::Number(_) => "a number",
+                    serde_json::Value::String(_) => "a string",
+                    _ => "something else",
+                }
+            ))),
+        }
+    }
+}
+
+/// One package build, tsdown's options by their tsdown names (the ones a
+/// `tsdown.config.ts` uses to publish a package); anything a function in
+/// tsdown's config would express is not here. Resolved by `package_builds`.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PackageConfig {
+    /// A label for the report when a package builds more than once.
+    pub name: Option<String>,
+    /// A file, a list (named by path from the common directory) or
+    /// `{ name: file }`; default `src/index.ts`.
+    pub entry: Option<LibEntry>,
+    /// `esm` (default), `cjs`, `iife`, `umd`; one or a list.
+    pub format: Option<StringOrList>,
+    pub out_dir: Option<String>,
+    /// `node` (default), `browser` or `neutral`.
+    pub platform: Option<String>,
+    /// Lowering targets, `false` for none; unset reads `engines.node`.
+    pub target: Option<BuildTarget>,
+    /// Default false.
+    pub minify: Option<BoolOrString>,
+    pub sourcemap: Option<BoolOrString>,
+    pub define: Option<BTreeMap<String, serde_json::Value>>,
+    /// Older spelling of `deps.neverBundle`.
+    pub external: Option<Vec<serde_json::Value>>,
+    /// Older spelling of `deps.alwaysBundle`.
+    pub no_external: Option<Vec<serde_json::Value>>,
+    pub deps: Option<PackageDeps>,
+    /// Files to copy into `outDir` after the build: paths, or
+    /// `{ from, to?, flatten?, rename? }`.
+    pub copy: Option<Vec<serde_json::Value>>,
+    /// Empty `outDir` first (default true).
+    pub clean: Option<bool>,
+    /// The iife/umd global.
+    pub global_name: Option<String>,
+    /// `.mjs`/`.cjs` whatever the package `type`; default true under `node`.
+    pub fixed_extension: Option<bool>,
+    /// A hash in chunk names (default true).
+    pub hash: Option<bool>,
+    /// Declarations: `true`, `false` or an options object; unset follows the
+    /// package.json (`types` or a `types` export condition).
+    pub dts: Option<serde_json::Value>,
+    /// rolldown output options as written; `entryFileNames` is read.
+    pub output_options: Option<serde_json::Value>,
+    /// The tsconfig the build resolves with.
+    pub tsconfig: Option<String>,
+    /// Default true.
+    pub treeshake: Option<bool>,
+    /// The plugins module this build runs, a path from the root
+    /// (`oj.plugins.mjs` beside the config by default); `false` for none.
+    pub plugins: Option<serde_json::Value>,
+}
+
+/// tsdown's `deps`: which dependencies the bundle keeps as imports.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PackageDeps {
+    /// Bundled even when the manifest lists them as dependencies.
+    pub always_bundle: Option<Vec<serde_json::Value>>,
+    /// External whatever the manifest says.
+    pub never_bundle: Option<Vec<serde_json::Value>>,
+    /// The node_modules packages allowed into the bundle (a list), `false`
+    /// for no check.
+    pub only_bundle: Option<serde_json::Value>,
+    /// Keep everything under node_modules external.
+    pub skip_node_modules_bundle: Option<bool>,
 }
 
 /// Vite's `build.lib.entry`: one path, a list (each named by its file stem), or

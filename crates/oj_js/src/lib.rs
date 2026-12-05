@@ -24,6 +24,7 @@ mod loader;
 mod package_json_memo;
 mod scheduler;
 mod stand_ins;
+mod typescript;
 mod watchdog;
 mod worker;
 

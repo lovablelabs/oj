@@ -196,6 +196,27 @@ impl ModuleLoader for EngineModuleLoader {
                         specifier.scheme()
                     )));
                 }
+                // A `.ts`/`.mts` module of the app's own (a plugins module's
+                // helper): its types stripped here, as Node 24 strips them.
+                // The npm loader below is Deno's for node_modules, where it
+                // refuses TypeScript as Node does.
+                if matches!(requested, RequestedModuleType::None) {
+                    if let Some(path) = deno_path_util::url_to_file_path(&specifier)
+                        .ok()
+                        .filter(|p| crate::typescript::is_own_typescript(p))
+                    {
+                        let source = std::fs::read_to_string(&path)
+                            .map_err(|e| JsErrorBox::generic(format!("{}: {e}", path.display())))?;
+                        let code = crate::typescript::strip_types(&path, &source)
+                            .map_err(JsErrorBox::type_error)?;
+                        return Ok(ModuleSource::new(
+                            ModuleType::JavaScript,
+                            ModuleSourceCode::String(code.into()),
+                            &specifier,
+                            None,
+                        ));
+                    }
+                }
                 let requested_dr = as_deno_resolver_requested_module_type(&requested);
                 let loaded = loader
                     .load(

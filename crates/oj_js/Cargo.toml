@@ -29,6 +29,12 @@ libc = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 deno_package_json = { version = "0.61", features = ["sync"] }
 deno_path_util = "0.6"
+oxc_allocator.workspace = true
+oxc_codegen.workspace = true
+oxc_parser.workspace = true
+oxc_semantic.workspace = true
+oxc_span.workspace = true
+oxc_transformer.workspace = true
 sys_traits = "0.1"
 serde_json.workspace = true
 thiserror.workspace = true

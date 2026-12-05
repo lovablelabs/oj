@@ -10,6 +10,7 @@ mod js_regex;
 mod jsx;
 mod load;
 mod optimize;
+mod package;
 mod resolve;
 mod schema;
 mod server;
@@ -37,6 +38,11 @@ pub use load::{load, load_with, ConfigError};
 pub use optimize::{
     optimize_deps_bundler_options, optimize_deps_force, optimize_deps_lists,
     optimize_deps_needs_interop,
+};
+pub use package::{
+    common_directory, js_extension, named_entries, normalized_formats, package_builds,
+    package_name_of_specifier, CopyEntry, PackageBuild, PackageExternals, PackagePlatform,
+    PackagePlugins, Pattern,
 };
 pub use resolve::{
     environment_dedupe, environment_extensions, environment_main_fields,
