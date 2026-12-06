@@ -408,6 +408,14 @@ struct ServerState {
     /// The keys whose `moduleParsed` the plugins saw this session: a compile
     /// fires it on the host, a disk hit replays it once.
     parsed_fired: Mutex<std::collections::HashSet<oj_cache::ModuleKey>>,
+    /// Files served from the store this session whose hosted transform never
+    /// ran here. A plugin may keep what one id's transform taught it for
+    /// another id of the same file (the router code-splitter learns a route
+    /// file's shared bindings from the plain id and emits them under
+    /// `?tsr-shared`): the first query variant compiled fresh replays the
+    /// plain file's transform, so the plugin has seen what a session that
+    /// compiled everything would have shown it.
+    restored_bases: Mutex<std::collections::HashSet<String>>,
     /// Vite's `publicDir`; None when the config disables it (`publicDir: false`).
     public_dir: Option<PathBuf>,
     /// The URL prefix Vite would serve this app's optimized deps under
@@ -2882,6 +2890,7 @@ impl DevServer {
             plugins_use_module_parsed: caps.use_module_parsed,
             collector_plugins: caps.collects_from_transforms,
             parsed_fired: Mutex::new(std::collections::HashSet::new()),
+            restored_bases: Mutex::new(std::collections::HashSet::new()),
             memory: Mutex::new(MemoryCache::new(memory_cache_budget())),
             mtime_keys: Mutex::new(HashMap::new()),
             content: Arc::default(),

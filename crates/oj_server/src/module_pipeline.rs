@@ -212,6 +212,7 @@ pub(crate) async fn ensure_module_as(
                 memory_put(state, url, &key, &module);
                 register_in_graph(state, url, &module);
                 replay_module_parsed(state, file, &key, is_dep, is_server).await;
+                note_restored_base(state, file, url, is_dep, is_server);
                 return Ok((key, module));
             }
         }
@@ -265,6 +266,7 @@ pub(crate) async fn ensure_module_as(
     // vite:css makes of it, and its "post" ones what vite:css-post serves
     // (css_serve). Any other module goes through the whole chain.
     let phase = |slot| is_stylesheet.then_some(slot);
+    replay_base_transform(state, file, transform_id, is_dep).await;
     let mut transformed =
         plugin_transform_phase(state, file, transform_id, source, is_dep, phase("pre")).await?;
     if let Some(map) = stylex_map {
@@ -1311,6 +1313,56 @@ pub(crate) async fn replay_module_parsed(
     }
 }
 
+/// A plain-id app module served from the store, its hosted transform not run
+/// here (see `ServerState::restored_bases`).
+fn note_restored_base(state: &ServerState, file: &Path, url: &str, is_dep: bool, is_server: bool) {
+    if is_dep || is_server || !state.plugins_have_transform || url.contains('?') {
+        return;
+    }
+    state
+        .restored_bases
+        .lock()
+        .unwrap()
+        .insert(file.to_string_lossy().into_owned());
+}
+
+/// Before a query variant of `file` compiles fresh: when the plain file was
+/// a store hit this session, its hosted transform runs once more, output
+/// dropped, so a plugin that derives the variant from what it saw of the
+/// plain id has seen it. Vite never compiles the variant first (the plain
+/// id's transform is what emits the variant's import), and a store hit must
+/// not be the one way that order breaks.
+async fn replay_base_transform(state: &ServerState, file: &Path, transform_id: &str, is_dep: bool) {
+    if is_dep || !transform_id.contains('?') {
+        return;
+    }
+    let base = file.to_string_lossy().into_owned();
+    if !state.restored_bases.lock().unwrap().remove(&base) {
+        return;
+    }
+    let Some(host) = state
+        .plugins
+        .as_ref()
+        .filter(|_| state.plugins_have_transform)
+    else {
+        return;
+    };
+    let Ok(bytes) = tokio::fs::read(file).await else {
+        return;
+    };
+    let Ok(source) = bytes_to_string(bytes) else {
+        return;
+    };
+    if !host.hook_wants_transform(&base, &source) {
+        return;
+    }
+    let resolved =
+        resolved_imports_json(&state.resolver, &state.fs_allow, &source, file, Some(state));
+    if let Err(err) = host.transform(&source, &base, &resolved).await {
+        eprintln!("oj: replaying the transform of {base} ahead of {transform_id} failed: {err}");
+    }
+}
+
 pub(crate) struct Transformed {
     pub(crate) code: String,
     pub(crate) watch_files: Vec<String>,
@@ -1370,6 +1422,7 @@ pub(crate) async fn plugin_transform_phase(
         None => {
             let resolved =
                 resolved_imports_json(&state.resolver, &state.fs_allow, &source, file, Some(state));
+            state.restored_bases.lock().unwrap().remove(transform_id);
             host.transform(&source, transform_id, &resolved).await
         }
     };

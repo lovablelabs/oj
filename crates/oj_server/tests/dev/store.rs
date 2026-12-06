@@ -1641,3 +1641,63 @@ async fn a_verify_run_on_a_missing_root_is_an_error() {
     .expect_err("no root, no run");
     assert!(err.to_string().contains("app root not found"), "{err}");
 }
+
+// A plugin that learns something about a file from its plain id's transform
+// and serves it under a query variant (the router code-splitter: a route
+// file's shared bindings, found while transforming `route.tsx`, emitted for
+// `route.tsx?tsr-shared=1`). When the plain file is a store hit its transform
+// never ran in this session, and a variant compiled fresh now (first asked
+// for in this session) must still see what the plain transform would have
+// taught the plugin: the server replays it first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_variant_compiled_after_its_plain_file_hit_sees_the_plain_transform() {
+    let marker = "variant-store";
+    let app = App::new(&[
+        (
+            "vite.config.mjs",
+            r#"const learned = new Map();
+export default {
+  plugins: [{
+    name: "splitter",
+    transform(code, id) {
+      const [base, query] = id.split("?");
+      if (!base.endsWith("/src/page.ts")) return null;
+      if (!query) { learned.set(base, ["shared"]); return null; }
+      const names = learned.get(base);
+      if (!names) return null;
+      return { code: names.map((n) => `export const ${n} = "${n}-from-plain";`).join("\n"), map: null };
+    },
+  }],
+};
+"#,
+        ),
+        (
+            "index.html",
+            "<!doctype html><script type=\"module\" src=\"/src/page.ts\"></script>",
+        ),
+        (
+            "src/page.ts",
+            &format!("export const page = \"{marker}\";\n"),
+        ),
+    ]);
+    // Session 1: the plain file alone, compiled and persisted.
+    {
+        let server = crate::serve(dev(&app)).await;
+        assert!(server.text("/src/page.ts").await.contains(marker));
+    }
+    wait_for_entries(marker, 1).await;
+    // Session 2: the plain file hits; the variant has never been compiled.
+    let variant = {
+        let server = crate::serve(dev(&app)).await;
+        assert!(server.text("/src/page.ts").await.contains(marker));
+        server.text("/src/page.ts?shared=1").await
+    };
+    assert!(
+        variant.contains("shared-from-plain"),
+        "the variant compiled after a plain-file hit: {variant}"
+    );
+    // Session 3: both hit, and the variant is the same module.
+    let server = crate::serve(dev(&app)).await;
+    assert!(server.text("/src/page.ts").await.contains(marker));
+    assert_eq!(server.text("/src/page.ts?shared=1").await, variant);
+}
