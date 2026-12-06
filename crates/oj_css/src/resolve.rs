@@ -27,6 +27,24 @@ pub struct CssResolve<'a> {
     pub lightning: &'a LightningOptions,
 }
 
+/// The paths a resolution looked for and did not find before it found its
+/// answer (or gave up), in probe order: a Sass `@use` through the load
+/// paths, a CSS `@import` through its candidates. Each is as much an input
+/// of the compile as the file it found, since a file created at one of
+/// them later shadows that answer. Directory probes are kept apart: their
+/// absence is checked by listing, not by reading.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Missing {
+    pub files: Vec<PathBuf>,
+    pub dirs: Vec<PathBuf>,
+}
+
+impl Missing {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.dirs.is_empty()
+    }
+}
+
 static DEFAULT_LIGHTNING: LightningOptions = LightningOptions {
     include: 0,
     exclude: 0,
@@ -165,8 +183,14 @@ impl CssResolve<'_> {
 
     /// The public-directory file a root-absolute `/x` names, if it exists.
     pub fn public_file(&self, spec: &str) -> Option<PathBuf> {
-        let p = self.public_dir?.join(root_absolute_rel(spec)?);
+        let p = self.public_path(spec)?;
         p.is_file().then_some(p)
+    }
+
+    /// The public-directory path a root-absolute `/x` names, whether or not
+    /// a file is there.
+    pub fn public_path(&self, spec: &str) -> Option<PathBuf> {
+        Some(self.public_dir?.join(root_absolute_rel(spec)?))
     }
 
     /// The path under the root a root-absolute `/x` names, not checked for

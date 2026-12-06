@@ -86,6 +86,10 @@ pub(crate) struct HostCore {
     /// was told to leave Start's own plugins out (`ojNativeImportProtection`).
     import_protection:
         std::sync::OnceLock<std::sync::Arc<crate::import_protection::ImportProtection>>,
+    /// TracingFs sink (pulp P2): content reads the isolates perform while a
+    /// transform window is open, the safety net under the JS-level
+    /// AsyncLocalStorage attribution.
+    read_log: std::sync::Arc<oj_js::tracing_fs::ReadLog>,
     /// Engine hosting plugin-host.mjs; an Option so `declare_gone`/`shutdown` can
     /// take + abandon it. A thread wedged in NATIVE code leaks with its isolate.
     engine: Mutex<Option<std::sync::Arc<oj_js::JsEngine>>>,
@@ -212,6 +216,7 @@ pub struct HostPrewarm {
     bundles: BundleGraphs,
     registry: Option<oj_js::EngineRegistry>,
     boot_preseed: BootPreseed,
+    read_log: Arc<oj_js::tracing_fs::ReadLog>,
 }
 
 impl HostPrewarm {
@@ -401,6 +406,7 @@ fn new_host_engine(
     import_meta_env: Arc<std::sync::OnceLock<Arc<oj_compiler::ImportMetaEnv>>>,
     resolvers: ResolverSlot,
     bundles: BundleGraphs,
+    read_log: Arc<oj_js::tracing_fs::ReadLog>,
     post_tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
     runtime: Option<tokio::runtime::Handle>,
     boot_preseed: BootPreseed,
@@ -430,6 +436,7 @@ fn new_host_engine(
     };
     let mut engine_config = oj_js::EngineConfig::new(&root);
     engine_config.code_cache_dir = Some(crate::engine_code_cache_dir(&root));
+    engine_config.trace_reads = Some(read_log);
     engine_config.memory_limit_bytes = Some(memory_limit_bytes);
     engine_config.registry = registry;
     oj_js::JsEngine::spawn(
@@ -1171,6 +1178,7 @@ impl PluginHost {
         let bundles = BundleGraphs::default();
         let boot_preseed = BootPreseed::default();
         let resolvers = ResolverSlot::default();
+        let read_log: Arc<oj_js::tracing_fs::ReadLog> = Arc::default();
         let engine = new_host_engine(
             root,
             plugin_host_memory_mb() * 1024 * 1024,
@@ -1178,6 +1186,7 @@ impl PluginHost {
             Arc::clone(&import_meta_env),
             Arc::clone(&resolvers),
             Arc::clone(&bundles),
+            Arc::clone(&read_log),
             post_tx,
             tokio::runtime::Handle::try_current().ok(),
             Arc::clone(&boot_preseed),
@@ -1199,6 +1208,7 @@ impl PluginHost {
             bundles,
             registry,
             boot_preseed,
+            read_log,
         })
     }
 
@@ -1251,6 +1261,11 @@ impl PluginHost {
         });
         let core = std::sync::Arc::new(HostCore {
             import_protection: std::sync::OnceLock::new(),
+            // A prewarmed engine already records into its own log.
+            read_log: prewarm
+                .as_ref()
+                .map(|p| Arc::clone(&p.read_log))
+                .unwrap_or_default(),
             engine: Mutex::new(None),
             host_module: script.to_string_lossy().into_owned(),
             ws_out: std::sync::OnceLock::new(),
@@ -1334,14 +1349,30 @@ impl PluginHost {
         Ok(host)
     }
 
+    /// Whether transforms open TracingFs windows (the constructive trace a
+    /// persisted entry is verified by). Off, a read in the isolates costs
+    /// one atomic load; a server without the store has no use for the rows.
+    pub fn set_trace_reads(&self, on: bool) {
+        self.core.read_log.set_enabled(on);
+    }
+
     pub async fn transform(
         &self,
         code: &str,
         id: &str,
         resolved: &str,
     ) -> Result<HostTransform, String> {
-        let raw = self.call("transform", &[code, id, resolved]).await?;
-        Ok(HostTransform::parse(raw, code))
+        // TracingFs window: every content read the isolates perform while
+        // this call is in flight is charged to it (and to any concurrent
+        // transform — sound over-approximation; the JS AsyncLocalStorage
+        // buckets carry the precise attribution for everything they see).
+        let window = self.core.read_log.begin();
+        let called = self.call("transform", &[code, id, resolved]).await;
+        Ok(Self::with_fs_reads(
+            called?,
+            code,
+            self.core.read_log.finish(window),
+        ))
     }
 
     /// One slot of a stylesheet's transform chain, around Vite's core CSS
@@ -1353,10 +1384,54 @@ impl PluginHost {
         id: &str,
         phase: &str,
     ) -> Result<HostTransform, String> {
-        let raw = self
-            .call("transformPhase", &[code, id, "{}", phase])
-            .await?;
-        Ok(HostTransform::parse(raw, code))
+        let window = self.core.read_log.begin();
+        let called = self.call("transformPhase", &[code, id, "{}", phase]).await;
+        Ok(Self::with_fs_reads(
+            called?,
+            code,
+            self.core.read_log.finish(window),
+        ))
+    }
+
+    /// The host's reply with what the TracingFs window saw folded in, files
+    /// into `reads` and listings into `read_dirs`, each sorted and deduped:
+    /// one no plugin answered (no reply) read nothing of its own.
+    ///
+    /// The host's own buckets are exact (AsyncLocalStorage follows the hook
+    /// that read); the engine's window is charged with every read of every
+    /// hook in flight, since the isolate interleaves them. A read some hook
+    /// made through the patched `node:fs` is that hook's (the host lists
+    /// them as claimed), so it is dropped from this transform's share of the
+    /// window: a bystander is never charged a concurrent scanner's thousand
+    /// files beside its own one read. What no hook claimed (a read through
+    /// a binding the patch cannot see, a named `node:fs` import bound before
+    /// it) stays charged to every transform in flight, the sound side.
+    fn with_fs_reads(
+        raw: Option<String>,
+        code: &str,
+        fs_reads: oj_js::tracing_fs::Reads,
+    ) -> HostTransform {
+        let had_reply = raw.is_some();
+        let mut t = HostTransform::parse(raw, code);
+        if had_reply {
+            let claimed: std::collections::HashSet<&str> =
+                t.claimed.iter().map(String::as_str).collect();
+            let unclaimed = |paths: Vec<std::path::PathBuf>| {
+                paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .filter(|p| !claimed.contains(p.as_str()))
+                    .collect::<Vec<_>>()
+            };
+            let (files, dirs) = (unclaimed(fs_reads.files), unclaimed(fs_reads.dirs));
+            t.reads.extend(files);
+            t.reads.sort();
+            t.reads.dedup();
+            t.read_dirs.extend(dirs);
+            t.read_dirs.sort();
+            t.read_dirs.dedup();
+        }
+        t
     }
 
     /// [`PluginHost::transform_phase`] continuing a chain run elsewhere:
@@ -2104,6 +2179,14 @@ impl PluginHost {
         self.call_flag("getHasLoad", false).await
     }
 
+    /// Whether an active plugin collects state from every module's transform
+    /// and serves it from a virtual (UnoCSS, WindiCSS): a transform the
+    /// persistent cache skips is state such a plugin never sees. Defaults to
+    /// false on RPC failure, as the cache is off without a host anyway.
+    pub async fn collects_from_transforms(&self) -> bool {
+        self.call_flag("getCollectsFromTransforms", false).await
+    }
+
     /// `filter.code` include patterns of every object-form transform hook;
     /// dependency transforms are gated on these.
     pub async fn dep_transform_filters(&self) -> Vec<HookFilter> {
@@ -2750,6 +2833,7 @@ impl HostCore {
             Arc::clone(&self.boot.import_meta_env),
             Arc::clone(&self.boot.resolvers),
             Arc::clone(&self.boot.bundles),
+            Arc::clone(&self.read_log),
             post_tx,
             self.boot.runtime.clone(),
             Arc::clone(&self.boot.boot_preseed),
@@ -3826,6 +3910,18 @@ pub struct HostTransform {
     /// (vite:oxc's strip returns `"js"`): rolldown then runs no TypeScript
     /// transform of its own over the lowered code.
     pub module_type: Option<String>,
+    /// Side files the transform hooks read or checked for (pulp P2): the
+    /// host's per-hook `readFiles` plus the TracingFs window, sorted and
+    /// deduped. Absolute paths; a missing file is one the hooks looked for.
+    pub reads: Vec<String>,
+    /// Directories the transform hooks listed (`readDirs` plus the window's
+    /// listings): an entry added or removed under one changes the output.
+    pub read_dirs: Vec<String>,
+    /// Paths any hook in flight read or listed through the host's patched
+    /// `node:fs` while this transform ran (`claimedFiles`, `claimedDirs`):
+    /// attributed exactly by the host, so the engine's shared window is not
+    /// charged with them here.
+    pub claimed: Vec<String>,
 }
 
 impl HostTransform {
@@ -3851,6 +3947,9 @@ impl HostTransform {
         if next.module_type.is_some() {
             self.module_type = next.module_type;
         }
+        self.reads.extend(next.reads);
+        self.read_dirs.extend(next.read_dirs);
+        self.claimed.extend(next.claimed);
     }
 
     /// A reply that is not the host's JSON is the code itself; none leaves
@@ -3892,6 +3991,13 @@ impl HostTransform {
                 .and_then(|n| n.as_str())
                 .map(str::to_string),
             chunks: emitted_chunks(&v),
+            reads: str_array("readFiles"),
+            read_dirs: str_array("readDirs"),
+            claimed: {
+                let mut c = str_array("claimedFiles");
+                c.extend(str_array("claimedDirs"));
+                c
+            },
             module_type: v
                 .get("moduleType")
                 .and_then(|n| n.as_str())
@@ -4048,5 +4154,73 @@ mod bare_import_tests {
         ] {
             assert!(!is_bare_import(not), "{not}");
         }
+    }
+}
+
+#[cfg(test)]
+mod fs_reads_attribution_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn window(files: &[&str], dirs: &[&str]) -> oj_js::tracing_fs::Reads {
+        oj_js::tracing_fs::Reads {
+            files: files.iter().map(PathBuf::from).collect(),
+            dirs: dirs.iter().map(PathBuf::from).collect(),
+        }
+    }
+
+    // Reads other hooks made through the patched `node:fs` while this one
+    // ran (claimed) are theirs: dropped from this transform's window share.
+    // A read nobody claimed (a named import's) stays, with its own.
+    #[test]
+    fn claimed_reads_leave_the_shared_window_and_unclaimed_ones_stay() {
+        let raw = r#"{"code":"x","readFiles":["/app/own.txt"],"readDirs":[],
+            "claimedFiles":["/app/own.txt","/app/scanner-1.txt","/app/scanner-2.txt"],
+            "claimedDirs":["/app/src"]}"#
+            .to_string();
+        let t = PluginHost::with_fs_reads(
+            Some(raw),
+            "x",
+            window(
+                &[
+                    "/app/scanner-1.txt",
+                    "/app/scanner-2.txt",
+                    "/app/named-import.txt",
+                ],
+                &["/app/src"],
+            ),
+        );
+        assert_eq!(
+            t.reads,
+            vec![
+                "/app/named-import.txt".to_string(),
+                "/app/own.txt".to_string()
+            ]
+        );
+        assert!(t.read_dirs.is_empty(), "{:?}", t.read_dirs);
+    }
+
+    // Nothing claimed (reads through a binding the patch cannot see): the
+    // window is all there is, sorted and deduped.
+    #[test]
+    fn an_empty_bucket_takes_the_window() {
+        let raw = r#"{"code":"x","readFiles":[],"readDirs":[]}"#.to_string();
+        let t = PluginHost::with_fs_reads(
+            Some(raw),
+            "x",
+            window(&["/app/b.txt", "/app/a.txt", "/app/a.txt"], &["/app/icons"]),
+        );
+        assert_eq!(
+            t.reads,
+            vec!["/app/a.txt".to_string(), "/app/b.txt".to_string()]
+        );
+        assert_eq!(t.read_dirs, vec!["/app/icons".to_string()]);
+    }
+
+    // No reply at all (no plugin answered): nothing is charged.
+    #[test]
+    fn no_reply_reads_nothing() {
+        let t = PluginHost::with_fs_reads(None, "x", window(&["/app/a.txt"], &[]));
+        assert!(t.reads.is_empty() && t.read_dirs.is_empty());
     }
 }

@@ -142,7 +142,9 @@ async fn serve_internal_route(
         let id_path = path.to_string();
         let importer = match uri.query() {
             Some(q) => match q.strip_prefix("importer=") {
-                Some(importer) => decode_at_id(importer),
+                Some(importer) => {
+                    crate::rewrite::decode_importer(&state.root, &decode_at_id(importer))
+                }
                 None => {
                     spec = at_id_with_query(&spec, q);
                     String::new()
@@ -260,7 +262,10 @@ async fn request_file(
     rel: &str,
 ) -> Result<PathBuf, Box<Response>> {
     if let Some(abs) = crate::fs_url_path(uri.path()) {
-        let abs = PathBuf::from(urldecode(abs).into_owned());
+        // `/@mono/<rel>` is the worktree-independent form for in-workspace
+        // files: resolved against THIS server's workspace root, so a
+        // restored artifact can never point into another checkout.
+        let abs = crate::rewrite::fs_url_to_path(&state.workspace_root_dir, &urldecode(abs));
         // Only an existing file is refused or served; a miss goes on to the
         // app, as sirv hands it on in Vite's serveRawFsMiddleware.
         if !abs.is_file() {

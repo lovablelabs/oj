@@ -4,7 +4,9 @@
 use std::fmt;
 use std::fs;
 use std::io;
+use std::io::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -68,18 +70,60 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("artifact");
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let tmp = dir.join(format!(".{name}.tmp-{}", temp_tag()));
     write_via_tmp(&tmp, path, bytes)
 }
 
 /// Writes `bytes` to `tmp`, then renames it over `path`, so readers see the
 /// old file or the new one, never a partial write. `tmp` is removed on failure.
 pub(crate) fn write_via_tmp(tmp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let result = fs::write(tmp, bytes).and_then(|()| fs::rename(tmp, path));
+    let result = write_new(tmp, bytes).and_then(|()| fs::rename(tmp, path));
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
     result
+}
+
+/// Creates `tmp` and writes `bytes` to it. The file must not exist: a path
+/// something else planted there first (a symlink into another directory,
+/// in a shared store) is refused instead of followed, which plain
+/// `fs::write` would do.
+pub fn write_new(tmp: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = open_new(tmp)?;
+    file.write_all(bytes)
+}
+
+/// [`write_new`] without the bytes: the caller streams them in.
+pub(crate) fn open_new(tmp: &Path) -> io::Result<fs::File> {
+    fs::File::options().write(true).create_new(true).open(tmp)
+}
+
+/// The suffix of a temp name: the pid, a per-process counter and a random
+/// part. The counter keeps threads of one process apart, the random part
+/// keeps the name from being predicted (and so pre-planted) by anything
+/// else that can write the directory.
+pub fn temp_tag() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{seq}-{}", std::process::id(), random_tag())
+}
+
+/// Twelve hex characters nothing outside this process can predict: a hash
+/// of the pid, the clock, a counter and an address the loader randomized.
+pub(crate) fn random_tag() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let marker = &seq as *const u64 as usize;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(&now.to_le_bytes());
+    hasher.update(&seq.to_le_bytes());
+    hasher.update(&marker.to_le_bytes());
+    hasher.update(&(random_tag as fn() -> String as usize).to_le_bytes());
+    hasher.finalize().to_hex()[..12].to_string()
 }
 
 /// Parses a JSON cache file. An unparseable file is removed, so a corrupt

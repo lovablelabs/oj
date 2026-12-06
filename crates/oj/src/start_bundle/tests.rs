@@ -184,10 +184,7 @@ console.log(raw, url, inline, icon, kept, sprite, worker, styles.card);
         "?raw exports the text:\n{code}"
     );
     assert!(
-        code.contains(&format!(
-            "\"/@oj-start/fs{}\"",
-            src.join("logo.png").display()
-        )),
+        code.contains("\"/@oj-start/fs/@ws/src/logo.png\""),
         "{code}"
     );
     assert!(
@@ -202,17 +199,11 @@ console.log(raw, url, inline, icon, kept, sprite, worker, styles.card);
         "a small svg is inlined in dev, as in the build:\n{code}"
     );
     assert!(
-        code.contains(&format!(
-            "\"/@oj-start/fs{}\"",
-            src.join("icon.svg").display()
-        )),
+        code.contains("\"/@oj-start/fs/@ws/src/icon.svg\""),
         "`?no-inline` keeps the served url:\n{code}"
     );
     assert!(
-        code.contains(&format!(
-            "\"/@oj-start/fs{}\"",
-            src.join("sprite.svg").display()
-        )),
+        code.contains("\"/@oj-start/fs/@ws/src/sprite.svg\""),
         "an svg over the inline limit keeps the served url:\n{code}"
     );
     let rel = src

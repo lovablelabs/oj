@@ -439,7 +439,8 @@ pub(crate) fn run_engine_job_subprocess(
     } else {
         std::env::temp_dir()
     };
-    let mut child = std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    command
         .arg("engine-job")
         .current_dir(&job_cwd)
         .arg(module)
@@ -453,14 +454,13 @@ pub(crate) fn run_engine_job_subprocess(
         .arg("--result")
         .arg(&result_file)
         .env(PARENT_PID_ENV, std::process::id().to_string())
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            boot(format!(
-                "could not run the engine job child (cwd {}): {e}",
-                job_cwd.display()
-            ))
-        })?;
+        .stdin(std::process::Stdio::piped());
+    let mut child = without_core_dumps(&mut command).spawn().map_err(|e| {
+        boot(format!(
+            "could not run the engine job child (cwd {}): {e}",
+            job_cwd.display()
+        ))
+    })?;
     // Vite loads the config and runs the optimizer in-process, so neither
     // outlives the server. Registered, the child dies in the dev server's
     // shutdown or restart sweep; unregistered, it ran until its parent poll
@@ -587,6 +587,36 @@ impl Drop for RegisteredChild {
     fn drop(&mut self) {
         crate::unregister_child(self.0);
     }
+}
+
+/// `command` and what it spawns dump no core. A crash in the child (an
+/// addon's SIGSEGV, the engine's abort) is reported by its signal; a core
+/// of a V8 process is gigabytes, and where the kernel pipes cores to a
+/// handler (apport, systemd-coredump) the child stays unreaped until the
+/// handler has drained it, minutes in which the parent's restart check
+/// waits on a process that is already dead. A limit of 1 byte disables the
+/// dump for a file pattern (below the smallest core) and for a pipe (the
+/// kernel's documented opt-out).
+pub fn without_core_dumps(command: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setrlimit is async-signal-safe and touches no memory of the
+        // forked parent.
+        unsafe {
+            command.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 1,
+                    rlim_max: 1,
+                };
+                if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    command
 }
 
 /// The signal that ended `status`, if it is one other processes send to end
@@ -910,7 +940,7 @@ fn run_extraction(
                 held = Some(json);
             } else {
                 print_extraction_stderr(&hit.stderr);
-                let _ = CONFIG_DEPS.set(hit.deps);
+                record_config_dependencies(vite, hit.deps);
                 crate::boot_phase("vite-extract cache hit");
                 return Ok((json, false));
             }
@@ -1098,7 +1128,7 @@ fn store_extraction(
                 .collect()
         })
         .unwrap_or_default();
-    let _ = CONFIG_DEPS.set(deps.clone());
+    record_config_dependencies(vite, deps.clone());
     if extraction_deps_truncated(json) {
         // Read recorder hit its cap: `__deps` is incomplete, so serve the
         // result but never cache it.
@@ -1219,12 +1249,27 @@ pub fn extraction_env_hash(vars: impl Iterator<Item = (String, String)>) -> Stri
     hasher.finalize().to_hex().to_string()
 }
 
-/// The files the config file imported, as the extractor reported them (Vite's
-/// `configFileDependencies`): the dev server restarts when one changes.
-pub(crate) static CONFIG_DEPS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+/// The files each config file imported, as its latest extraction reported
+/// them (Vite's `configFileDependencies`): the dev server restarts when one
+/// changes, and caches keyed on the config cover them. Keyed by config file,
+/// as one process may serve more than one app.
+static CONFIG_DEPS: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, Vec<PathBuf>>>> =
+    std::sync::Mutex::new(None);
 
-pub fn config_dependencies() -> &'static [PathBuf] {
-    CONFIG_DEPS.get().map(Vec::as_slice).unwrap_or(&[])
+pub(crate) fn record_config_dependencies(config: &Path, deps: Vec<PathBuf>) {
+    let mut all = CONFIG_DEPS.lock().unwrap_or_else(|e| e.into_inner());
+    all.get_or_insert_with(std::collections::HashMap::new)
+        .insert(config.to_path_buf(), deps);
+}
+
+/// The files `config` (a resolved vite config file) imported.
+pub fn config_dependencies_of(config: &Path) -> Vec<PathBuf> {
+    CONFIG_DEPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|all| all.get(config).cloned())
+        .unwrap_or_default()
 }
 
 fn str_field(json: &serde_json::Value, key: &str) -> Option<String> {
@@ -2117,6 +2162,30 @@ mod exit_signal_tests {
     /// or sweeps holds the registry's test lock.
     fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
         crate::watch::child_groups::test_lock()
+    }
+
+    // The limit holds in the child and what it spawns: a crash dumps no core,
+    // whatever the kernel's core pattern, so the parent reaps it at once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_without_core_dumps_has_a_one_byte_core_limit_and_passes_it_on() {
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            "grep 'Max core' /proc/self/limits; sh -c 'grep \"Max core\" /proc/self/limits'",
+        ]);
+        let out = without_core_dumps(&mut command).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let rows: Vec<Vec<&str>> = text
+            .lines()
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        assert_eq!(rows.len(), 2, "{text}");
+        for row in &rows {
+            // "Max core file size  <soft>  <hard>  bytes"
+            assert_eq!(&row[4..6], ["1", "1"], "{text}");
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hasher;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -28,6 +28,15 @@ pub struct FsCodeCache {
     dir: PathBuf,
     /// False in a process another one waits on (see [`consume_only`]).
     produce: bool,
+    /// Roots that file specifiers are relativized against before hashing
+    /// (longest match wins): the identity that lets two worktrees of the
+    /// same app, or two apps with the same node_modules layout, share one
+    /// entry. Each root is kept in both its spelled and canonicalized form,
+    /// because module specifiers may arrive either way (macOS /var vs
+    /// /private/var). A specifier under none of them keys absolute, which
+    /// costs sharing, never correctness. Each root carries its package name:
+    /// the identity of an app's own modules in a key that holds no path.
+    rel_roots: Vec<(PathBuf, Option<String>)>,
 }
 
 /// Node's compile cache, which Vite's CLI enables, keeps entries in memory
@@ -153,7 +162,23 @@ pub fn consume_only() {
 /// bytecode — it only keeps incompatible generations from piling up as dead
 /// weight.
 pub fn engine_abi_key() -> String {
-    format!("v8-{}", deno_core::v8::VERSION_STRING)
+    engine_abi_key_for(deno_core::v8::VERSION_STRING, V8_FLAGS)
+}
+
+/// The V8 flags oj sets beyond deno_core's own defaults: none today. Listed
+/// here because they are part of the bytecode ABI as much as the version is
+/// (a flag that changes code generation makes every cached entry a
+/// rejection, which the cache would then rewrite on every boot), so the
+/// key folds them in and a flag change starts a new directory instead.
+pub const V8_FLAGS: &str = "";
+
+/// [`engine_abi_key`] for the given V8 version and flags. With no flags the
+/// key is the version alone, the name every existing cache dir has.
+pub fn engine_abi_key_for(version: &str, flags: &str) -> String {
+    if flags.is_empty() {
+        return format!("v8-{version}");
+    }
+    format!("v8-{version}-{:016x}", hash64(flags.as_bytes()))
 }
 
 /// Stable across processes: `DefaultHasher::new()` is keyless SipHash, so two
@@ -165,13 +190,54 @@ fn hash64(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
+/// The `name` of the package at `root`, the app's identity in a key that
+/// cannot carry its path. `None` for a root with no manifest or an unnamed
+/// one, whose own modules then key by their relative path alone.
+fn package_name(root: &Path) -> Option<String> {
+    let bytes = std::fs::read(root.join("package.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    manifest
+        .get("name")?
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
 impl FsCodeCache {
     pub fn new(dir: PathBuf) -> Self {
         Self::with_produce(dir, PRODUCE.load(Ordering::Relaxed))
     }
 
     fn with_produce(dir: PathBuf, produce: bool) -> Self {
-        Self { dir, produce }
+        Self {
+            dir,
+            produce,
+            rel_roots: Vec::new(),
+        }
+    }
+
+    /// A cache whose file-specifier keys are relative to `roots` — the
+    /// shared-store constructor. `new` keeps absolute keys for callers that
+    /// only sweep or that serve a single fixed tree.
+    pub fn with_roots(dir: PathBuf, roots: Vec<PathBuf>) -> Self {
+        let mut rel_roots: Vec<(PathBuf, Option<String>)> = Vec::with_capacity(roots.len() * 2);
+        for root in roots {
+            let name = package_name(&root);
+            if let Ok(canon) = std::fs::canonicalize(&root) {
+                if canon != root {
+                    rel_roots.push((canon, name.clone()));
+                }
+            }
+            rel_roots.push((root, name));
+        }
+        // Longest prefix first, so a nested root wins over its parent.
+        rel_roots.sort_by_key(|(r, _)| std::cmp::Reverse(r.as_os_str().len()));
+        rel_roots.dedup_by(|a, b| a.0 == b.0);
+        Self {
+            dir,
+            produce: PRODUCE.load(Ordering::Relaxed),
+            rel_roots,
+        }
     }
 
     /// The engine-side hash for sources it caches itself (the ESM and
@@ -186,10 +252,7 @@ impl FsCodeCache {
     /// source hash guards staleness — and an unedited module hits across
     /// restarts. Intent params (`?url`, `?raw`) stay: their compiled forms
     /// differ.
-    fn entry_key(specifier: &Url) -> u64 {
-        if specifier.query().is_none() && specifier.fragment().is_none() {
-            return hash64(stable_specifier(specifier.as_str()).as_bytes());
-        }
+    fn entry_key(&self, specifier: &Url) -> u64 {
         let kept: Vec<&str> = specifier
             .query()
             .unwrap_or("")
@@ -199,14 +262,46 @@ impl FsCodeCache {
                 !p.is_empty() && name != "v" && name != "t"
             })
             .collect();
-        let mut base = specifier.clone();
-        base.set_fragment(None);
-        if kept.is_empty() {
-            base.set_query(None);
+        // Root-relative form for file specifiers under a known root: the
+        // worktree-independent identity (`oj:/<rel>`), so worktree A's entry
+        // is worktree B's hit. The store is every app's, and `src/main.tsx`
+        // is another source in another app: an app's own module carries its
+        // package name, so two apps keep their entries instead of evicting
+        // each other's on every boot, while a dependency's file (the same
+        // bytes under any app) stays one entry. Everything else keys on the
+        // full URL.
+        let path_part = specifier
+            .to_file_path()
+            .ok()
+            .and_then(|path| {
+                self.rel_roots.iter().find_map(|(root, name)| {
+                    let rel = path.strip_prefix(root).ok()?;
+                    let rel = rel.to_string_lossy();
+                    let rel = if std::path::MAIN_SEPARATOR == '/' {
+                        rel.into_owned()
+                    } else {
+                        rel.replace(std::path::MAIN_SEPARATOR, "/")
+                    };
+                    let dependency =
+                        rel.starts_with("node_modules/") || rel.contains("/node_modules/");
+                    Some(match name {
+                        Some(name) if !dependency => format!("oj:/{rel}#{name}"),
+                        _ => format!("oj:/{rel}"),
+                    })
+                })
+            })
+            .unwrap_or_else(|| {
+                let mut base = specifier.clone();
+                base.set_fragment(None);
+                base.set_query(None);
+                base.as_str().to_string()
+            });
+        let key = if kept.is_empty() {
+            path_part
         } else {
-            base.set_query(Some(&kept.join("&")));
-        }
-        hash64(stable_specifier(base.as_str()).as_bytes())
+            format!("{path_part}?{}", kept.join("&"))
+        };
+        hash64(stable_specifier(&key).as_bytes())
     }
 
     fn entry_path(&self, specifier: &Url, suffix: &str) -> PathBuf {
@@ -222,7 +317,7 @@ impl FsCodeCache {
         if needs_separator {
             name.push(std::path::MAIN_SEPARATOR_STR);
         }
-        let _ = write!(name, "{:016x}-{suffix}.bin", Self::entry_key(specifier));
+        let _ = write!(name, "{:016x}-{suffix}.bin", self.entry_key(specifier));
         path
     }
 
@@ -373,9 +468,13 @@ impl FsCodeCache {
 
 /// Atomic publish: write-then-rename, so a concurrent reader never sees a
 /// torn half-write. The tmp name carries a process-wide sequence beside the
-/// pid: several caches can write the same entry, and a pid-only suffix let
-/// two writers rename a torn file into place.
+/// pid (several caches can write the same entry, and a pid-only suffix let
+/// two writers rename a torn file into place) and a random part, and the
+/// tmp file is created new: in a shared directory, a name something else
+/// planted ahead of the write (a symlink out of the store) fails the write
+/// instead of being followed.
 fn write_entry(path: &std::path::Path, bytes: &[u8]) {
+    use std::io::Write as _;
     if path
         .parent()
         .is_some_and(|dir| std::fs::create_dir_all(dir).is_err())
@@ -384,10 +483,34 @@ fn write_entry(path: &std::path::Path, bytes: &[u8]) {
     }
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp{}-{seq}", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path).is_err() {
+    let tmp = path.with_extension(format!(
+        "tmp{}-{seq}-{:x}",
+        std::process::id(),
+        random_tag()
+    ));
+    let written = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut file| file.write_all(bytes));
+    if written.is_err() || std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+/// A number nothing outside this process predicts, for temp names: a hash
+/// of the pid, the clock and a stack address the loader randomized.
+fn random_tag() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let marker = &now as *const u128 as usize;
+    let mut hasher = std::hash::DefaultHasher::new();
+    hasher.write_u32(std::process::id());
+    hasher.write_u128(now);
+    hasher.write_usize(marker);
+    hasher.write_usize(random_tag as fn() -> u64 as usize);
+    hasher.finish()
 }
 
 /// One-shot bundle names collapse to a stable key. Vite's loadConfigFromFile
@@ -438,6 +561,22 @@ pub const STALE_TMP_MAX_AGE: std::time::Duration = std::time::Duration::from_sec
 /// is unset: 128 MiB, several times the largest working set observed while
 /// staying negligible next to an app checkout.
 pub const DEFAULT_MAX_BYTES: u64 = 128 << 20;
+
+/// The budget for a directory the shared store holds, which every app and
+/// worktree of the user warms: with the per-app budget there, each app's
+/// boot pruned the others' bytecode and every boot was a cold one.
+pub const SHARED_MAX_BYTES: u64 = 1 << 30;
+
+/// The budget to prune with when `OJ_CODE_CACHE_MAX_BYTES` is unset:
+/// [`SHARED_MAX_BYTES`] for a directory in the shared store, else
+/// [`DEFAULT_MAX_BYTES`].
+pub fn default_max_bytes(shared: bool) -> u64 {
+    if shared {
+        SHARED_MAX_BYTES
+    } else {
+        DEFAULT_MAX_BYTES
+    }
+}
 
 impl CodeCache for FsCodeCache {
     fn get_sync(
@@ -530,6 +669,77 @@ mod tests {
         if !deno_core::v8::VERSION_STRING.contains(crate_version) {
             assert!(!key.contains(crate_version));
         }
+    }
+
+    // The flags are part of the ABI: a flag that changes code generation
+    // must start a new directory, not turn every entry into a rejection the
+    // cache rewrites each boot. No flags keeps the plain version name.
+    #[test]
+    fn v8_flags_partition_the_cache_directory() {
+        assert_eq!(engine_abi_key_for("13.0.1", ""), "v8-13.0.1");
+        let a = engine_abi_key_for("13.0.1", "--no-lazy");
+        let b = engine_abi_key_for("13.0.1", "--no-lazy --max-lazy");
+        assert_ne!(a, b, "two flag strings, two directories");
+        assert_ne!(a, "v8-13.0.1");
+        assert!(a.starts_with("v8-13.0.1-"), "{a}");
+        assert_eq!(a, engine_abi_key_for("13.0.1", "--no-lazy"), "stable");
+    }
+
+    // Under the store one directory serves every app. Two apps that each
+    // write more than the per-app budget must both stay warm after each
+    // one's boot prune, which the shared budget allows for.
+    #[test]
+    fn two_apps_on_one_shared_directory_keep_each_others_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("cc");
+        let per_app: u64 = 2_000;
+        let shared = per_app * 8;
+        // The shared budget holds several apps' working sets.
+        const _: () = assert!(SHARED_MAX_BYTES >= DEFAULT_MAX_BYTES * 8);
+        assert_eq!(default_max_bytes(false), DEFAULT_MAX_BYTES);
+        assert_eq!(default_max_bytes(true), SHARED_MAX_BYTES);
+        let roots = [dir.path().join("a"), dir.path().join("b")];
+        for (i, root) in roots.iter().enumerate() {
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(
+                root.join("package.json"),
+                format!("{{\"name\":\"app-{i}\"}}"),
+            )
+            .unwrap();
+        }
+        let payload = vec![0u8; 92];
+        let caches: Vec<FsCodeCache> = roots
+            .iter()
+            .map(|r| FsCodeCache::with_roots(store.clone(), vec![r.clone()]))
+            .collect();
+        // Each app writes 3,000 bytes: over its own budget, under a quarter
+        // of the shared one.
+        for (cache, root) in caches.iter().zip(&roots) {
+            for i in 0..30u64 {
+                let spec = Url::from_file_path(root.join(format!("src/m{i}.js"))).unwrap();
+                cache.put(&spec, CodeCacheType::EsModule, i, &payload);
+            }
+        }
+        flush_at_exit();
+        // Both apps boot and prune with the shared budget.
+        for cache in &caches {
+            cache.prune_entries(shared);
+        }
+        for (cache, root) in caches.iter().zip(&roots) {
+            for i in 0..30u64 {
+                let spec = Url::from_file_path(root.join(format!("src/m{i}.js"))).unwrap();
+                assert!(
+                    cache.get(&spec, CodeCacheType::EsModule, i).is_some(),
+                    "{} m{i} survived the other app's boot",
+                    root.display()
+                );
+            }
+        }
+        // The per-app budget there is what evicted: one boot leaves less
+        // than both apps' entries.
+        caches[1].prune_entries(per_app);
+        let left = std::fs::read_dir(&store).unwrap().count();
+        assert!(left < 60, "the per-app budget evicts across apps: {left}");
     }
 }
 
@@ -955,6 +1165,316 @@ mod hygiene_tests {
             std::fs::read_dir(dir.path()).unwrap().count(),
             1,
             "nothing new on disk"
+        );
+    }
+
+    // ---- shared-store keying: the pulp P0 contract ----
+
+    fn url_of(path: &str) -> Url {
+        Url::from_file_path(path).unwrap()
+    }
+
+    #[test]
+    fn same_rel_path_across_worktrees_shares_one_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("cc");
+        let a = FsCodeCache::with_roots(store.clone(), vec!["/work/wt-a".into()]);
+        let b = FsCodeCache::with_roots(store.clone(), vec!["/work/wt-b".into()]);
+
+        a.put(
+            &url_of("/work/wt-a/src/App.tsx"),
+            CodeCacheType::EsModule,
+            7,
+            b"bytecode",
+        );
+        // Worktree B, same relative module, same source: worktree A's entry.
+        assert_eq!(
+            b.get(
+                &url_of("/work/wt-b/src/App.tsx"),
+                CodeCacheType::EsModule,
+                7
+            )
+            .as_deref(),
+            Some(b"bytecode".as_slice())
+        );
+        // Different relative module: no false sharing.
+        assert_eq!(
+            b.get(
+                &url_of("/work/wt-b/src/Other.tsx"),
+                CodeCacheType::EsModule,
+                7
+            ),
+            None
+        );
+        // Same module, edited source (new hash): a miss, never stale bytes.
+        assert_eq!(
+            b.get(
+                &url_of("/work/wt-b/src/App.tsx"),
+                CodeCacheType::EsModule,
+                8
+            ),
+            None
+        );
+        // Exactly one entry file backs both worktrees (written by the flush).
+        flush_at_exit();
+        let entries = std::fs::read_dir(&store)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".bin"))
+            .count();
+        assert_eq!(entries, 1);
+    }
+
+    #[test]
+    fn node_modules_share_across_different_apps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("cc");
+        let app1 = FsCodeCache::with_roots(store.clone(), vec!["/apps/blog".into()]);
+        let app2 = FsCodeCache::with_roots(store.clone(), vec!["/apps/shop".into()]);
+        let dep = "node_modules/react/index.js";
+
+        app1.put(
+            &url_of(&format!("/apps/blog/{dep}")),
+            CodeCacheType::Script,
+            42,
+            b"react-bytecode",
+        );
+        assert_eq!(
+            app2.get(
+                &url_of(&format!("/apps/shop/{dep}")),
+                CodeCacheType::Script,
+                42
+            )
+            .as_deref(),
+            Some(b"react-bytecode".as_slice())
+        );
+    }
+
+    #[test]
+    fn out_of_root_specifiers_key_absolute_and_do_not_collide_with_rel() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("cc");
+        let cache = FsCodeCache::with_roots(store.clone(), vec!["/work/app".into()]);
+
+        // A monorepo sibling outside the root: cached, but keyed absolute.
+        let outside = url_of("/work/shared/util.ts");
+        cache.put(&outside, CodeCacheType::EsModule, 1, b"outside");
+        assert_eq!(
+            cache.get(&outside, CodeCacheType::EsModule, 1).as_deref(),
+            Some(b"outside".as_slice())
+        );
+
+        // An in-root module whose rel form spells the same string as the
+        // absolute one must not collide: "oj:/" namespaces rel keys.
+        let inside = url_of("/work/app/work/shared/util.ts");
+        assert_eq!(cache.get(&inside, CodeCacheType::EsModule, 1), None);
+    }
+
+    #[test]
+    fn volatile_params_are_stripped_from_rel_keys_and_intent_params_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = FsCodeCache::with_roots(dir.path().join("cc"), vec!["/wt".into()]);
+
+        let mut v1 = url_of("/wt/src/x.js");
+        v1.set_query(Some("v=1"));
+        let mut v2 = url_of("/wt/src/x.js");
+        v2.set_query(Some("v=2&t=999"));
+        cache.put(&v1, CodeCacheType::EsModule, 5, b"data");
+        // A cache-busted re-request of the same module overwrites in place
+        // and hits: no one-entry-per-edit growth.
+        assert_eq!(
+            cache.get(&v2, CodeCacheType::EsModule, 5).as_deref(),
+            Some(b"data".as_slice())
+        );
+
+        // Intent params compile differently and stay distinct.
+        let mut raw = url_of("/wt/src/x.js");
+        raw.set_query(Some("raw"));
+        assert_eq!(cache.get(&raw, CodeCacheType::EsModule, 5), None);
+    }
+
+    #[test]
+    fn canonicalized_specifier_matches_symlinked_root() {
+        // macOS hands out /var/folders tempdirs that canonicalize to
+        // /private/var; a root spelled one way must match specifiers spelled
+        // the other.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/m.js"), b"export {}").unwrap();
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+
+        let store = dir.path().join("cc");
+        // Cache constructed with the SPELLED root; specifier uses CANONICAL.
+        let cache = FsCodeCache::with_roots(store.clone(), vec![root.clone()]);
+        let canon_url = Url::from_file_path(canon_root.join("src/m.js")).unwrap();
+        let spelled_url = Url::from_file_path(root.join("src/m.js")).unwrap();
+
+        cache.put(&canon_url, CodeCacheType::EsModule, 3, b"bc");
+        assert_eq!(
+            cache
+                .get(&spelled_url, CodeCacheType::EsModule, 3)
+                .as_deref(),
+            Some(b"bc".as_slice()),
+            "spelled and canonical forms of one module share the entry"
+        );
+    }
+
+    #[test]
+    fn cjs_analysis_entries_share_across_worktrees_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("cc");
+        let a = FsCodeCache::with_roots(store.clone(), vec!["/wt-a".into()]);
+        let b = FsCodeCache::with_roots(store, vec!["/wt-b".into()]);
+
+        let hash = a.compute_source_hash("module.exports = {}");
+        let analysis = DenoCjsAnalysis::Esm;
+        a.set_cjs_analysis(&url_of("/wt-a/node_modules/dep/index.cjs"), hash, &analysis);
+        assert!(b
+            .get_cjs_analysis(&url_of("/wt-b/node_modules/dep/index.cjs"), hash)
+            .is_some());
+        // A different source hash misses.
+        let other = NodeAnalysisCacheSourceHash(hash.0 ^ 1);
+        assert!(b
+            .get_cjs_analysis(&url_of("/wt-b/node_modules/dep/index.cjs"), other)
+            .is_none());
+    }
+
+    #[test]
+    fn plain_new_keeps_absolute_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("cc");
+        let plain = FsCodeCache::new(store.clone());
+        plain.put(
+            &url_of("/wt-a/src/x.js"),
+            CodeCacheType::EsModule,
+            9,
+            b"abs",
+        );
+        // Without rel roots, another path never aliases.
+        assert_eq!(
+            plain.get(&url_of("/wt-b/src/x.js"), CodeCacheType::EsModule, 9),
+            None
+        );
+        assert_eq!(
+            plain
+                .get(&url_of("/wt-a/src/x.js"), CodeCacheType::EsModule, 9)
+                .as_deref(),
+            Some(b"abs".as_slice())
+        );
+    }
+
+    #[test]
+    fn nested_root_wins_over_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("cc");
+        // Both the app and a nested package root are registered: the longest
+        // prefix must win so the key is stable however the caller lists them.
+        let a =
+            FsCodeCache::with_roots(store.clone(), vec!["/mono".into(), "/mono/apps/web".into()]);
+        let b = FsCodeCache::with_roots(store, vec!["/mono2/apps/web".into(), "/mono2".into()]);
+        a.put(
+            &url_of("/mono/apps/web/src/a.ts"),
+            CodeCacheType::EsModule,
+            4,
+            b"x",
+        );
+        // Rel to the NESTED root ("src/a.ts") in both caches, whatever the
+        // vec order, so the entry is shared.
+        assert_eq!(
+            b.get(
+                &url_of("/mono2/apps/web/src/a.ts"),
+                CodeCacheType::EsModule,
+                4
+            )
+            .as_deref(),
+            Some(b"x".as_slice())
+        );
+    }
+
+    // The store is every app's: two apps' own modules at one relative path
+    // are two sources, told apart by the package name, and each keeps its
+    // entry (neither boot evicts the other's) while an edit still overwrites
+    // its app's in place; a worktree of an app shares its entries; a
+    // dependency's file at one relative path is one entry under any app,
+    // which an upgrade overwrites in place.
+    #[test]
+    fn own_modules_of_two_apps_coexist_and_a_dependency_stays_one_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("cc");
+        let app = |name: &str, at: &str| {
+            let root = dir.path().join(at);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(
+                root.join("package.json"),
+                format!("{{\"name\":\"{name}\"}}"),
+            )
+            .unwrap();
+            root
+        };
+        let (blog_root, shop_root, wt_root) = (
+            app("blog", "apps/blog"),
+            app("shop", "apps/shop"),
+            app("blog", "wt/blog"),
+        );
+        let blog = FsCodeCache::with_roots(store.clone(), vec![blog_root.clone()]);
+        let shop = FsCodeCache::with_roots(store.clone(), vec![shop_root.clone()]);
+        let wt = FsCodeCache::with_roots(store.clone(), vec![wt_root.clone()]);
+        let main = |root: &Path| url_of(root.join("src/main.tsx").to_str().unwrap());
+        let dep = |root: &Path| url_of(root.join("node_modules/dep/index.js").to_str().unwrap());
+        blog.put(&main(&blog_root), CodeCacheType::EsModule, 1, b"blog");
+        shop.put(&main(&shop_root), CodeCacheType::EsModule, 2, b"shop");
+        assert_eq!(
+            blog.get(&main(&blog_root), CodeCacheType::EsModule, 1)
+                .as_deref(),
+            Some(b"blog".as_slice()),
+            "shop's boot evicted blog's entry"
+        );
+        assert_eq!(
+            shop.get(&main(&shop_root), CodeCacheType::EsModule, 2)
+                .as_deref(),
+            Some(b"shop".as_slice())
+        );
+        // A worktree of blog, same source: blog's entry.
+        assert_eq!(
+            wt.get(&main(&wt_root), CodeCacheType::EsModule, 1)
+                .as_deref(),
+            Some(b"blog".as_slice())
+        );
+        // An edit in blog overwrites blog's slot, nobody else's.
+        blog.put(&main(&blog_root), CodeCacheType::EsModule, 3, b"blog2");
+        assert_eq!(
+            blog.get(&main(&blog_root), CodeCacheType::EsModule, 1),
+            None
+        );
+        assert_eq!(
+            shop.get(&main(&shop_root), CodeCacheType::EsModule, 2)
+                .as_deref(),
+            Some(b"shop".as_slice())
+        );
+        // A dependency file: one slot under any app, overwritten by the next
+        // version.
+        blog.put(&dep(&blog_root), CodeCacheType::EsModule, 10, b"v1");
+        shop.put(&dep(&shop_root), CodeCacheType::EsModule, 11, b"v2");
+        assert_eq!(
+            blog.get(&dep(&blog_root), CodeCacheType::EsModule, 10),
+            None,
+            "the older dependency bytes were overwritten"
+        );
+        assert_eq!(
+            blog.get(&dep(&blog_root), CodeCacheType::EsModule, 11)
+                .as_deref(),
+            Some(b"v2".as_slice())
+        );
+        flush_at_exit();
+        let entries = std::fs::read_dir(&store)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".bin"))
+            .count();
+        assert_eq!(
+            entries, 3,
+            "two own-module entries and one dependency entry"
         );
     }
 }

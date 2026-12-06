@@ -120,6 +120,31 @@ oj lint --fix src          # oxlint's own flags pass through
 
 oxlint comes from the project (`node_modules/.bin/oxlint`, from the current directory up; `OJ_OXLINT_PATH` names another). A project that runs oxlint itself can point it at oj instead: `OXLINT_TSGOLINT_PATH=$(which oj) oxlint --type-aware`.
 
+## The oj store
+
+`oj dev --store` keeps what a dev server builds in a per-user store, so a second worktree of the app, a second app on the same dependencies or a fresh sandbox starts warm instead of compiling what already exists on the machine. The idea, and why a per-user content-addressed store is the right shape for ephemeral sandboxes and agents, is in [JavaScript tooling for a world of ephemeral sandboxes](https://rapha.land/javascript-tooling-for-a-world-of-ephemeral-sandboxes/).
+
+```sh
+oj dev --store                                   # the store at $XDG_CACHE_HOME/oj/store (else ~/.cache/oj/store)
+oj dev --store=/srv/oj-store                     # a directory of your choosing (also OJ_STORE_DIR)
+oj store serve --port 5399                       # an HTTP substituter over the same store (--dir for another)
+oj store verify [root]                           # two sessions on the store: compile, then hit and recompile every entry; exit 1 if any differs
+OJ_STORE_REMOTE=http://host:5399 oj dev --store  # read through to it; OJ_STORE_PUSH=1 also pushes
+```
+
+How it works:
+
+- `--store` is the one switch: it sets `OJ_STORE_DIR` for the server and every child process, and `oj dev` without it clears an inherited `OJ_STORE_DIR` for itself and its children. A plain `oj dev` writes nothing outside the app, computes no store keys and traces no plugin reads.
+- A key covers the tool build (version plus a digest of its sources), the dependency epoch (lockfiles, patch files by content, package.json), the config graph, every tsconfig at the root, the PostCSS config and browserslist, the resolver settings, the root's place in its workspace, and the manifests and entry files of packages linked into `node_modules` from outside it (a workspace plugin). A stylesheet's `@import`ed files, the paths an import was looked for at first, and what its PostCSS plugins read or list are verified like a plugin's side reads.
+- An entry is named by content, never by path: the module's source and every input that shapes its output (the compile mode and import stamps, the lockfiles, every `tsconfig*.json`, the config file and the files it imports, the PostCSS config, the env it inlines) hashed under a worktree-independent key. Paths inside an artifact are root-relative (`/src/App.tsx`) or workspace-relative (`/@fs/@mono/<rel>`), so two checkouts compute the same name and serve the same bytes, sourcemaps included. An artifact that still names a checkout (an import from outside the workspace) stays in that app's own cache.
+- A warm hit is verified before it is served: the side files a plugin read while transforming (recorded through `node:fs` and the engine's file system) and the files an `import.meta.glob` expanded to are digested again, and a mismatch, a file that appeared or one that moved is a miss, never a stale serve. Plugins that collect state from every transform (UnoCSS's shape) keep app modules out of the store for the session.
+- It holds the compiled module cache, the V8 bytecode cache of the plugin host, the TanStack Start client bundle (a cold worktree restores the generation its sources hash to) and the dependency URL ledger, so two checkouts bundling the same dependency bytes mint the same `/@oj-deps/...?v=` URLs.
+- Writes are atomic and write-once: two servers on one store, or two pushers of one key, leave one whole entry and never a torn one. Temp files are created exclusively (never through a planted symlink). A store that cannot be written costs sharing, not correctness. A corrupt or foreign entry is dropped on read.
+- The store directory is a trust boundary: it is created with mode 0700, and one owned by another user or writable by group or others is refused with one line on stderr (the server runs with its own cache instead). Entries are not signed; whoever can write the directory, or holds the wire's write token, decides what every reader serves.
+- It is a cache with a budget: the modules directory is kept under 2 GiB (oldest entries first, once per boot, off the boot path) and temp files of killed processes are swept after an hour; the plugin host's bytecode directory has a 1 GiB budget when shared; the Start bundle store keeps a window of generations per app and config, protected by per-process pins that a running server refreshes every ten minutes and that lapse an hour after the process is gone.
+- `oj store serve` publishes a store over HTTP with read and write bearer tokens (`OJ_STORE_READ_TOKEN`, `OJ_STORE_WRITE_TOKEN`; a dev server sends `OJ_STORE_TOKEN`), under a byte quota (`--max-bytes`, 10 GiB by default; a write past it is a 507). It stores only entries it could serve (relocatable module JSON; anything else is a 422), and `DELETE` under the write token purges a key. A dev server asks it only on a local miss of an unstamped key, at most 16 requests at a time, with a 2 s connect and 5 s fetch timeout; an answer slower than 500 ms counts as a failure, three in a row stop the asking, and after 30 s one probe decides whether to resume. With the store, a dependency bundle's committed URL version is derived from its bytes, so two machines that bundled the same bytes mint the same URLs and share the modules compiled against them. Pushes are queued (256 entries or 64 MiB; a full queue drops) and carry the module's source map with `sourcesContent`, so push only to a substituter as private as the checkout. A push the substituter refuses (409) carries the held entry's digest in `oj-store-digest`: the same bytes lost a race, other bytes under the same key are a compile of the same inputs that did not reproduce, which both sides count and log by module.
+- `oj store verify [ROOT]` is the store's rebuild-and-compare (Nix's `--check` for module entries): a first session compiles and persists every module the crawl reaches, a second hits every entry, recompiles it anyway and compares what a browser would receive. A module whose recompile differs is reported with the plugins that ran, the fresh output is served, the entry on disk stands, and the command exits 1. Modules the store never shares (a collector plugin's app modules, entries over the trace-row budget) are counted as compiled afresh; with `OJ_STORE_REMOTE` and `OJ_STORE_PUSH`, entries the substituter already held with other bytes are reported too.
+
 ## Quickstart
 
 Install the CLI from crates.io, then run `oj` in any app:
@@ -189,6 +214,7 @@ Production builds (`oj build` vs `vite build`) produce the same output on the 10
 - [vitejs/vite-plugin-react](https://github.com/vitejs/vite-plugin-react): the Fast Refresh glue semantics oj replicates
 - [vite/packages/vite/src/node/server](https://github.com/vitejs/vite/tree/main/packages/vite/src/node/server): HMR propagation, `import.meta.hot` protocol
 - [rolldown/rolldown](https://github.com/rolldown/rolldown): plugin hook filters, the prod linker oj embeds
+- [JavaScript tooling for a world of ephemeral sandboxes](https://rapha.land/javascript-tooling-for-a-world-of-ephemeral-sandboxes/): the design brief for the oj store
 
 ## Misc
 

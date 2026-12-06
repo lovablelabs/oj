@@ -81,8 +81,8 @@ pub struct OptimizedDeps {
     rx: watch::Receiver<Option<Arc<DepMap>>>,
     dir: PathBuf,
     /// The session's base version: the persisted one on a warm boot, else
-    /// the prebundle hash salted with the session, so stale immutable entries
-    /// never share a URL. Empty when disabled.
+    /// the prebundle hash, salted per process when there is no ledger (see
+    /// [`DepLedger`]). Empty when disabled.
     version: String,
     rerun: Option<Arc<RerunState>>,
     link_memo: LinkMemo,
@@ -101,9 +101,14 @@ type OnCommit = Box<dyn Fn(&[String]) + Send + Sync>;
 struct RerunState {
     /// Base prebundle hash, the seed of every browser version.
     hash: String,
-    /// Vite's sessionTimestamp: salts every version this optimizer mints, so
-    /// no two sessions serve one immutable URL.
-    session: String,
+    /// Salts every version this optimizer mints: a per-process timestamp,
+    /// Vite's sessionTimestamp, when there is no ledger; empty with one, so
+    /// every store that bundled one plan mints the same URLs (the ledger
+    /// keeps a URL from naming two bundles, see [`DepLedger`]).
+    epoch: String,
+    /// What each URL already served; `None` leaves the epoch alone to keep
+    /// URLs unique.
+    ledger: Option<DepLedger>,
     tx: watch::Sender<Option<Arc<DepMap>>>,
     /// Every serve-time-discovered dep with its provisional meta (the version
     /// its URLs were first served under); persists across reruns.
@@ -138,20 +143,21 @@ pub enum DepServe {
     Outdated,
 }
 
-/// A discovery's URL version: the base key, this optimizer's session, and the
+/// A discovery's URL version: the base key, the optimizer's epoch, and the
 /// (sorted) discovered set, so chunks that change can never be served under a
-/// URL a page already holds (Vite's getDiscoveredBrowserHash). The session is
-/// Vite's sessionTimestamp: URLs are `immutable`, and a later session (a
-/// restart, a cleared cache) may bundle other bytes under the same set.
+/// URL a page already holds (Vite's getDiscoveredBrowserHash). URLs are
+/// `immutable`, and a later session (a restart, a cleared cache) may bundle
+/// other bytes under the same set: the epoch, or with a ledger its records,
+/// keep any URL from ever naming two bundles.
 fn browser_hash<'a>(
     hash: &str,
-    session: &str,
+    epoch: &str,
     discovered: impl Iterator<Item = &'a String>,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(hash.as_bytes());
     hasher.update(b"\0");
-    hasher.update(session.as_bytes());
+    hasher.update(epoch.as_bytes());
     for dep in discovered {
         hasher.update(b"\0");
         hasher.update(dep.as_bytes());
@@ -165,6 +171,150 @@ fn session_timestamp() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos().to_string())
         .unwrap_or_default()
+}
+
+/// Which bytes every dep URL has served, so versions can be content-derived
+/// instead of per session. Vite salts every version with a per-process
+/// sessionTimestamp because its URLs are cached `immutable`: a restart that
+/// rebundled other bytes under an old URL would leave browsers on the old
+/// ones. That also makes every worktree mint its own URLs, and the dep
+/// version salts every persistent module-cache key, so no two worktrees
+/// could ever share a compiled module. The ledger gives the same guarantee
+/// without the per-process salt: versions come from the inputs alone (the
+/// prebundle hash and the dependency names, as Vite's committed
+/// browserHash), so every store that bundled one plan mints one URL and the
+/// compiles keyed on it are one entry everywhere (a fresh sandbox's keys
+/// agree with a substituter's); each URL is recorded write-once with its
+/// file's content hash, and a commit whose bytes disagree with a recorded
+/// URL re-mints a version from the bytes (and reloads, as a contradicted
+/// plan does).
+struct DepLedger {
+    dir: PathBuf,
+    /// The pre-bundle directory: the bytes a URL serves are its file's.
+    deps: PathBuf,
+}
+
+impl DepLedger {
+    /// The ledger under `dir`, the shared oj store's, so worktrees share
+    /// URLs. `None` when it cannot be written.
+    fn open(dir: PathBuf, deps: PathBuf) -> Option<Self> {
+        std::fs::create_dir_all(&dir).ok()?;
+        // Writable, or there is no ledger (a per-process epoch then).
+        let probe = dir.join(format!("probe-{}", oj_cache::integrity::temp_tag()));
+        std::fs::write(&probe, b"").ok()?;
+        let _ = std::fs::remove_file(&probe);
+        Some(Self { dir, deps })
+    }
+
+    /// The store's ledger for an app's `deps` dir. Without the store there
+    /// is no ledger: a session mints its own versions (Vite's
+    /// sessionTimestamp) and never re-reads a bundle to vouch for its bytes.
+    fn in_store(deps: &Path) -> Option<Self> {
+        Self::open(
+            oj_cache::store::store_root()?.join("dep-ledger"),
+            deps.to_path_buf(),
+        )
+    }
+
+    /// The hash of the bytes `meta`'s URL serves, its bundled file's. Vite's
+    /// `fileHash` (the entry's name and imports) is not one: an edited
+    /// dependency bundles to other bytes under the same name. `None` for a
+    /// file not written yet (a provisional entry, a failed run).
+    fn bytes_hash(&self, meta: &DepMeta) -> Option<String> {
+        let bytes = std::fs::read(self.deps.join(&meta.file)).ok()?;
+        Some(blake3::hash(&bytes).to_hex().to_string())
+    }
+
+    /// Records that `/@oj-deps/<file>?v=<version>` serves bytes hashing to
+    /// `file_hash`, or checks that it already did.
+    fn agrees(&self, version: &str, file: &str, file_hash: &str) -> bool {
+        let dir = self.dir.join(version);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return false;
+        }
+        let path = dir.join(&blake3::hash(file.as_bytes()).to_hex()[..16]);
+        write_once(&path, file_hash.as_bytes())
+            && std::fs::read(&path).is_ok_and(|b| b == file_hash.as_bytes())
+    }
+}
+
+/// Creates `path` holding `bytes` unless it exists: written aside and hard
+/// linked into place, so a reader never sees a partial file and the first
+/// writer wins. False only when neither this write nor an earlier one landed.
+/// The aside file is created new under a name with a per-process counter
+/// and a random part (`integrity::temp_tag`): two threads of one process
+/// never share it, and nothing else that can write the shared store can
+/// plant a symlink at it to be written through.
+fn write_once(path: &Path, bytes: &[u8]) -> bool {
+    if path.is_file() {
+        return true;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", oj_cache::integrity::temp_tag()));
+    let linked = oj_cache::integrity::write_new(&tmp, bytes).is_ok()
+        && match std::fs::hard_link(&tmp, path) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::AlreadyExists,
+        };
+    let _ = std::fs::remove_file(&tmp);
+    linked
+}
+
+/// Whether the ledger agrees with every bundled entry of `map` under the
+/// version its URL carries (provisional entries have no bytes yet).
+fn ledger_agrees(rerun: &RerunState, map: &DepMap) -> bool {
+    let Some(ledger) = &rerun.ledger else {
+        return true;
+    };
+    map.values()
+        .filter(|meta| !meta.file_hash.is_empty())
+        .all(|meta| {
+            let version = url_version(&meta.url);
+            let Some(bytes) = ledger.bytes_hash(meta) else {
+                return true;
+            };
+            version.is_empty() || ledger.agrees(version, &meta.file, &bytes)
+        })
+}
+
+/// Moves every URL of `map` to a version derived from its bytes that the
+/// ledger agrees with: two worktrees that hit the same disagreement re-mint
+/// the same version. A ledger that never agrees (unwritable) falls back to a
+/// per-process version, unique by construction.
+fn remint(rerun: &RerunState, base: &str, map: &mut DepMap) -> String {
+    let bytes: std::collections::BTreeSet<String> = map
+        .iter()
+        .map(|(dep, meta)| {
+            let hash = rerun
+                .ledger
+                .as_ref()
+                .and_then(|l| l.bytes_hash(meta))
+                .unwrap_or_else(|| meta.file_hash.clone());
+            format!("{dep}\0{hash}")
+        })
+        .collect();
+    let restamp = |map: &mut DepMap, version: &str| {
+        for meta in map.values_mut() {
+            meta.url = dep_url(&meta.file, version);
+        }
+    };
+    for attempt in 0..4 {
+        let version = browser_hash(
+            &format!("{base}+bytes{attempt}"),
+            &rerun.epoch,
+            bytes.iter(),
+        );
+        restamp(map, &version);
+        if ledger_agrees(rerun, map) {
+            return version;
+        }
+    }
+    let version = browser_hash(
+        &format!("{base}+session"),
+        &session_timestamp(),
+        bytes.iter(),
+    );
+    restamp(map, &version);
+    version
 }
 
 /// Vite's `moduleListContains`: an exclude entry names the dep or a parent path.
@@ -619,7 +769,7 @@ impl OptimizedDeps {
             );
             // Hashing the set it joins (sorted, so registration order is
             // moot): Vite's getDiscoveredBrowserHash over known + missing.
-            let version = browser_hash(&r.hash, &r.session, discovered.keys());
+            let version = browser_hash(&r.hash, &r.epoch, discovered.keys());
             let meta = DepMeta {
                 url: dep_url(&file, &version),
                 file,
@@ -719,38 +869,70 @@ impl OptimizedDeps {
         input: OptimizeInput,
         host: Option<Arc<crate::plugins::PluginHost>>,
         rolldown: &tokio::runtime::Handle,
+        store: bool,
     ) -> Self {
         let dir = oj_cache::cache_root(root).join("deps");
         let hash = lockfile_hash(root, version, &input);
-        let session = session_timestamp();
+        let ledger = if store {
+            DepLedger::in_store(&dir)
+        } else {
+            None
+        };
+        let epoch = if ledger.is_some() {
+            String::new()
+        } else {
+            session_timestamp()
+        };
         let (tx, rx) = watch::channel(None);
 
         // optimizeDeps.force: ignore any cached pre-bundle and always rebuild.
-        let cached = (!input.force).then(|| load_manifest(&dir, &hash)).flatten();
+        let mut cached = (!input.force).then(|| load_manifest(&dir, &hash)).flatten();
+        let manifest_version = cached.as_ref().map(|m| m.browser_hash.clone());
         // A cached manifest restores the previous session's discovered deps
         // (already committed in its map) and the version they were served under.
-        let (initial_discovered, initial_version) = match &cached {
+        let (initial_discovered, initial_version) = match &mut cached {
             Some(m) => {
-                let seeded = m
+                let mut seeded: std::collections::BTreeMap<String, DepMeta> = m
                     .discovered
                     .iter()
                     .filter_map(|d| m.map.get(d).map(|meta| (d.clone(), meta.clone())))
                     .collect();
-                (seeded, m.browser_hash.clone())
+                let version = if ledger.is_some() {
+                    // With a ledger the version is the inputs' alone, whoever
+                    // wrote the manifest: a session without the store (or
+                    // an older tool) stamped its own, and keeping it would
+                    // key this checkout's compiles apart from every other
+                    // checkout's for as long as the lockfile stands. The
+                    // ledger vouches for the bytes below, as it does for a
+                    // commit's.
+                    let canonical = browser_hash(&hash, &epoch, seeded.keys());
+                    if canonical != m.browser_hash {
+                        for meta in m.map.values_mut().chain(seeded.values_mut()) {
+                            meta.url = dep_url(&meta.file, &canonical);
+                        }
+                    }
+                    canonical
+                } else {
+                    m.browser_hash.clone()
+                };
+                (seeded, version)
             }
             // Vite's initDepsOptimizerMetadata: a cold session's base
-            // version is salted too, since a source edit can change the dep
-            // set (and the bytes) without changing the hash.
+            // version is salted too (with the epoch, when there is one),
+            // since a source edit can change the dep set (and the bytes)
+            // without changing the hash; the ledger's check catches bytes
+            // that moved.
             None => (
                 std::collections::BTreeMap::new(),
-                browser_hash(&hash, &session, std::iter::empty()),
+                browser_hash(&hash, &epoch, std::iter::empty()),
             ),
         };
         let base_version = initial_version.clone();
         let (wake, mut wake_rx) = tokio::sync::mpsc::unbounded_channel();
         let rerun = Arc::new(RerunState {
             hash: hash.clone(),
-            session,
+            epoch,
+            ledger,
             tx,
             discovered: std::sync::Mutex::new(initial_discovered),
             pending: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -772,7 +954,29 @@ impl OptimizedDeps {
             let rolldown = rolldown.clone();
             tokio::spawn(async move {
                 match cached_map {
-                    Some(map) => {
+                    Some(mut map) => {
+                        // The ledger must agree with the bytes this checkout
+                        // serves under the manifest's URLs, as it must with a
+                        // commit's: bytes it has seen under another version
+                        // re-mint. A version the manifest did not hold is
+                        // written back, so the next session starts from it.
+                        if rerun.ledger.is_some() {
+                            let mut version = rerun.browser_version.read().unwrap().clone();
+                            if !ledger_agrees(&rerun, &map) {
+                                version =
+                                    remint(&rerun, &format!("{}+committed", rerun.hash), &mut map);
+                                let mut discovered = rerun.discovered.lock().unwrap();
+                                for meta in discovered.values_mut() {
+                                    meta.url = dep_url(&meta.file, &version);
+                                }
+                                *rerun.browser_version.write().unwrap() = version.clone();
+                            }
+                            if manifest_version.as_deref() != Some(version.as_str()) {
+                                let names: Vec<String> =
+                                    rerun.discovered.lock().unwrap().keys().cloned().collect();
+                                write_manifest(&dir, &hash, &version, names.iter(), &map);
+                            }
+                        }
                         let _ = rerun.tx.send(Some(Arc::new(map)));
                     }
                     None => {
@@ -879,21 +1083,24 @@ impl OptimizedDeps {
 /// URL moves to a new version, so no compile key still matches a module
 /// compiled against the plan, and the page reloads,
 /// Vite's "optimized dependencies changed". Vite's committed browserHash is
-/// unsalted; this one keeps the session salt, so a later session's
-/// contradicted plan never lands on this URL either. `persist` gets the bundled entries and
-/// their version before the commit releases any held request, as Vite's
-/// commit writes the metadata before resolving the processing promise.
+/// unsalted, and so is this one with a ledger (every store commits one plan
+/// under one URL); without one it keeps the session salt, so a later
+/// session's contradicted plan never lands on this URL either. Bytes the
+/// ledger has seen under another URL's version re-mint and reload the same
+/// way. `persist` gets the bundled entries and their version before the
+/// commit releases any held request, as Vite's commit writes the metadata
+/// before resolving the processing promise.
 fn commit_initial(
     rerun: &RerunState,
     mut map: DepMap,
     planned: Option<DepMap>,
     persist: impl FnOnce(&DepMap, &str),
 ) {
-    let changed = planned.as_ref().is_some_and(|plan| !same_plan(plan, &map));
-    let version = if changed {
+    let mut changed = planned.as_ref().is_some_and(|plan| !same_plan(plan, &map));
+    let mut version = if changed {
         let version = browser_hash(
             &format!("{}+committed", rerun.hash),
-            &rerun.session,
+            &rerun.epoch,
             map.keys(),
         );
         for meta in map.values_mut() {
@@ -913,6 +1120,11 @@ fn commit_initial(
         }
         rerun.browser_version.read().unwrap().clone()
     };
+    if !ledger_agrees(rerun, &map) {
+        version = remint(rerun, &format!("{}+committed", rerun.hash), &mut map);
+        *rerun.browser_version.write().unwrap() = version.clone();
+        changed = true;
+    }
     persist(&map, &version);
     {
         let mut pending = rerun.pending.lock().unwrap();
@@ -1019,7 +1231,7 @@ async fn rerun_once(
         return;
     }
     let names: std::collections::BTreeSet<String> = provisional.keys().cloned().collect();
-    let candidate = browser_hash(hash, &rerun.session, names.iter());
+    let candidate = browser_hash(hash, &rerun.epoch, names.iter());
     let Some(new_map) = run_optimizer(
         root, dir, input, host, rolldown, &names, &candidate, true, None,
     )
@@ -1111,7 +1323,7 @@ async fn rerun_once(
             p.remove(dep);
         }
     }
-    let final_map: DepMap = if needs_reload {
+    let mut final_map: DepMap = if needs_reload {
         // Every URL moves to the batch version, this batch's own deps
         // included (parse stamped it already): exactly Vite's commitProcessing
         // on needsReload, where each entry carries the new browserHash, an
@@ -1133,11 +1345,17 @@ async fn rerun_once(
             })
             .collect()
     };
-    let bv = if needs_reload {
+    let mut bv = if needs_reload {
         candidate.clone()
     } else {
         rerun.browser_version.read().unwrap().clone()
     };
+    // Bytes some earlier session served under one of these URLs: every URL
+    // moves to a version of these bytes, and the page reloads.
+    if !ledger_agrees(rerun, &final_map) {
+        bv = remint(rerun, hash, &mut final_map);
+        needs_reload = true;
+    }
     // The manifest holds only bundled entries (a provisional one points at a
     // file that does not exist yet, which would void the warm boot); the
     // committed map additionally carries every still-pending provisional
@@ -1290,8 +1508,10 @@ const LOCKFILES: &[(&str, Option<&str>)] = &[
 ];
 
 /// Fold every lockfile in the nearest ancestor directory that has one (Vite's
-/// lookupFile), plus its patch-package dir mtime, into `hasher`.
-fn hash_lockfiles(root: &Path, hasher: &mut blake3::Hasher) {
+/// lookupFile), plus the patch files beside it by name and content (Vite
+/// hashes the patches dir's mtime, which differs per checkout and would keep
+/// two worktrees of one app from sharing a single entry), into `hasher`.
+pub(crate) fn hash_lockfiles(root: &Path, hasher: &mut blake3::Hasher) {
     let mut dir = Some(root);
     while let Some(d) = dir {
         let mut found = false;
@@ -1301,14 +1521,7 @@ fn hash_lockfiles(root: &Path, hasher: &mut blake3::Hasher) {
                 hasher.update(name.as_bytes());
                 hasher.update(&bytes);
                 if let Some(patches) = patches {
-                    if let Ok(meta) = std::fs::metadata(d.join(patches)) {
-                        if meta.is_dir() {
-                            if let Ok(mtime) = meta.modified() {
-                                hasher.update(b"\0p");
-                                hasher.update(format!("{mtime:?}").as_bytes());
-                            }
-                        }
-                    }
+                    hash_patch_files(&d.join(patches), hasher);
                 }
             }
         }
@@ -1316,6 +1529,27 @@ fn hash_lockfiles(root: &Path, hasher: &mut blake3::Hasher) {
             return;
         }
         dir = d.parent();
+    }
+}
+
+/// The files of a patch directory (`patches/`, patch-package's and pnpm's),
+/// sorted by name, each with its content.
+fn hash_patch_files(dir: &Path, hasher: &mut blake3::Hasher) {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    for file in files {
+        if let Ok(bytes) = std::fs::read(&file) {
+            hasher.update(b"\0p");
+            hasher.update(file.file_name().unwrap_or_default().as_encoded_bytes());
+            hasher.update(b"\0");
+            hasher.update(&bytes);
+        }
     }
 }
 
@@ -1344,6 +1578,18 @@ fn lockfile_hash(root: &Path, version: &str, input: &OptimizeInput) -> String {
     hasher.update(input.mode.as_bytes());
     hasher.update(b"\0node_env=");
     hasher.update(input.node_env.as_bytes());
+    let workspace = crate::rewrite::workspace_of(root);
+    // Entries and build inputs are absolute paths when a plugin resolves
+    // them (a Start plugin's client entry): the worktree-independent
+    // spelling, like an alias target's, so two checkouts of one app key one
+    // prebundle, mint one dep version and share the modules compiled against
+    // it. A name or a glob passes through unchanged.
+    let relocate = |list: &Vec<String>| -> Vec<String> {
+        list.iter()
+            .map(|entry| oj_cache::store::salt_key(root, &workspace, Path::new(entry)))
+            .collect()
+    };
+    let (entries, build_inputs) = (relocate(&input.entries), relocate(&input.build_inputs));
     // Fold the optimizer config into the key so include/exclude/entries/dedupe/alias
     // changes invalidate a stale prebundle.
     hash_tagged_lists(
@@ -1351,8 +1597,8 @@ fn lockfile_hash(root: &Path, version: &str, input: &OptimizeInput) -> String {
         &[
             (b"\0i", &input.include),
             (b"\0x", &input.exclude),
-            (b"\0e", &input.entries),
-            (b"\0b", &input.build_inputs),
+            (b"\0e", &entries),
+            (b"\0b", &build_inputs),
             (b"\0d", &input.dedupe),
             (b"\0n", &input.needs_interop),
             (b"\0p", &input.plugin_names),
@@ -1365,7 +1611,11 @@ fn lockfile_hash(root: &Path, version: &str, input: &OptimizeInput) -> String {
         hasher.update(b"\0a");
         hasher.update(find.as_bytes());
         hasher.update(b"=");
-        hasher.update(replacement.as_bytes());
+        // Alias targets are absolute paths inside the app or, in a monorepo,
+        // a workspace sibling: hash the worktree-independent spelling so the
+        // same vite.config in two worktrees yields one prebundle key.
+        hasher
+            .update(oj_cache::store::salt_key(root, &workspace, Path::new(replacement)).as_bytes());
     }
     hasher.update(
         format!(
@@ -1592,6 +1842,43 @@ mod tests {
         }
     }
 
+    // The dep ledger is written from more than one thread of a process (two
+    // optimizer runs committing at once): each gets its own aside file, one
+    // record lands, and no aside file is left behind.
+    #[test]
+    fn the_ledger_writes_a_record_once_from_many_threads_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record");
+        let writers: Vec<_> = (0..16u8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || write_once(&path, &[i; 64]))
+            })
+            .collect();
+        for w in writers {
+            assert!(w.join().unwrap(), "every writer sees a record landed");
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            bytes.len() == 64 && bytes.iter().all(|b| *b == bytes[0]),
+            "one writer's whole record, never a mix"
+        );
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["record"], "no aside file left: {names:?}");
+        // The aside name is not a function of the pid and the clock alone.
+        let symlinked = dir.path().join("planted");
+        std::os::unix::fs::symlink(dir.path().join("victim"), &symlinked).unwrap();
+        assert!(
+            oj_cache::integrity::write_new(&symlinked, b"x").is_err(),
+            "a planted link is refused, not written through"
+        );
+        assert!(!dir.path().join("victim").exists());
+    }
+
     // Vite's pkg.main fallback: "main" is appended last so a dep that resolves
     // in the dev server never fails the prebundle under a Vite-shaped list.
     #[test]
@@ -1778,12 +2065,17 @@ mod tests {
         let installed = key();
         assert_ne!(bare, installed, "node_modules/.package-lock.json");
 
-        // patch-package: a `patches/` directory next to an npm lockfile is part
-        // of the key (Vite's checkPatchesDir), so re-patching a dep re-bundles.
+        // patch-package: the patch files next to an npm lockfile are part of
+        // the key by content (Vite's checkPatchesDir keys the dir's mtime),
+        // so re-patching a dep re-bundles and an empty dir changes nothing.
         std::fs::create_dir_all(root.join("patches")).unwrap();
+        assert_eq!(installed, key(), "an empty patches dir is no input");
+        std::fs::write(root.join("patches/dep+1.0.0.patch"), "--- a\n+++ b\n").unwrap();
         let patched = key();
-        assert_ne!(installed, patched, "patches dir");
+        assert_ne!(installed, patched, "a patch file");
         assert_eq!(patched, key(), "deterministic while nothing changes");
+        std::fs::write(root.join("patches/dep+1.0.0.patch"), "--- a\n+++ c\n").unwrap();
+        assert_ne!(patched, key(), "a patch's content");
     }
 
     #[test]
@@ -1895,7 +2187,8 @@ mod tests {
         let (wake, _wake_rx) = tokio::sync::mpsc::unbounded_channel();
         let rerun = Arc::new(RerunState {
             hash: "testhash".into(),
-            session: session_timestamp(),
+            epoch: session_timestamp(),
+            ledger: None,
             tx,
             discovered: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             pending: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1980,10 +2273,11 @@ mod tests {
     }
 
     #[test]
-    fn a_later_session_never_reuses_a_discovered_url() {
+    fn without_a_ledger_a_later_session_never_reuses_a_discovered_url() {
         // Same hash, same discovered set, a new optimizer (a restart, or a
         // boot after the cache was cleared): its bundle may differ, and the
-        // first session's URL is cached immutable, so the URL must differ.
+        // first session's URL is cached immutable. With no ledger to vouch
+        // for the bytes, the URL must differ.
         let first = test_deps(true, vec![]);
         let url = first
             .register_missing("date-fns/locale", false)
@@ -2072,7 +2366,7 @@ mod tests {
             two,
             browser_hash("hash", "s1", set(&["dayjs", "lodash"]).iter())
         );
-        // Vite's sessionTimestamp: another session never mints the same URL.
+        // Another epoch never mints the same URL.
         assert_ne!(base, browser_hash("hash", "s2", set(&[]).iter()));
         assert_ne!(
             two,
@@ -2423,6 +2717,191 @@ mod tests {
         }
     }
 
+    /// The bytes `file` serves under a `ledgered_deps(dir)` optimizer.
+    fn bundled_bytes(dir: &Path, file: &str, bytes: &str) {
+        let deps = dir.join("deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        std::fs::write(deps.join(file), bytes).unwrap();
+    }
+
+    /// A test optimizer whose ledger lives in `dir`.
+    fn ledgered_deps(dir: &Path) -> OptimizedDeps {
+        let mut deps = test_deps(true, vec![]);
+        let r = Arc::get_mut(deps.rerun.as_mut().unwrap()).unwrap();
+        r.ledger = DepLedger::open(dir.to_path_buf(), dir.join("deps"));
+        r.epoch = String::new();
+        deps
+    }
+
+    // Every worktree on one store records what a URL serves, at once: the
+    // first record wins for everyone, the rest see the disagreement, and no
+    // temp file of a loser is left behind.
+    #[test]
+    fn racing_records_of_one_url_pick_one_hash_for_everyone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = DepLedger::open(dir.path().join("l"), dir.path().join("deps")).unwrap();
+        let hashes: Vec<String> = (0..32).map(|i| format!("{i:04x}")).collect();
+        let won: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for hash in &hashes {
+                let (ledger, won) = (&ledger, &won);
+                s.spawn(move || {
+                    if ledger.agrees("v1", "react.mjs", hash) {
+                        won.lock().unwrap().push(hash.clone());
+                    }
+                });
+            }
+        });
+        let won = won.into_inner().unwrap();
+        assert_eq!(won.len(), 1, "one record per URL and version: {won:?}");
+        assert!(ledger.agrees("v1", "react.mjs", &won[0]));
+        for hash in hashes.iter().filter(|h| **h != won[0]) {
+            assert!(!ledger.agrees("v1", "react.mjs", hash), "{hash} agreed too");
+        }
+        // Another process on the same ledger sees the same record.
+        let again = DepLedger::open(dir.path().join("l"), dir.path().join("deps")).unwrap();
+        assert!(again.agrees("v1", "react.mjs", &won[0]));
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path().join("l/v1"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn the_ledger_holds_each_url_to_its_first_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = DepLedger::open(dir.path().join("l"), dir.path().join("deps")).unwrap();
+        assert!(
+            ledger.agrees("v1", "react.mjs", "aaaa"),
+            "first sight records"
+        );
+        assert!(ledger.agrees("v1", "react.mjs", "aaaa"), "same bytes agree");
+        assert!(
+            !ledger.agrees("v1", "react.mjs", "bbbb"),
+            "other bytes do not"
+        );
+        assert!(ledger.agrees("v2", "react.mjs", "bbbb"), "per version");
+        assert!(ledger.agrees("v1", "zod.mjs", "bbbb"), "per file");
+        let again = DepLedger::open(dir.path().join("l"), dir.path().join("deps")).unwrap();
+        assert!(
+            !again.agrees("v1", "react.mjs", "bbbb"),
+            "a record lives as long as the ledger"
+        );
+    }
+
+    // Two sessions on one ledger (a restart, another worktree on the same
+    // store) bundling the same bytes mint the same URLs: nothing reloads, and
+    // a compile keyed on the version is shared.
+    #[test]
+    fn same_bytes_keep_their_url_across_sessions_on_one_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let versions: Vec<String> = (0..2)
+            .map(|_| {
+                let deps = ledgered_deps(dir.path());
+                let r = deps.rerun.as_ref().unwrap();
+                let v = browser_hash(&r.hash, &r.epoch, std::iter::empty());
+                *r.browser_version.write().unwrap() = v.clone();
+                let mut plan: DepMap = [("react".to_string(), meta("react.mjs", true))].into();
+                plan.get_mut("react").unwrap().url = dep_url("react.mjs", &v);
+                let mut bundled = plan.clone();
+                bundled.get_mut("react").unwrap().file_hash = "abc".into();
+                bundled_bytes(dir.path(), "react.mjs", "the same bytes");
+                commit_initial(r, bundled, Some(plan), |_, _| {});
+                assert_eq!(
+                    deps.browser_version(),
+                    v,
+                    "a plan the bundle confirms keeps its version"
+                );
+                deps.meta_now("react").unwrap().url
+            })
+            .collect();
+        assert_eq!(versions[0], versions[1]);
+    }
+
+    // Two stores (two ledgers: two machines, or a fresh sandbox and a
+    // substituter) that bundled one plan commit the same URLs, so the
+    // compiles keyed on them are one entry everywhere. Other bytes under a
+    // URL a ledger recorded are that ledger's re-mint (see below).
+    #[test]
+    fn two_ledgers_commit_one_url_for_one_plan() {
+        let commit = |dir: &Path, dep: &str| {
+            let deps = ledgered_deps(dir);
+            let r = deps.rerun.as_ref().unwrap();
+            let v = browser_hash(&r.hash, &r.epoch, std::iter::empty());
+            *r.browser_version.write().unwrap() = v.clone();
+            let file = format!("{dep}.mjs");
+            let mut plan: DepMap = [(dep.to_string(), meta(&file, true))].into();
+            plan.get_mut(dep).unwrap().url = dep_url(&file, &v);
+            let mut bundled = plan.clone();
+            bundled.get_mut(dep).unwrap().file_hash = "abc".into();
+            bundled_bytes(dir, &file, "the same bytes");
+            commit_initial(r, bundled, Some(plan), |_, _| {});
+            deps.meta_now(dep).unwrap().url
+        };
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let url_a = commit(a.path(), "react");
+        let url_b = commit(b.path(), "react");
+        assert_eq!(url_a, url_b, "one plan, one URL on every store");
+    }
+
+    // Vite's sessionTimestamp guarantee, kept by the ledger: other bytes
+    // under a URL an earlier session served (a cleared pre-bundle over an
+    // edited node_modules) move every URL to a version of the new bytes, and
+    // the page reloads.
+    #[test]
+    fn other_bytes_under_a_served_url_remint_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let commit = |file_hash: &str| {
+            let deps = ledgered_deps(dir.path());
+            let r = deps.rerun.as_ref().unwrap();
+            let reloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = Arc::clone(&reloads);
+            let _ = r.on_commit.set(Box::new(move |_| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+            let v = browser_hash(&r.hash, &r.epoch, std::iter::empty());
+            *r.browser_version.write().unwrap() = v.clone();
+            let mut plan: DepMap = [("react".to_string(), meta("react.mjs", true))].into();
+            plan.get_mut("react").unwrap().url = dep_url("react.mjs", &v);
+            let mut bundled = plan.clone();
+            bundled.get_mut("react").unwrap().file_hash = "same-name-hash".into();
+            bundled_bytes(dir.path(), "react.mjs", file_hash);
+            let mut persisted = String::new();
+            commit_initial(r, bundled, Some(plan), |_, version| {
+                persisted = version.to_string();
+            });
+            let url = deps.meta_now("react").unwrap().url;
+            (
+                v,
+                url,
+                persisted,
+                reloads.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        };
+        let (v, first, _, first_reloads) = commit("aaaa");
+        assert_eq!(
+            first,
+            dep_url("react.mjs", &v),
+            "a confirmed plan keeps its version"
+        );
+        assert_eq!(first_reloads, 0, "and nothing reloads");
+        let (_, second, persisted, reloads) = commit("bbbb");
+        assert_ne!(second, first, "a served URL never names other bytes");
+        assert_eq!(
+            second,
+            dep_url("react.mjs", &persisted),
+            "the manifest gets the new version"
+        );
+        assert_eq!(reloads, 1, "modules compiled against the old URL reload");
+        // The re-minted version is the new bytes': a third session with them
+        // lands on it without another re-mint.
+        let (_, third, _, _) = commit("bbbb");
+        assert_eq!(third, second);
+    }
+
     // The bundle confirming the plan commits quietly: the planned deps stop
     // pending, a dep a compile discovered meanwhile keeps its provisional
     // entry for its rerun, and nothing reloads.
@@ -2691,7 +3170,8 @@ mod tests {
         let (wake, _wake_rx) = tokio::sync::mpsc::unbounded_channel();
         let rerun = Arc::new(RerunState {
             hash: "testhash".into(),
-            session: session_timestamp(),
+            epoch: session_timestamp(),
+            ledger: None,
             tx,
             discovered: Default::default(),
             pending: Default::default(),
@@ -2746,5 +3226,51 @@ mod tests {
             );
         });
         assert!(matches!(request.await.unwrap(), DepServe::Ready));
+    }
+}
+
+#[cfg(test)]
+mod relocatable_key_tests {
+    use super::*;
+
+    // A plugin hands the optimizer absolute entries (a Start plugin's client
+    // entry under the app root): two checkouts of one app must still key one
+    // prebundle, or every dep version, and every module compiled against it,
+    // is this checkout's alone. A name or a glob is hashed as written.
+    #[test]
+    fn absolute_entries_under_two_roots_key_one_prebundle() {
+        let make = || {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("package.json"), r#"{"name":"app"}"#).unwrap();
+            dir
+        };
+        let (a, b) = (make(), make());
+        let under = |root: &Path, rel: &[&str]| OptimizeInput {
+            entries: rel
+                .iter()
+                .map(|r| root.join(r).to_string_lossy().into_owned())
+                .collect(),
+            build_inputs: vec![root.join("src/client.tsx").to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        assert_eq!(
+            lockfile_hash(a.path(), "v", &under(a.path(), &["src/main.tsx"])),
+            lockfile_hash(b.path(), "v", &under(b.path(), &["src/main.tsx"])),
+            "the same entries under two roots"
+        );
+        assert_ne!(
+            lockfile_hash(a.path(), "v", &under(a.path(), &["src/main.tsx"])),
+            lockfile_hash(a.path(), "v", &under(a.path(), &["src/other.tsx"])),
+            "another entry is another key"
+        );
+        let glob = |g: &str| OptimizeInput {
+            entries: vec![g.to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            lockfile_hash(a.path(), "v", &glob("src/**/*.html")),
+            lockfile_hash(b.path(), "v", &glob("src/**/*.html")),
+            "a glob is the same key everywhere"
+        );
     }
 }

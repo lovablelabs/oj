@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use oj_js::tracing_fs::ReadLog;
 use oj_js::{EngineConfig, EngineError, JsEngine};
 
 const TAILWIND_JS: &str = include_str!("assets/css-tailwind.mjs");
@@ -44,6 +45,12 @@ pub struct CssEngine {
     /// Rides into every spawned and revived engine, so the debug GC fan-out
     /// keeps reaching this slot across revives.
     registry: Option<oj_js::EngineRegistry>,
+    /// The TracingFs sink of the tailwind engine's isolates (the other kinds
+    /// run on the real fs): a tracked compile opens a window on it, so a
+    /// PostCSS plugin's own reads, declared or not, reach the sheet's trace.
+    /// Off until `set_trace_reads`: a window then never opens and a read in
+    /// the isolate costs one atomic load, as in the plugin host.
+    read_log: std::sync::Arc<ReadLog>,
 }
 
 /// The live engine, generation-stamped so concurrent failures revive once.
@@ -69,6 +76,13 @@ pub struct CssDeps {
     pub files: Vec<PathBuf>,
     /// `(dir, glob)`: the files under `dir` matching `glob`.
     pub dirs: Vec<(PathBuf, String)>,
+    /// What the engine's TracingFs saw while the compile ran, when a
+    /// window was open (the server persists its output): files whose bytes
+    /// or existence a plugin looked at, and directories it listed. Inputs
+    /// of the sheet's trace, not of its graph (a plugin's own sources are
+    /// among them).
+    pub read_files: Vec<PathBuf>,
+    pub read_dirs: Vec<PathBuf>,
 }
 
 impl CssDeps {
@@ -94,6 +108,7 @@ impl CssDeps {
         CssDeps {
             files: paths("deps"),
             dirs,
+            ..CssDeps::default()
         }
     }
 }
@@ -175,7 +190,12 @@ impl CssEngine {
         }
         std::fs::write(&script, js)?;
 
-        let engine = Self::spawn_engine(root, memory_limit_bytes, registry.clone())
+        let read_log = std::sync::Arc::new(ReadLog::default());
+        // Only the tailwind engine runs the app's own code (its PostCSS
+        // plugins); the preprocessors and svelte read nothing a sheet's
+        // declared imports do not already name.
+        let trace_reads = (kind == "tailwind").then(|| std::sync::Arc::clone(&read_log));
+        let engine = Self::spawn_engine(root, memory_limit_bytes, registry.clone(), trace_reads)
             .await
             .map_err(|e| anyhow::anyhow!("cannot start the {kind} engine: {e}"))?;
         Ok(std::sync::Arc::new(CssEngine {
@@ -192,6 +212,7 @@ impl CssEngine {
             last_revive: std::sync::Mutex::new(None),
             postcss_config,
             registry,
+            read_log,
         }))
     }
 
@@ -199,8 +220,10 @@ impl CssEngine {
         root: &Path,
         memory_limit_bytes: usize,
         registry: Option<oj_js::EngineRegistry>,
+        trace_reads: Option<std::sync::Arc<ReadLog>>,
     ) -> Result<JsEngine, EngineError> {
         let config = EngineConfig {
+            trace_reads,
             root: root.to_path_buf(),
             memory_limit_bytes: Some(memory_limit_bytes),
             default_deadline: None,
@@ -234,7 +257,15 @@ impl CssEngine {
         if let Ok(mut last) = self.last_revive.lock() {
             *last = Some(std::time::Instant::now());
         }
-        match Self::spawn_engine(&self.root, self.memory_limit_bytes, self.registry.clone()).await {
+        let trace_reads = (self.kind == "tailwind").then(|| std::sync::Arc::clone(&self.read_log));
+        match Self::spawn_engine(
+            &self.root,
+            self.memory_limit_bytes,
+            self.registry.clone(),
+            trace_reads,
+        )
+        .await
+        {
             Ok(fresh) => {
                 slot.generation += 1;
                 slot.engine = fresh;
@@ -274,14 +305,32 @@ impl CssEngine {
         Ok(self.request(css, from, options, true).await?.0)
     }
 
-    /// [`compile`](Self::compile) plus the files the compile read.
+    /// Whether tracked compiles open TracingFs windows (the constructive
+    /// trace a persisted entry is verified by). Only a server that persists
+    /// what it compiles has a use for the rows; off, nothing is recorded.
+    pub fn set_trace_reads(&self, on: bool) {
+        self.read_log.set_enabled(on);
+    }
+
+    /// [`compile`](Self::compile) plus the files the compile read: the
+    /// ones PostCSS messages declare, and with tracing on, every one the
+    /// isolate looked at while this compile was in flight (a concurrent
+    /// compile's too: the window cannot tell them apart, and more rows
+    /// only cost a recompile, never a stale serve).
     pub async fn compile_tracked(
         &self,
         css: &str,
         from: &str,
     ) -> Result<(String, CssDeps), String> {
         let from = absolute_from(&self.base, from);
-        self.request(css, from, serde_json::Value::Null, true).await
+        let window = self.read_log.begin();
+        let compiled = self.request(css, from, serde_json::Value::Null, true).await;
+        let reads = self.read_log.finish(window);
+        compiled.map(|(css, mut deps)| {
+            deps.read_files = reads.files;
+            deps.read_dirs = reads.dirs;
+            (css, deps)
+        })
     }
 
     /// Compiles from an absolute file path (build and Start host know the file,
@@ -397,7 +446,10 @@ fn strip_stack(message: &str) -> &str {
 fn absolute_from(base: &str, from: &str) -> String {
     let clean = from.split(['?', '#']).next().unwrap_or(from);
     if let Some(fs) = clean.strip_prefix("/@fs") {
-        return fs.to_string();
+        let workspace = crate::rewrite::workspace_of(Path::new(base));
+        return crate::rewrite::fs_url_to_path(&workspace, fs)
+            .display()
+            .to_string();
     }
     if let Some(rel) = clean.strip_prefix('/') {
         return Path::new(base).join(rel).display().to_string();
@@ -423,6 +475,12 @@ mod tests {
         assert_eq!(
             absolute_from("/app/web", "/@fs/pkg/dist/theme.css"),
             "/pkg/dist/theme.css"
+        );
+        // The worktree-independent form expands against the workspace (no
+        // node_modules ancestor here, so the app itself).
+        assert_eq!(
+            absolute_from("/app/web", "/@fs/@mono/pkg/theme.css"),
+            "/app/web/pkg/theme.css"
         );
         assert_eq!(
             absolute_from("/app/web", "relative/x.css"),
@@ -561,5 +619,65 @@ mod tests {
             1,
             "one revive, stamped"
         );
+    }
+
+    /// The start-app fixture's node_modules (postcss and its dependencies),
+    /// or None where the fixture is not installed: callers skip then.
+    fn fixture_node_modules() -> Option<PathBuf> {
+        let dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e/fixtures/start-app/node_modules");
+        dir.join("postcss")
+            .exists()
+            .then(|| dir.canonicalize().unwrap())
+    }
+
+    // A PostCSS plugin's own reads (a named `node:fs` import, which the
+    // plugin host's JS-side patch cannot see) reach a tracked compile through
+    // the engine's TracingFs, and only while tracing is on: a server without
+    // the store opens no window and gets no rows, at no cost to the compile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tracked_compile_reports_a_plugins_own_reads_only_while_tracing() {
+        let Some(node_modules) = fixture_node_modules() else {
+            eprintln!("skipping: fixture postcss not installed");
+            return;
+        };
+        let root = app_root();
+        std::os::unix::fs::symlink(node_modules, root.path().join("node_modules")).unwrap();
+        std::fs::write(root.path().join("side.txt"), "dark\n").unwrap();
+        std::fs::write(
+            root.path().join("postcss.config.mjs"),
+            "import { readFileSync } from \"node:fs\";\n\
+             const here = new URL(\".\", import.meta.url).pathname;\n\
+             export default { plugins: [{ postcssPlugin: \"side\", Once(root) {\n\
+             \x20 root.append(`.${readFileSync(here + \"side.txt\", \"utf8\").trim()} {}`);\n\
+             } }] };\n",
+        )
+        .unwrap();
+        let side = root.path().canonicalize().unwrap().join("side.txt");
+        let engine = CssEngine::tailwind(root.path(), None).await.unwrap();
+        let compile = || async {
+            let (css, deps) = engine
+                .compile_tracked(".a {}", "/src/index.css")
+                .await
+                .unwrap();
+            assert!(css.contains(".dark"), "{css}");
+            deps
+        };
+        let off = compile().await;
+        assert!(
+            off.read_files.is_empty() && off.read_dirs.is_empty(),
+            "reads recorded with tracing off: {off:?}"
+        );
+        engine.set_trace_reads(true);
+        let on = compile().await;
+        assert!(on.read_files.contains(&side), "{:?}", on.read_files);
+        assert!(
+            on.files.is_empty(),
+            "an undeclared read is no graph import: {:?}",
+            on.files
+        );
+        engine.set_trace_reads(false);
+        let off = compile().await;
+        assert!(off.read_files.is_empty(), "{:?}", off.read_files);
     }
 }

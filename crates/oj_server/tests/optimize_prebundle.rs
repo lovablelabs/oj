@@ -38,6 +38,7 @@ async fn the_optimizer_plans_commits_and_reruns() {
         input(),
         None,
         &tokio::runtime::Handle::current(),
+        false,
     );
     // The scan's plan releases compiles first; the dep's own request waits
     // for the bundle's commit.
@@ -70,6 +71,7 @@ async fn the_optimizer_plans_commits_and_reruns() {
         input(),
         None,
         &tokio::runtime::Handle::current(),
+        false,
     )
     .ready()
     .await;
@@ -105,6 +107,7 @@ async fn the_optimizer_plans_commits_and_reruns() {
         input(),
         None,
         &tokio::runtime::Handle::current(),
+        false,
     );
     let before = deps.ready().await;
     assert!(!before.contains_key("latedep"), "not scanned, not bundled");
@@ -184,6 +187,7 @@ async fn the_optimizer_plans_commits_and_reruns() {
         input(),
         None,
         &tokio::runtime::Handle::current(),
+        false,
     );
     let warm2 = after.ready().await;
     assert!(
@@ -280,6 +284,7 @@ async fn a_failed_initial_run_turns_discovery_off() {
         input,
         None,
         &tokio::runtime::Handle::current(),
+        false,
     );
     // The plan names the dep first; the failed commit replaces it.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
