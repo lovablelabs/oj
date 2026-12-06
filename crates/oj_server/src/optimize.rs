@@ -886,17 +886,36 @@ impl OptimizedDeps {
         let (tx, rx) = watch::channel(None);
 
         // optimizeDeps.force: ignore any cached pre-bundle and always rebuild.
-        let cached = (!input.force).then(|| load_manifest(&dir, &hash)).flatten();
+        let mut cached = (!input.force).then(|| load_manifest(&dir, &hash)).flatten();
+        let manifest_version = cached.as_ref().map(|m| m.browser_hash.clone());
         // A cached manifest restores the previous session's discovered deps
         // (already committed in its map) and the version they were served under.
-        let (initial_discovered, initial_version) = match &cached {
+        let (initial_discovered, initial_version) = match &mut cached {
             Some(m) => {
-                let seeded = m
+                let mut seeded: std::collections::BTreeMap<String, DepMeta> = m
                     .discovered
                     .iter()
                     .filter_map(|d| m.map.get(d).map(|meta| (d.clone(), meta.clone())))
                     .collect();
-                (seeded, m.browser_hash.clone())
+                let version = if ledger.is_some() {
+                    // With a ledger the version is the inputs' alone, whoever
+                    // wrote the manifest: a session without the store (or
+                    // an older tool) stamped its own, and keeping it would
+                    // key this checkout's compiles apart from every other
+                    // checkout's for as long as the lockfile stands. The
+                    // ledger vouches for the bytes below, as it does for a
+                    // commit's.
+                    let canonical = browser_hash(&hash, &epoch, seeded.keys());
+                    if canonical != m.browser_hash {
+                        for meta in m.map.values_mut().chain(seeded.values_mut()) {
+                            meta.url = dep_url(&meta.file, &canonical);
+                        }
+                    }
+                    canonical
+                } else {
+                    m.browser_hash.clone()
+                };
+                (seeded, version)
             }
             // Vite's initDepsOptimizerMetadata: a cold session's base
             // version is salted too (with the epoch, when there is one),
@@ -935,7 +954,29 @@ impl OptimizedDeps {
             let rolldown = rolldown.clone();
             tokio::spawn(async move {
                 match cached_map {
-                    Some(map) => {
+                    Some(mut map) => {
+                        // The ledger must agree with the bytes this checkout
+                        // serves under the manifest's URLs, as it must with a
+                        // commit's: bytes it has seen under another version
+                        // re-mint. A version the manifest did not hold is
+                        // written back, so the next session starts from it.
+                        if rerun.ledger.is_some() {
+                            let mut version = rerun.browser_version.read().unwrap().clone();
+                            if !ledger_agrees(&rerun, &map) {
+                                version =
+                                    remint(&rerun, &format!("{}+committed", rerun.hash), &mut map);
+                                let mut discovered = rerun.discovered.lock().unwrap();
+                                for meta in discovered.values_mut() {
+                                    meta.url = dep_url(&meta.file, &version);
+                                }
+                                *rerun.browser_version.write().unwrap() = version.clone();
+                            }
+                            if manifest_version.as_deref() != Some(version.as_str()) {
+                                let names: Vec<String> =
+                                    rerun.discovered.lock().unwrap().keys().cloned().collect();
+                                write_manifest(&dir, &hash, &version, names.iter(), &map);
+                            }
+                        }
                         let _ = rerun.tx.send(Some(Arc::new(map)));
                     }
                     None => {
@@ -1537,6 +1578,18 @@ fn lockfile_hash(root: &Path, version: &str, input: &OptimizeInput) -> String {
     hasher.update(input.mode.as_bytes());
     hasher.update(b"\0node_env=");
     hasher.update(input.node_env.as_bytes());
+    let workspace = crate::rewrite::workspace_of(root);
+    // Entries and build inputs are absolute paths when a plugin resolves
+    // them (a Start plugin's client entry): the worktree-independent
+    // spelling, like an alias target's, so two checkouts of one app key one
+    // prebundle, mint one dep version and share the modules compiled against
+    // it. A name or a glob passes through unchanged.
+    let relocate = |list: &Vec<String>| -> Vec<String> {
+        list.iter()
+            .map(|entry| oj_cache::store::salt_key(root, &workspace, Path::new(entry)))
+            .collect()
+    };
+    let (entries, build_inputs) = (relocate(&input.entries), relocate(&input.build_inputs));
     // Fold the optimizer config into the key so include/exclude/entries/dedupe/alias
     // changes invalidate a stale prebundle.
     hash_tagged_lists(
@@ -1544,8 +1597,8 @@ fn lockfile_hash(root: &Path, version: &str, input: &OptimizeInput) -> String {
         &[
             (b"\0i", &input.include),
             (b"\0x", &input.exclude),
-            (b"\0e", &input.entries),
-            (b"\0b", &input.build_inputs),
+            (b"\0e", &entries),
+            (b"\0b", &build_inputs),
             (b"\0d", &input.dedupe),
             (b"\0n", &input.needs_interop),
             (b"\0p", &input.plugin_names),
@@ -1554,7 +1607,6 @@ fn lockfile_hash(root: &Path, version: &str, input: &OptimizeInput) -> String {
     hasher.update(b"\0bo=");
     hasher.update(input.build_out_dir.as_bytes());
     hasher.update(format!("\0tp={:?}:{:?}", input.tsconfig_paths, input.tsconfig_file).as_bytes());
-    let workspace = crate::rewrite::workspace_of(root);
     for (find, replacement) in &input.alias {
         hasher.update(b"\0a");
         hasher.update(find.as_bytes());
@@ -3174,5 +3226,51 @@ mod tests {
             );
         });
         assert!(matches!(request.await.unwrap(), DepServe::Ready));
+    }
+}
+
+#[cfg(test)]
+mod relocatable_key_tests {
+    use super::*;
+
+    // A plugin hands the optimizer absolute entries (a Start plugin's client
+    // entry under the app root): two checkouts of one app must still key one
+    // prebundle, or every dep version, and every module compiled against it,
+    // is this checkout's alone. A name or a glob is hashed as written.
+    #[test]
+    fn absolute_entries_under_two_roots_key_one_prebundle() {
+        let make = || {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("package.json"), r#"{"name":"app"}"#).unwrap();
+            dir
+        };
+        let (a, b) = (make(), make());
+        let under = |root: &Path, rel: &[&str]| OptimizeInput {
+            entries: rel
+                .iter()
+                .map(|r| root.join(r).to_string_lossy().into_owned())
+                .collect(),
+            build_inputs: vec![root.join("src/client.tsx").to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        assert_eq!(
+            lockfile_hash(a.path(), "v", &under(a.path(), &["src/main.tsx"])),
+            lockfile_hash(b.path(), "v", &under(b.path(), &["src/main.tsx"])),
+            "the same entries under two roots"
+        );
+        assert_ne!(
+            lockfile_hash(a.path(), "v", &under(a.path(), &["src/main.tsx"])),
+            lockfile_hash(a.path(), "v", &under(a.path(), &["src/other.tsx"])),
+            "another entry is another key"
+        );
+        let glob = |g: &str| OptimizeInput {
+            entries: vec![g.to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            lockfile_hash(a.path(), "v", &glob("src/**/*.html")),
+            lockfile_hash(b.path(), "v", &glob("src/**/*.html")),
+            "a glob is the same key everywhere"
+        );
     }
 }

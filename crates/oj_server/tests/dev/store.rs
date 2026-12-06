@@ -1701,3 +1701,61 @@ export default {
     assert!(server.text("/src/page.ts").await.contains(marker));
     assert_eq!(server.text("/src/page.ts?shared=1").await, variant);
 }
+
+// A checkout that first booted without the store (or on an older tool)
+// holds a manifest stamped with that session's own dep version. Once the
+// store is on, the version is the inputs' alone, so its modules key with
+// every other checkout's, and the ledger vouches for the bytes as it would
+// for a commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkout_that_booted_without_the_store_mints_the_shared_dep_urls_once_it_is_on() {
+    let marker = "dep-urls-late-store";
+    let same = "export const dep = 1;\n";
+    let (a, b) = (dep_app(marker, same), dep_app(marker, same));
+    let without = {
+        let server = crate::serve(a.dev()).await;
+        committed_dep_urls(&server, &a).await
+    };
+    let urls_a = {
+        let server = crate::serve(dev(&a)).await;
+        committed_dep_urls(&server, &a).await
+    };
+    let urls_b = {
+        let server = crate::serve(dev(&b)).await;
+        committed_dep_urls(&server, &b).await
+    };
+    assert_ne!(without, urls_a, "the no-store session's version was kept");
+    assert_eq!(
+        urls_a, urls_b,
+        "the late-store checkout keys apart from a fresh one"
+    );
+    // And the version it now serves is the one its next session starts from.
+    let server = crate::serve(dev(&a)).await;
+    assert_eq!(committed_dep_urls(&server, &a).await, urls_a);
+}
+
+// A plugin hands the optimizer absolute entries (TanStack Start's client
+// entry under the app root): two checkouts must still mint one dep version.
+#[tokio::test(flavor = "multi_thread")]
+async fn absolute_optimizer_entries_keep_dep_urls_shared_across_checkouts() {
+    let marker = "dep-urls-abs-entries";
+    let with_entries = |app: &App| {
+        std::fs::write(
+            app.root.join("vite.config.mjs"),
+            "import { fileURLToPath } from \"node:url\";\nexport default { optimizeDeps: { entries: [fileURLToPath(new URL(\"./src/main.ts\", import.meta.url))] } };\n",
+        )
+        .unwrap();
+    };
+    let (a, b) = (
+        dep_app(marker, "export const dep = 1;\n"),
+        dep_app(marker, "export const dep = 1;\n"),
+    );
+    with_entries(&a);
+    with_entries(&b);
+    let urls_a = {
+        let server = crate::serve(dev(&a)).await;
+        committed_dep_urls(&server, &a).await
+    };
+    let server = crate::serve(dev(&b)).await;
+    assert_eq!(committed_dep_urls(&server, &b).await, urls_a);
+}
