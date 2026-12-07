@@ -277,13 +277,14 @@ fn env_epoch_in(env: &oj_env::Env, root: &Path) -> String {
             hasher.update(&bytes);
         }
     }
-    // The vars Vite's own resolve takes in whether or not the config read
-    // them: `VITE_*` goes into `config.env` (the default `envPrefix`), and
-    // NODE_ENV, CI and ANALYZE steer the toolchain. Everything else the
-    // evaluation read is stamped by name and value (`EnvReads`): a var the
-    // config never read must not key the entry, as a host that rotates a
-    // token or a counter in its env on every start (a sandbox's spawn
-    // generation, a preview token) would miss the cache on every start.
+    // Keyed whether or not the config read them: `VITE_*` and NODE_ENV,
+    // which Vite's own resolve reads (`VITE_USER_NODE_ENV`, the mode's
+    // NODE_ENV) outside the reads the extractor records (the entry path's
+    // salt keys them too, `extraction_env_hash`), and CI and ANALYZE from
+    // the first key. Every other var is stamped by name and value when the
+    // evaluation read it (`EnvReads`): one it never read must not key the
+    // entry, or a host that sets a fresh value under some prefix on every
+    // start misses the cache on every start.
     // Env::vars() is sorted by name, as the old explicit sort was.
     let env = env
         .vars()
@@ -400,8 +401,8 @@ mod tests {
             assert_ne!(base, of(&[(var, "1")]), "{var} must be in the key");
         }
         // Once in the key by prefix; now stamped only when the config read
-        // them (a_var_the_config_read_keys_the_entry), so a value that
-        // changes on every start of a host keeps the entry serving.
+        // them (a_var_the_config_read_keys_the_entry), so a value a host
+        // changes on every start keeps the entry serving.
         for var in ["LOVABLE_X", "LOVBOX_X", "TSS_X"] {
             assert_eq!(base, of(&[(var, "1")]), "{var} must not be in the key");
         }
@@ -616,35 +617,9 @@ mod tests {
             "a var the config read appeared"
         );
         assert!(
-            hit(&env_with(&[("OJ_TEST_EXTRACT_UNREAD", "1")])).is_some(),
-            "a var the config never read does not key the entry"
+            hit(&env_with(&[("LOVABLE_OJ_TEST_UNREAD", "1")])).is_some(),
+            "a var the config never read does not key the entry, whatever its prefix"
         );
-    }
-
-    // A host's per-start vars (a spawn generation, a preview token) are
-    // inputs only to a config that read them.
-    #[test]
-    fn a_hosts_rotating_var_keys_the_entry_only_when_read() {
-        let (store, config) = stored_with("env-rotating-unread", EnvReads::default());
-        let hit = |env: &oj_env::Env| store.lookup_in(env, &config, "serve", "development");
-        assert!(hit(&env_with(&[])).is_some());
-        assert!(
-            hit(&env_with(&[
-                ("LOVABLE_SPAWN_GENERATION", "7"),
-                ("TSS_OJ_TEST", "1")
-            ]))
-            .is_some(),
-            "a var the config never read keyed the entry"
-        );
-
-        let reads = EnvReads {
-            names: vec!["LOVABLE_SPAWN_GENERATION".into()],
-            ..Default::default()
-        };
-        let (store, config) = stored_with("env-rotating-read", reads);
-        let hit = |env: &oj_env::Env| store.lookup_in(env, &config, "serve", "development");
-        assert!(hit(&env_with(&[])).is_some());
-        assert!(hit(&env_with(&[("LOVABLE_SPAWN_GENERATION", "7")])).is_none());
     }
 
     // Vite's loadEnv takes every var under `envPrefix` into `config.env`.
