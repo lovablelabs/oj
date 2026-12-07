@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `oj dev` reads a TanStack Start app's `vite.config` in Rust when it is `@lovable.dev/vite-tanstack-config`'s `defineConfig()` (no argument, an empty object, or `tanstackStart.server.entry` alone), under the exact versions of that package, Vite, `@tanstack/react-start`, `@tanstack/start-plugin-core`, `@tanstack/router-plugin`, `@tanstack/router-generator`, `@vitejs/plugin-react`, `@tanstack/devtools-vite`, `@tailwindcss/vite` and `vite-tsconfig-paths` its template was taken from, so a Start boot evaluates no config on a JS engine, warm or cold. What varies per app is computed as the packages compute it: the root's paths, the `VITE_` env of the `.env` files and the shell (Vite's `loadEnv`), the entry files under `src` (exsolve's resolution and `@tanstack/react-start`'s defaults), the framework packages of the app's dependency graph (vitefu's `crawlFrameworkPkgs`, for `optimizeDeps.exclude` and `ssr.noExternal`), and the shape the package's sandbox env selects (its plugins, `server.strictPort`, the watch ignores, the HMR overlay, a `node_modules` whose real path is outside the root in `server.fs.allow`, the Supabase env plugin). Any other version, a `tsr.config.json`, `TSR_TMP_DIR`, a NODE_ENV that is not development, or a config outside that shape goes to the engine as before, `DEBUG=oj:boot` saying why. `crates/oj/tests/start_static_config_parity.rs` holds the reader equal to the engine's evaluation on the new `e2e/fixtures/start-config-package` fixture, in each env shape.
+
+### Changed
+
+- A TanStack Start dev boot binds its socket as soon as the config is read, before the dev server is built and the route tree and server-function resolver are made, and holds each request until the app answers (as it already held requests during the client bundle): a host that waits for the port connects at once instead of after those steps. The built server takes the socket over when it resolved the same interface, port and strictness, and binds afresh otherwise; a bind that fails early (a strict port in use) is reported by that later bind, as before.
+- A TanStack Start dev boot runs the route tree generator on the dev server's plugin host engine while that engine boots, instead of in a child process of oj's own (the child was for the memory of the client bundle's rolldown, which the generator never used): one engine start and one load of the generator's packages less per cold boot. The script takes its values as an argument and leaves the isolate's env, cwd, warning listeners and console as it found them, since the plugins run there next; a generation the shared engine cannot run (closed under it, out of memory) falls back to the child. A build's generation, and a dev server's later regenerations, run as before.
+
 ## [0.5.5] - 2026-12-07
 
 ### Fixed
