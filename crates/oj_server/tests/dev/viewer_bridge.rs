@@ -1,0 +1,546 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Raphael Amorim
+
+//! `oj dev --viewer-bridge`: `/__oj/execute` runs a snippet in each page
+//! running the dev client, over that client's socket, waiting first for a
+//! page the server told to reload to be back; the gate status says how many
+//! pages there are. Off, execute is 404; on, a browser's or a proxied
+//! request is refused, and only a connection from this machine may execute.
+//! The browser cases skip without Chrome.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::Request;
+use futures_util::SinkExt;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::listen::{frame_matching, Ws, WAIT};
+use crate::{App, Server, INDEX_HTML};
+
+fn files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "package.json",
+            r#"{"name":"viewer-bridge-app","version":"1.0.0"}"#,
+        ),
+        (
+            "src/main.js",
+            "document.title = \"bridged\";\nwindow.__READY = true;\n",
+        ),
+        ("index.html", INDEX_HTML),
+    ]
+}
+
+async fn bridged(app: &App) -> Server {
+    let mut dev = app.dev();
+    dev.viewer_bridge = true;
+    crate::serve(dev).await
+}
+
+/// `GET /__hmr_gate` through the router: the status that carries `viewerCount`.
+async fn gate_status(server: &Server) -> serde_json::Value {
+    let res = server.get("/__hmr_gate").await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    serde_json::from_str(&res.body).unwrap()
+}
+
+/// `POST /__oj/execute` through the router (no connection: a local caller).
+async fn execute_with(server: &Server, body: &str, headers: &[(&str, &str)]) -> crate::Response {
+    let mut req = Request::post("/__oj/execute").header("content-type", "application/json");
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    server
+        .request(req.body(Body::from(body.to_string())).unwrap())
+        .await
+}
+
+/// Waits until the gate status counts `count` pages (the socket's upgrade
+/// callback counts a page a moment after the handshake).
+async fn viewers_at(server: &Server, count: u64) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let status = gate_status(server).await;
+        if status["viewerCount"] == count {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "viewerCount never reached {count}: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// `POST /__oj/execute` over TCP, as a tool on this machine sends it.
+async fn execute_over_tcp(addr: SocketAddr, body: serde_json::Value) -> (u16, serde_json::Value) {
+    let res = reqwest::Client::new()
+        .post(format!("http://{addr}/__oj/execute"))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .expect("execute answered");
+    let status = res.status().as_u16();
+    let text = res.text().await.unwrap();
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+    )
+}
+
+fn is_execute(frame: &serde_json::Value) -> bool {
+    frame["type"] == "custom" && frame["event"] == "oj:execute"
+}
+
+/// A fake page: answers the next execute frame on `page` with `reply(request_id)`.
+async fn page_answers(
+    page: &mut Ws,
+    reply: impl FnOnce(&str) -> serde_json::Value,
+) -> serde_json::Value {
+    let frame = frame_matching(page, "the execute frame", is_execute).await;
+    let request_id = frame["data"]["request_id"].as_str().unwrap().to_string();
+    let data = reply(&request_id);
+    let answer =
+        serde_json::json!({ "type": "custom", "event": "oj:execute-result", "data": data });
+    page.send(Message::Text(answer.to_string().into()))
+        .await
+        .unwrap();
+    frame
+}
+
+fn ok_value(value: serde_json::Value) -> impl FnOnce(&str) -> serde_json::Value {
+    move |id| serde_json::json!({ "request_id": id, "ok": true, "value": value, "duration_ms": 1 })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn off_by_default_execute_is_not_found_and_the_gate_says_no_count() {
+    let app = App::new(&files());
+    let server = app.serve().await;
+    assert_eq!(
+        execute_with(&server, r#"{"code":"return 1"}"#, &[])
+            .await
+            .status,
+        404
+    );
+    assert!(gate_status(&server).await.get("viewerCount").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gate_status_counts_pages_running_the_dev_client() {
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    assert_eq!(gate_status(&server).await["viewerCount"], 0);
+    let listening = server.listen().await;
+    // A tool on Vite's channel (the editor beside the page) is not a viewer.
+    let (_tool, _) = server.ws(listening.addr, "/", Some("vite-hmr")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(gate_status(&server).await["viewerCount"], 0);
+    let (first, _) = server.ws(listening.addr, "/__ws", None).await;
+    let (_second, _) = server.ws(listening.addr, "/__ws", None).await;
+    viewers_at(&server, 2).await;
+    drop(first);
+    viewers_at(&server, 1).await;
+    // With the gate itself on, the count joins its status.
+    let gated = App::new(&files());
+    gated.write(&[("oj.config.json", r#"{"server":{"hmrGate":true}}"#)]);
+    let server = bridged(&gated).await;
+    let status = gate_status(&server).await;
+    assert_eq!(status["enabled"], true, "{status}");
+    assert_eq!(status["viewerCount"], 0, "{status}");
+    assert!(status["startedAt"].is_number(), "{status}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browsers_a_proxied_or_a_relayed_request_is_refused() {
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    for headers in [
+        &[("origin", "http://localhost:5199")][..],
+        &[("x-forwarded-host", "preview.example")][..],
+        &[("x-forwarded-for", "203.0.113.9")][..],
+        &[("sec-fetch-site", "same-origin")][..],
+        &[("via", "1.1 relay")][..],
+    ] {
+        assert_eq!(
+            execute_with(&server, r#"{"code":"return 1"}"#, headers)
+                .await
+                .status,
+            403,
+            "{headers:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_execute_body_is_refused_before_any_page_hears_of_it() {
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    let listening = server.listen().await;
+    let (mut page, _) = server.ws(listening.addr, "/__ws", None).await;
+    viewers_at(&server, 1).await;
+    for (body, status, error) in [
+        ("{not json", 400, "invalid_json"),
+        ("[]", 400, "body must be a JSON object"),
+        (r#"{"code":""}"#, 400, "code must be a non-empty string"),
+    ] {
+        let res = execute_with(&server, body, &[]).await;
+        assert_eq!(res.status, status, "{body}: {}", res.body);
+        let parsed: serde_json::Value = serde_json::from_str(&res.body).unwrap();
+        assert_eq!(parsed["error"], error, "{body}");
+    }
+    let huge = format!(r#"{{"code":"{}"}}"#, "x".repeat(70 * 1024));
+    let res = execute_with(&server, &huge, &[]).await;
+    assert_eq!(res.status, 413, "{}", res.body);
+    // Nothing reached the page: the next frame it gets is a real execute.
+    let post = tokio::spawn(execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return 7", "timeout_ms": 4000 }),
+    ));
+    let frame = page_answers(&mut page, ok_value(7.into())).await;
+    assert_eq!(frame["data"]["code"], "return 7");
+    let (status, out) = post.await.unwrap();
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["results"][0]["value"], 7);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn execute_reaches_every_page_and_answers_with_each_result() {
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    let listening = server.listen().await;
+    let (mut first, _) = server.ws(listening.addr, "/__ws", None).await;
+    let (mut second, _) = server.ws(listening.addr, "/__ws", None).await;
+    viewers_at(&server, 2).await;
+    let post = tokio::spawn(execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return document.title", "timeout_ms": 4000 }),
+    ));
+    let started = tokio::time::Instant::now();
+    let frame = page_answers(&mut first, ok_value("one".into())).await;
+    assert_eq!(frame["data"]["code"], "return document.title");
+    page_answers(&mut second, |id| {
+        serde_json::json!({
+            "request_id": id, "ok": false, "duration_ms": 5,
+            "error": { "name": "TypeError", "message": "no title", "stack": "TypeError: no title" },
+        })
+    })
+    .await;
+    let (status, out) = post.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "answered before the timeout"
+    );
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["viewer_count"], 2);
+    assert_eq!(out["responded_count"], 2);
+    assert_eq!(out["timed_out_count"], 0);
+    let results = out["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    let ok = results.iter().find(|r| r["ok"] == true).unwrap();
+    assert_eq!(ok["value"], "one");
+    let failed = results.iter().find(|r| r["ok"] == false).unwrap();
+    assert_eq!(failed["error"]["message"], "no title");
+    assert_ne!(ok["viewer_id"], failed["viewer_id"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_never_answers_is_counted_out_at_the_timeout() {
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    let listening = server.listen().await;
+    let (mut answers, _) = server.ws(listening.addr, "/__ws", None).await;
+    let (mut silent, _) = server.ws(listening.addr, "/__ws", None).await;
+    viewers_at(&server, 2).await;
+    let post = tokio::spawn(execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return 1", "timeout_ms": 400 }),
+    ));
+    page_answers(&mut answers, ok_value(1.into())).await;
+    // The silent page got the frame too, and says nothing.
+    frame_matching(&mut silent, "the execute frame", is_execute).await;
+    let (status, out) = post.await.unwrap();
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["viewer_count"], 2);
+    assert_eq!(out["responded_count"], 1);
+    assert_eq!(out["timed_out_count"], 1);
+    assert_eq!(out["results"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_no_page_open_execute_answers_at_once() {
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    let started = tokio::time::Instant::now();
+    let res = execute_with(&server, r#"{"code":"return 1","timeout_ms":5000}"#, &[]).await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(res.status, 200, "{}", res.body);
+    let out: serde_json::Value = serde_json::from_str(&res.body).unwrap();
+    assert_eq!(out["viewer_count"], 0);
+    assert_eq!(out["results"], serde_json::json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_on_vites_channel_hears_the_frame_but_is_not_waited_for() {
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    let listening = server.listen().await;
+    let (mut tool, _) = server.ws(listening.addr, "/", Some("vite-hmr")).await;
+    let (mut page, _) = server.ws(listening.addr, "/__ws", None).await;
+    viewers_at(&server, 1).await;
+    let post = tokio::spawn(execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return 1", "timeout_ms": 4000 }),
+    ));
+    page_answers(&mut page, ok_value(1.into())).await;
+    let (_, out) = post.await.unwrap();
+    assert_eq!(out["viewer_count"], 1);
+    assert_eq!(out["timed_out_count"], 0);
+    // The broadcast is one channel: the tool saw the frame go by.
+    frame_matching(
+        &mut tool,
+        "the execute frame on the tool's socket",
+        is_execute,
+    )
+    .await;
+}
+
+/// The reload case the bridge exists for: the server told the page to reload
+/// (here by the frame itself; the gate's flush and a document edit send the
+/// same), so a snippet sent before it is back waits for the page that comes
+/// back, and asks that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snippet_on_the_heels_of_a_reload_waits_for_the_page_to_come_back() {
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    let listening = server.listen().await;
+    let (mut page, _) = server.ws(listening.addr, "/__ws", None).await;
+    viewers_at(&server, 1).await;
+    server
+        .built
+        .reload_tx
+        .send(r#"{"type":"full-reload","reason":"test","path":"*"}"#.into())
+        .unwrap();
+    frame_matching(&mut page, "the reload frame", |f| {
+        f["type"] == "full-reload"
+    })
+    .await;
+    // The page is unloading: its socket closes a moment later, and the new
+    // document connects after that.
+    let addr = listening.addr;
+    let post = tokio::spawn(execute_over_tcp(
+        addr,
+        serde_json::json!({ "code": "return 'after'", "timeout_ms": 4000 }),
+    ));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    drop(page);
+    viewers_at(&server, 0).await;
+    let (mut back, _) = server.ws(addr, "/__ws", None).await;
+    let started = tokio::time::Instant::now();
+    page_answers(&mut back, ok_value("after".into())).await;
+    let (status, out) = post.await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(
+        out["viewer_count"], 1,
+        "the page that came back, not the one that left: {out}"
+    );
+    assert_eq!(out["responded_count"], 1);
+    assert_eq!(out["results"][0]["value"], "after");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reloading_page_that_never_returns_is_waited_for_only_the_timeout() {
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    let listening = server.listen().await;
+    let (mut page, _) = server.ws(listening.addr, "/__ws", None).await;
+    viewers_at(&server, 1).await;
+    server
+        .built
+        .reload_tx
+        .send(r#"{"type":"full-reload","reason":"test","path":"*"}"#.into())
+        .unwrap();
+    frame_matching(&mut page, "the reload frame", |f| {
+        f["type"] == "full-reload"
+    })
+    .await;
+    drop(page);
+    viewers_at(&server, 0).await;
+    let started = tokio::time::Instant::now();
+    let (status, out) = execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return 1", "timeout_ms": 300 }),
+    )
+    .await;
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(300),
+        "waited for the page: {took:?}"
+    );
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["viewer_count"], 0);
+}
+
+/// The real dev client: a snippet's value, a throw, `undefined`, and a value
+/// structuredClone cannot take.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dev_client_runs_the_snippet_and_reports_value_or_error() {
+    if crate::browser::skip() {
+        return;
+    }
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    let listening = server.listen().await;
+    let page =
+        crate::browser::Page::open(&format!("http://127.0.0.1:{}/", listening.addr.port())).await;
+    page.wait_for("window.__READY === true", Duration::from_secs(20))
+        .await;
+    viewers_at(&server, 1).await;
+    let (status, out) = execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return { title: document.title, n: 1 + 1 }", "timeout_ms": 5000 }),
+    )
+    .await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["responded_count"], 1, "{out}");
+    assert_eq!(out["results"][0]["ok"], true, "{out}");
+    assert_eq!(
+        out["results"][0]["value"],
+        serde_json::json!({ "title": "bridged", "n": 2 })
+    );
+    assert!(out["results"][0]["duration_ms"].is_number());
+    let (_, out) = execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "throw new TypeError('nope')", "timeout_ms": 5000 }),
+    )
+    .await;
+    assert_eq!(out["results"][0]["ok"], false, "{out}");
+    assert_eq!(out["results"][0]["error"]["name"], "TypeError");
+    assert_eq!(out["results"][0]["error"]["message"], "nope");
+    assert!(out["results"][0]["error"]["stack"]
+        .as_str()
+        .unwrap()
+        .contains("nope"));
+    let (_, out) = execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "await new Promise(r => setTimeout(r, 10));", "timeout_ms": 5000 }),
+    )
+    .await;
+    assert_eq!(out["results"][0]["ok"], true, "{out}");
+    assert_eq!(
+        out["results"][0]["value"],
+        serde_json::json!({ "type": "undefined" })
+    );
+    let (_, out) = execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return { f() {}, kept: 'yes' }", "timeout_ms": 5000 }),
+    )
+    .await;
+    assert_eq!(
+        out["results"][0]["value"],
+        serde_json::json!({ "kept": "yes" }),
+        "{out}"
+    );
+    assert!(page.errors().is_empty(), "page errors: {:?}", page.errors());
+    page.close().await;
+}
+
+/// The real dev client across a real reload: an edit to the document sends
+/// a full-reload, the page reloads itself, and a snippet sent meanwhile runs
+/// in the reloaded page.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dev_client_reloaded_by_an_edit_still_answers_the_snippet() {
+    if crate::browser::skip() {
+        return;
+    }
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    let listening = server.listen().await;
+    let page =
+        crate::browser::Page::open(&format!("http://127.0.0.1:{}/", listening.addr.port())).await;
+    page.wait_for("window.__READY === true", Duration::from_secs(20))
+        .await;
+    viewers_at(&server, 1).await;
+    // The server's own full-reload, as a document edit or a gate flush sends it.
+    server
+        .built
+        .reload_tx
+        .send(r#"{"type":"full-reload","reason":"test","path":"*"}"#.into())
+        .unwrap();
+    let (status, out) = execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return performance.now() < 60000 && document.title", "timeout_ms": 5000 }),
+    )
+    .await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["viewer_count"], 1, "{out}");
+    assert_eq!(
+        out["responded_count"], 1,
+        "the reloaded page answered: {out}"
+    );
+    assert_eq!(out["results"][0]["value"], "bridged", "{out}");
+    page.close().await;
+}
+
+/// The flow a tool runs: an edit the gate holds, the gate's flush, and the
+/// snippet at once, before the reload frame has even reached the page. The
+/// flush itself marks the pages, so the snippet waits for the one that comes
+/// back and runs there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snippet_right_after_the_gates_flush_runs_in_the_page_that_comes_back() {
+    let app = App::new(&files());
+    app.write(&[("oj.config.json", r#"{"server":{"hmrGate":true}}"#)]);
+    let server = bridged(&app).await;
+    let listening = server.listen().await;
+    let (mut page, _) = server.ws(listening.addr, "/__ws", None).await;
+    viewers_at(&server, 1).await;
+    // An edit the full-reload gate holds.
+    server.text("/src/main.js").await;
+    app.write(&[(
+        "src/main.js",
+        "document.title = \"edited\";\nwindow.__READY = true;\n",
+    )]);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let status = gate_status(&server).await;
+        if status["count"].as_u64().is_some_and(|n| n > 0) || status["heldReload"] == true {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the gate never held the edit: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let flushed = server
+        .request(Request::post("/__hmr_flush").body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(flushed.status, 200, "{}", flushed.body);
+    let flushed: serde_json::Value = serde_json::from_str(&flushed.body).unwrap();
+    assert_eq!(flushed["reload"], true, "{flushed}");
+    // At once, as the tool does.
+    let post = tokio::spawn(execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return document.title", "timeout_ms": 4000 }),
+    ));
+    // The old page: it gets the reload, and must not be the one asked.
+    frame_matching(&mut page, "the reload frame", |f| {
+        f["type"] == "full-reload"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(page);
+    viewers_at(&server, 0).await;
+    let (mut back, _) = server.ws(listening.addr, "/__ws", None).await;
+    let frame = page_answers(&mut back, ok_value("edited".into())).await;
+    assert_eq!(frame["data"]["code"], "return document.title");
+    let (status, out) = post.await.unwrap();
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["viewer_count"], 1, "{out}");
+    assert_eq!(out["responded_count"], 1, "{out}");
+    assert_eq!(out["results"][0]["value"], "edited");
+}

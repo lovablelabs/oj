@@ -1098,7 +1098,7 @@ fn html_fallback_rewrites_like_vite() {
 #[test]
 fn client_js_is_rendered_from_server_hmr_options() {
     let tpl = "a=__HMR_PROTOCOL__;b=__HMR_HOSTNAME__;c=__HMR_PORT__;d=__HMR_PATH__;e=__HMR_ENABLE_OVERLAY__;f=__WS_TOKEN__;";
-    let fc_off = resolve_forward_console(None, &oj_env::Knobs::default());
+    let fc_off = resolve_forward_console(None, &oj_env::Knobs::default(), false);
     assert_eq!(hmr_socket_path(None), "/__ws");
     assert_eq!(
         render_client_js(tpl, None, "/__ws", "tok", &fc_off),
@@ -1138,14 +1138,14 @@ fn client_js_is_rendered_from_server_hmr_options() {
 fn forward_console_resolves_like_vite() {
     // Unset, no agent environment: off.
     let plain = oj_env::Knobs::default();
-    let off = resolve_forward_console(None, &plain);
+    let off = resolve_forward_console(None, &plain, false);
     assert_eq!(off["enabled"], false);
     // An agent environment or the editor gate turns the default on.
     let mut agent = oj_env::Knobs {
         agent_env: true,
         ..Default::default()
     };
-    let on = resolve_forward_console(None, &agent);
+    let on = resolve_forward_console(None, &agent, false);
     assert_eq!(on["enabled"], true);
     assert_eq!(on["unhandledErrors"], true);
     assert_eq!(on["logLevels"], serde_json::json!(["error", "warn"]));
@@ -1153,22 +1153,49 @@ fn forward_console_resolves_like_vite() {
         hmr_gate: true,
         ..Default::default()
     };
-    assert_eq!(resolve_forward_console(None, &gated)["enabled"], true);
+    assert_eq!(
+        resolve_forward_console(None, &gated, false)["enabled"],
+        true
+    );
     // The env override beats detection; the config beats the env override.
     agent.forward_console = Some(false);
-    assert_eq!(resolve_forward_console(None, &agent)["enabled"], false);
+    assert_eq!(
+        resolve_forward_console(None, &agent, false)["enabled"],
+        false
+    );
     let cfg = serde_json::json!(true);
-    assert_eq!(resolve_forward_console(Some(&cfg), &agent)["enabled"], true);
+    assert_eq!(
+        resolve_forward_console(Some(&cfg), &agent, false)["enabled"],
+        true
+    );
     // The object form: unhandledErrors defaults true; empty levels alone
     // still enable via unhandledErrors, and levels alone enable too.
     let obj = serde_json::json!({ "logLevels": ["warn"] });
-    let r = resolve_forward_console(Some(&obj), &plain);
+    let r = resolve_forward_console(Some(&obj), &plain, false);
     assert_eq!(r["enabled"], true);
     assert_eq!(r["unhandledErrors"], true);
     assert_eq!(r["logLevels"], serde_json::json!(["warn"]));
     let neither = serde_json::json!({ "unhandledErrors": false });
     assert_eq!(
-        resolve_forward_console(Some(&neither), &plain)["enabled"],
+        resolve_forward_console(Some(&neither), &plain, false)["enabled"],
+        false
+    );
+    // `--forward-console-log` turns the default on; the env override and
+    // the config still beat it.
+    let logged = resolve_forward_console(None, &plain, true);
+    assert_eq!(logged["enabled"], true);
+    assert_eq!(logged["unhandledErrors"], true);
+    let muted = oj_env::Knobs {
+        forward_console: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_forward_console(None, &muted, true)["enabled"],
+        false
+    );
+    let off = serde_json::json!(false);
+    assert_eq!(
+        resolve_forward_console(Some(&off), &plain, true)["enabled"],
         false
     );
 }
@@ -3362,6 +3389,7 @@ fn dev_server_paths_are_the_urls_oj_serves() {
         HMR_WS_PATH,
         HMR_FLUSH_PATH,
         HMR_GATE_PATH,
+        EXECUTE_PATH,
     ] {
         assert!(is_dev_server_path(own), "{own} is oj's");
     }

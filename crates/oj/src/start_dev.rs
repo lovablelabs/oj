@@ -93,6 +93,9 @@ struct StartState {
     /// A page's `import.meta.hot.send` (event, JSON data), to the plugins'
     /// `server.ws.on(event)` listeners.
     to_plugins: ToPlugins,
+    /// The inner server's handling of a page's custom frames and its count
+    /// of pages for `--viewer-bridge`.
+    client_events: oj_server::ClientEvents,
     css_host: Option<Arc<oj_server::css_engine::CssEngine>>,
     /// The files the sheets the pages link read as they were compiled (a
     /// partial a sheet `@import`s): an edit to one changes a sheet a page
@@ -328,6 +331,7 @@ async fn watcher_covers(timing: &crate::start_reloads::FlushTiming) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn start_dev(
     root: PathBuf,
     port: Option<u16>,
@@ -335,6 +339,8 @@ pub async fn start_dev(
     config: Option<PathBuf>,
     mode: Option<String>,
     typecheck: bool,
+    viewer_bridge: bool,
+    forward_console_log: Option<PathBuf>,
     rolldown: tokio::runtime::Handle,
 ) -> anyhow::Result<()> {
     let root = root
@@ -373,6 +379,8 @@ pub async fn start_dev(
             config: config_file.clone(),
             lazy: false,
             typecheck,
+            viewer_bridge,
+            forward_console_log,
             mode: Some(mode.clone()),
             runtime_env: None,
             rolldown: rolldown.clone(),
@@ -769,6 +777,7 @@ pub async fn start_dev(
         build_error: std::sync::RwLock::new(boot_error.clone()),
         error_tx: broadcast::channel(16).0,
         ws_tx: built.reload_tx.clone(),
+        client_events: built.client_events.clone(),
         to_plugins: {
             let host = built.plugin_host.clone();
             Arc::new(move |event: &str, data: &str| {
@@ -4405,6 +4414,8 @@ async fn start_route(State(state): State<Arc<StartState>>, req: Request, next: N
                 let events = PageEvents {
                     frames: state.ws_tx.subscribe(),
                     to_plugins: Arc::clone(&state.to_plugins),
+                    viewer: state.client_events.viewer(),
+                    client: Some(state.client_events.clone()),
                 };
                 let ping = state.hmr_ping;
                 ws.protocols(["oj-hmr"]).on_upgrade(move |socket| {
@@ -4511,6 +4522,11 @@ type ToPlugins = Arc<dyn Fn(&str, &str) + Send + Sync>;
 struct PageEvents {
     frames: broadcast::Receiver<String>,
     to_plugins: ToPlugins,
+    /// The inner server's take on the page's custom frames (forwarded
+    /// console, the viewer bridge's answers); None in the harness.
+    client: Option<oj_server::ClientEvents>,
+    /// `--viewer-bridge`: this page, counted while the socket lives.
+    viewer: Option<oj_server::Viewer>,
 }
 
 /// A plugin's frame on the editor channel the page should see: only custom
@@ -4566,25 +4582,37 @@ async fn start_hmr_socket(
     // A change went out while the page loaded, before this socket could
     // take it. Its own frame, so the client can tell a document that keeps
     // coming back behind (served from a cache) from a new change.
-    if epoch.behind()
-        && socket
+    // A page told to reload (here, or by a frame below): the viewer bridge
+    // waits for it to be back before it runs anything in the pages.
+    let viewer = events.as_mut().and_then(|e| e.viewer.take());
+    let reloading = || {
+        if let Some(viewer) = &viewer {
+            viewer.reloading();
+        }
+    };
+    if epoch.behind() {
+        reloading();
+        if socket
             .send(Message::Text(BEHIND_FRAME.into()))
             .await
             .is_err()
-    {
-        return;
+        {
+            return;
+        }
     }
     // The same for a hot change: a frame goes once, to the pages connected
     // then, so one that went out while this page loaded or while its socket
     // was down (subscribed above, so none is missed from here on) leaves it
     // behind for good unless it reloads now.
-    if hot.as_ref().is_some_and(|h| h.bundler.hot.behind(h.has))
-        && socket
+    if hot.as_ref().is_some_and(|h| h.bundler.hot.behind(h.has)) {
+        reloading();
+        if socket
             .send(Message::Text(HOT_BEHIND_FRAME.into()))
             .await
             .is_err()
-    {
-        return;
+        {
+            return;
+        }
     }
     if let Some(frame) = replay {
         if socket.send(Message::Text(frame.into())).await.is_err() {
@@ -4653,6 +4681,7 @@ async fn start_hmr_socket(
                 // A count, not a queue: however many changes went out, the
                 // page reloads once onto the newest.
                 Some(()) => {
+                    reloading();
                     if !send_within(&mut socket, Message::Text("reload".into()), deadline).await {
                         break;
                     }
@@ -4666,6 +4695,9 @@ async fn start_hmr_socket(
                     Err(broadcast::error::RecvError::Lagged(_)) => "reload".into(),
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
+                if text == "reload" {
+                    reloading();
+                }
                 if !send_within(&mut socket, Message::Text(text), deadline).await {
                     break;
                 }
@@ -4686,6 +4718,14 @@ async fn start_hmr_socket(
                     Some(Ok(Message::Text(text))) => {
                         let message = crate::start_hot::page_message(&text);
                         if let (Some(PageMessage::Custom { event, data }), Some(e)) = (&message, &events) {
+                            if let Some(client) = &e.client {
+                                let value = serde_json::from_str(data).unwrap_or(serde_json::Value::Null);
+                                client.custom(event, &value, viewer.as_ref());
+                                // A page's answer to the bridge is nobody else's.
+                                if event == oj_server::EXECUTE_RESULT_EVENT {
+                                    continue;
+                                }
+                            }
                             (e.to_plugins)(event, data);
                             continue;
                         }
@@ -4706,6 +4746,10 @@ async fn start_hmr_socket(
                                     h.another_run,
                                     (h.owed)() || h.bundler.hot.behind(h.has),
                                 )
+                                    && {
+                                        reloading();
+                                        true
+                                    }
                                     && socket
                                         .send(Message::Text(HOT_BEHIND_FRAME.into()))
                                         .await
@@ -6537,6 +6581,8 @@ mod tests {
                             let events = PageEvents {
                                 frames: ws_tx.subscribe(),
                                 to_plugins: sink,
+                                client: None,
+                                viewer: None,
                             };
                             let hot = bundler.as_ref().map(|bundler| HotPage {
                                 bundler: Arc::clone(bundler),

@@ -186,11 +186,15 @@ pub(crate) fn render_client_js(
 pub(crate) fn resolve_forward_console(
     config: Option<&serde_json::Value>,
     knobs: &oj_env::Knobs,
+    log_requested: bool,
 ) -> serde_json::Value {
+    // `--forward-console-log` asks for the events, so unsaid it is on.
     let setting = config
         .cloned()
         .or(knobs.forward_console.map(serde_json::Value::Bool))
-        .unwrap_or(serde_json::Value::Bool(knobs.agent_env || knobs.hmr_gate));
+        .unwrap_or(serde_json::Value::Bool(
+            knobs.agent_env || knobs.hmr_gate || log_requested,
+        ));
     match setting {
         serde_json::Value::Bool(true) => serde_json::json!({
             "enabled": true, "unhandledErrors": true, "logLevels": ["error", "warn"],

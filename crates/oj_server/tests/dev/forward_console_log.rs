@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Raphael Amorim
+
+//! `oj dev --forward-console-log <path>`: every `server.forwardConsole`
+//! event a page sends lands in the file as one JSON line, the file is this
+//! server's (created empty at boot, its directory with it), and the flag
+//! turns forwarding on where the config is silent without beating a config
+//! that turns it off. The browser case skips without Chrome.
+
+use std::path::Path;
+use std::time::Duration;
+
+use futures_util::SinkExt;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::listen::{Ws, WAIT};
+use crate::{App, Server, INDEX_HTML};
+
+fn files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "package.json",
+            r#"{"name":"forward-console-log-app","version":"1.0.0"}"#,
+        ),
+        (
+            "src/main.js",
+            "window.__READY = true;\nconsole.error(\"boom-console\", { n: 1 });\nsetTimeout(() => { throw new Error(\"boom-from-page\"); });\n",
+        ),
+        ("index.html", INDEX_HTML),
+    ]
+}
+
+async fn logging(app: &App, log: &Path) -> Server {
+    let mut dev = app.dev();
+    dev.forward_console_log = Some(log.to_path_buf());
+    crate::serve(dev).await
+}
+
+/// The file's JSON lines once there are `count` of them.
+async fn lines_at(log: &Path, count: usize) -> Vec<serde_json::Value> {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| {
+                serde_json::from_str(l).unwrap_or_else(|e| panic!("not a JSON line ({e}): {l}"))
+            })
+            .collect();
+        if lines.len() >= count {
+            return lines;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the log never reached {count} lines:\n{text}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn page_forwards(page: &mut Ws, data: serde_json::Value) {
+    let frame =
+        serde_json::json!({ "type": "custom", "event": "vite:forward-console", "data": data });
+    page.send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_forwarded_event_is_one_json_line_with_its_arrival() {
+    let app = App::new(&files());
+    let log = app.root.join("logs/nested/forward-console.jsonl");
+    let before = oj_server::hmr_now();
+    let server = logging(&app, &log).await;
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "",
+        "created empty, directory and all"
+    );
+    let listening = server.listen().await;
+    let (mut page, _) = server.ws(listening.addr, "/__ws", None).await;
+    page_forwards(
+        &mut page,
+        serde_json::json!({ "type": "error", "data": { "name": "Error", "message": "boom", "stack": "Error: boom\n    at x" } }),
+    )
+    .await;
+    page_forwards(
+        &mut page,
+        serde_json::json!({ "type": "log", "data": { "level": "warn", "message": "careful" } }),
+    )
+    .await;
+    page_forwards(
+        &mut page,
+        serde_json::json!({ "type": "unhandled-rejection", "data": { "name": "Error", "message": "later" } }),
+    )
+    .await;
+    let lines = lines_at(&log, 3).await;
+    assert_eq!(lines[0]["type"], "error");
+    assert_eq!(lines[0]["data"]["message"], "boom");
+    assert_eq!(lines[0]["data"]["stack"], "Error: boom\n    at x");
+    assert_eq!(lines[1]["type"], "log");
+    assert_eq!(lines[1]["data"]["level"], "warn");
+    assert_eq!(lines[1]["data"]["message"], "careful");
+    assert_eq!(lines[2]["type"], "unhandled-rejection");
+    assert_eq!(lines[2]["data"]["message"], "later");
+    for line in &lines {
+        let at = line["receivedAt"].as_u64().expect("epoch milliseconds");
+        assert!(at >= before && at <= oj_server::hmr_now() + 1, "{line}");
+        assert_eq!(
+            line.as_object().unwrap().len(),
+            3,
+            "type, data, receivedAt: {line}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_truncates_what_an_earlier_server_wrote() {
+    let app = App::new(&files());
+    let log = app.root.join("forward-console.jsonl");
+    std::fs::write(
+        &log,
+        "{\"type\":\"log\",\"data\":{\"message\":\"stale\"},\"receivedAt\":1}\n",
+    )
+    .unwrap();
+    let server = logging(&app, &log).await;
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+    let listening = server.listen().await;
+    let (mut page, _) = server.ws(listening.addr, "/__ws", None).await;
+    page_forwards(
+        &mut page,
+        serde_json::json!({ "type": "log", "data": { "level": "error", "message": "fresh" } }),
+    )
+    .await;
+    let lines = lines_at(&log, 1).await;
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["data"]["message"], "fresh");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_past_the_line_cap_is_replaced_by_one_that_says_so() {
+    let app = App::new(&files());
+    let log = app.root.join("forward-console.jsonl");
+    let server = logging(&app, &log).await;
+    let listening = server.listen().await;
+    let (mut page, _) = server.ws(listening.addr, "/__ws", None).await;
+    let flood = "x".repeat(300 * 1024);
+    page_forwards(
+        &mut page,
+        serde_json::json!({ "type": "log", "data": { "level": "error", "message": flood } }),
+    )
+    .await;
+    page_forwards(
+        &mut page,
+        serde_json::json!({ "type": "log", "data": { "level": "error", "message": "after" } }),
+    )
+    .await;
+    let lines = lines_at(&log, 2).await;
+    assert_eq!(lines[0]["type"], "log");
+    assert!(
+        lines[0]["data"]["dropped"]
+            .as_str()
+            .unwrap()
+            .starts_with("an event of "),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        std::fs::metadata(&log).unwrap().len() < 4096,
+        "the flood never reached the file"
+    );
+    assert_eq!(lines[1]["data"]["message"], "after");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_flag_turns_forwarding_on_unless_the_config_turns_it_off() {
+    let app = App::new(&files());
+    let log = app.root.join("forward-console.jsonl");
+    let server = logging(&app, &log).await;
+    let client = server.text("/@oj/client.js").await;
+    let resolved = client
+        .lines()
+        .find_map(|l| l.strip_prefix("const forwardConsole = "))
+        .expect("the client carries its forwardConsole setting");
+    let resolved: serde_json::Value = serde_json::from_str(resolved.trim_end_matches(';')).unwrap();
+    assert_eq!(resolved["enabled"], true, "{resolved}");
+    assert_eq!(resolved["unhandledErrors"], true, "{resolved}");
+    assert_eq!(resolved["logLevels"], serde_json::json!(["error", "warn"]));
+
+    let muted = App::new(&files());
+    muted.write(&[("oj.config.json", r#"{"server":{"forwardConsole":false}}"#)]);
+    let log = muted.root.join("forward-console.jsonl");
+    let server = logging(&muted, &log).await;
+    let client = server.text("/@oj/client.js").await;
+    assert!(
+        client.contains("const forwardConsole = {\"enabled\":false"),
+        "the config's no stands: {}",
+        client
+            .lines()
+            .find(|l| l.starts_with("const forwardConsole"))
+            .unwrap_or("")
+    );
+    assert!(log.exists(), "the file is still this server's");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_that_cannot_be_created_fails_the_boot() {
+    let app = App::new(&files());
+    let mut dev = app.dev();
+    dev.forward_console_log = Some("/proc/oj-no-such-dir/forward-console.jsonl".into());
+    let err = match dev.build_app().await {
+        Ok(_) => panic!("the server booted with a log it cannot write"),
+        Err(err) => format!("{err:#}"),
+    };
+    assert!(err.contains("--forward-console-log"), "{err}");
+    assert!(err.contains("cannot create the file"), "{err}");
+}
+
+/// The real dev client under the flag, with no agent environment to turn
+/// forwarding on: a console.error and an uncaught throw both reach the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pages_console_error_and_uncaught_throw_reach_the_file() {
+    if crate::browser::skip() {
+        return;
+    }
+    let app = App::new(&files());
+    let log = app.root.join("forward-console.jsonl");
+    let server = logging(&app, &log).await;
+    let listening = server.listen().await;
+    let page =
+        crate::browser::Page::open(&format!("http://127.0.0.1:{}/", listening.addr.port())).await;
+    page.wait_for("window.__READY === true", Duration::from_secs(20))
+        .await;
+    let lines = lines_at(&log, 2).await;
+    let logged = lines
+        .iter()
+        .find(|l| l["type"] == "log")
+        .expect("the console.error line");
+    assert_eq!(logged["data"]["level"], "error");
+    assert!(
+        logged["data"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("boom-console {\"n\":1}"),
+        "{logged}"
+    );
+    let thrown = lines
+        .iter()
+        .find(|l| l["type"] == "error")
+        .expect("the uncaught throw's line");
+    assert_eq!(thrown["data"]["name"], "Error");
+    assert_eq!(thrown["data"]["message"], "boom-from-page");
+    assert!(
+        thrown["data"]["stack"]
+            .as_str()
+            .unwrap()
+            .contains("main.js"),
+        "{thrown}"
+    );
+    page.close().await;
+}

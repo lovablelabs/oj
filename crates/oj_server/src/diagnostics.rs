@@ -69,6 +69,9 @@ fn client_text(s: &str, cap: usize) -> String {
 /// remapped through the served modules' source maps, and recorded as
 /// client-sourced diagnostics.
 pub(crate) fn ingest_forward_console(state: &Arc<ServerState>, data: &serde_json::Value) {
+    if let Some(log) = &state.forward_console_log {
+        log.append(data);
+    }
     match data["type"].as_str() {
         Some(kind @ ("error" | "unhandled-rejection")) => {
             let err = &data["data"];
@@ -209,6 +212,64 @@ fn remap_stack(stack: &str, map_for: impl Fn(&str) -> Option<String>) -> (String
         )
     });
     (out.into_owned(), module)
+}
+
+/// `--forward-console-log <path>`: every forwarded console event, one JSON
+/// line each (`{"type", "data", "receivedAt"}`, the payload as the page sent
+/// it plus the epoch milliseconds it arrived), for a supervisor that reads
+/// the browser's errors back after the fact. Created empty at boot, so the
+/// file is this server's; a line a page could not fit (past 256 KiB) is
+/// replaced by one that says so.
+pub struct ForwardConsoleLog {
+    path: PathBuf,
+    file: Mutex<std::fs::File>,
+    /// A failed write is said once, not once per event.
+    failed: std::sync::atomic::AtomicBool,
+}
+
+const FORWARD_CONSOLE_LINE_CAP: usize = 256 * 1024;
+
+impl ForwardConsoleLog {
+    pub fn open(path: &Path) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::File::create(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            file: Mutex::new(file),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub fn append(&self, data: &serde_json::Value) {
+        use std::io::Write;
+        let received_at = now_millis() as u64;
+        let mut line = serde_json::json!({
+            "type": data["type"],
+            "data": data["data"],
+            "receivedAt": received_at,
+        })
+        .to_string();
+        if line.len() > FORWARD_CONSOLE_LINE_CAP {
+            line = serde_json::json!({
+                "type": data["type"],
+                "data": { "dropped": format!("an event of {} bytes", line.len()) },
+                "receivedAt": received_at,
+            })
+            .to_string();
+        }
+        line.push('\n');
+        let written = self.file.lock().unwrap().write_all(line.as_bytes());
+        if let Err(e) = written {
+            if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                eprintln!(
+                    "oj: forward-console log {} cannot be written: {e}",
+                    self.path.display()
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

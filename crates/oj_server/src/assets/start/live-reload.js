@@ -225,6 +225,12 @@
   // `import.meta.hot.send`: one sent before the socket opens waits for it.
   const outbox = (bus.outbox ??= []);
   bus.post = (msg) => send(msg) || outbox.push(msg);
+  // oj's dev client beside this one: its forwardConsole and the viewer
+  // bridge's runner, their frames carried by this socket (page-client.js
+  // marks the document as Start's first, so it opens no socket of its own).
+  try {
+    import(base + "/@oj-start/page-client.js").then(() => import(base + "/@oj/client.js")).catch(() => {});
+  } catch {}
   bus.onRuntime = (runtime) => send({ type: "oj:client", id: runtime.clientId });
   const notify = (event, data) => bus.runtime?.hmr?.notify(event, data);
 
@@ -562,7 +568,13 @@
       }
       // A plugin's `server.ws.send`: to the page's `import.meta.hot.on`.
       if (msg && msg.type === "custom") {
-        if (typeof msg.event === "string") await notify(msg.event, msg.data);
+        if (typeof msg.event === "string") {
+          // The dev client's own listeners too (client.js, `oj:execute`); kept
+          // for it while it is still loading.
+          if (typeof bus.onCustom === "function") bus.onCustom(msg.event, msg.data);
+          else (bus.customBacklog ??= []).push([msg.event, msg.data]);
+          await notify(msg.event, msg.data);
+        }
         return;
       }
       if (msg && msg.type === "oj:hmr" && bus.runtime && bus.runtime.ojApply) {

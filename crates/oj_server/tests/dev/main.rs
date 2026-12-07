@@ -45,6 +45,7 @@ mod dev_process_env;
 mod dunder_paths;
 mod dynamic_import;
 mod etag_transformed;
+mod forward_console_log;
 mod fs_allow_node_modules;
 mod glob_alias;
 mod glob_as;
@@ -121,6 +122,7 @@ mod tailwind_sheet_stale;
 mod tailwind_v4_persistent;
 mod tsconfig_module;
 mod unresolved_bare;
+mod viewer_bridge;
 mod virtual_importer;
 mod vite_dep_paths;
 mod vite_esm_entry;
@@ -201,6 +203,8 @@ impl App {
             config: None,
             lazy: false,
             typecheck: false,
+            viewer_bridge: false,
+            forward_console_log: None,
             mode: None,
             runtime_env: None,
             // The test's own runtime.

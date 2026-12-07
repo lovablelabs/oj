@@ -356,10 +356,26 @@ function forwardSend(data) {
   }
   if (forwardSpent >= 100) return;
   forwardSpent++;
+  if (sendCustom("vite:forward-console", data)) return;
   const frame = JSON.stringify({ type: "custom", event: "vite:forward-console", data });
+  if (forwardQueue.length < 50) forwardQueue.push(frame);
+}
+
+// A custom frame to the server: on this client's socket, or, on a TanStack
+// Start document, where Start's client holds the page's socket, through
+// that client (live-reload.js, `bus.post`). False when neither can take it.
+function sendCustom(event, data) {
   const live = liveSocket();
-  if (live) live.send(frame);
-  else if (forwardQueue.length < 50) forwardQueue.push(frame);
+  if (live) {
+    live.send(JSON.stringify({ type: "custom", event, data }));
+    return true;
+  }
+  const bus = globalThis.__ojStartHmr;
+  if (globalThis.__ojPageClient && bus && typeof bus.post === "function") {
+    bus.post({ type: "custom", event, data });
+    return true;
+  }
+  return false;
 }
 
 function forwardError(type, error) {
@@ -444,6 +460,60 @@ if (forwardConsole && forwardConsole.enabled) {
       } catch {}
     });
   }
+}
+
+// `oj dev --viewer-bridge`: a tool beside the server runs a snippet in this
+// page (`POST /__oj/execute`) as an async function body, and reads what it
+// returned or threw. A request is run once however many times its frame
+// arrives; the answer rides the socket under the request's id.
+const executeHandled = new Set();
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+function serializeExecuteValue(value) {
+  if (value === undefined) return { type: "undefined" };
+  try {
+    return structuredClone(value);
+  } catch {
+    try {
+      return JSON.parse(JSON.stringify(value));
+    } catch {
+      return String(value);
+    }
+  }
+}
+async function runExecute(payload) {
+  const started = performance.now();
+  const requestId = payload && typeof payload.request_id === "string" ? payload.request_id : "";
+  const code = payload && typeof payload.code === "string" ? payload.code : "";
+  if (!requestId || !code || executeHandled.has(requestId)) return;
+  // Ids are never reused: clearing at the cap only bounds the set.
+  if (executeHandled.size >= 10000) executeHandled.clear();
+  executeHandled.add(requestId);
+  let data;
+  try {
+    const value = await new AsyncFunction(code)();
+    data = { request_id: requestId, ok: true, value: serializeExecuteValue(value) };
+  } catch (err) {
+    data = {
+      request_id: requestId,
+      ok: false,
+      error: {
+        name: err && typeof err === "object" && "name" in err ? String(err.name) : undefined,
+        message: err instanceof Error ? err.message : String(err),
+        stack: err instanceof Error ? err.stack : undefined,
+      },
+    };
+  }
+  data.duration_ms = Math.round(performance.now() - started);
+  sendCustom("oj:execute-result", data);
+}
+if (!customListeners.has("oj:execute")) customListeners.set("oj:execute", new Set());
+customListeners.get("oj:execute").add(runExecute);
+// On a Start document the custom frames arrive on Start's socket: its client
+// hands them here (live-reload.js, `bus.onCustom`).
+if (globalThis.__ojPageClient) {
+  const bus = (globalThis.__ojStartHmr ??= {});
+  bus.onCustom = emit;
+  for (const [event, data] of bus.customBacklog?.splice(0) ?? []) emit(event, data);
 }
 
 // Tell the server an HMR update failed to apply in this page (Vite has no

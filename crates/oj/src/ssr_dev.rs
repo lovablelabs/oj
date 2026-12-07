@@ -22,12 +22,15 @@ struct SsrState {
     engine: SsrEngine,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn ssr_dev(
     root: PathBuf,
     entry: String,
     port: Option<u16>,
     host: Option<String>,
     typecheck: bool,
+    viewer_bridge: bool,
+    forward_console_log: Option<PathBuf>,
     rolldown: tokio::runtime::Handle,
 ) -> anyhow::Result<()> {
     // Before boot: a signal while plugins are still spawning must still sweep.
@@ -40,6 +43,8 @@ pub async fn ssr_dev(
         config: None,
         lazy: false,
         typecheck,
+        viewer_bridge,
+        forward_console_log,
         mode: None,
         runtime_env: None,
         rolldown,

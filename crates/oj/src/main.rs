@@ -92,6 +92,16 @@ enum Command {
         /// `oj dev-typecheck` and `/@oj/typecheck`.
         #[arg(long)]
         typecheck: bool,
+        /// Serve `/__oj/viewers` and `/__oj/execute` to a tool on this
+        /// machine: how many pages run the dev client, and a snippet run in
+        /// each of them. Never for a browser or through a proxy.
+        #[arg(long)]
+        viewer_bridge: bool,
+        /// Append every `server.forwardConsole` event the pages send (errors,
+        /// rejections, console lines) to this file as JSON lines, created
+        /// empty at boot; turns forwarding on where the config is silent.
+        #[arg(long, value_name = "PATH")]
+        forward_console_log: Option<PathBuf>,
     },
     Compile {
         file: PathBuf,
@@ -635,6 +645,8 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
             mode,
             lazy,
             typecheck,
+            viewer_bridge,
+            forward_console_log,
         } => {
             let root = root.unwrap_or_else(default_root);
             let runtime_env = oj_server::RuntimeEnvConfig::from_knobs(&oj_env::get().knobs)
@@ -643,12 +655,33 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                 if runtime_env.is_some() {
                     eprintln!("oj: OJ_RUNTIME_ENV_KEYS is not applied by `oj dev --ssr` yet; the keys keep their literals");
                 }
-                ssr_dev::ssr_dev(root, entry, port, host, typecheck, rolldown).await
+                ssr_dev::ssr_dev(
+                    root,
+                    entry,
+                    port,
+                    host,
+                    typecheck,
+                    viewer_bridge,
+                    forward_console_log,
+                    rolldown,
+                )
+                .await
             } else if oj_server::is_tanstack_start_app(&root) {
                 if runtime_env.is_some() {
                     eprintln!("oj: OJ_RUNTIME_ENV_KEYS is not applied to a TanStack Start app yet; the keys keep their literals");
                 }
-                start_dev::start_dev(root, port, host, config, mode, typecheck, rolldown).await
+                start_dev::start_dev(
+                    root,
+                    port,
+                    host,
+                    config,
+                    mode,
+                    typecheck,
+                    viewer_bridge,
+                    forward_console_log,
+                    rolldown,
+                )
+                .await
             } else {
                 oj_server::DevServer {
                     root,
@@ -657,6 +690,8 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                     config,
                     lazy,
                     typecheck,
+                    viewer_bridge,
+                    forward_console_log,
                     mode,
                     runtime_env,
                     rolldown,

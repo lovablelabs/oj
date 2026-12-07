@@ -167,6 +167,12 @@ pub(crate) fn hmr_socket(
     };
     upgrade.on_upgrade(move |mut socket| async move {
         let mut rx = state.reload_tx.subscribe();
+        // A page running the dev client is a viewer; a tool on Vite's channel is not.
+        let viewer = if vite {
+            None
+        } else {
+            state.viewer_bridge.as_ref().map(ViewerBridge::connect)
+        };
         if vite {
             let connected = serde_json::json!({ "type": "connected" }).to_string();
             let _ = socket.send(Message::Text(connected.into())).await;
@@ -222,6 +228,12 @@ pub(crate) fn hmr_socket(
                 },
                 msg = rx.recv() => match msg {
                     Ok(text) => {
+                        // A page told to reload: the bridge waits for it to be back.
+                        if let Some(viewer) = &viewer {
+                            if is_full_reload_frame(&text) {
+                                viewer.reloading();
+                            }
+                        }
                         if !send_within(&mut socket, Message::Text(text.into()), deadline).await {
                             break;
                         }
@@ -237,7 +249,7 @@ pub(crate) fn hmr_socket(
                     }
                     match incoming {
                         None | Some(Err(_)) => break,
-                        Some(Ok(Message::Text(text))) => handle_client_message(&state, &text),
+                        Some(Ok(Message::Text(text))) => handle_client_message(&state, &text, viewer.as_ref()),
                         Some(Ok(_)) => {}
                     }
                 },
@@ -309,10 +321,17 @@ pub(crate) async fn handle_plugin_server_event(state: &Arc<ServerState>, ev: &se
     }
 }
 
-pub(crate) fn handle_client_message(state: &Arc<ServerState>, text: &str) {
+pub(crate) fn handle_client_message(state: &Arc<ServerState>, text: &str, viewer: Option<&Viewer>) {
     let Ok(msg) = serde_json::from_str::<serde_json::Value>(text) else {
         return;
     };
+    if msg["type"] == "custom" && msg["event"] == viewer_bridge::EXECUTE_RESULT_EVENT {
+        // One page's answer to the bridge: never re-broadcast, never a plugin's.
+        if let (Some(bridge), Some(viewer)) = (&state.viewer_bridge, viewer) {
+            bridge.record(viewer, &msg["data"]);
+        }
+        return;
+    }
     // Vite's client sends `import.meta.hot.invalidate()` as the custom event
     // `vite:invalidate` (`{path, message, firstInvalidatedBy}`).
     if msg["type"] == "custom" && msg["event"] == "vite:invalidate" {
@@ -1086,16 +1105,34 @@ pub(crate) async fn hmr_flush(State(state): State<Arc<ServerState>>) -> Response
     };
     let held_reload = gate.held_reload.load(std::sync::atomic::Ordering::SeqCst);
     let (files, count) = gate.flush(&state).await;
+    // The pages reload on this flush: a snippet sent on its heels waits for them.
+    if held_reload || count > 0 {
+        if let Some(bridge) = &state.viewer_bridge {
+            bridge.reload_all();
+        }
+    }
     js_response_json(
         serde_json::json!({ "flushed": files, "count": count, "mode": gate.mode(), "reload": held_reload || count > 0 }),
     )
 }
 
 pub(crate) async fn hmr_gate_status(State(state): State<Arc<ServerState>>) -> Response {
-    match &state.hmr_gate {
-        Some(gate) => js_response_json(gate.status(&state)),
-        None => js_response_json(serde_json::json!({ "enabled": false })),
+    let mut status = match &state.hmr_gate {
+        Some(gate) => gate.status(&state),
+        None => serde_json::json!({ "enabled": false }),
+    };
+    // `--viewer-bridge`: how many pages run the dev client, for a tool that
+    // asks before it runs anything in them.
+    if let Some(bridge) = &state.viewer_bridge {
+        status["viewerCount"] = bridge.viewer_count().into();
     }
+    js_response_json(status)
+}
+
+/// A broadcast frame that reloads the page it reaches.
+fn is_full_reload_frame(text: &str) -> bool {
+    text.contains("\"full-reload\"")
+        && serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v["type"] == "full-reload")
 }
 
 /// Watcher-event paths that count as content changes, per chokidar: data changed or
@@ -2174,5 +2211,35 @@ mod gate_tests {
             vec![gone]
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The dev client's custom events for a socket the inner server does not
+/// own (Start's page socket): what [`handle_client_message`] makes of them
+/// server-side, the broadcast to other pages left to that socket's owner.
+#[derive(Clone)]
+pub struct ClientEvents {
+    pub(crate) state: Arc<ServerState>,
+}
+
+impl ClientEvents {
+    /// A page's dev client connected: counted as a viewer while the guard
+    /// lives, when the bridge is on.
+    pub fn viewer(&self) -> Option<Viewer> {
+        self.state.viewer_bridge.as_ref().map(ViewerBridge::connect)
+    }
+
+    /// A `{type:"custom", event, data}` frame from the page.
+    pub fn custom(&self, event: &str, data: &serde_json::Value, viewer: Option<&Viewer>) {
+        match event {
+            viewer_bridge::EXECUTE_RESULT_EVENT => {
+                if let (Some(bridge), Some(viewer)) = (&self.state.viewer_bridge, viewer) {
+                    bridge.record(viewer, data);
+                }
+            }
+            "vite:forward-console" => ingest_forward_console(&self.state, data),
+            "oj:hmr-result" => ingest_hmr_result(data),
+            _ => {}
+        }
     }
 }
