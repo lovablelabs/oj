@@ -348,8 +348,8 @@ pub struct DevServer {
     pub lazy: bool,
     /// `--typecheck`: keep a TypeScript checker warm for `/@oj/typecheck`.
     pub typecheck: bool,
-    /// `--viewer-bridge`: serve `/__oj/viewers` and `/__oj/execute` to a tool
-    /// on this machine ([`viewer_bridge`]).
+    /// `--viewer-bridge`: serve `/__oj/execute` to a tool on this machine, and
+    /// the page count on `/__hmr_gate` ([`viewer_bridge`]).
     pub viewer_bridge: bool,
     /// `--forward-console-log <path>`: append every `server.forwardConsole`
     /// event the pages send as a JSON line to this file, created empty at

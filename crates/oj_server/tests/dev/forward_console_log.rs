@@ -161,7 +161,7 @@ async fn an_event_past_the_line_cap_is_replaced_by_one_that_says_so() {
         lines[0]["data"]["dropped"]
             .as_str()
             .unwrap()
-            .starts_with("an event of "),
+            .starts_with("a line of "),
         "{}",
         lines[0]
     );
@@ -173,8 +173,23 @@ async fn an_event_past_the_line_cap_is_replaced_by_one_that_says_so() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_flag_turns_forwarding_on_unless_the_config_turns_it_off() {
+async fn the_flag_turns_forwarding_on_over_the_config_keeping_its_levels() {
+    // Under an agent environment (or the gate, or OJ_FORWARD_CONSOLE) the
+    // default is on already, and this would prove nothing: say so and stop.
+    let knobs = &oj_env::get().knobs;
+    if knobs.agent_env || knobs.hmr_gate || knobs.forward_console.is_some() {
+        eprintln!("skipping: the environment turns forwarding on by itself");
+        return;
+    }
     let app = App::new(&files());
+    let plain = app.serve().await;
+    assert!(
+        plain
+            .text("/@oj/client.js")
+            .await
+            .contains("const forwardConsole = {\"enabled\":false"),
+        "without the flag forwarding is off here"
+    );
     let log = app.root.join("forward-console.jsonl");
     let server = logging(&app, &log).await;
     let client = server.text("/@oj/client.js").await;
@@ -187,20 +202,30 @@ async fn the_flag_turns_forwarding_on_unless_the_config_turns_it_off() {
     assert_eq!(resolved["unhandledErrors"], true, "{resolved}");
     assert_eq!(resolved["logLevels"], serde_json::json!(["error", "warn"]));
 
-    let muted = App::new(&files());
-    muted.write(&[("oj.config.json", r#"{"server":{"forwardConsole":false}}"#)]);
-    let log = muted.root.join("forward-console.jsonl");
-    let server = logging(&muted, &log).await;
+    // A config that turned forwarding off (as one read from Vite always
+    // looks, carrying Vite's default) does not stand against the flag; the
+    // levels it names are kept.
+    let quiet = App::new(&files());
+    quiet.write(&[(
+        "oj.config.json",
+        r#"{"server":{"forwardConsole":{"unhandledErrors":false,"logLevels":["warn"]}}}"#,
+    )]);
+    let log = quiet.root.join("forward-console.jsonl");
+    let server = logging(&quiet, &log).await;
     let client = server.text("/@oj/client.js").await;
-    assert!(
-        client.contains("const forwardConsole = {\"enabled\":false"),
-        "the config's no stands: {}",
-        client
-            .lines()
-            .find(|l| l.starts_with("const forwardConsole"))
-            .unwrap_or("")
+    let resolved = client
+        .lines()
+        .find_map(|l| l.strip_prefix("const forwardConsole = "))
+        .expect("the client carries its forwardConsole setting");
+    let resolved: serde_json::Value = serde_json::from_str(resolved.trim_end_matches(';')).unwrap();
+    assert_eq!(resolved["enabled"], true, "{resolved}");
+    assert_eq!(resolved["unhandledErrors"], true, "{resolved}");
+    assert_eq!(
+        resolved["logLevels"],
+        serde_json::json!(["warn"]),
+        "{resolved}"
     );
-    assert!(log.exists(), "the file is still this server's");
+    assert!(log.exists(), "the file is this server's");
 }
 
 #[tokio::test(flavor = "multi_thread")]

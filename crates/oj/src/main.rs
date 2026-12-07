@@ -92,7 +92,6 @@ enum Command {
         /// `oj dev-typecheck` and `/@oj/typecheck`.
         #[arg(long)]
         typecheck: bool,
-        /// Serve `/__oj/viewers` and `/__oj/execute` to a tool on this
         /// machine: how many pages run the dev client, and a snippet run in
         /// each of them. Never for a browser or through a proxy.
         #[arg(long)]

@@ -4411,10 +4411,21 @@ async fn start_route(State(state): State<Arc<StartState>>, req: Request, next: N
                 // positive identity signal for readiness probes, exactly as
                 // Vite's `vite-hmr` echo is theirs. oj's own client offers no
                 // subprotocol and is untouched (no match, no header).
+                // A viewer is a page: a client that offers the subprotocol (a
+                // readiness probe, a tool) never answers a snippet.
+                let offers_protocol = parts
+                    .headers
+                    .get(header::SEC_WEBSOCKET_PROTOCOL)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.split(',').any(|p| p.trim() == "oj-hmr"));
                 let events = PageEvents {
                     frames: state.ws_tx.subscribe(),
                     to_plugins: Arc::clone(&state.to_plugins),
-                    viewer: state.client_events.viewer(),
+                    viewer: if offers_protocol {
+                        None
+                    } else {
+                        state.client_events.viewer()
+                    },
                     client: Some(state.client_events.clone()),
                 };
                 let ping = state.hmr_ping;
@@ -4590,29 +4601,28 @@ async fn start_hmr_socket(
             viewer.reloading();
         }
     };
-    if epoch.behind() {
-        reloading();
-        if socket
+    // Not marked: a document served from a cache with the stamp it already
+    // reloaded for stays (live-reload.js reloads once per stamp), and a mark
+    // nothing replaces would hold the bridge for its whole window.
+    if epoch.behind()
+        && socket
             .send(Message::Text(BEHIND_FRAME.into()))
             .await
             .is_err()
-        {
-            return;
-        }
+    {
+        return;
     }
     // The same for a hot change: a frame goes once, to the pages connected
     // then, so one that went out while this page loaded or while its socket
     // was down (subscribed above, so none is missed from here on) leaves it
     // behind for good unless it reloads now.
-    if hot.as_ref().is_some_and(|h| h.bundler.hot.behind(h.has)) {
-        reloading();
-        if socket
+    if hot.as_ref().is_some_and(|h| h.bundler.hot.behind(h.has))
+        && socket
             .send(Message::Text(HOT_BEHIND_FRAME.into()))
             .await
             .is_err()
-        {
-            return;
-        }
+    {
+        return;
     }
     if let Some(frame) = replay {
         if socket.send(Message::Text(frame.into())).await.is_err() {
@@ -4746,10 +4756,6 @@ async fn start_hmr_socket(
                                     h.another_run,
                                     (h.owed)() || h.bundler.hot.behind(h.has),
                                 )
-                                    && {
-                                        reloading();
-                                        true
-                                    }
                                     && socket
                                         .send(Message::Text(HOT_BEHIND_FRAME.into()))
                                         .await

@@ -17,7 +17,12 @@ pub(crate) async fn ws_upgrade(
         )
             .into_response();
     }
-    hmr_socket(upgrade, state, false)
+    // A worker running the dev client dials with `scope=worker`: no page to
+    // ask about, so no viewer (viewer bridge).
+    let worker = uri
+        .query()
+        .is_some_and(|q| q.split('&').any(|kv| kv == "scope=worker"));
+    hmr_socket(upgrade, state, false, !worker)
 }
 
 pub(crate) fn vite_ws_subprotocol(h: &HeaderMap) -> Option<&'static str> {
@@ -71,7 +76,7 @@ pub(crate) async fn vite_hmr_upgrade(
                     let _ = socket.send(Message::Close(None)).await;
                 })
         }
-        Ok(upgrade) => hmr_socket(upgrade, state, true),
+        Ok(upgrade) => hmr_socket(upgrade, state, true, false),
         Err(_) => {
             next.run(axum::extract::Request::from_parts(parts, body))
                 .await
@@ -159,6 +164,7 @@ pub(crate) fn hmr_socket(
     upgrade: WebSocketUpgrade,
     state: Arc<ServerState>,
     vite: bool,
+    page: bool,
 ) -> Response {
     let upgrade = if vite {
         upgrade.protocols(["vite-hmr"])
@@ -167,8 +173,9 @@ pub(crate) fn hmr_socket(
     };
     upgrade.on_upgrade(move |mut socket| async move {
         let mut rx = state.reload_tx.subscribe();
-        // A page running the dev client is a viewer; a tool on Vite's channel is not.
-        let viewer = if vite {
+        // A page running the dev client is a viewer; a tool on Vite's channel
+        // or a worker is not.
+        let viewer = if vite || !page {
             None
         } else {
             state.viewer_bridge.as_ref().map(ViewerBridge::connect)
@@ -186,6 +193,11 @@ pub(crate) fn hmr_socket(
         }
         let buffered = state.buffered_frame.lock().unwrap().take();
         if let Some(frame) = buffered {
+            if let Some(viewer) = &viewer {
+                if is_full_reload_frame(&frame) {
+                    viewer.reloading();
+                }
+            }
             let _ = socket.send(Message::Text(frame.into())).await;
         }
         if state.hmr_gate.is_some() {
@@ -1106,7 +1118,7 @@ pub(crate) async fn hmr_flush(State(state): State<Arc<ServerState>>) -> Response
     let held_reload = gate.held_reload.load(std::sync::atomic::Ordering::SeqCst);
     let (files, count) = gate.flush(&state).await;
     // The pages reload on this flush: a snippet sent on its heels waits for them.
-    if held_reload || count > 0 {
+    if flush_reloads_pages(held_reload, count, gate.full_reload) {
         if let Some(bridge) = &state.viewer_bridge {
             bridge.reload_all();
         }
@@ -1116,23 +1128,41 @@ pub(crate) async fn hmr_flush(State(state): State<Arc<ServerState>>) -> Response
     )
 }
 
-pub(crate) async fn hmr_gate_status(State(state): State<Arc<ServerState>>) -> Response {
+/// Whether a flush reloads the pages: a page reload it held, or changes it
+/// held under the full-reload gate; the granular gate applies them in place.
+pub(crate) fn flush_reloads_pages(held_reload: bool, count: usize, full_reload: bool) -> bool {
+    held_reload || (count > 0 && full_reload)
+}
+
+pub(crate) async fn hmr_gate_status(
+    headers: HeaderMap,
+    State(state): State<Arc<ServerState>>,
+) -> Response {
     let mut status = match &state.hmr_gate {
         Some(gate) => gate.status(&state),
         None => serde_json::json!({ "enabled": false }),
     };
-    // `--viewer-bridge`: how many pages run the dev client, for a tool that
-    // asks before it runs anything in them.
+    // `--viewer-bridge`: how many pages run the dev client, for a local tool
+    // that asks before it runs anything in them (not for a page or a proxy).
     if let Some(bridge) = &state.viewer_bridge {
-        status["viewerCount"] = bridge.viewer_count().into();
+        if crate::runtime_env::local_caller(&headers) {
+            status["viewerCount"] = bridge.viewer_count().into();
+        }
     }
     js_response_json(status)
 }
 
-/// A broadcast frame that reloads the page it reaches.
-fn is_full_reload_frame(text: &str) -> bool {
+/// A broadcast frame that reloads every page it reaches: a full-reload for
+/// all, or for the SPA shell. One for another document reloads only the tabs
+/// showing it (the client's rule), which the server cannot tell apart.
+pub(crate) fn is_full_reload_frame(text: &str) -> bool {
     text.contains("\"full-reload\"")
-        && serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v["type"] == "full-reload")
+        && serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| {
+            v["type"] == "full-reload"
+                && v["path"]
+                    .as_str()
+                    .is_none_or(|p| !p.ends_with(".html") || p == "/index.html")
+        })
 }
 
 /// Watcher-event paths that count as content changes, per chokidar: data changed or

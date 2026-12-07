@@ -228,9 +228,16 @@
   // oj's dev client beside this one: its forwardConsole and the viewer
   // bridge's runner, their frames carried by this socket (page-client.js
   // marks the document as Start's first, so it opens no socket of its own).
+  const withoutDevClient = () => {
+    // Nothing will take them: hand the frames to no one, keep none.
+    bus.onCustom = () => {};
+    bus.customBacklog = [];
+  };
   try {
-    import(base + "/@oj-start/page-client.js").then(() => import(base + "/@oj/client.js")).catch(() => {});
-  } catch {}
+    import(base + "/@oj-start/page-client.js").then(() => import(base + "/@oj/client.js")).catch(withoutDevClient);
+  } catch {
+    withoutDevClient();
+  }
   bus.onRuntime = (runtime) => send({ type: "oj:client", id: runtime.clientId });
   const notify = (event, data) => bus.runtime?.hmr?.notify(event, data);
 
@@ -572,7 +579,7 @@
           // The dev client's own listeners too (client.js, `oj:execute`); kept
           // for it while it is still loading.
           if (typeof bus.onCustom === "function") bus.onCustom(msg.event, msg.data);
-          else (bus.customBacklog ??= []).push([msg.event, msg.data]);
+          else if ((bus.customBacklog ??= []).length < 100) bus.customBacklog.push([msg.event, msg.data]);
           await notify(msg.event, msg.data);
         }
         return;

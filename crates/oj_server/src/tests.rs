@@ -1180,24 +1180,32 @@ fn forward_console_resolves_like_vite() {
         resolve_forward_console(Some(&neither), &plain, false)["enabled"],
         false
     );
-    // `--forward-console-log` turns the default on; the env override and
-    // the config still beat it.
+    // `--forward-console-log` turns forwarding on over the env override and
+    // the config (an extracted config carries Vite's default, which cannot
+    // be told from a setting); a config's own levels are kept.
     let logged = resolve_forward_console(None, &plain, true);
     assert_eq!(logged["enabled"], true);
     assert_eq!(logged["unhandledErrors"], true);
+    assert_eq!(logged["logLevels"], serde_json::json!(["error", "warn"]));
     let muted = oj_env::Knobs {
         forward_console: Some(false),
         ..Default::default()
     };
-    assert_eq!(
-        resolve_forward_console(None, &muted, true)["enabled"],
-        false
-    );
+    assert_eq!(resolve_forward_console(None, &muted, true)["enabled"], true);
     let off = serde_json::json!(false);
     assert_eq!(
         resolve_forward_console(Some(&off), &plain, true)["enabled"],
-        false
+        true
     );
+    let quiet = serde_json::json!({ "unhandledErrors": false, "logLevels": [] });
+    assert_eq!(
+        resolve_forward_console(Some(&quiet), &plain, true)["enabled"],
+        true
+    );
+    let named = serde_json::json!({ "unhandledErrors": false, "logLevels": ["warn"] });
+    let kept = resolve_forward_console(Some(&named), &plain, true);
+    assert_eq!(kept["unhandledErrors"], true);
+    assert_eq!(kept["logLevels"], serde_json::json!(["warn"]));
 }
 
 #[test]
@@ -3476,4 +3484,33 @@ fn the_forward_console_file_variable_names_the_file_but_turns_nothing_on() {
         .to_string();
     assert!(err.contains("--forward-console-log=<path>"), "{err}");
     assert!(err.contains("OJ_FORWARD_CONSOLE_FILE"), "{err}");
+}
+
+#[test]
+fn a_flush_reloads_the_pages_only_when_it_releases_a_reload() {
+    // A page reload it held: yes, whatever the gate's mode.
+    assert!(flush_reloads_pages(true, 0, false));
+    assert!(flush_reloads_pages(true, 3, true));
+    // Held changes under the full-reload gate reload; under the granular
+    // gate they apply in place, and nothing reloads with nothing held.
+    assert!(flush_reloads_pages(false, 1, true));
+    assert!(!flush_reloads_pages(false, 1, false));
+    assert!(!flush_reloads_pages(false, 0, true));
+}
+
+#[test]
+fn a_full_reload_frame_for_one_document_marks_no_page() {
+    assert!(is_full_reload_frame(r#"{"type":"full-reload","path":"*"}"#));
+    assert!(is_full_reload_frame(
+        r#"{"type":"full-reload","path":"/index.html"}"#
+    ));
+    assert!(is_full_reload_frame(r#"{"type":"full-reload"}"#));
+    assert!(is_full_reload_frame(
+        r#"{"type":"full-reload","path":"/src/main.js"}"#
+    ));
+    assert!(!is_full_reload_frame(
+        r#"{"type":"full-reload","path":"/pages/about.html"}"#
+    ));
+    assert!(!is_full_reload_frame(r#"{"type":"update","updates":[]}"#));
+    assert!(!is_full_reload_frame("not json \"full-reload\""));
 }

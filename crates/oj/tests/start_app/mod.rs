@@ -177,6 +177,31 @@ impl Server {
         Server::oj_dev_port(root, free_port(), args, env)
     }
 
+    /// [`Server::oj_dev_with_args`] with `removed` taken out of the child's
+    /// environment: what a test must not inherit from the one running it.
+    pub fn oj_dev_without(
+        root: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        removed: &[&str],
+    ) -> Server {
+        let port = free_port();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oj"));
+        command
+            .arg("dev")
+            .arg(root)
+            .args(["--port", &port.to_string()])
+            .args(args)
+            .envs(env.iter().copied())
+            .current_dir(root);
+        for name in removed {
+            command.env_remove(name);
+        }
+        let mut server = Server::spawn(&mut command);
+        server.wait_listening(Instant::now() + WAIT);
+        server
+    }
+
     /// `oj dev <root> --port <port>`: a restart on the same port, which the
     /// cached config extraction is keyed by.
     pub fn oj_dev_on(root: &Path, port: u16) -> Server {

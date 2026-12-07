@@ -23,7 +23,7 @@ pub use dotenv::{
     check_mode, env_files, expand, load, load_parsed_with, load_with, parse, parse_env, LoadedEnv,
 };
 pub use html::{html_env_map, replace_html_env};
-pub use knobs::Knobs;
+pub use knobs::{Knobs, AGENT_ENV_VARS};
 pub use runtime::parse_runtime_env_keys;
 pub use snapshot::{get, init, Env};
 

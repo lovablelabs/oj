@@ -188,13 +188,23 @@ pub(crate) fn resolve_forward_console(
     knobs: &oj_env::Knobs,
     log_requested: bool,
 ) -> serde_json::Value {
-    // `--forward-console-log` asks for the events, so unsaid it is on.
+    // `--forward-console-log` asks for the events: on, over the config and
+    // the env override alike (an extracted config carries Vite's own default,
+    // which cannot be told from a setting), keeping the levels a config names.
+    if log_requested {
+        let levels = config
+            .and_then(|c| c.get("logLevels"))
+            .filter(|l| l.as_array().is_some_and(|levels| !levels.is_empty()))
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(["error", "warn"]));
+        return serde_json::json!({
+            "enabled": true, "unhandledErrors": true, "logLevels": levels,
+        });
+    }
     let setting = config
         .cloned()
         .or(knobs.forward_console.map(serde_json::Value::Bool))
-        .unwrap_or(serde_json::Value::Bool(
-            knobs.agent_env || knobs.hmr_gate || log_requested,
-        ));
+        .unwrap_or(serde_json::Value::Bool(knobs.agent_env || knobs.hmr_gate));
     match setting {
         serde_json::Value::Bool(true) => serde_json::json!({
             "enabled": true, "unhandledErrors": true, "logLevels": ["error", "warn"],

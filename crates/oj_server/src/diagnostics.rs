@@ -272,7 +272,7 @@ impl ForwardConsoleLog {
         if line.len() > FORWARD_CONSOLE_LINE_CAP {
             line = serde_json::json!({
                 "type": data["type"],
-                "data": { "dropped": format!("an event of {} bytes", line.len()) },
+                "data": { "dropped": format!("a line of {} bytes", line.len()) },
                 "receivedAt": received_at,
             })
             .to_string();

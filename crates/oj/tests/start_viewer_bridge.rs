@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use browser::Page;
 use start_app::{app, Server, WAIT};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const MOUNTED: &str = "document.querySelector('[data-testid=\"client-mounted\"]')?.textContent.trim() === 'client-mounted-ok'";
 const WIDGET: &str = "src/widgets/glob-widget.jsx";
@@ -239,17 +240,32 @@ async fn the_forward_console_file_variable_names_the_file_only_under_the_flag() 
     let from_env = app.0.join("logs/from-env.jsonl");
     let from_flag = app.0.join("logs/from-flag.jsonl");
     let env = [("OJ_FORWARD_CONSOLE_FILE", from_env.to_str().unwrap())];
-    // The variable alone: no file, and the client is not told to forward
-    // on the variable's account (an agent environment or the gate still may).
+    // Nothing inherited from the process running this test may turn
+    // forwarding on by itself, or the flag would prove nothing.
+    let inherited: Vec<&str> = oj_env::AGENT_ENV_VARS
+        .iter()
+        .copied()
+        .chain([
+            "CURSOR_EXTENSION_HOST_ROLE",
+            "OJ_FORWARD_CONSOLE",
+            "OJ_HMR_GATE",
+            "LOVABLE_DEV_SERVER",
+        ])
+        .collect();
+    // The variable alone: no file, and the client is not told to forward.
     {
-        let dev = Server::oj_dev_with(&app.0, &env);
+        let dev = Server::oj_dev_without(&app.0, &[], &env, &inherited);
         assert!(!from_env.exists(), "the variable alone created the file");
-        let (status, _) = dev.request("GET", "/@oj/client.js", &[]);
+        let (status, client) = dev.request("GET", "/@oj/client.js", &[]);
         assert_eq!(status, 200);
+        assert!(
+            client.contains("const forwardConsole = {\"enabled\":false"),
+            "the variable alone turned forwarding on"
+        );
     }
-    // The bare flag: the variable's file.
+    // The bare flag: the variable's file, and forwarding on.
     {
-        let dev = Server::oj_dev_with_args(&app.0, &["--forward-console-log"], &env);
+        let dev = Server::oj_dev_without(&app.0, &["--forward-console-log"], &env, &inherited);
         assert_eq!(std::fs::read_to_string(&from_env).unwrap(), "");
         let (_, client) = dev.request("GET", "/@oj/client.js", &[]);
         assert!(
@@ -292,4 +308,41 @@ fn a_bare_forward_console_log_flag_without_the_variable_refuses_to_start() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("OJ_FORWARD_CONSOLE_FILE"), "{stderr}");
     assert!(stderr.contains("--forward-console-log=<path>"), "{stderr}");
+}
+
+/// A client that offers the `oj-hmr` subprotocol on Start's page socket (a
+/// readiness probe, a tool) is not a page: not counted, not waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_on_starts_page_socket_is_not_a_viewer() {
+    let Some(app) = app("viewer-bridge-probe") else {
+        return;
+    };
+    let dev = Server::oj_dev_with_args(&app.0, &["--viewer-bridge"], &[]);
+    let mut request = format!("ws://127.0.0.1:{}/@oj-start/hmr", dev.port)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Sec-WebSocket-Protocol", "oj-hmr".parse().unwrap());
+    let (_probe, response) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("the probe's socket opens");
+    assert_eq!(
+        response
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some("oj-hmr")
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(gate_status(&dev)["viewerCount"], 0, "{}", dev.output());
+    let started = std::time::Instant::now();
+    let (status, out) = post_json(
+        &dev,
+        "/__oj/execute",
+        r#"{"code":"return 1","timeout_ms":4000}"#,
+    );
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["viewer_count"], 0, "{out}");
+    assert!(started.elapsed() < Duration::from_secs(2), "not waited for");
 }

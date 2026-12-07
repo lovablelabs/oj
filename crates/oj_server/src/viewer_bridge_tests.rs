@@ -14,13 +14,6 @@ fn answer(request_id: &str, ok: bool) -> serde_json::Value {
     data
 }
 
-/// The request id of the one execute in flight.
-fn in_flight(bridge: &ViewerBridge) -> String {
-    let pending = bridge.pending.lock().unwrap();
-    assert_eq!(pending.len(), 1, "one execute in flight");
-    pending.keys().next().unwrap().clone()
-}
-
 /// Waits until `send` has a frame on the broadcast, then answers it for
 /// each viewer with `reply`, as the pages would.
 async fn pages_answer(
@@ -211,7 +204,8 @@ async fn a_viewer_leaving_mid_request_is_not_waited_for() {
     );
     assert_eq!(out["viewer_count"], 2);
     assert_eq!(out["responded_count"], 1);
-    assert_eq!(out["timed_out_count"], 1);
+    assert_eq!(out["left_count"], 1, "gone, not silent: {out}");
+    assert_eq!(out["timed_out_count"], 0);
 }
 
 #[tokio::test]
@@ -243,11 +237,13 @@ fn answers_that_fit_no_request_or_the_wrong_shape_are_dropped() {
     let bridge = bridge();
     let viewer = bridge.connect();
     let other = bridge.connect();
-    bridge
-        .pending
-        .lock()
-        .unwrap()
-        .insert("exec-1".into(), Default::default());
+    bridge.pending.lock().unwrap().insert(
+        "exec-1".into(),
+        Pending {
+            asked: [viewer.id(), other.id()].into_iter().collect(),
+            results: Default::default(),
+        },
+    );
     // Unknown request, no id, ok not a boolean, no duration: dropped.
     bridge.record(&viewer, &answer("exec-9", true));
     bridge.record(
@@ -262,27 +258,40 @@ fn answers_that_fit_no_request_or_the_wrong_shape_are_dropped() {
         &viewer,
         &serde_json::json!({ "request_id": "exec-1", "ok": true }),
     );
-    assert!(bridge.pending.lock().unwrap()["exec-1"].is_empty());
+    assert!(bridge.pending.lock().unwrap()["exec-1"].results.is_empty());
     // The first answer from a viewer counts; a second from it does not.
     bridge.record(&viewer, &answer("exec-1", true));
     bridge.record(&viewer, &answer("exec-1", false));
     bridge.record(&other, &answer("exec-1", false));
     let pending = bridge.pending.lock().unwrap();
-    let results = &pending["exec-1"];
+    let results = &pending["exec-1"].results;
     assert_eq!(results.len(), 2);
     assert_eq!(results[&viewer.id()]["ok"], true);
     assert_eq!(results[&other.id()]["ok"], false);
-    // An error that is not an object is kept as a message; a missing value is null.
+    // A page that was not asked (it connected after the send) is not heard.
     drop(pending);
     let third = bridge.connect();
+    bridge.record(&third, &answer("exec-1", true));
+    assert!(!bridge.pending.lock().unwrap()["exec-1"]
+        .results
+        .contains_key(&third.id()));
+    // A string error is the message as given.
+    bridge
+        .pending
+        .lock()
+        .unwrap()
+        .get_mut("exec-1")
+        .unwrap()
+        .asked
+        .insert(third.id());
     bridge.record(
         &third,
         &serde_json::json!({ "request_id": "exec-1", "ok": false, "duration_ms": 1, "error": "plain" }),
     );
     let pending = bridge.pending.lock().unwrap();
     assert_eq!(
-        pending["exec-1"][&third.id()]["error"]["message"],
-        "\"plain\""
+        pending["exec-1"].results[&third.id()]["error"]["message"],
+        "plain"
     );
 }
 
@@ -298,7 +307,6 @@ async fn an_answer_after_the_timeout_finds_no_request() {
     assert_eq!(out["timed_out_count"], 1);
     bridge.record(&viewer, &answer(out["request_id"].as_str().unwrap(), true));
     assert!(bridge.pending.lock().unwrap().is_empty());
-    let _ = in_flight;
 }
 
 #[test]
@@ -418,4 +426,59 @@ fn a_flush_marks_every_page_and_a_later_mark_keeps_the_first_count() {
     drop(second);
     let _fourth = bridge.connect();
     assert!(bridge.settled(), "two connections opened since the flush");
+}
+
+#[tokio::test]
+async fn a_tool_hanging_up_mid_wait_takes_its_request_with_it() {
+    let bridge = bridge();
+    let (tx, _rx) = broadcast::channel::<String>(4);
+    let _page = bridge.connect();
+    let request = ExecuteRequest::parse(br#"{"code":"return 1","timeout_ms":5000}"#).unwrap();
+    let execute = {
+        let bridge = Arc::clone(&bridge);
+        tokio::spawn(async move { bridge.execute(&tx, request).await })
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while bridge.pending.lock().unwrap().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the execute never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // The HTTP client went away: axum drops the handler's future.
+    execute.abort();
+    let _ = execute.await;
+    assert!(
+        bridge.pending.lock().unwrap().is_empty(),
+        "the entry left with the request"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_mark_wakes_the_settle_wait_when_it_expires() {
+    let bridge = bridge();
+    let (tx, _rx) = broadcast::channel::<String>(4);
+    let gone = bridge.connect();
+    gone.reloading();
+    drop(gone);
+    // The mark is 300 ms from its window's end; the timeout is far longer.
+    bridge
+        .reloading
+        .lock()
+        .unwrap()
+        .values_mut()
+        .for_each(|(at, _)| {
+            *at -= RELOAD_RETURNS_WITHIN - std::time::Duration::from_millis(300);
+        });
+    let request = ExecuteRequest::parse(br#"{"code":"return 1","timeout_ms":5000}"#).unwrap();
+    let started = std::time::Instant::now();
+    let out = bridge.execute(&tx, request).await;
+    let took = started.elapsed();
+    assert!(took >= std::time::Duration::from_millis(250), "{took:?}");
+    assert!(
+        took < std::time::Duration::from_secs(2),
+        "woke at the expiry, not the timeout: {took:?}"
+    );
+    assert_eq!(out["viewer_count"], 0);
 }

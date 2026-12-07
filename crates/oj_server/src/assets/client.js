@@ -468,16 +468,24 @@ if (forwardConsole && forwardConsole.enabled) {
 // arrives; the answer rides the socket under the request's id.
 const executeHandled = new Set();
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+// What the answer can carry is JSON: a BigInt as its digits, a cycle as
+// "[Circular]", an Error as its name, message and stack; else its string.
 function serializeExecuteValue(value) {
   if (value === undefined) return { type: "undefined" };
+  if (value instanceof Error) return { name: value.name, message: value.message, stack: value.stack };
   try {
-    return structuredClone(value);
+    const seen = new WeakSet();
+    const json = JSON.stringify(value, (_key, nested) => {
+      if (typeof nested === "bigint") return nested.toString();
+      if (nested && typeof nested === "object") {
+        if (seen.has(nested)) return "[Circular]";
+        seen.add(nested);
+      }
+      return nested;
+    });
+    return json === undefined ? String(value) : JSON.parse(json);
   } catch {
-    try {
-      return JSON.parse(JSON.stringify(value));
-    } catch {
-      return String(value);
-    }
+    return String(value);
   }
 }
 async function runExecute(payload) {
@@ -504,12 +512,27 @@ async function runExecute(payload) {
     };
   }
   data.duration_ms = Math.round(performance.now() - started);
-  sendCustom("oj:execute-result", data);
+  try {
+    sendCustom("oj:execute-result", data);
+  } catch (err) {
+    // The value would not serialize after all: the tool hears that, not silence.
+    sendCustom("oj:execute-result", {
+      request_id: requestId,
+      ok: false,
+      error: { name: "SerializationError", message: err instanceof Error ? err.message : String(err) },
+      duration_ms: data.duration_ms,
+    });
+  }
 }
-if (!customListeners.has("oj:execute")) customListeners.set("oj:execute", new Set());
-customListeners.get("oj:execute").add(runExecute);
-// On a Start document the custom frames arrive on Start's socket: its client
-// hands them here (live-reload.js, `bus.onCustom`).
+// A page runs snippets; a worker running this client (it dials with
+// `scope=worker`, and is not counted) has no document to ask about.
+if (typeof document !== "undefined") {
+  if (!customListeners.has("oj:execute")) customListeners.set("oj:execute", new Set());
+  customListeners.get("oj:execute").add(runExecute);
+}
+// On a Start document ("start", or "pending" while it still parsed: either
+// means Start's client holds the socket) the custom frames arrive on that
+// socket: its client hands them here (live-reload.js, `bus.onCustom`).
 if (globalThis.__ojPageClient) {
   const bus = (globalThis.__ojStartHmr ??= {});
   bus.onCustom = emit;
@@ -543,7 +566,9 @@ function socketUrl() {
   const hostname = hmrHostname || location.hostname;
   const port = hmrPort || location.port;
   const host = port ? `${hostname}:${port}` : hostname;
-  return `${proto}://${host}${hmrPath}?token=${wsToken}`;
+  // A worker says so: it is no viewer of the page (viewer bridge).
+  const scope = typeof document === "undefined" ? "&scope=worker" : "";
+  return `${proto}://${host}${hmrPath}?token=${wsToken}${scope}`;
 }
 
 function connect() {

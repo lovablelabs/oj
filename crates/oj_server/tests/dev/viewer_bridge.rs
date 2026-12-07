@@ -445,6 +445,25 @@ async fn the_dev_client_runs_the_snippet_and_reports_value_or_error() {
         serde_json::json!({ "kept": "yes" }),
         "{out}"
     );
+    // What JSON cannot carry as is: a cycle, a BigInt, a returned Error.
+    let (_, out) = execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "const a = { n: 1n }; a.self = a; return a", "timeout_ms": 5000 }),
+    )
+    .await;
+    assert_eq!(out["results"][0]["ok"], true, "{out}");
+    assert_eq!(
+        out["results"][0]["value"],
+        serde_json::json!({ "n": "1", "self": "[Circular]" }),
+        "{out}"
+    );
+    let (_, out) = execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return new RangeError('returned')", "timeout_ms": 5000 }),
+    )
+    .await;
+    assert_eq!(out["results"][0]["value"]["name"], "RangeError", "{out}");
+    assert_eq!(out["results"][0]["value"]["message"], "returned", "{out}");
     assert!(page.errors().is_empty(), "page errors: {:?}", page.errors());
     page.close().await;
 }
@@ -465,6 +484,12 @@ async fn the_dev_client_reloaded_by_an_edit_still_answers_the_snippet() {
     page.wait_for("window.__READY === true", Duration::from_secs(20))
         .await;
     viewers_at(&server, 1).await;
+    let (_, before) = execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return (window.__mark = 'old')", "timeout_ms": 5000 }),
+    )
+    .await;
+    assert_eq!(before["results"][0]["value"], "old", "{before}");
     // The server's own full-reload, as a document edit or a gate flush sends it.
     server
         .built
@@ -473,7 +498,7 @@ async fn the_dev_client_reloaded_by_an_edit_still_answers_the_snippet() {
         .unwrap();
     let (status, out) = execute_over_tcp(
         listening.addr,
-        serde_json::json!({ "code": "return performance.now() < 60000 && document.title", "timeout_ms": 5000 }),
+        serde_json::json!({ "code": "return { mark: window.__mark ?? null, title: document.title }", "timeout_ms": 5000 }),
     )
     .await;
     assert_eq!(status, 200, "{out}");
@@ -482,7 +507,15 @@ async fn the_dev_client_reloaded_by_an_edit_still_answers_the_snippet() {
         out["responded_count"], 1,
         "the reloaded page answered: {out}"
     );
-    assert_eq!(out["results"][0]["value"], "bridged", "{out}");
+    assert_ne!(
+        out["results"][0]["viewer_id"], before["results"][0]["viewer_id"],
+        "a new connection, not the old page: {out}"
+    );
+    assert_eq!(
+        out["results"][0]["value"],
+        serde_json::json!({ "mark": null, "title": "bridged" }),
+        "the reloaded document, its mark gone: {out}"
+    );
     page.close().await;
 }
 
@@ -543,4 +576,46 @@ async fn a_snippet_right_after_the_gates_flush_runs_in_the_page_that_comes_back(
     assert_eq!(out["viewer_count"], 1, "{out}");
     assert_eq!(out["responded_count"], 1, "{out}");
     assert_eq!(out["results"][0]["value"], "edited");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_count_is_for_a_local_tool_not_a_page_or_a_proxy() {
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    for headers in [
+        &[("origin", "http://localhost:5199")][..],
+        &[("x-forwarded-host", "preview.example")][..],
+    ] {
+        let mut req = Request::get("/__hmr_gate");
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let res = server.request(req.body(Body::empty()).unwrap()).await;
+        assert_eq!(res.status, 200, "{headers:?}");
+        let status: serde_json::Value = serde_json::from_str(&res.body).unwrap();
+        assert!(status.get("viewerCount").is_none(), "{headers:?}: {status}");
+    }
+    assert_eq!(gate_status(&server).await["viewerCount"], 0);
+}
+
+/// A worker running the dev client (it dials with `scope=worker`) has no
+/// document: it is not a viewer, and a snippet is not waited for from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_running_the_dev_client_is_not_a_viewer() {
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    let listening = server.listen().await;
+    let (_worker, _) = server.ws(listening.addr, "/__ws?scope=worker", None).await;
+    let (mut page, _) = server.ws(listening.addr, "/__ws", None).await;
+    viewers_at(&server, 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(gate_status(&server).await["viewerCount"], 1);
+    let post = tokio::spawn(execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return 1", "timeout_ms": 4000 }),
+    ));
+    page_answers(&mut page, ok_value(1.into())).await;
+    let (_, out) = post.await.unwrap();
+    assert_eq!(out["viewer_count"], 1, "{out}");
+    assert_eq!(out["timed_out_count"], 0, "{out}");
 }

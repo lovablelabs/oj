@@ -44,11 +44,18 @@ pub struct ViewerBridge {
     /// opened after it; one not replaced in [`RELOAD_RETURNS_WITHIN`] was
     /// closed instead.
     reloading: Mutex<std::collections::BTreeMap<u64, (std::time::Instant, u64)>>,
-    /// The executes in flight, by request id: the answers so far, by viewer.
-    pending: Mutex<HashMap<String, std::collections::BTreeMap<u64, serde_json::Value>>>,
+    /// The executes in flight, by request id.
+    pending: Mutex<HashMap<String, Pending>>,
     /// Woken on every answer and every viewer leaving.
     changed: tokio::sync::Notify,
     requests: std::sync::atomic::AtomicU64,
+}
+
+/// An execute in flight: who was asked, and the answers so far, by viewer.
+#[derive(Default)]
+struct Pending {
+    asked: std::collections::BTreeSet<u64>,
+    results: std::collections::BTreeMap<u64, serde_json::Value>,
 }
 
 /// A connected viewer: its connection counts while this lives.
@@ -171,9 +178,11 @@ impl ViewerBridge {
     }
 
     /// Whether every page told to reload is back: as many connections opened
-    /// since the oldest live mark as there are marks. Marks past
-    /// [`RELOAD_RETURNS_WITHIN`] are forgotten (the tab was closed), and all
-    /// of them once they are met.
+    /// since the oldest live mark as there are marks. Any new connection
+    /// counts (a fresh tab opened meanwhile stands in for a slow reload, which
+    /// is then asked mid-unload and shows as timed out: the count cannot tell
+    /// them apart). Marks past [`RELOAD_RETURNS_WITHIN`] are forgotten (the
+    /// tab was closed), and all of them once they are met.
     pub fn settled(&self) -> bool {
         let mut reloading = self.reloading.lock().unwrap();
         reloading.retain(|_, (at, _)| at.elapsed() < RELOAD_RETURNS_WITHIN);
@@ -191,6 +200,17 @@ impl ViewerBridge {
         false
     }
 
+    /// When the oldest live mark expires: the latest a settle wait needs to
+    /// look again, since nothing wakes it for an expiry.
+    fn oldest_mark_expires(&self) -> Option<tokio::time::Instant> {
+        self.reloading
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(at, _)| tokio::time::Instant::from_std(*at + RELOAD_RETURNS_WITHIN))
+            .min()
+    }
+
     /// A viewer's `oj:execute-result`: kept when it answers a request still
     /// in flight with the fields the tool reads (`ok`, `duration_ms`), the
     /// viewer's first answer counting. Anything else is dropped.
@@ -202,10 +222,11 @@ impl ViewerBridge {
             return;
         }
         let mut pending = self.pending.lock().unwrap();
-        let Some(results) = pending.get_mut(request_id) else {
+        let Some(request) = pending.get_mut(request_id) else {
             return;
         };
-        if results.contains_key(&viewer.id) {
+        // Only a page that was asked, and its first answer.
+        if !request.asked.contains(&viewer.id) || request.results.contains_key(&viewer.id) {
             return;
         }
         let mut result = serde_json::json!({
@@ -221,11 +242,14 @@ impl ViewerBridge {
         } else {
             result["error"] = match data.get("error") {
                 Some(error @ serde_json::Value::Object(_)) => error.clone(),
+                Some(serde_json::Value::String(message)) => {
+                    serde_json::json!({ "message": message })
+                }
                 Some(other) => serde_json::json!({ "message": other.to_string() }),
                 None => serde_json::json!({ "message": "" }),
             };
         }
-        results.insert(viewer.id, result);
+        request.results.insert(viewer.id, result);
         drop(pending);
         self.changed.notify_waiters();
     }
@@ -246,7 +270,13 @@ impl ViewerBridge {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if self.settled() || tokio::time::timeout_at(settle_by, changed).await.is_err() {
+            if self.settled() {
+                break;
+            }
+            let until = self
+                .oldest_mark_expires()
+                .map_or(settle_by, |expires| expires.min(settle_by));
+            if tokio::time::timeout_at(until, changed).await.is_err() && until >= settle_by {
                 break;
             }
         }
@@ -257,22 +287,34 @@ impl ViewerBridge {
         let request_id = format!("exec-{:x}-{sequence:x}", crate::hmr_now());
         let asked: std::collections::BTreeSet<u64> = self.viewers.lock().unwrap().clone();
         let viewer_count = asked.len();
-        let answer = |results: Vec<serde_json::Value>| {
+        // `left_count`: asked, then gone before answering (a closed tab, a page
+        // that reloaded); `timed_out_count`: still there and silent.
+        let answer = |results: Vec<serde_json::Value>, left: usize| {
             serde_json::json!({
                 "request_id": request_id,
                 "viewer_count": viewer_count,
                 "responded_count": results.len(),
-                "timed_out_count": viewer_count.saturating_sub(results.len()),
+                "left_count": left,
+                "timed_out_count": viewer_count.saturating_sub(results.len() + left),
                 "results": results,
             })
         };
         if viewer_count == 0 {
-            return answer(Vec::new());
+            return answer(Vec::new(), 0);
         }
-        self.pending
-            .lock()
-            .unwrap()
-            .insert(request_id.clone(), Default::default());
+        self.pending.lock().unwrap().insert(
+            request_id.clone(),
+            Pending {
+                asked: asked.clone(),
+                results: Default::default(),
+            },
+        );
+        // A tool that hangs up (its own timeout) drops this future mid-wait:
+        // the entry goes with it, not with the server.
+        let in_flight = InFlight {
+            bridge: self,
+            request_id: request_id.clone(),
+        };
         let frame = serde_json::json!({
             "type": "custom",
             "event": EXECUTE_EVENT,
@@ -288,7 +330,7 @@ impl ViewerBridge {
             changed.as_mut().enable();
             let done = {
                 let pending = self.pending.lock().unwrap();
-                let results = &pending[&request_id];
+                let results = &pending[&request_id].results;
                 let connected = self.viewers.lock().unwrap();
                 asked
                     .iter()
@@ -303,8 +345,29 @@ impl ViewerBridge {
             .lock()
             .unwrap()
             .remove(&request_id)
+            .map(|request| request.results)
             .unwrap_or_default();
-        answer(results.into_values().collect())
+        drop(in_flight);
+        let left = {
+            let connected = self.viewers.lock().unwrap();
+            asked
+                .iter()
+                .filter(|id| !results.contains_key(id) && !connected.contains(id))
+                .count()
+        };
+        answer(results.into_values().collect(), left)
+    }
+}
+
+/// An execute in flight: its `pending` entry, removed however the wait ends.
+struct InFlight<'a> {
+    bridge: &'a ViewerBridge,
+    request_id: String,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.bridge.pending.lock().unwrap().remove(&self.request_id);
     }
 }
 

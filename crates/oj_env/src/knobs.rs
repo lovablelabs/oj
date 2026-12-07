@@ -3,6 +3,28 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
+/// The variables an AI agent sets in its environment, per Vite's
+/// `determineAgent` (`CURSOR_EXTENSION_HOST_ROLE=agent-exec` counts too):
+/// any one non-empty makes `agent_env`. Public so a test can clear them.
+pub const AGENT_ENV_VARS: &[&str] = &[
+    "AI_AGENT",
+    "CURSOR_TRACE_ID",
+    "CURSOR_AGENT",
+    "GEMINI_CLI",
+    "CODEX_SANDBOX",
+    "CODEX_CI",
+    "CODEX_THREAD_ID",
+    "ANTIGRAVITY_AGENT",
+    "AUGMENT_AGENT",
+    "OPENCODE_CLIENT",
+    "CLAUDECODE",
+    "CLAUDE_CODE",
+    "REPL_ID",
+    "COPILOT_MODEL",
+    "COPILOT_ALLOW_ALL",
+    "COPILOT_GITHUB_TOKEN",
+];
+
 /// Every `OJ_*` (and related) variable oj reads, parsed with the rules its
 /// consumer used before. Raw strings are kept where the consumer parses them
 /// itself (the `*_from` timeout helpers).
@@ -126,26 +148,9 @@ impl Knobs {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
-            agent_env: [
-                "AI_AGENT",
-                "CURSOR_TRACE_ID",
-                "CURSOR_AGENT",
-                "GEMINI_CLI",
-                "CODEX_SANDBOX",
-                "CODEX_CI",
-                "CODEX_THREAD_ID",
-                "ANTIGRAVITY_AGENT",
-                "AUGMENT_AGENT",
-                "OPENCODE_CLIENT",
-                "CLAUDECODE",
-                "CLAUDE_CODE",
-                "REPL_ID",
-                "COPILOT_MODEL",
-                "COPILOT_ALLOW_ALL",
-                "COPILOT_GITHUB_TOKEN",
-            ]
-            .iter()
-            .any(|key| var(key).is_some_and(|v| !v.trim().is_empty()))
+            agent_env: AGENT_ENV_VARS
+                .iter()
+                .any(|key| var(key).is_some_and(|v| !v.trim().is_empty()))
                 || var("CURSOR_EXTENSION_HOST_ROLE").as_deref() == Some("agent-exec"),
             debug_mem: debug_enabled(&debug, "oj:mem"),
             debug_hook_gate: debug_enabled(&debug, "oj:hook-gate"),
