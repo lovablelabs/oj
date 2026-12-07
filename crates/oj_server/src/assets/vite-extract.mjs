@@ -179,7 +179,8 @@ function isolateProcessForExtraction() {
 // A child the config spawns without an `env` of its own inherits the real
 // environment, which the engine's child_process takes from Deno.env.toObject()
 // and not from the shadow above: a read of every var, as the config listing
-// the env is. A spawn that names its env reads the shadow to build it.
+// the env is. A spawn that names its env reads the shadow to build it. A read
+// through Deno.env.get, or a worker thread's own process.env, is still unseen.
 let childEnvHooked = false;
 function recordChildEnvInheritance() {
   if (childEnvHooked) return;

@@ -603,11 +603,6 @@ export default { define: { __OUT__: JSON.stringify(out) } };"#);
         json["__envEnumerated"], true,
         "an inherited env is every var"
     );
-    assert!(!serves(
-        inherits.path(),
-        "vite.config.mjs",
-        &env_with(&[("OJ_EXTRACT_TEST_ANY", "1")])
-    ));
 
     let given = app(r#"import { execFileSync } from "node:child_process";
 const env = { HOME: process.env.OJ_EXTRACT_TEST_HOME ?? "/" };

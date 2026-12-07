@@ -280,15 +280,14 @@ fn env_epoch_in(env: &oj_env::Env, root: &Path) -> String {
     // Keyed whether or not the config read them: `VITE_*` and NODE_ENV,
     // which Vite's own resolve reads (`VITE_USER_NODE_ENV`, the mode's
     // NODE_ENV) outside the reads the extractor records (the entry path's
-    // salt keys them too, `extraction_env_hash`), and CI and ANALYZE from
-    // the first key. Every other var is stamped by name and value when the
-    // evaluation read it (`EnvReads`): one it never read must not key the
-    // entry, or a host that sets a fresh value under some prefix on every
-    // start misses the cache on every start.
+    // salt keys them too, `extraction_env_hash`). Every other var is
+    // stamped by name and value when the evaluation read it (`EnvReads`):
+    // one it never read must not key the entry, or a host that sets a fresh
+    // value under some prefix on every start misses the cache on every start.
     // Env::vars() is sorted by name, as the old explicit sort was.
     let env = env
         .vars()
-        .filter(|(k, _)| k.starts_with("VITE_") || matches!(*k, "NODE_ENV" | "CI" | "ANALYZE"));
+        .filter(|(k, _)| k.starts_with("VITE_") || *k == "NODE_ENV");
     for (k, v) in env {
         hasher.update(b"\0e");
         hasher.update(k.as_bytes());
@@ -397,13 +396,11 @@ mod tests {
         };
         let base = of(&[]);
         assert_eq!(base, of(&[("UNRELATED", "1")]));
-        for var in ["VITE_X", "NODE_ENV", "CI", "ANALYZE"] {
+        for var in ["VITE_X", "NODE_ENV"] {
             assert_ne!(base, of(&[(var, "1")]), "{var} must be in the key");
         }
-        // Once in the key by prefix; now stamped only when the config read
-        // them (a_var_the_config_read_keys_the_entry), so a value a host
-        // changes on every start keeps the entry serving.
-        for var in ["LOVABLE_X", "LOVBOX_X", "TSS_X"] {
+        // Stamped only when the config read them: a_var_the_config_read_keys_the_entry.
+        for var in ["LOVABLE_X", "LOVBOX_X", "TSS_X", "CI", "ANALYZE"] {
             assert_eq!(base, of(&[(var, "1")]), "{var} must not be in the key");
         }
     }

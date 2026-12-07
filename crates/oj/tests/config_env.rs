@@ -157,7 +157,7 @@ export default defineConfig(({ mode }) => ({ define: { __API__: JSON.stringify(m
     assert!(js.contains("production"), "{js}");
     let (_, cached) = build(&root, &[("DEBUG_OJ_TEST", "1")]);
     assert!(cached, "Vite's own env copy keyed the cache on every var");
-    // A var under a prefix the key once listed, which nothing read.
+    // A var nothing read, whatever its prefix.
     let (_, cached) = build(
         &root,
         &[("DEBUG_OJ_TEST", "1"), ("LOVABLE_OJ_TEST_UNREAD", "2")],
