@@ -16,6 +16,13 @@
 //! `envDir` and the process vars `envPrefix` admits) and a config file given
 //! by `--config`. Vite reads all of them anew on every start.
 //!
+//! A route created while the server boots, after the route tree it bundles
+//! the client from was generated, reaches the client too. The watcher's runs
+//! took the route files as they were when their worker started, so the new
+//! file was no change to the routes: its event rebuilt nothing, or no event
+//! came at all (the watcher was not armed yet), and the browser 404'd on the
+//! route until another route was added or removed or the server restarted.
+//!
 //! The app is the Start fixture (see `start_app`) moved to file-based
 //! routing.
 
@@ -626,4 +633,113 @@ fn a_component_deleted_in_a_session_leaves_later_bundles_cached() {
         bundle.contains("edited-after-the-deletion") && !bundle.contains("deleted-component"),
         "{log}"
     );
+}
+
+/// Whether the server's log shows a watcher run's end, whatever the run did,
+/// once it does.
+fn a_run_ended(dev: &Server) -> bool {
+    const ENDS: [&str; 5] = [
+        "oj start: change outside every served graph",
+        "oj start: rebuilt, ",
+        "oj start: updated, ",
+        "oj start: hot updated",
+        "oj start: client bundle failed, the pages keep",
+    ];
+    let deadline = std::time::Instant::now() + start_app::WAIT;
+    while !ENDS.iter().any(|end| dev.output().contains(end)) {
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    true
+}
+
+/// Asserts that `/extra`, created while `dev` booted, is in the client
+/// bundle and renders on the server once a run took it up.
+fn assert_extra_served(dev: &Server) {
+    assert!(
+        a_run_ended(dev),
+        "no run took up the route created during the boot\n{}",
+        dev.output()
+    );
+    assert!(
+        client_bundle(dev).contains("\"/extra\""),
+        "the client bundle lacks the route created during the boot\n{}",
+        dev.output()
+    );
+    let (status, page) = dev.request("GET", "/extra", &[]);
+    assert!(
+        status == 200 && page.contains("extra page"),
+        "the server does not render the route created during the boot: {status}\n{}",
+        dev.output()
+    );
+}
+
+/// The route file is created once the watcher is armed and before the
+/// watcher's runs start: its event is the first run's.
+#[test]
+fn a_route_created_while_the_server_boots_is_in_the_client_bundle() {
+    let Some(app) = file_routed("client-route-created-at-boot") else {
+        return;
+    };
+    let root = &app.0;
+    let dev = Server::oj_dev_at(
+        root,
+        &[("DEBUG", "oj:boot"), ("OJ_BOOT_SCAN_DELAY_MS", "1500")],
+        "watcher ready, boot scan next",
+        || std::fs::write(root.join("src/routes/extra.tsx"), EXTRA).unwrap(),
+    );
+    assert_extra_served(&dev);
+}
+
+/// Holds the dev server's start in `configureServer`, and its watcher with
+/// it, until the file `OJ_TEST_HOLD_CONFIGURE_SERVER` names exists.
+const HOLD_PLUGIN: &str = r#"
+function holdServerPlugin() {
+  return {
+    name: "hold-configure-server",
+    async configureServer() {
+      const release = process.env.OJ_TEST_HOLD_CONFIGURE_SERVER;
+      if (!release) return;
+      const { existsSync } = await import("node:fs");
+      for (let i = 0; i < 1200 && !existsSync(release); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    },
+  };
+}
+"#;
+
+/// The route file is created after the tree is generated and before the
+/// watcher is armed, which no event reports: the server takes it up without
+/// waiting for another edit.
+#[test]
+fn a_route_created_before_the_watcher_is_in_the_client_bundle() {
+    let Some(app) = file_routed("client-route-created-before-watcher") else {
+        return;
+    };
+    let root = &app.0;
+    let config = root.join("vite.config.ts");
+    let source = std::fs::read_to_string(&config).unwrap();
+    let source = source.replacen(
+        "  plugins: [\n",
+        "  plugins: [\n    holdServerPlugin(),\n",
+        1,
+    );
+    std::fs::write(&config, format!("{source}{HOLD_PLUGIN}")).unwrap();
+    let release = root.join("release-configure-server");
+    let dev = Server::oj_dev_at(
+        root,
+        &[
+            ("DEBUG", "oj:boot"),
+            ("OJ_TEST_HOLD_CONFIGURE_SERVER", release.to_str().unwrap()),
+        ],
+        "route tree ready",
+        || {
+            std::fs::write(root.join("src/routes/extra.tsx"), EXTRA).unwrap();
+            std::fs::write(&release, "").unwrap();
+        },
+    );
+    assert_extra_served(&dev);
 }

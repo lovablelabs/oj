@@ -2035,8 +2035,9 @@ async fn rebundle_worker(
 ) {
     let routes = state.routes.clone();
     // The route files as of the last run, shared with it: a run that touches
-    // nothing under the routes directory keeps the set as it is.
-    let mut prev_routes = Arc::new(list_route_files(&routes.dir));
+    // nothing under the routes directory keeps the set as it is. The first
+    // run's are the ones the boot's tree was generated from.
+    let mut prev_routes = Arc::new(state.route_tree.listed());
     // Each route file's server-only shape, for the edits that flip it.
     let shapes = {
         let dir = routes.dir.clone();
@@ -2066,6 +2067,21 @@ async fn rebundle_worker(
                     .paths
                     .extend(moved);
             }
+        }
+    }
+    // Route files created or removed while the server booted, after its tree
+    // was generated: the tree and the client bundle lack them, and a file
+    // made before the watcher was armed reaches no event either.
+    {
+        let now = list_route_files(&routes.dir);
+        let moved: Vec<PathBuf> = now.symmetric_difference(&prev_routes).cloned().collect();
+        if !moved.is_empty() {
+            let mut slot = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.get_or_insert_with(PendingRebundle::default)
+                .paths
+                .extend(moved);
         }
     }
     loop {
@@ -3096,6 +3112,8 @@ struct DevRouteTreeStatus {
     /// A generation of this server has made a tree, and with it the client
     /// tree a later failed one leaves in place.
     generated: bool,
+    /// The route files as they were when the last generation started.
+    listed: std::collections::BTreeSet<PathBuf>,
 }
 
 impl DevRouteTree {
@@ -3104,6 +3122,14 @@ impl DevRouteTree {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .failed_on
+            .clone()
+    }
+
+    fn listed(&self) -> std::collections::BTreeSet<PathBuf> {
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .listed
             .clone()
     }
 }
@@ -3123,11 +3149,15 @@ fn generate_dev_route_tree(
 ) -> anyhow::Result<()> {
     // Taken first: an edit landing while the generator runs differs from it.
     let before = route_files_state(&routes.dir);
-    let generated = dev
-        .status
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .generated;
+    let listed = list_route_files(&routes.dir);
+    let generated = {
+        let mut status = dev
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        status.listed = listed;
+        status.generated
+    };
     let result = generate_route_tree(root, routes, cache, script_env, generated);
     let mut status = dev
         .status
