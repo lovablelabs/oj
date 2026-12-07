@@ -53,6 +53,8 @@ fn strip(mut evaluated: serde_json::Value) -> serde_json::Value {
     fields.remove("__depsTruncated");
     // What the evaluation read of the env, for the cache like __deps.
     fields.remove("__envReads");
+    fields.remove("__envProbed");
+    fields.remove("__envListed");
     fields.remove("__envEnumerated");
     fields.remove("__envPrefixes");
     // The transcript, stored apart from the values in the cache.

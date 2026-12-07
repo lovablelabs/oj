@@ -85,6 +85,7 @@ fn build(root: &Path, env: &[(&str, &str)]) -> (String, bool) {
         "OJ_TEST_UNREAD",
         "VITE_OJ_TEST",
         "DEBUG_OJ_TEST",
+        "LOVABLE_OJ_TEST_UNREAD",
     ] {
         if !env.iter().any(|(k, _)| *k == var) {
             cmd.env_remove(var);
@@ -156,6 +157,15 @@ export default defineConfig(({ mode }) => ({ define: { __API__: JSON.stringify(m
     assert!(js.contains("production"), "{js}");
     let (_, cached) = build(&root, &[("DEBUG_OJ_TEST", "1")]);
     assert!(cached, "Vite's own env copy keyed the cache on every var");
+    // A var nothing read, whatever its prefix.
+    let (_, cached) = build(
+        &root,
+        &[("DEBUG_OJ_TEST", "1"), ("LOVABLE_OJ_TEST_UNREAD", "2")],
+    );
+    assert!(
+        cached,
+        "a var the config never read missed the cache by its prefix"
+    );
     let (_, cached) = build(&root, &[("DEBUG_OJ_TEST", "1"), ("VITE_OJ_TEST", "1")]);
     assert!(
         !cached,
@@ -187,5 +197,32 @@ export default defineConfig(({ mode }) => {
     assert!(!cached);
     let (_, cached) = build(&root, &[("OJ_TEST_API_URL", "api-two")]);
     assert!(cached, "an unchanged env missed the cache");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// A config graph that lists the env (`debug` does as it loads, and so does
+// a config picking its own vars out of `Object.keys(process.env)`) is keyed
+// on the names: a value nothing read may change between runs.
+#[test]
+fn a_config_that_lists_the_env_keys_on_its_names() {
+    let Some(root) = app(
+        "list-env",
+        r#"import "debug";
+const mine = Object.keys(process.env).filter((k) => k.startsWith("OJ_TEST_"));
+export default { define: { __API__: JSON.stringify(mine.join(",")) } };
+"#,
+    ) else {
+        return;
+    };
+    let (js, _) = build(&root, &[("OJ_TEST_UNREAD", "1")]);
+    assert!(js.contains("OJ_TEST_UNREAD"), "{js}");
+    let (_, cached) = build(&root, &[("OJ_TEST_UNREAD", "2")]);
+    assert!(
+        cached,
+        "a value behind a listed name changed, nothing read it"
+    );
+    let (js, cached) = build(&root, &[]);
+    assert!(!cached, "a listed name went away, yet the cache served");
+    assert!(!js.contains("OJ_TEST_UNREAD"), "{js}");
     let _ = std::fs::remove_dir_all(&root);
 }
