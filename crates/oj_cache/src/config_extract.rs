@@ -37,10 +37,12 @@ pub struct EnvReads {
     pub enumerated: bool,
 }
 
-/// Session bookkeeping a shell rewrites from one prompt to the next. A config
-/// that copies the whole env takes these too, and keying on them would miss
-/// the cache on every launch from another directory or shell.
-const SHELL_SESSION_VARS: [&str; 8] = [
+/// Session bookkeeping a shell, a terminal multiplexer, an editor or a login
+/// rewrites from one prompt, pane or window to the next. A config that
+/// copies the whole env, or spawns a child that inherits it, takes these
+/// too, and keying on them would miss the cache on every launch from another
+/// directory, shell, pane or editor window.
+const SHELL_SESSION_VARS: [&str; 22] = [
     "_",
     "OLDPWD",
     "PWD",
@@ -49,12 +51,33 @@ const SHELL_SESSION_VARS: [&str; 8] = [
     "ITERM_SESSION_ID",
     "WINDOWID",
     "SECURITYSESSIONID",
+    "TMUX",
+    "TMUX_PANE",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "SSH_CLIENT",
+    "SSH_CONNECTION",
+    "SSH_TTY",
+    "GPG_TTY",
+    "XPC_SERVICE_NAME",
+    "XPC_FLAGS",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_SESSION_ID",
+    "INVOCATION_ID",
+    "JOURNAL_STREAM",
 ];
+/// Families of the same kind, by prefix (an editor's per-window IPC handles).
+const SHELL_SESSION_PREFIXES: [&str; 1] = ["VSCODE_"];
+
+/// Whether `k` is a session var the digest leaves out of a listed env.
+fn session_var(k: &str) -> bool {
+    SHELL_SESSION_VARS.contains(&k) || SHELL_SESSION_PREFIXES.iter().any(|p| k.starts_with(p))
+}
 
 impl EnvReads {
     /// The values of what the evaluation read, in `env`.
     fn digest(&self, env: &oj_env::Env) -> String {
-        let session = |k: &str| SHELL_SESSION_VARS.contains(&k);
+        let session = session_var;
         let mut hasher = blake3::Hasher::new();
         // Copying the env reads every var by name too, its session ones included.
         for name in self
@@ -646,5 +669,13 @@ mod tests {
         assert!(hit(&env_with(&[])).is_some());
         assert!(hit(&env_with(&[("OJ_TEST_ANY", "1")])).is_none());
         assert!(hit(&env_with(&[("OLDPWD", "/elsewhere"), ("SHLVL", "9")])).is_some());
+        // A pane, an agent socket, an editor window: the same launch elsewhere.
+        assert!(hit(&env_with(&[
+            ("TMUX_PANE", "%7"),
+            ("SSH_AUTH_SOCK", "/tmp/ssh-x/agent.2"),
+            ("VSCODE_IPC_HOOK_CLI", "/tmp/vscode-ipc-b.sock"),
+            ("GPG_TTY", "/dev/ttys003"),
+        ]))
+        .is_some());
     }
 }

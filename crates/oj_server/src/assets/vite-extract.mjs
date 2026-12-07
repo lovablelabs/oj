@@ -2229,6 +2229,7 @@ async function extractValues(input) {
   const chunks = [];
   installOutputCapture(chunks);
   observedEnvReads.clear();
+  configBundles.clear();
   observedEnvEnumerated = false;
   isolateProcessForExtraction();
   defaultNodeEnv = command === "build" ? "production" : "development";
