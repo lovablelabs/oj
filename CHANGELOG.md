@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-07
+
 ### Added
 
 - `oj dev` reads a TanStack Start app's `vite.config` in Rust when it is `@lovable.dev/vite-tanstack-config`'s `defineConfig()` (no argument, an empty object, or `tanstackStart.server.entry` alone), under the exact versions of that package, Vite, `@tanstack/react-start`, `@tanstack/start-plugin-core`, `@tanstack/router-plugin`, `@tanstack/router-generator`, `@vitejs/plugin-react`, `@tanstack/devtools-vite`, `@tailwindcss/vite` and `vite-tsconfig-paths` its template was taken from, so a Start boot evaluates no config on a JS engine, warm or cold. What varies per app is computed as the packages compute it: the root's paths, the `VITE_` env of the `.env` files and the shell (Vite's `loadEnv`), the entry files under `src` (exsolve's resolution and `@tanstack/react-start`'s defaults), the framework packages of the app's dependency graph (vitefu's `crawlFrameworkPkgs`, for `optimizeDeps.exclude` and `ssr.noExternal`), and the shape the package's sandbox env selects (its plugins, `server.strictPort`, the watch ignores, the HMR overlay, a `node_modules` whose real path is outside the root in `server.fs.allow`, the Supabase env plugin). Any other version, a `tsr.config.json`, `TSR_TMP_DIR`, a NODE_ENV that is not development, or a config outside that shape goes to the engine as before, `DEBUG=oj:boot` saying why. `crates/oj/tests/start_static_config_parity.rs` holds the reader equal to the engine's evaluation on the new `e2e/fixtures/start-config-package` fixture, in each env shape.
