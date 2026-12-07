@@ -322,6 +322,24 @@ fn reap_on_parent_death() {}
 /// binary-searched against the kernel's own rejections under a 1<<20
 /// ceiling, a finite one is set directly, and failures leave the inherited
 /// limit, as before.
+/// A child of the dev server leaves no core file. Its parent waits for its
+/// exit and reports a crash as what it is (a config evaluation that aborted
+/// fails the restart check at once), and the kernel writes a core before
+/// the exit: an engine's heap, which takes longer than that wait on a host
+/// that dumps cores, for a file nobody reads. A zero limit skips the dump
+/// whether the pattern is a file or a pipe to a handler.
+#[cfg(unix)]
+fn disable_core_dumps() {
+    let limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: setrlimit with a valid pointer to an owned rlimit.
+    unsafe {
+        libc::setrlimit(libc::RLIMIT_CORE, &limits);
+    }
+}
+
 fn raise_fd_limit() {
     #[cfg(unix)]
     // SAFETY: getrlimit/setrlimit with valid pointers to an owned rlimit.
@@ -576,6 +594,7 @@ fn main() -> anyhow::Result<()> {
         Some("engine-job") | Some("start-script") | Some("typecheck-worker")
     ) {
         reap_on_parent_death();
+        disable_core_dumps();
         std::env::remove_var(PARENT_PID_ENV);
     }
     // The startup writes above are oj's only direct process-env access. Snapshot
