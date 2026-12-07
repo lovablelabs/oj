@@ -3,9 +3,9 @@
 
 //! An engine job child leaves no core file: a config evaluation that aborts
 //! must end at once, not after the kernel has written the engine's heap to
-//! a core nobody reads. The child reports its own limit through /proc, so
+//! a core nobody reads. The child reports its own limits through /proc, so
 //! the test is Linux-only; it raises the test process's soft limit first so
-//! the child's zero is the child's doing.
+//! the child's zero is the child's doing, and expects the hard limit kept.
 
 #![cfg(target_os = "linux")]
 
@@ -13,7 +13,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 #[test]
-fn an_engine_job_child_has_a_zero_core_limit() {
+fn an_engine_job_child_has_a_zero_soft_core_limit_and_the_inherited_hard_one() {
     let mut limits = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -76,5 +76,6 @@ export function run() {
         .unwrap_or_else(|| panic!("{text}"));
     let mut fields = line["Max core file size".len()..].split_whitespace();
     let (soft, hard) = (fields.next().unwrap(), fields.next().unwrap());
-    assert_eq!((soft, hard), ("0", "0"), "{line}");
+    assert_eq!(soft, "0", "{line}");
+    assert_ne!(hard, "0", "the hard limit is the inherited one\n{line}");
 }
