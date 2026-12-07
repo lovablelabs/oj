@@ -638,6 +638,26 @@ export default { define: { __OUT__: JSON.stringify(out) } };"#);
     );
 }
 
+// The engine's require shim is left out of a read's stack; the CommonJS
+// module it loaded is not, so an app's own helper's reads are the config's.
+#[test]
+fn a_cjs_helper_of_the_apps_own_keeps_its_reads() {
+    let _g = lock();
+    let dir = app(r#"import id from "./build-id.cjs";
+export default { define: { __ID__: JSON.stringify(id) } };"#);
+    std::fs::write(
+        dir.path().join("build-id.cjs"),
+        "module.exports = process.env.OJ_EXTRACT_TEST_CJS ?? \"none\";\n",
+    )
+    .unwrap();
+    extract_vite_values_with(dir.path(), None, "serve", "development", true).unwrap();
+    assert_eq!(
+        cached_output(dir.path(), "vite.config.mjs")["__envReads"],
+        serde_json::json!(["OJ_EXTRACT_TEST_CJS"]),
+        "the shim's frame is left out, the helper's own is not"
+    );
+}
+
 // A config that copies the env may put any var into its result.
 #[test]
 fn a_config_that_copies_the_env_keys_on_all_of_it() {
