@@ -173,6 +173,26 @@ function isolateProcessForExtraction() {
   try {
     process.cwd = () => appRoot;
   } catch {}
+  recordChildEnvInheritance();
+}
+
+// A child the config spawns without an `env` of its own inherits the real
+// environment, which the engine's child_process takes from Deno.env.toObject()
+// and not from the shadow above: a read of every var, as the config listing
+// the env is. A spawn that names its env reads the shadow to build it.
+let childEnvHooked = false;
+function recordChildEnvInheritance() {
+  if (childEnvHooked) return;
+  const env = globalThis.Deno?.env;
+  if (!env || typeof env.toObject !== "function") return;
+  const toObject = env.toObject;
+  try {
+    env.toObject = function (...args) {
+      if (capturing && !observedEnvEnumerated && readByConfigCode()) observedEnvEnumerated = true;
+      return toObject.apply(this, args);
+    };
+    childEnvHooked = true;
+  } catch {}
 }
 
 // The env vars the config evaluation read. Vite evaluates the config on

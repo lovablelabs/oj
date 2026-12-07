@@ -328,13 +328,22 @@ fn a_ts_config_without_vite_loads_through_the_esbuild_fallback() {
     .unwrap();
     std::fs::write(
         root.join("vite.config.ts"),
-        "import { port } from \"./shared\";\nexport default { base: \"/ts/\" as const, server: { port } };\n",
+        "import { port } from \"./shared\";\n\
+         const api: string = process.env.OJ_EXTRACT_TEST_FALLBACK ?? \"none\";\n\
+         export default { base: \"/ts/\" as const, server: { port }, define: { __API__: JSON.stringify(api) } };\n",
     )
     .unwrap();
     let v = extract_vite_values_with(root, None, "serve", "development", true)
         .expect("the TS config loads through the esbuild fallback");
     assert_eq!(v.base.as_deref(), Some("/ts/"));
     assert_eq!(v.port, Some(5321));
+    // The bundle runs from oj's own directory, which the recorder otherwise
+    // skips: the config's reads are still its reads.
+    assert_eq!(
+        cached_output(root, "vite.config.ts")["__envReads"],
+        serde_json::json!(["OJ_EXTRACT_TEST_FALLBACK"]),
+        "the fallback bundle's reads are recorded"
+    );
     // The bundle's metafile names the config's imports as deps.
     let hit = extraction_store(root)
         .lookup(&root.join("vite.config.ts"), "serve", "development")
@@ -577,6 +586,43 @@ export default { define: { __API__: JSON.stringify(api), __FLAG__: String(flag) 
         config,
         &env_with(&[("OJ_EXTRACT_TEST_UNREAD", "1")])
     ));
+}
+
+// A child the config spawns inherits the whole real environment, so its
+// output may depend on any var; a child given its env reads only what that
+// env was built from.
+#[test]
+fn a_config_that_spawns_a_child_without_an_env_lists_the_env() {
+    let _g = lock();
+    let inherits = app(r#"import { execFileSync } from "node:child_process";
+const out = execFileSync("/bin/sh", ["-c", "echo child"], { encoding: "utf8", cwd: "/" }).trim();
+export default { define: { __OUT__: JSON.stringify(out) } };"#);
+    extract_vite_values_with(inherits.path(), None, "serve", "development", true).unwrap();
+    let json = cached_output(inherits.path(), "vite.config.mjs");
+    assert_eq!(
+        json["__envEnumerated"], true,
+        "an inherited env is every var"
+    );
+    assert!(!serves(
+        inherits.path(),
+        "vite.config.mjs",
+        &env_with(&[("OJ_EXTRACT_TEST_ANY", "1")])
+    ));
+
+    let given = app(r#"import { execFileSync } from "node:child_process";
+const env = { HOME: process.env.OJ_EXTRACT_TEST_HOME ?? "/" };
+const out = execFileSync("/bin/sh", ["-c", "echo child"], { encoding: "utf8", cwd: "/", env }).trim();
+export default { define: { __OUT__: JSON.stringify(out) } };"#);
+    extract_vite_values_with(given.path(), None, "serve", "development", true).unwrap();
+    let json = cached_output(given.path(), "vite.config.mjs");
+    assert_eq!(
+        json["__envEnumerated"], false,
+        "a given env is the reads that built it"
+    );
+    assert_eq!(
+        json["__envReads"],
+        serde_json::json!(["OJ_EXTRACT_TEST_HOME"])
+    );
 }
 
 // A config that copies the env may put any var into its result.
