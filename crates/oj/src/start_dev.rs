@@ -358,7 +358,15 @@ pub async fn start_dev(
     // The dev server's plugin host engine, before the config is first read
     // below and in the dev server build alongside: that first evaluation runs
     // on it, so the config and its hooks run once, as in Vite.
-    oj_server::start_host_engine_early(&root, config_file.as_deref(), &mode, port, host.as_deref());
+    // The engine comes back for the route tree generation below, which runs
+    // on it while it imports vite, instead of in a child node process.
+    let host_engine = oj_server::start_host_engine_early(
+        &root,
+        config_file.as_deref(),
+        &mode,
+        port,
+        host.as_deref(),
+    );
     // Before boot: the long start boot is where supervisor signals land, and
     // plugin children (workerd) spawn well before the server listens.
     let host_slot = std::sync::Arc::new(std::sync::OnceLock::new());
@@ -369,7 +377,7 @@ pub async fn start_dev(
         let dev_server = oj_server::DevServer {
             root: root.clone(),
             port,
-            host,
+            host: host.clone(),
             config: config_file.clone(),
             lazy: false,
             typecheck,
@@ -400,19 +408,50 @@ pub async fn start_dev(
     // them concurrently would let the resolver scan half-written files and
     // persist a cache key over content that was still moving.
     // The scripts' env, resolved once and shared by boot and every rebundle.
-    let (script_vars, routes) = {
+    let (script_vars, routes, socket) = {
         let inputs = script_inputs(oj_env::get(), &root, config_file.as_deref(), "serve", &mode)?;
         let vars: Arc<[(String, String)]> =
             script_vars(oj_env::get(), &root, &inputs.app_env).into();
-        (vars, RoutePaths::of(&inputs.config, &root))
+        // The dev socket as the dev server build resolves it (`build_app_with`):
+        // the command line over `server.host` and `server.port`.
+        let server = inputs.config.server.clone().unwrap_or_default();
+        let socket = (
+            oj_server::resolve_host(host.as_deref().or(server.host.as_deref())),
+            port.or(server.port).unwrap_or(5199),
+            oj_config::server_strict_port(&inputs.config),
+        );
+        (vars, RoutePaths::of(&inputs.config, &root), socket)
     };
+    // The dev socket, bound now rather than once the dev server is built and
+    // the route tree and resolver are made: a host that waits for the port (a
+    // sandbox's readiness probe) connects at once, and its request waits in
+    // the socket's queue until the server accepts below, then in the hold
+    // until the app answers, as a request during the client bundle already
+    // does. The built server takes the socket over when it resolved the same
+    // interface, port and strictness, and binds afresh otherwise. A bind that
+    // fails now (a strict port in use) is reported by that later bind, as
+    // before.
+    let early_listener =
+        match oj_server::bind_dev_listener_early(socket.0, socket.1, socket.2).await {
+            Ok(early) => {
+                oj_server::boot_phase(&format!("socket bound (port {})", early.port()));
+                Some(early)
+            }
+            Err(e) => {
+                oj_server::boot_phase(&format!("socket not bound early: {e}"));
+                None
+            }
+        };
     let dev_route_tree = Arc::new(DevRouteTree::default());
     let route_tree = {
         let (root, cache, env) = (root.clone(), cache.clone(), Arc::clone(&script_vars));
         let routes = routes.clone();
         let dev_tree = Arc::clone(&dev_route_tree);
+        // Moved in: the generation done, the engine is the host's alone (or
+        // nobody's, when the dev server build drops the prewarmed one).
+        let engine = host_engine;
         tokio::task::spawn_blocking(move || {
-            generate_dev_route_tree(&dev_tree, &root, &routes, &cache, &env)
+            generate_dev_route_tree(&dev_tree, &root, &routes, &cache, &env, engine.as_deref())
         })
     };
     // A tree the app's routes cannot make is the app's to fix, not a reason
@@ -492,7 +531,7 @@ pub async fn start_dev(
     // once; here it names the bundle's chunks).
     let bundle = tokio::spawn(bundle);
     let (built, watch_rx) = built_task.await??;
-    let (listener, port, interface) = built.bind_listener_unannounced().await?;
+    let (listener, port, interface) = built.bind_listener_unannounced_from(early_listener).await?;
     let (app_ready, held) = tokio::sync::watch::channel(None);
     let serving = tokio::spawn(built.serve_owned(listener, held_until_ready(held)));
     oj_server::boot_phase(&format!("listening (port {port})"));
@@ -2153,7 +2192,7 @@ async fn rebundle_worker(
                 // and anything under the directory did (the fix need change
                 // neither the set of routes nor a shape).
                 if shape_flipped || stale {
-                    let _ = generate_dev_route_tree(&dev_tree, &r, &routes, &c, &env);
+                    let _ = generate_dev_route_tree(&dev_tree, &r, &routes, &c, &env, None);
                 }
                 let client_tree_changed = std::fs::read(&client_tree).ok() != client_tree_before;
                 let mut inputs = inputs;
@@ -2907,7 +2946,7 @@ pub async fn start_build(
         let (r, c) = (root.clone(), cache.clone());
         let routes = RoutePaths::of(&config, &root);
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            generate_route_tree(&r, &routes, &c, &gen_env, false)?;
+            generate_route_tree(&r, &routes, &c, &gen_env, false, None)?;
             generate_server_fn_resolver(&r, &c, false)
         })
         .await??;
@@ -3206,6 +3245,7 @@ fn generate_dev_route_tree(
     routes: &RoutePaths,
     cache: &Path,
     script_env: &[(String, String)],
+    engine: Option<&oj_js::JsEngine>,
 ) -> anyhow::Result<()> {
     // Taken first: an edit landing while the generator runs differs from it.
     let before = route_files_state(&routes.dir);
@@ -3214,7 +3254,7 @@ fn generate_dev_route_tree(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .generated;
-    let result = generate_route_tree(root, routes, cache, script_env, generated);
+    let result = generate_route_tree(root, routes, cache, script_env, generated, engine);
     let mut status = dev
         .status
         .lock()
@@ -3244,12 +3284,16 @@ fn generate_dev_route_tree(
 /// Generates the route tree and the client's. `keep_client_tree`: a failed
 /// generation leaves the client tree as it is (the dev server's, once a
 /// generation of its own has written one).
+/// With `engine`, the generator runs there (the dev server's plugin host
+/// engine while it boots, see [`run_script_on_engine`]) instead of in a
+/// child process of its own.
 fn generate_route_tree(
     root: &Path,
     routes: &RoutePaths,
     cache: &Path,
     script_env: &[(String, String)],
     keep_client_tree: bool,
+    engine: Option<&oj_js::JsEngine>,
 ) -> anyhow::Result<()> {
     // The client's pruned tree (generate.mjs), beside the generated one.
     let client = cache.join(crate::start_bundle::CLIENT_ROUTE_TREE);
@@ -3329,12 +3373,24 @@ fn generate_route_tree(
     if !keep_client_tree {
         let _ = std::fs::remove_file(&client);
     }
-    if let Err(e) = run_script_process(
-        root,
-        &cache.join("generate.mjs"),
-        script_env,
-        "route tree generation",
-    ) {
+    let script = cache.join("generate.mjs");
+    let what = "route tree generation";
+    let ran = match engine {
+        Some(engine) => run_script_on_engine(engine, &script, script_env, what).or_else(|e| {
+            // The generator's verdict on the routes stands wherever it ran;
+            // anything else about the shared engine (closed under it, out
+            // of memory) gets the child the generation always had.
+            if error.exists() {
+                return Err(e);
+            }
+            eprintln!(
+                "  oj start: {what} on the host engine failed ({e:#}); running it in a child"
+            );
+            run_script_process(root, &script, script_env, what)
+        }),
+        None => run_script_process(root, &script, script_env, what),
+    };
+    if let Err(e) = ran {
         // The generator's own verdict on the routes, as opposed to a script
         // that could not start, was killed or failed anywhere else.
         let said = std::fs::read_to_string(&error);
@@ -3945,6 +4001,47 @@ fn run_script_process(
         anyhow::bail!("{what} failed");
     }
     Ok(())
+}
+
+/// `run(env, { shared: true })` of `script` on `engine`: the dev server's
+/// plugin host engine, before its host exists (a Start boot's route tree
+/// generation, which ran in a child node process for the memory of the
+/// client bundle's rolldown, which the generator never used). Calls
+/// multiplex on the isolate, so the run shares it with the vite import under
+/// way, and the plugins run there next: the script takes its values as an
+/// argument and leaves the isolate's process state as it found it. Blocking,
+/// on a runtime of this thread's own, as the extraction runs its engine jobs.
+fn run_script_on_engine(
+    engine: &oj_js::JsEngine,
+    script: &Path,
+    env: &[(String, String)],
+    what: &str,
+) -> anyhow::Result<()> {
+    oj_server::boot_phase(&format!("{what}: on the host engine"));
+    let env_obj: serde_json::Map<String, serde_json::Value> = env
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+        .collect();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| anyhow::anyhow!("{what}: runtime: {e}"))?;
+    let result = rt.block_on(engine.call(
+        script.to_string_lossy().into_owned(),
+        "run",
+        vec![
+            serde_json::Value::Object(env_obj),
+            serde_json::json!({ "shared": true }),
+        ],
+        None,
+    ));
+    oj_server::boot_phase(&format!(
+        "{what}: host engine {}",
+        if result.is_ok() { "done" } else { "failed" }
+    ));
+    result
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("{what} failed: {e}"))
 }
 
 /// An error frame marked as the client bundle's own failure (`build`), so

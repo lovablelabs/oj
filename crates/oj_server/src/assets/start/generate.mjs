@@ -7,8 +7,13 @@ import { importPkg } from "./resolve-pkg.mjs";
 import { pathToFileURL } from "node:url";
 
 // Runs on oj's embedded engine (`ScriptEngine`): the values that used to be
-// spawn env arrive as `env`; `node <script>` still works for tests.
-export async function run(env = null) {
+// spawn env arrive as `env`; `node <script>` still works for tests. With
+// `{ shared: true }` the engine is one other code runs on (the dev server's
+// plugin host engine, before its host exists): the values reach the
+// generator as an argument, and the isolate's env, cwd, warning listeners
+// and console are as they were once the run ends, a failure included.
+export async function run(env = null, options = {}) {
+  if (options.shared) return main({ ...process.env, ...(env ?? {}) }, true);
   if (env) for (const [k, v] of Object.entries(env)) process.env[k] = v;
   // The node spawn ran with cwd = the app root; cwd-relative plugin filters
   // (svgr's createFilter globs) depend on it.
@@ -17,21 +22,31 @@ export async function run(env = null) {
       process.chdir(env.OJ_APP_ROOT);
     } catch {}
   }
-  return main();
+  return main(process.env, false);
 }
 
-async function main() {
-  const root = process.env.OJ_APP_ROOT ?? process.cwd();
-  const _ojTTY = process.stderr.isTTY && !process.env.NO_COLOR;
+async function main(vars = process.env, shared = false) {
+  const root = vars.OJ_APP_ROOT ?? process.cwd();
+  const _ojTTY = process.stderr.isTTY && !vars.NO_COLOR;
   const OJ = _ojTTY ? "\x1b[48;2;255;255;255m\x1b[1;38;2;42;51;212m oj \x1b[0m" : "oj";
 
+  // The generator's notes on the files under the routes directory that
+  // are no route are filtered on the console and the warning listeners for
+  // this run alone, and both are put back as found, with whatever else was
+  // installed meanwhile kept: on a shared engine (the dev server's plugin
+  // host engine, whose host wraps the console as it spawns, possibly during
+  // this run) a wrapper of ours that something captured stays in its chain
+  // and passes everything through once the run is over.
+  let active = true;
+  const priorWarningListeners = process.listeners("warning");
   process.removeAllListeners("warning");
-  process.on("warning", (w) => {
+  const onWarning = (w) => {
     const m = String(w?.message ?? w);
     if (!/replaceRouteChunk|circular dependency|non-existent property/.test(m)) {
       process.stderr.write(m + "\n");
     }
-  });
+  };
+  process.on("warning", onWarning);
   const skipped = [];
   const ROUTE_NOISE =
     /does not export a Route|If this file is not intended|Current configuration:|routeFileIgnore|Rename the file|will not be included in the route tree|to be a route/;
@@ -39,6 +54,7 @@ async function main() {
   const filterRouteNoise =
     (orig) =>
     (...args) => {
+      if (!active) return orig(...args);
       const msg = args.map((a) => (typeof a === "string" ? a : "")).join(" ");
       const m = msg.match(/Route file "([^"]+)" does not export a Route/);
       if (m) {
@@ -48,8 +64,27 @@ async function main() {
       if (ROUTE_NOISE.test(msg)) return;
       orig(...args);
     };
-  for (const k of Object.keys(origConsole)) console[k] = filterRouteNoise(origConsole[k]);
+  const wrapped = {};
+  for (const k of Object.keys(origConsole)) console[k] = wrapped[k] = filterRouteNoise(origConsole[k]);
+  try {
+    await generate(root, vars, shared, skipped);
+  } finally {
+    active = false;
+    for (const k of Object.keys(origConsole)) if (console[k] === wrapped[k]) console[k] = origConsole[k];
+    const addedMeanwhile = process.listeners("warning").filter((l) => l !== onWarning);
+    process.removeAllListeners("warning");
+    for (const l of [...priorWarningListeners, ...addedMeanwhile]) process.on("warning", l);
+  }
+  if (skipped.length) {
+    process.stderr.write(
+      `${OJ}${_ojTTY ? "" : ":"} route tree generated (${skipped.length} file(s) under src/routes export no Route, skipped)\n`,
+    );
+  } else {
+    process.stderr.write(`${OJ}${_ojTTY ? "" : ":"} route tree generated\n`);
+  }
+}
 
+async function generate(root, vars, shared, skipped) {
   const { Generator, getConfig } = await importPkg(root, "@tanstack/router-generator", [
     "@tanstack/react-router",
     "@tanstack/react-start",
@@ -63,10 +98,10 @@ async function main() {
   // OJ_GENERATED_ROUTE_TREE), and the generator options Start's generator ran
   // with (OJ_ROUTER_OPTIONS, recorded at config extraction). The rest are
   // defaults under the file.
-  const { routeTreeFileFooter: appFooter = [], ...routerOptions } = JSON.parse(process.env.OJ_ROUTER_OPTIONS || "{}");
+  const { routeTreeFileFooter: appFooter = [], ...routerOptions } = JSON.parse(vars.OJ_ROUTER_OPTIONS || "{}");
   const START_PATHS = {
-    routesDirectory: process.env.OJ_ROUTES_DIRECTORY || pathResolve(root, "src/routes"),
-    generatedRouteTree: process.env.OJ_GENERATED_ROUTE_TREE || pathResolve(root, "src/routeTree.gen.ts"),
+    routesDirectory: vars.OJ_ROUTES_DIRECTORY || pathResolve(root, "src/routes"),
+    generatedRouteTree: vars.OJ_GENERATED_ROUTE_TREE || pathResolve(root, "src/routeTree.gen.ts"),
     ...routerOptions,
   };
   const OJ_DEFAULTS = { autoCodeSplitting: false };
@@ -107,13 +142,13 @@ async function main() {
     return null;
   }
   function routerEntry() {
-    if (process.env.OJ_ROUTER_ENTRY) return pathResolve(root, process.env.OJ_ROUTER_ENTRY);
+    if (vars.OJ_ROUTER_ENTRY) return pathResolve(root, vars.OJ_ROUTER_ENTRY);
     return probeEntry("#tanstack-router-entry", "router") ?? pathResolve(root, "src/router.tsx");
   }
   // null = the framework's default entry.
   function startEntry() {
-    if (process.env.OJ_START_ENTRY !== undefined) {
-      return process.env.OJ_START_ENTRY ? pathResolve(root, process.env.OJ_START_ENTRY) : null;
+    if (vars.OJ_START_ENTRY !== undefined) {
+      return vars.OJ_START_ENTRY ? pathResolve(root, vars.OJ_START_ENTRY) : null;
     }
     return probeEntry("#tanstack-start-entry", "start");
   }
@@ -160,13 +195,14 @@ async function main() {
     // the generator cannot transform): said to oj apart from every other
     // way this script can fail, so a dev server stays up on it. oj prints
     // what it is told; the script ends without printing it again.
-    if (process.env.OJ_ROUTE_TREE_ERROR) {
+    if (vars.OJ_ROUTE_TREE_ERROR) {
       let told = false;
       try {
-        writeFileSync(process.env.OJ_ROUTE_TREE_ERROR, String(e?.message ?? e));
+        writeFileSync(vars.OJ_ROUTE_TREE_ERROR, String(e?.message ?? e));
         told = true;
       } catch {}
-      if (told) process.exit(1);
+      // A child ends here; a shared engine is told by the throw.
+      if (told && !shared) process.exit(1);
     }
     throw e;
   }
@@ -174,7 +210,7 @@ async function main() {
   // loads it for the client environment: server-only subtrees pruned, no
   // types, header or footer. The client bundles load it in place of the
   // generated tree.
-  if (process.env.OJ_CLIENT_ROUTE_TREE) {
+  if (vars.OJ_CLIENT_ROUTE_TREE) {
     const crawlingResult = await generator.getCrawlingResult();
     if (crawlingResult) {
       const prunedAcc = pruneServerOnlySubtrees(crawlingResult);
@@ -189,17 +225,8 @@ async function main() {
           routeTreeFileFooter: [],
         },
       });
-      writeFileSync(process.env.OJ_CLIENT_ROUTE_TREE, routeTreeContent);
+      writeFileSync(vars.OJ_CLIENT_ROUTE_TREE, routeTreeContent);
     }
-  }
-  for (const k of Object.keys(origConsole)) console[k] = origConsole[k];
-
-  if (skipped.length) {
-    process.stderr.write(
-      `${OJ}${_ojTTY ? "" : ":"} route tree generated (${skipped.length} file(s) under src/routes export no Route, skipped)\n`,
-    );
-  } else {
-    process.stderr.write(`${OJ}${_ojTTY ? "" : ":"} route tree generated\n`);
   }
 }
 
