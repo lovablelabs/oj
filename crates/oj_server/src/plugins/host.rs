@@ -221,6 +221,13 @@ impl HostPrewarm {
     pub fn offer_to_extraction(&self, root: &Path) {
         super::extract::offer_host_engine(root, std::sync::Arc::clone(&self.engine));
     }
+
+    /// The engine itself, for work the boot runs on it before its host
+    /// exists (a Start boot's route tree generation): calls multiplex on
+    /// the isolate, so such a run shares it with the vite import under way.
+    pub fn engine(&self) -> std::sync::Arc<oj_js::JsEngine> {
+        std::sync::Arc::clone(&self.engine)
+    }
 }
 
 /// What the dev server resolves plugin requests with: a `this.resolve` no
