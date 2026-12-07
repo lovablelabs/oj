@@ -85,6 +85,7 @@ fn build(root: &Path, env: &[(&str, &str)]) -> (String, bool) {
         "OJ_TEST_UNREAD",
         "VITE_OJ_TEST",
         "DEBUG_OJ_TEST",
+        "LOVABLE_OJ_TEST_SPAWN",
     ] {
         if !env.iter().any(|(k, _)| *k == var) {
             cmd.env_remove(var);
@@ -156,6 +157,15 @@ export default defineConfig(({ mode }) => ({ define: { __API__: JSON.stringify(m
     assert!(js.contains("production"), "{js}");
     let (_, cached) = build(&root, &[("DEBUG_OJ_TEST", "1")]);
     assert!(cached, "Vite's own env copy keyed the cache on every var");
+    // A host's per-start var (a sandbox's spawn generation) that nothing read.
+    let (_, cached) = build(
+        &root,
+        &[("DEBUG_OJ_TEST", "1"), ("LOVABLE_OJ_TEST_SPAWN", "2")],
+    );
+    assert!(
+        cached,
+        "a var the config never read missed the cache by its prefix"
+    );
     let (_, cached) = build(&root, &[("DEBUG_OJ_TEST", "1"), ("VITE_OJ_TEST", "1")]);
     assert!(
         !cached,
