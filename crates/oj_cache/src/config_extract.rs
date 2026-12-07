@@ -32,8 +32,15 @@ pub struct EnvReads {
     /// The resolved `envPrefix`: Vite's loadEnv takes every process var that
     /// starts with one into `config.env`.
     pub prefixes: Vec<String>,
-    /// The config or a plugin listed the env (`{ ...process.env }`,
-    /// `loadEnv(mode, dir, "")`): any var may have gone into the config.
+    /// The vars whose presence alone it asked (`"X" in process.env`).
+    #[serde(default)]
+    pub probed: Vec<String>,
+    /// It listed the env's names (`Object.keys(process.env)`): a name
+    /// coming or going is a change; a value counts once something reads it.
+    #[serde(default)]
+    pub listed: bool,
+    /// It took every value: a child inherited the env, or the whole env
+    /// went into the config.
     pub enumerated: bool,
 }
 
@@ -97,18 +104,28 @@ impl EnvReads {
                 }
             }
         }
-        let listed = |k: &str| {
+        for name in self.probed.iter().filter(|n| !session(n)) {
+            hasher.update(b"\0p");
+            hasher.update(name.as_bytes());
+            hasher.update(&[env.var(name).is_some() as u8]);
+        }
+        let valued = |k: &str| {
             self.enumerated
                 || self
                     .prefixes
                     .iter()
                     .any(|p| !p.is_empty() && k.starts_with(p))
         };
-        for (k, v) in env.vars().filter(|(k, _)| listed(k) && !session(k)) {
-            hasher.update(b"\0l");
-            hasher.update(k.as_bytes());
-            hasher.update(&[0]);
-            hasher.update(v.as_bytes());
+        for (k, v) in env.vars().filter(|(k, _)| !session(k)) {
+            if valued(k) {
+                hasher.update(b"\0l");
+                hasher.update(k.as_bytes());
+                hasher.update(&[0]);
+                hasher.update(v.as_bytes());
+            } else if self.listed {
+                hasher.update(b"\0k");
+                hasher.update(k.as_bytes());
+            }
         }
         hasher.finalize().to_hex().to_string()
     }
@@ -218,6 +235,8 @@ impl ConfigExtractStore {
         let mut reads = env_reads.clone();
         reads.names.sort();
         reads.names.dedup();
+        reads.probed.sort();
+        reads.probed.dedup();
         let entry = Entry {
             env_epoch: env_epoch(&self.root),
             env: EnvStamp {
@@ -677,5 +696,53 @@ mod tests {
             ("GPG_TTY", "/dev/ttys003"),
         ]))
         .is_some());
+    }
+
+    // `Object.keys(process.env)` shows the names: a name coming or going is a
+    // change, another value behind a name nothing read is not.
+    #[test]
+    fn a_listed_env_keys_on_its_names_not_their_values() {
+        let reads = EnvReads {
+            listed: true,
+            ..Default::default()
+        };
+        let (store, config) = stored_with("env-listed", reads);
+        let hit = |env: &oj_env::Env| store.lookup_in(env, &config, "serve", "development");
+        assert!(hit(&env_with(&[])).is_some());
+        assert!(
+            hit(&env_with(&[("OJ_TEST_ANY", "1")])).is_none(),
+            "a name appeared"
+        );
+        assert!(
+            hit(&env_with(&[("PATH", "/elsewhere/bin")])).is_some(),
+            "a value nothing read changed"
+        );
+        assert!(
+            hit(&env_with(&[("TMUX_PANE", "%7")])).is_some(),
+            "a session var"
+        );
+    }
+
+    // `"X" in process.env` asks whether it is there, not what it holds.
+    #[test]
+    fn a_var_the_config_probed_keys_on_its_presence() {
+        let reads = EnvReads {
+            probed: vec!["OJ_TEST_EXTRACT_FLAG".into()],
+            ..Default::default()
+        };
+        let (store, config) = stored_with("env-probed", reads.clone());
+        let hit = |env: &oj_env::Env| store.lookup_in(env, &config, "serve", "development");
+        assert!(hit(&env_with(&[])).is_some());
+        assert!(
+            hit(&env_with(&[("OJ_TEST_EXTRACT_FLAG", "")])).is_none(),
+            "it appeared"
+        );
+        // Present, its value is not in the key.
+        let one = reads.digest(&env_with(&[("OJ_TEST_EXTRACT_FLAG", "1")]));
+        assert_eq!(
+            one,
+            reads.digest(&env_with(&[("OJ_TEST_EXTRACT_FLAG", "2")]))
+        );
+        assert_ne!(one, reads.digest(&env_with(&[])), "it went away");
     }
 }

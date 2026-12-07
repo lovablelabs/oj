@@ -207,7 +207,19 @@ function recordChildEnvInheritance() {
 // stack belongs to other code (the config, a plugin), so `loadEnv` called by
 // the config counts and `loadEnv` called by resolveConfig does not.
 const observedEnvReads = new Set();
+// The vars whose presence alone the evaluation asked (`"X" in process.env`).
+const observedEnvProbed = new Set();
+// The evaluation listed the env's names (`Object.keys(process.env)`): a name
+// coming or going is a change, a value is not until something reads it.
+let observedEnvListed = false;
+// The evaluation took every value (a child inherited the env).
 let observedEnvEnumerated = false;
+// The keys the last listing returned: V8 asks the descriptor of each, in this
+// order, for its enumerable bit (Object.keys, for-in, a spread), which is the
+// listing's own step, not a read of the value; a descriptor asked out of that
+// order is code reading it.
+let listedKeys = null;
+let listedAt = 0;
 const OJ_SCRIPT_DIR = (() => {
   try {
     return dirname(fileURLToPath(import.meta.url));
@@ -265,22 +277,34 @@ function recordingEnv(env) {
     if (!capturing || typeof key !== "string" || observedEnvReads.has(key)) return;
     if (readByConfigCode()) observedEnvReads.add(key);
   };
+  const probe = (key) => {
+    if (!capturing || typeof key !== "string" || observedEnvReads.has(key) || observedEnvProbed.has(key)) return;
+    if (readByConfigCode()) observedEnvProbed.add(key);
+  };
   return new Proxy(env, {
     get(target, key, receiver) {
       note(key);
       return Reflect.get(target, key, receiver);
     },
     has(target, key) {
-      note(key);
+      probe(key);
       return Reflect.has(target, key);
     },
     getOwnPropertyDescriptor(target, key) {
-      note(key);
+      if (listedKeys && listedKeys[listedAt] === key) {
+        if (++listedAt === listedKeys.length) listedKeys = null;
+      } else {
+        listedKeys = null;
+        note(key);
+      }
       return Reflect.getOwnPropertyDescriptor(target, key);
     },
     ownKeys(target) {
-      if (capturing && !observedEnvEnumerated && readByConfigCode()) observedEnvEnumerated = true;
-      return Reflect.ownKeys(target);
+      const keys = Reflect.ownKeys(target);
+      listedKeys = keys.length ? keys : null;
+      listedAt = 0;
+      if (capturing && !observedEnvListed && readByConfigCode()) observedEnvListed = true;
+      return keys;
     },
   });
 }
@@ -2229,8 +2253,11 @@ async function extractValues(input) {
   const chunks = [];
   installOutputCapture(chunks);
   observedEnvReads.clear();
+  observedEnvProbed.clear();
   configBundles.clear();
+  observedEnvListed = false;
   observedEnvEnumerated = false;
+  listedKeys = null;
   isolateProcessForExtraction();
   defaultNodeEnv = command === "build" ? "production" : "development";
   nodeEnvWasSet = !!process.env.NODE_ENV;
@@ -2352,6 +2379,8 @@ async function extractValues(input) {
         // The env the evaluation read (see recordingEnv): the Rust cache stamps
         // these values, so another value is a miss as Vite re-reads them.
         __envReads: [...observedEnvReads].sort(),
+        __envProbed: [...observedEnvProbed].sort(),
+        __envListed: observedEnvListed,
         __envEnumerated: observedEnvEnumerated,
         __envPrefixes: (Array.isArray(c.envPrefix) ? c.envPrefix : [c.envPrefix ?? "VITE_"]).filter(
           (p) => typeof p === "string",

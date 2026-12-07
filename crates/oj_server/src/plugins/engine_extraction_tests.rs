@@ -581,9 +581,15 @@ export default { define: { __API__: JSON.stringify(api), __FLAG__: String(flag) 
     let json = cached_output(root, "vite.config.mjs");
     assert_eq!(
         json["__envReads"],
-        serde_json::json!(["OJ_EXTRACT_TEST_API_URL", "OJ_EXTRACT_TEST_FLAG"]),
+        serde_json::json!(["OJ_EXTRACT_TEST_API_URL"]),
         "only the config's own reads"
     );
+    assert_eq!(
+        json["__envProbed"],
+        serde_json::json!(["OJ_EXTRACT_TEST_FLAG"]),
+        "a presence check is a probe, not a read"
+    );
+    assert_eq!(json["__envListed"], false);
     assert_eq!(json["__envEnumerated"], false);
     let config = "vite.config.mjs";
     assert!(serves(root, config, &env_with(&[])));
@@ -666,9 +672,15 @@ fn a_config_that_copies_the_env_keys_on_all_of_it() {
 export default { define: { __API__: JSON.stringify(all.OJ_EXTRACT_TEST_API_URL ?? "") } };"#);
     let root = dir.path();
     extract_vite_values_with(root, None, "serve", "development", true).unwrap();
-    assert_eq!(
-        cached_output(root, "vite.config.mjs")["__envEnumerated"],
-        true
+    let json = cached_output(root, "vite.config.mjs");
+    // A spread lists the names, then reads every value.
+    assert_eq!(json["__envListed"], true);
+    assert_eq!(json["__envEnumerated"], false);
+    assert!(
+        json["__envReads"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n == "PATH")),
+        "{json}"
     );
     let config = "vite.config.mjs";
     assert!(serves(root, config, &env_with(&[])));
@@ -677,5 +689,38 @@ export default { define: { __API__: JSON.stringify(all.OJ_EXTRACT_TEST_API_URL ?
         config,
         &env_with(&[("OJ_EXTRACT_TEST_ANY", "1")])
     ));
+    assert!(!serves(
+        root,
+        config,
+        &env_with(&[("PATH", "/elsewhere/bin")])
+    ));
     assert!(serves(root, config, &env_with(&[("OLDPWD", "/elsewhere")])));
+}
+
+// `Object.keys(process.env)` (what the `debug` package does as it loads)
+// shows the names: V8 asks each key's descriptor for its enumerable bit,
+// which is the listing's own step, not a read of the value.
+#[test]
+fn a_config_that_lists_the_env_keys_on_its_names() {
+    let _g = lock();
+    let dir = app(
+        r#"const mine = Object.keys(process.env).filter((k) => k.startsWith("OJ_EXTRACT_TEST_"));
+export default { define: { __N__: String(mine.length) } };"#,
+    );
+    let root = dir.path();
+    extract_vite_values_with(root, None, "serve", "development", true).unwrap();
+    let json = cached_output(root, "vite.config.mjs");
+    assert_eq!(json["__envListed"], true);
+    assert_eq!(json["__envEnumerated"], false);
+    assert_eq!(json["__envReads"], serde_json::json!([]), "{json}");
+    let config = "vite.config.mjs";
+    assert!(serves(root, config, &env_with(&[])));
+    assert!(
+        !serves(root, config, &env_with(&[("OJ_EXTRACT_TEST_ANY", "1")])),
+        "a name appeared"
+    );
+    assert!(
+        serves(root, config, &env_with(&[("PATH", "/elsewhere/bin")])),
+        "a value nothing read changed"
+    );
 }
