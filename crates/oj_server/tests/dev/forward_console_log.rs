@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Raphael Amorim
 
-//! `oj dev --forward-console-log <path>`: every `server.forwardConsole`
+//! `oj dev --forward-console-log=<path>`: every `server.forwardConsole`
 //! event a page sends lands in the file as one JSON line, the file is this
 //! server's (created empty at boot, its directory with it), and the flag
-//! turns forwarding on where the config is silent without beating a config
-//! that turns it off. The browser case skips without Chrome.
+//! turns forwarding on over a config that had it off, keeping the levels the
+//! config names. The browser case skips without Chrome.
 
 use std::path::Path;
 use std::time::Duration;
@@ -174,22 +174,22 @@ async fn an_event_past_the_line_cap_is_replaced_by_one_that_says_so() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_flag_turns_forwarding_on_over_the_config_keeping_its_levels() {
+    let app = App::new(&files());
     // Under an agent environment (or the gate, or OJ_FORWARD_CONSOLE) the
-    // default is on already, and this would prove nothing: say so and stop.
+    // default is on already: only then is the baseline nothing to assert.
     let knobs = &oj_env::get().knobs;
     if knobs.agent_env || knobs.hmr_gate || knobs.forward_console.is_some() {
-        eprintln!("skipping: the environment turns forwarding on by itself");
-        return;
+        eprintln!("the environment turns forwarding on by itself: the baseline is not checked");
+    } else {
+        let plain = app.serve().await;
+        assert!(
+            plain
+                .text("/@oj/client.js")
+                .await
+                .contains("const forwardConsole = {\"enabled\":false"),
+            "without the flag forwarding is off here"
+        );
     }
-    let app = App::new(&files());
-    let plain = app.serve().await;
-    assert!(
-        plain
-            .text("/@oj/client.js")
-            .await
-            .contains("const forwardConsole = {\"enabled\":false"),
-        "without the flag forwarding is off here"
-    );
     let log = app.root.join("forward-console.jsonl");
     let server = logging(&app, &log).await;
     let client = server.text("/@oj/client.js").await;
@@ -202,9 +202,19 @@ async fn the_flag_turns_forwarding_on_over_the_config_keeping_its_levels() {
     assert_eq!(resolved["unhandledErrors"], true, "{resolved}");
     assert_eq!(resolved["logLevels"], serde_json::json!(["error", "warn"]));
 
-    // A config that turned forwarding off (as one read from Vite always
-    // looks, carrying Vite's default) does not stand against the flag; the
-    // levels it names are kept.
+    // A config that turned forwarding off (as one read from Vite looks,
+    // carrying Vite's default) does not stand against the flag.
+    let off = App::new(&files());
+    off.write(&[("oj.config.json", r#"{"server":{"forwardConsole":false}}"#)]);
+    let server = logging(&off, &off.root.join("forward-console.jsonl")).await;
+    assert!(
+        server
+            .text("/@oj/client.js")
+            .await
+            .contains("const forwardConsole = {\"enabled\":true"),
+        "the flag turns forwarding on over a config's false"
+    );
+    // The levels a config names are kept.
     let quiet = App::new(&files());
     quiet.write(&[(
         "oj.config.json",
@@ -232,7 +242,9 @@ async fn the_flag_turns_forwarding_on_over_the_config_keeping_its_levels() {
 async fn a_path_that_cannot_be_created_fails_the_boot() {
     let app = App::new(&files());
     let mut dev = app.dev();
-    dev.forward_console_log = Some("/proc/oj-no-such-dir/forward-console.jsonl".into());
+    // A file where the directory would have to be: created on no platform.
+    std::fs::write(app.root.join("taken"), "a file").unwrap();
+    dev.forward_console_log = Some(app.root.join("taken/forward-console.jsonl"));
     let err = match dev.build_app().await {
         Ok(_) => panic!("the server booted with a log it cannot write"),
         Err(err) => format!("{err:#}"),

@@ -3488,14 +3488,15 @@ fn the_forward_console_file_variable_names_the_file_but_turns_nothing_on() {
 
 #[test]
 fn a_flush_reloads_the_pages_only_when_it_releases_a_reload() {
-    // A page reload it held: yes, whatever the gate's mode.
-    assert!(flush_reloads_pages(true, 0, false));
+    // Under the full-reload gate anything released reloads the pages.
+    assert!(flush_reloads_pages(true, 0, true));
     assert!(flush_reloads_pages(true, 3, true));
-    // Held changes under the full-reload gate reload; under the granular
-    // gate they apply in place, and nothing reloads with nothing held.
     assert!(flush_reloads_pages(false, 1, true));
-    assert!(!flush_reloads_pages(false, 1, false));
     assert!(!flush_reloads_pages(false, 0, true));
+    // The granular gate: changes apply in place, and a held reload (Start
+    // holds every batch as one) is marked by the frame, not the flush.
+    assert!(!flush_reloads_pages(true, 1, false));
+    assert!(!flush_reloads_pages(false, 1, false));
 }
 
 #[test]

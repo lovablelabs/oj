@@ -76,6 +76,7 @@ impl Viewer {
             .bridge
             .connections
             .load(std::sync::atomic::Ordering::SeqCst);
+        self.bridge.forget_expired_marks();
         // The first word stands: a mark made when the reload was decided keeps
         // its count of connections, which a later one would raise.
         self.bridge
@@ -147,11 +148,17 @@ impl Default for ViewerBridge {
 impl ViewerBridge {
     /// A page's dev client connected: counted until the returned guard drops.
     pub fn connect(self: &Arc<Self>) -> Viewer {
-        let id = self
-            .connections
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
-        self.viewers.lock().unwrap().insert(id);
+        // Numbered and listed under one lock: a snapshot of the pages never
+        // sees a connection counted as back that it does not list.
+        let id = {
+            let mut viewers = self.viewers.lock().unwrap();
+            let id = self
+                .connections
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            viewers.insert(id);
+            id
+        };
         self.changed.notify_waiters();
         Viewer {
             bridge: Arc::clone(self),
@@ -164,17 +171,33 @@ impl ViewerBridge {
         self.viewers.lock().unwrap().len()
     }
 
+    /// The pages told to reload and not yet replaced (a test's window on the marks).
+    pub fn reloading_count(&self) -> usize {
+        self.forget_expired_marks();
+        self.reloading.lock().unwrap().len()
+    }
+
     /// Every page connected now was told to reload (the gate's flush): marked
     /// here, when the reload is decided, since the frames reach the pages
     /// only after the flush has answered and a snippet may follow at once.
     pub fn reload_all(&self) {
         let seq = self.connections.load(std::sync::atomic::Ordering::SeqCst);
+        self.forget_expired_marks();
         let now = std::time::Instant::now();
         let viewers = self.viewers.lock().unwrap();
         let mut reloading = self.reloading.lock().unwrap();
         for id in viewers.iter() {
             reloading.entry(*id).or_insert((now, seq));
         }
+    }
+
+    /// Marks past their window go, whoever asks: a server nobody executes
+    /// on must not keep one per reload.
+    fn forget_expired_marks(&self) {
+        self.reloading
+            .lock()
+            .unwrap()
+            .retain(|_, (at, _)| at.elapsed() < RELOAD_RETURNS_WITHIN);
     }
 
     /// Whether every page told to reload is back: as many connections opened
@@ -284,7 +307,7 @@ impl ViewerBridge {
             .requests
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
-        let request_id = format!("exec-{:x}-{sequence:x}", crate::hmr_now());
+        let request_id = format!("exec-{:x}-{sequence:x}", crate::now_millis());
         let asked: std::collections::BTreeSet<u64> = self.viewers.lock().unwrap().clone();
         let viewer_count = asked.len();
         // `left_count`: asked, then gone before answering (a closed tab, a page

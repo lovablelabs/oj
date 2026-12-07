@@ -370,9 +370,12 @@ function sendCustom(event, data) {
     live.send(JSON.stringify({ type: "custom", event, data }));
     return true;
   }
-  const bus = globalThis.__ojStartHmr;
-  if (globalThis.__ojPageClient && bus && typeof bus.post === "function") {
-    bus.post({ type: "custom", event, data });
+  if (globalThis.__ojPageClient) {
+    // Start's client may not have run yet (this module evaluated through an
+    // app's import first): its outbox goes out when its socket opens.
+    const bus = (globalThis.__ojStartHmr ??= {});
+    if (typeof bus.post === "function") bus.post({ type: "custom", event, data });
+    else (bus.outbox ??= []).push({ type: "custom", event, data });
     return true;
   }
   return false;
@@ -468,22 +471,36 @@ if (forwardConsole && forwardConsole.enabled) {
 // arrives; the answer rides the socket under the request's id.
 const executeHandled = new Set();
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-// What the answer can carry is JSON: a BigInt as its digits, a cycle as
-// "[Circular]", an Error as its name, message and stack; else its string.
+// What the answer can carry is JSON: a BigInt as its digits, an Error (at
+// any depth) as its name, message and stack, a cycle as "[Circular]" (a
+// reference repeated outside its own ancestors is copied); else its string.
+function jsonSafe(value, ancestors) {
+  if (typeof value === "bigint") return value.toString();
+  if (value === null || typeof value !== "object") {
+    return typeof value === "function" || typeof value === "symbol" ? undefined : value;
+  }
+  if (value instanceof Error) return { name: value.name, message: value.message, stack: value.stack };
+  if (ancestors.includes(value)) return "[Circular]";
+  if (typeof value.toJSON === "function") return jsonSafe(value.toJSON(), ancestors);
+  ancestors.push(value);
+  let out;
+  if (Array.isArray(value)) {
+    out = value.map((item) => jsonSafe(item, ancestors) ?? null);
+  } else {
+    out = {};
+    for (const key of Object.keys(value)) {
+      const item = jsonSafe(value[key], ancestors);
+      if (item !== undefined) out[key] = item;
+    }
+  }
+  ancestors.pop();
+  return out;
+}
 function serializeExecuteValue(value) {
   if (value === undefined) return { type: "undefined" };
-  if (value instanceof Error) return { name: value.name, message: value.message, stack: value.stack };
   try {
-    const seen = new WeakSet();
-    const json = JSON.stringify(value, (_key, nested) => {
-      if (typeof nested === "bigint") return nested.toString();
-      if (nested && typeof nested === "object") {
-        if (seen.has(nested)) return "[Circular]";
-        seen.add(nested);
-      }
-      return nested;
-    });
-    return json === undefined ? String(value) : JSON.parse(json);
+    const safe = jsonSafe(value, []);
+    return safe === undefined ? String(value) : safe;
   } catch {
     return String(value);
   }
@@ -515,7 +532,8 @@ async function runExecute(payload) {
   try {
     sendCustom("oj:execute-result", data);
   } catch (err) {
-    // The value would not serialize after all: the tool hears that, not silence.
+    // The socket would not take the frame (its size, say): a failure answer
+    // in its place, which may fail the same way, rather than silence.
     sendCustom("oj:execute-result", {
       request_id: requestId,
       ok: false,

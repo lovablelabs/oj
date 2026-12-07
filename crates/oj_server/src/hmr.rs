@@ -1128,10 +1128,12 @@ pub(crate) async fn hmr_flush(State(state): State<Arc<ServerState>>) -> Response
     )
 }
 
-/// Whether a flush reloads the pages: a page reload it held, or changes it
-/// held under the full-reload gate; the granular gate applies them in place.
+/// Whether a flush reloads the pages for sure: it released something under
+/// the full-reload gate. The granular gate applies changes in place, and a
+/// reload it still holds (Start holds every batch as one until the run
+/// decides) reaches the pages as a frame the socket marks on its own.
 pub(crate) fn flush_reloads_pages(held_reload: bool, count: usize, full_reload: bool) -> bool {
-    held_reload || (count > 0 && full_reload)
+    full_reload && (held_reload || count > 0)
 }
 
 pub(crate) async fn hmr_gate_status(
@@ -1142,8 +1144,9 @@ pub(crate) async fn hmr_gate_status(
         Some(gate) => gate.status(&state),
         None => serde_json::json!({ "enabled": false }),
     };
-    // `--viewer-bridge`: how many pages run the dev client, for a local tool
-    // that asks before it runs anything in them (not for a page or a proxy).
+    // `--viewer-bridge`: how many pages run the dev client, for a tool that
+    // asks before it runs anything in them; withheld from a cross-origin page
+    // and from a proxy, as the other local endpoints are.
     if let Some(bridge) = &state.viewer_bridge {
         if crate::runtime_env::local_caller(&headers) {
             status["viewerCount"] = bridge.viewer_count().into();

@@ -578,8 +578,12 @@
         if (typeof msg.event === "string") {
           // The dev client's own listeners too (client.js, `oj:execute`); kept
           // for it while it is still loading.
-          if (typeof bus.onCustom === "function") bus.onCustom(msg.event, msg.data);
-          else if ((bus.customBacklog ??= []).length < 100) bus.customBacklog.push([msg.event, msg.data]);
+          if (typeof bus.onCustom === "function") {
+            // A listener of the dev client's that throws is its own affair.
+            try {
+              bus.onCustom(msg.event, msg.data);
+            } catch {}
+          } else if ((bus.customBacklog ??= []).length < 100) bus.customBacklog.push([msg.event, msg.data]);
           await notify(msg.event, msg.data);
         }
         return;

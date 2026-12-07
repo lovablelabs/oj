@@ -92,15 +92,16 @@ enum Command {
         /// `oj dev-typecheck` and `/@oj/typecheck`.
         #[arg(long)]
         typecheck: bool,
-        /// machine: how many pages run the dev client, and a snippet run in
-        /// each of them. Never for a browser or through a proxy.
+        /// Serve `POST /__oj/execute` to a tool on this machine: a snippet run
+        /// in every page running the dev client, with their count on
+        /// `/__hmr_gate`. Never for a browser or through a proxy.
         #[arg(long)]
         viewer_bridge: bool,
         /// Append every `server.forwardConsole` event the pages send (errors,
         /// rejections, console lines) to a file as JSON lines, created empty
         /// at boot: `--forward-console-log=<path>`, or bare with the file
         /// named by `OJ_FORWARD_CONSOLE_FILE` (which alone turns nothing on).
-        /// Turns forwarding on where the config is silent.
+        /// Turns forwarding on, over the config, keeping the levels it names.
         #[arg(long, value_name = "PATH", num_args = 0..=1, require_equals = true)]
         forward_console_log: Option<Option<PathBuf>>,
     },

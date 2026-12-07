@@ -351,9 +351,10 @@ pub struct DevServer {
     /// `--viewer-bridge`: serve `/__oj/execute` to a tool on this machine, and
     /// the page count on `/__hmr_gate` ([`viewer_bridge`]).
     pub viewer_bridge: bool,
-    /// `--forward-console-log <path>`: append every `server.forwardConsole`
+    /// `--forward-console-log=<path>`: append every `server.forwardConsole`
     /// event the pages send as a JSON line to this file, created empty at
-    /// boot; the flag also turns forwarding on where the config is silent.
+    /// boot; the flag also turns forwarding on, over the config, keeping the
+    /// console levels it names.
     pub forward_console_log: Option<PathBuf>,
     /// Vite's `--mode` for `serve` (default `development`): selects `.env.<mode>`,
     /// `import.meta.env.MODE`, and the mode plugin `config` hooks see.

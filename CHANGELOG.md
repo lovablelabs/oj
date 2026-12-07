@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `oj dev --viewer-bridge`: `POST /__oj/execute` runs a snippet (an async function body) in every page whose dev client is connected, over that client's socket, and answers with each page's value or error (`viewer_count`, `responded_count`, `left_count`, `timed_out_count`); `GET /__hmr_gate` carries `viewerCount` under the flag. A snippet sent on the heels of a reload the server caused (a flush of the full-reload gate, a full-reload for every page or the SPA shell) waits, up to its timeout, for the pages to be back, and asks those. Served only under the flag, never to a browser or through a proxy, and only from a connection this machine made. A TanStack Start page takes part through Start's own socket.
+- `oj dev --forward-console-log[=<path>]`: every `server.forwardConsole` event the pages send is appended to the file as a JSON line with its arrival, the file created empty at boot; the bare flag writes to the file `OJ_FORWARD_CONSOLE_FILE` names (the variable alone turns nothing on). The flag turns forwarding on, over the config, keeping the levels a config names.
+
+### Changed
+
+- A TanStack Start page loads oj's dev client beside Start's own (two module requests), without a socket of its own: its console forwarding and its `import.meta.hot.on` custom events now work as on a plain page, Start's socket carrying the frames.
 ### Changed
 
 - The goldens and the TanStack Start fixture (`e2e/fixtures/start-app`) are recorded from Vite 8.4.0, the release, in place of 8.4.0-beta.1; rolldown stays 1.3.2, the crate oj builds with (8.4.0 declares `~1.3.2`; 8.4.1 declares `~1.3.4`, whose Rust crates are not published, and its build import analysis hands rolldown a field 1.3.2 rejects). Recorded from `/tmp`, so a recording carries no path depth of the machine it was made on.

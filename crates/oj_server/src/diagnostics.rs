@@ -214,7 +214,7 @@ fn remap_stack(stack: &str, map_for: impl Fn(&str) -> Option<String>) -> (String
     (out.into_owned(), module)
 }
 
-/// `--forward-console-log <path>`: every forwarded console event, one JSON
+/// `--forward-console-log=<path>`: every forwarded console event, one JSON
 /// line each (`{"type", "data", "receivedAt"}`, the payload as the page sent
 /// it plus the epoch milliseconds it arrived), for a supervisor that reads
 /// the browser's errors back after the fact. Created empty at boot, so the
@@ -239,7 +239,7 @@ pub fn forward_console_log_path(
         Some(Some(path)) => Ok(Some(path)),
         Some(None) => knobs.forward_console_file.clone().map(Some).ok_or_else(|| {
             anyhow::anyhow!(
-                "--forward-console-log names no file: give it one (--forward-console-log=<path>) or set OJ_FORWARD_CONSOLE_FILE"
+                "--forward-console-log names no file: give it one (--forward-console-log=<path>; a path after a space is read as the root) or set OJ_FORWARD_CONSOLE_FILE"
             )
         }),
     }

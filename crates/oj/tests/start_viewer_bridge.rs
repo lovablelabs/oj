@@ -346,3 +346,61 @@ async fn a_probe_on_starts_page_socket_is_not_a_viewer() {
     assert_eq!(out["viewer_count"], 0, "{out}");
     assert!(started.elapsed() < Duration::from_secs(2), "not waited for");
 }
+
+/// Under the granular gate a held edit applies in place: the flush reloads
+/// nothing, so a snippet sent at once runs in the same page without waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snippet_after_a_granular_flush_runs_at_once_in_the_page_that_stayed() {
+    let Some(app) = app("viewer-bridge-granular") else {
+        return;
+    };
+    if browser::skip() {
+        return;
+    }
+    let root = app.0.clone();
+    let dev = Server::oj_dev_with_args(
+        &root,
+        &["--viewer-bridge"],
+        &[("OJ_HMR_GATE", "1"), ("OJ_HMR_FULL_RELOAD", "false")],
+    );
+    let page = open_mounted(&dev).await;
+    viewers_at(&dev, 1).await;
+    page.eval::<bool>("(window.__mark = 'stays', true)").await;
+    let original = std::fs::read_to_string(root.join(WIDGET)).unwrap();
+    let edited = original.replace("\"jsxglob:\"", "\"jsxgranular:\"");
+    assert_ne!(edited, original, "the widget's text marker moved");
+    std::fs::write(root.join(WIDGET), edited).unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let status = gate_status(&dev);
+        if status["count"].as_u64().is_some_and(|n| n > 0) || status["heldReload"] == true {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the gate never held the edit: {status}\n{}",
+            dev.output()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, body) = dev.request("POST", "/__hmr_flush", &[]);
+    assert_eq!(status, 200, "flush: {body}");
+    let started = std::time::Instant::now();
+    let (status, out) = post_json(
+        &dev,
+        "/__oj/execute",
+        r#"{"code":"return window.__mark ?? null","timeout_ms":5000}"#,
+    );
+    let took = started.elapsed();
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["responded_count"], 1, "{out}\n{}", dev.output());
+    assert_eq!(
+        out["results"][0]["value"], "stays",
+        "the same page, not a reload: {out}"
+    );
+    assert!(
+        took < Duration::from_secs(2),
+        "answered at once, no wait for a reload: {took:?}"
+    );
+    page.close().await;
+}

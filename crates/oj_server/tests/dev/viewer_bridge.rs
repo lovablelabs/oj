@@ -484,6 +484,11 @@ async fn the_dev_client_reloaded_by_an_edit_still_answers_the_snippet() {
     page.wait_for("window.__READY === true", Duration::from_secs(20))
         .await;
     viewers_at(&server, 1).await;
+    let bridge = server
+        .built
+        .viewer_bridge
+        .clone()
+        .expect("the bridge is on");
     let (_, before) = execute_over_tcp(
         listening.addr,
         serde_json::json!({ "code": "return (window.__mark = 'old')", "timeout_ms": 5000 }),
@@ -496,6 +501,16 @@ async fn the_dev_client_reloaded_by_an_edit_still_answers_the_snippet() {
         .reload_tx
         .send(r#"{"type":"full-reload","reason":"test","path":"*"}"#.into())
         .unwrap();
+    // The socket task marks the page as it forwards the frame; the snippet
+    // goes once that has happened, as a tool's does after a flush.
+    let marked = tokio::time::Instant::now() + WAIT;
+    while bridge.reloading_count() == 0 {
+        assert!(
+            tokio::time::Instant::now() < marked,
+            "the page was never marked"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let (status, out) = execute_over_tcp(
         listening.addr,
         serde_json::json!({ "code": "return { mark: window.__mark ?? null, title: document.title }", "timeout_ms": 5000 }),
@@ -579,7 +594,7 @@ async fn a_snippet_right_after_the_gates_flush_runs_in_the_page_that_comes_back(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_count_is_for_a_local_tool_not_a_page_or_a_proxy() {
+async fn the_count_is_withheld_from_a_cross_origin_page_or_a_proxy() {
     let app = App::new(&files());
     let server = bridged(&app).await;
     for headers in [
