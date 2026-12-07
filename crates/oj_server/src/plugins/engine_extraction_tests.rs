@@ -8,6 +8,21 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(entry.path()).unwrap(), &target).unwrap();
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
 fn app(config: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -316,7 +331,9 @@ fn a_ts_config_without_vite_loads_through_the_esbuild_fallback() {
     )
     .unwrap();
     std::fs::create_dir_all(root.join("node_modules")).unwrap();
-    std::os::unix::fs::symlink(&esbuild, root.join("node_modules/esbuild")).unwrap();
+    // Copied, not linked: resolvePkg looks for vite from a dependency's real
+    // directory, and the fixture's has one.
+    copy_dir(&esbuild, &root.join("node_modules/esbuild"));
     let scoped = repo.join("e2e/fixtures/start-app/node_modules/@esbuild");
     if scoped.exists() {
         std::os::unix::fs::symlink(&scoped, root.join("node_modules/@esbuild")).unwrap();
@@ -337,8 +354,9 @@ fn a_ts_config_without_vite_loads_through_the_esbuild_fallback() {
         .expect("the TS config loads through the esbuild fallback");
     assert_eq!(v.base.as_deref(), Some("/ts/"));
     assert_eq!(v.port, Some(5321));
-    // The bundle runs from oj's own directory, which the recorder otherwise
-    // skips: the config's reads are still its reads.
+    // The bundle runs from oj's own directory, whose frames the recorder
+    // skips, and esbuild is required through the engine's shim: the config's
+    // read is recorded, esbuild's own are not.
     assert_eq!(
         cached_output(root, "vite.config.ts")["__envReads"],
         serde_json::json!(["OJ_EXTRACT_TEST_FALLBACK"]),

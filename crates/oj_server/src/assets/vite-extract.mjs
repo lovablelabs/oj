@@ -217,6 +217,12 @@ const OJ_SCRIPT_DIR = (() => {
 })();
 const TOOLCHAIN_FILE =
   /[\\/]node_modules[\\/](?:vite|rolldown|esbuild|@rolldown[\\/][^\\/]+|@esbuild[\\/][^\\/]+)[\\/]/;
+// The engine's shim that imports a CommonJS module: written in the app root,
+// on the stack of every module-scope read a required dependency makes.
+const REQUIRE_SHIM = /[\\/]__oj_node_require_esm__\.mjs$/;
+// The bundles the no-vite fallback writes beside this script (loadConfig):
+// the config's own code, in oj's directory.
+const configBundles = new Set();
 
 /** The file of every frame on the caller's stack, or null when V8 will not say. */
 function stackFiles() {
@@ -248,8 +254,9 @@ function readByConfigCode() {
         path = fileURLToPath(path);
       } catch {}
     }
+    if (configBundles.has(path)) return true;
     if (OJ_SCRIPT_DIR && dirname(path) === OJ_SCRIPT_DIR) return false;
-    return !TOOLCHAIN_FILE.test(path);
+    return !TOOLCHAIN_FILE.test(path) && !REQUIRE_SHIM.test(path);
   });
 }
 
@@ -1261,6 +1268,7 @@ async function loadConfig() {
       `oj-vite-config-${process.pid}-${Math.random().toString(36).slice(2)}.tmp.mjs`,
     );
     writeFileSync(out, bundled.code);
+    configBundles.add(out);
     let m;
     try {
       m = await import(pathToFileURL(out).href);
