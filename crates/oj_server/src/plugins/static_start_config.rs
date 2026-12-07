@@ -1,0 +1,850 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Raphael Amorim
+
+//! Reads a TanStack Start app's vite.config in Rust when it is a config
+//! package's `defineConfig()`, so a Start boot evaluates no config on a JS
+//! engine, warm or cold.
+//!
+//! The accepted shape is one import of `defineConfig` from
+//! `@lovable.dev/vite-tanstack-config` and `export default defineConfig()`
+//! with no argument, an empty object, or `{ tanstackStart: { server: {
+//! entry: "<name>" } } }`. Anything else returns an error and the config is
+//! evaluated on an engine as before.
+//!
+//! The output is what `vite-extract.mjs` emits for that config under the
+//! exact package versions pinned below (`vite8-start-serve.json`), with what
+//! varies per app filled in the way the packages compute it: the root's
+//! paths, the `VITE_` env (Vite's `loadEnv`), the entry files under `src`
+//! (exsolve's resolution, start-plugin-core's defaults), the framework
+//! packages of the app's dependency graph (vitefu's `crawlFrameworkPkgs`),
+//! and the shape the sandbox env selects. `crates/oj/tests/
+//! start_static_config_parity.rs` holds it equal to the engine's.
+
+use std::path::{Path, PathBuf};
+
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{
+    Argument, Expression, ImportDeclarationSpecifier, ModuleExportName, ObjectExpression, Statement,
+};
+use oxc_parser::Parser;
+use oxc_span::SourceType;
+use serde_json::{Map, Value};
+
+use super::static_config::{
+    config_load_fails, forward_console, fs_allow, properties, search_for_package_root,
+};
+
+const TEMPLATE: &str = include_str!("../assets/vite8-start-serve.json");
+
+/// The config package whose `defineConfig` this reads.
+pub(crate) const CONFIG_PACKAGE: &str = "@lovable.dev/vite-tanstack-config";
+
+/// The installs the template was taken from (and the parity test runs
+/// against). Each decides part of the output: the plugin count, the defines,
+/// the entry aliases, the dedupe and optimizeDeps lists, the router options,
+/// the server defaults. Any other version goes to the engine.
+const VITE: &str = "8.1.7";
+const CONFIG_PACKAGE_VERSION: &str = "2.28.0";
+const REACT_START: &str = "1.168.61";
+const START_PLUGIN_CORE: &str = "1.171.50";
+const ROUTER_PLUGIN: &str = "1.168.43";
+const ROUTER_GENERATOR: &str = "1.167.41";
+const PLUGIN_REACT: &str = "5.2.0";
+const DEVTOOLS_VITE: &str = "0.8.3";
+const TAILWIND_VITE: &str = "4.3.5";
+const TSCONFIG_PATHS: &str = "6.1.1";
+
+/// The plugins the config lists that oj runs on a host (vite-extract.mjs
+/// `activePluginCount`: the flattened list less oj's native stand-ins),
+/// outside a sandbox, and the two the sandbox adds (its linked-dependencies
+/// and dev-server-bridge plugins; its HMR gate is oj's native one). The
+/// sandbox's Supabase env plugin is one more.
+const ACTIVE_PLUGINS: u64 = 43;
+const SANDBOX_PLUGINS: u64 = 2;
+
+/// react-start's `configEnvironment` exclusions, after the crawl's.
+const REACT_START_EXCLUDE: [&str; 4] = [
+    "@tanstack/react-start",
+    "@tanstack/react-router",
+    "@tanstack/react-router-devtools",
+    "@tanstack/start-static-server-functions",
+];
+
+/// start-plugin-core's `resolve.noExternal`, before the crawl's.
+const START_NO_EXTERNAL: [&str; 2] = ["@tanstack/start**", "@tanstack/react-start**"];
+
+/// The config package's watch ignores in a sandbox.
+const SANDBOX_WATCH_IGNORED: [&str; 5] = [
+    "**/.workspace/**",
+    "**/.agents/**",
+    "**/.claude/**",
+    "**/.lovable/**",
+    "**/.tanstack/tmp/**",
+];
+
+/// Whether `vite` is a config this reader is for: one that imports the
+/// config package (a mention elsewhere, a comment's, leaves it to the
+/// literal reader). Its shape is checked by [`read_static`].
+pub(crate) fn applies(vite: &Path) -> bool {
+    std::fs::read_to_string(vite).is_ok_and(|source| {
+        source.contains(&format!("\"{CONFIG_PACKAGE}\""))
+            || source.contains(&format!("'{CONFIG_PACKAGE}'"))
+    })
+}
+
+pub(crate) fn read_static(
+    root: &Path,
+    vite: &Path,
+    command: &str,
+    mode: &str,
+) -> Result<Value, String> {
+    let env = oj_env::get();
+    if command != "serve" || mode != "development" {
+        return Err(format!("{command} in {mode} mode, not a development serve"));
+    }
+    // Vite appends these to `server.allowedHosts` (resolveServerOptions).
+    if env.var("__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS").is_some() {
+        return Err("__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS is set".into());
+    }
+    // The router generator puts its temporary files where this says.
+    if env.var("TSR_TMP_DIR").is_some_and(|v| !v.is_empty()) {
+        return Err("TSR_TMP_DIR is set".into());
+    }
+    // The NODE_ENV the config and Vite see (the shell's, else the .env
+    // files' through VITE_USER_NODE_ENV) changes Vite's resolution.
+    let app_env = oj_env::AppEnv::resolve_in(
+        env,
+        Some(root),
+        mode,
+        vec!["VITE_".to_string()],
+        "development",
+    );
+    if app_env.node_env() != "development" {
+        return Err(format!("NODE_ENV is {}", app_env.node_env()));
+    }
+
+    let packages = Packages::locate(root)?;
+    packages.check_pins()?;
+
+    let unreadable = |e: std::io::Error| format!("{} unreadable: {e}", vite.display());
+    let source = std::fs::read_to_string(vite).map_err(unreadable)?;
+    let real = vite.canonicalize().map_err(unreadable)?;
+    if let Some(reason) = config_load_fails(vite, &real) {
+        return Err(reason);
+    }
+    let config = read_config(&source, &real).ok_or(
+        "config is outside the config package shape (a statement, key or value only evaluation reads)",
+    )?;
+
+    // The router generator merges `tsr.config.json` under what Start passes
+    // it, and Start's schema reads what the config leaves to its defaults.
+    if root.join("tsr.config.json").exists() {
+        return Err("tsr.config.json is present".into());
+    }
+    let src = root.join("src");
+    if !src.is_dir() {
+        return Err("src is not a directory".into());
+    }
+    let entries = Entries::resolve(&src, &packages.react_start, config.server_entry.as_deref())?;
+    let framework = crawl_framework_pkgs(root)?;
+    let sandbox = is_sandbox(|key| env.var(key));
+    let mut allow = fs_allow(root)?;
+    if sandbox {
+        linked_dependencies(root, &mut allow)?;
+    }
+
+    let malformed = || "the template is malformed".to_string();
+    let mut out: Value = serde_json::from_str(TEMPLATE).map_err(|_| malformed())?;
+    let fields = out.as_object_mut().ok_or_else(malformed)?;
+    let text = |path: &Path| Value::String(path.to_string_lossy().into_owned());
+
+    fields.insert("envDir".into(), text(root));
+    fields.insert("publicDir".into(), text(&root.join("public")));
+    fields.insert(
+        "cacheDir".into(),
+        text(&oj_config::cache_dir(&oj_config::OjConfig::default(), root)),
+    );
+    fields.insert("fsAllow".into(), allow);
+
+    // The config's `import.meta.env.VITE_*` from loadEnv, then Start's
+    // `TSS_*` pairs (the template's).
+    let mut define = Map::new();
+    for (key, value) in app_env.exposed_vars(env, &[]) {
+        if key.starts_with("VITE_") {
+            define.insert(
+                format!("import.meta.env.{key}"),
+                Value::String(json_text(&value)),
+            );
+        }
+    }
+    let template_define = fields
+        .get("define")
+        .and_then(Value::as_object)
+        .ok_or_else(malformed)?;
+    for (key, value) in template_define {
+        define.insert(key.clone(), value.clone());
+    }
+    fields.insert("define".into(), Value::Object(define));
+
+    // The config's `@`, then Start's four entry points (createViteConfigPlan).
+    let mut alias = Map::new();
+    alias.insert(
+        "@".into(),
+        Value::String(format!("{}/src", root.to_string_lossy())),
+    );
+    alias.insert(
+        "virtual:tanstack-start-client-entry".into(),
+        text(&entries.client),
+    );
+    alias.insert(
+        "virtual:tanstack-start-server-entry".into(),
+        text(&entries.server),
+    );
+    alias.insert("#tanstack-start-entry".into(), text(&entries.start));
+    alias.insert("#tanstack-router-entry".into(), text(&entries.router));
+    fields.insert("alias".into(), Value::Object(alias));
+
+    let optimize = fields
+        .get_mut("optimizeDeps")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(malformed)?;
+    optimize.insert(
+        "entries".into(),
+        Value::Array(
+            [&entries.client, &entries.router]
+                .into_iter()
+                .map(|path| Value::String(escape_glob_path(&path.to_string_lossy())))
+                .collect(),
+        ),
+    );
+    // The crawl's order for the exclusions, sorted for noExternal, as Start
+    // passes them.
+    optimize.insert(
+        "exclude".into(),
+        strings(
+            framework
+                .iter()
+                .map(String::as_str)
+                .chain(REACT_START_EXCLUDE),
+        ),
+    );
+    let mut no_external = framework.clone();
+    no_external.sort();
+    fields
+        .get_mut("ssr")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(malformed)?
+        .insert(
+            "noExternal".into(),
+            strings(
+                START_NO_EXTERNAL
+                    .into_iter()
+                    .chain(no_external.iter().map(String::as_str)),
+            ),
+        );
+
+    let router = fields
+        .get_mut("startRouter")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(malformed)?;
+    router.insert("routesDirectory".into(), text(&src.join("routes")));
+    router.insert(
+        "generatedRouteTree".into(),
+        text(&src.join("routeTree.gen.ts")),
+    );
+    router
+        .get_mut("options")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(malformed)?
+        .insert("tmpDir".into(), text(&root.join(".tanstack/tmp")));
+    fields
+        .get_mut("startImportProtection")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(malformed)?
+        .insert("version".into(), Value::String(START_PLUGIN_CORE.into()));
+
+    let supabase = sandbox
+        && [
+            "SUPABASE_URL",
+            "SUPABASE_PUBLISHABLE_KEY",
+            "SUPABASE_ANON_KEY",
+        ]
+        .into_iter()
+        .any(|key| env.var(key).is_some_and(|v| !v.is_empty()));
+    let mut plugins = ACTIVE_PLUGINS;
+    if sandbox {
+        plugins += SANDBOX_PLUGINS;
+    }
+    if supabase {
+        plugins += 1;
+    }
+    fields.insert("activePlugins".into(), Value::from(plugins));
+    fields.insert("editorHmrGate".into(), Value::Bool(sandbox));
+    let ignored = || strings(SANDBOX_WATCH_IGNORED);
+    fields.insert(
+        "watchIgnored".into(),
+        if sandbox { ignored() } else { Value::Null },
+    );
+    let flags = fields
+        .get_mut("serverFlags")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(malformed)?;
+    flags.insert("forwardConsole".into(), forward_console(|key| env.var(key)));
+    flags.insert("strictPort".into(), Value::Bool(sandbox));
+    if sandbox {
+        flags.insert("hmr".into(), serde_json::json!({ "overlay": false }));
+        flags.insert("watch".into(), serde_json::json!({ "ignored": ignored() }));
+    }
+    fields
+        .get_mut("preview")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(malformed)?
+        .insert("strictPort".into(), Value::Bool(sandbox));
+
+    // The config file alone, as the evaluation lists its dependencies (and
+    // the literal reader): a package.json change restarts nothing, as under
+    // Vite, and this reader runs again at the next boot.
+    let _ = super::CONFIG_DEPS.set(vec![vite.to_path_buf()]);
+    Ok(out)
+}
+
+/// The config package's linked-dependencies plugin (a sandbox serve), from
+/// configResolved, which the extraction runs: a `node_modules` whose real
+/// path is outside the root's real path joins `server.fs.allow` once.
+fn linked_dependencies(root: &Path, allow: &mut Value) -> Result<(), String> {
+    let (Ok(real_root), Ok(dependencies)) = (
+        root.canonicalize(),
+        root.canonicalize()
+            .and_then(|r| r.join("node_modules").canonicalize()),
+    ) else {
+        return Ok(());
+    };
+    let dependencies = dependencies.to_string_lossy().into_owned();
+    if dependencies.starts_with(&format!("{}/", real_root.to_string_lossy())) {
+        return Ok(());
+    }
+    let list = allow.as_array_mut().ok_or("server.fs.allow is no list")?;
+    if !list
+        .iter()
+        .any(|v| v.as_str() == Some(dependencies.as_str()))
+    {
+        list.push(Value::String(dependencies));
+    }
+    Ok(())
+}
+
+/// The config package's `isSandboxEnvironment`.
+fn is_sandbox<'a>(var: impl Fn(&str) -> Option<&'a str>) -> bool {
+    var("LOVABLE_SANDBOX") == Some("1")
+        || var("DEV_SERVER__PROJECT_PATH").is_some_and(|v| !v.is_empty())
+}
+
+/// `JSON.stringify` of a string, as the config writes each define.
+fn json_text(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
+
+fn strings<'a>(items: impl IntoIterator<Item = &'a str>) -> Value {
+    Value::Array(
+        items
+            .into_iter()
+            .map(|s| Value::String(s.to_string()))
+            .collect(),
+    )
+}
+
+/// tinyglobby's `escapePath` on POSIX, which Start applies to each
+/// `optimizeDeps.entries` path: a glob character gets a backslash unless one
+/// precedes it, `!` at the start and `!`, `+`, `@` before `(` too, and a
+/// backslash before anything but those characters is doubled.
+fn escape_glob_path(path: &str) -> String {
+    const SYMBOLS: &str = "()[]{}*?|";
+    const AFTER_BACKSLASH: &str = "()[]{}!*+?@|";
+    let chars: Vec<char> = path.chars().collect();
+    let mut out = String::with_capacity(path.len());
+    for (i, &c) in chars.iter().enumerate() {
+        let escaped_already = i > 0 && chars[i - 1] == '\\';
+        let next = chars.get(i + 1).copied();
+        let escape = !escaped_already
+            && (SYMBOLS.contains(c)
+                || (c == '!' && i == 0)
+                || ("!+@".contains(c) && next == Some('('))
+                || (c == '\\' && !next.is_some_and(|n| AFTER_BACKSLASH.contains(n))));
+        if escape {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The packages the config's evaluation runs, each resolved from the one
+/// that imports it as Node resolves a bare specifier (the nearest
+/// `node_modules/<name>` up from the importer's real directory).
+struct Packages {
+    vite: PathBuf,
+    config: PathBuf,
+    react_start: PathBuf,
+    start_plugin_core: PathBuf,
+    router_plugin: PathBuf,
+    router_generator: PathBuf,
+    plugin_react: PathBuf,
+    devtools_vite: PathBuf,
+    tailwind_vite: PathBuf,
+    tsconfig_paths: PathBuf,
+}
+
+impl Packages {
+    fn locate(root: &Path) -> Result<Self, String> {
+        let find = |from: &Path, name: &str| {
+            package_dir(from, name).ok_or_else(|| format!("{name} not installed"))
+        };
+        let vite = find(root, "vite")?;
+        let config = find(root, CONFIG_PACKAGE)?;
+        let react_start = find(&config, "@tanstack/react-start")?;
+        let start_plugin_core = find(&react_start, "@tanstack/start-plugin-core")?;
+        let router_plugin = find(&start_plugin_core, "@tanstack/router-plugin")?;
+        let router_generator = find(&router_plugin, "@tanstack/router-generator")?;
+        Ok(Packages {
+            plugin_react: find(&config, "@vitejs/plugin-react")?,
+            devtools_vite: find(&config, "@tanstack/devtools-vite")?,
+            tailwind_vite: find(&config, "@tailwindcss/vite")?,
+            tsconfig_paths: find(&config, "vite-tsconfig-paths")?,
+            vite,
+            config,
+            react_start,
+            start_plugin_core,
+            router_plugin,
+            router_generator,
+        })
+    }
+
+    /// Why the installed toolchain is not the one the template was taken
+    /// from: the first package whose version differs, or Ok.
+    fn check_pins(&self) -> Result<(), String> {
+        let pins = [
+            ("vite", &self.vite, VITE),
+            (CONFIG_PACKAGE, &self.config, CONFIG_PACKAGE_VERSION),
+            ("@tanstack/react-start", &self.react_start, REACT_START),
+            (
+                "@tanstack/start-plugin-core",
+                &self.start_plugin_core,
+                START_PLUGIN_CORE,
+            ),
+            (
+                "@tanstack/router-plugin",
+                &self.router_plugin,
+                ROUTER_PLUGIN,
+            ),
+            (
+                "@tanstack/router-generator",
+                &self.router_generator,
+                ROUTER_GENERATOR,
+            ),
+            ("@vitejs/plugin-react", &self.plugin_react, PLUGIN_REACT),
+            (
+                "@tanstack/devtools-vite",
+                &self.devtools_vite,
+                DEVTOOLS_VITE,
+            ),
+            ("@tailwindcss/vite", &self.tailwind_vite, TAILWIND_VITE),
+            ("vite-tsconfig-paths", &self.tsconfig_paths, TSCONFIG_PATHS),
+        ];
+        for (name, dir, want) in pins {
+            match package_version(dir) {
+                Some(found) if found == want => {}
+                Some(found) => {
+                    return Err(format!(
+                        "{name} {found} installed, the template is for {want}"
+                    ))
+                }
+                None => return Err(format!("{name}'s package.json has no readable version")),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `node_modules/<name>` as Node finds it from `from`, by its real path.
+fn package_dir(from: &Path, name: &str) -> Option<PathBuf> {
+    from.ancestors().find_map(|dir| {
+        let candidate = dir.join("node_modules").join(name);
+        candidate
+            .join("package.json")
+            .is_file()
+            .then(|| candidate.canonicalize().ok())
+            .flatten()
+    })
+}
+
+fn package_version(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
+    let json: Value = serde_json::from_str(&text).ok()?;
+    json.get("version")?.as_str().map(str::to_string)
+}
+
+/// Start's four entry files (start-plugin-core's resolveStartEntryPlan).
+struct Entries {
+    client: PathBuf,
+    server: PathBuf,
+    start: PathBuf,
+    router: PathBuf,
+}
+
+impl Entries {
+    fn resolve(src: &Path, react_start: &Path, server_entry: Option<&str>) -> Result<Self, String> {
+        let defaults = react_start.join("dist/plugin/default-entry");
+        let router = resolve_entry(src, "router")?
+            .ok_or_else(|| format!("no router entry under {}", src.display()))?;
+        Ok(Entries {
+            client: resolve_entry(src, "client")?.unwrap_or_else(|| defaults.join("client.tsx")),
+            server: resolve_entry(src, server_entry.unwrap_or("server"))?
+                .unwrap_or_else(|| defaults.join("server.ts")),
+            start: resolve_entry(src, "start")?.unwrap_or_else(|| defaults.join("start.ts")),
+            router,
+        })
+    }
+}
+
+/// exsolve's `resolveModulePath("./<name>", { from: src, extensions, try })`
+/// as Start calls it: the first of the bare name and each extension that is
+/// a file, by its real path; a directory of the name is passed over, as
+/// Node's resolution refuses one.
+fn resolve_entry(src: &Path, name: &str) -> Result<Option<PathBuf>, String> {
+    for extension in ["", ".ts", ".js", ".mts", ".mjs", ".tsx", ".jsx"] {
+        let candidate = src.join(format!("{name}{extension}"));
+        if candidate.is_file() {
+            return candidate
+                .canonicalize()
+                .map(Some)
+                .map_err(|e| format!("{} unreadable: {e}", candidate.display()));
+        }
+    }
+    Ok(None)
+}
+
+/// vitefu's `crawlFrameworkPkgs` as start-plugin-core calls it from the root
+/// for a serve: the framework packages (a `peerDependencies` naming
+/// `@tanstack/react-start` or `@tanstack/start-client-core`) among the root's
+/// dependencies and devDependencies and, recursively, the dependencies of
+/// each framework package found, in that order. They are Start's
+/// `optimizeDeps.exclude` as found and its `ssr.noExternal` sorted; what
+/// the crawl collects for `include` and `external` Start does not use.
+fn crawl_framework_pkgs(root: &Path) -> Result<Vec<String>, String> {
+    let manifest = search_for_package_root(root).join("package.json");
+    if !manifest.is_file() {
+        return Ok(Vec::new());
+    }
+    let json = read_json(&manifest).ok_or_else(|| format!("{} is not JSON", manifest.display()))?;
+    let mut found = Vec::new();
+    crawl(&manifest, &json, &[], &mut found)?;
+    Ok(found)
+}
+
+fn crawl(
+    manifest: &Path,
+    json: &Value,
+    parents: &[String],
+    found: &mut Vec<String>,
+) -> Result<(), String> {
+    let names = |key: &str| {
+        json.get(key)
+            .and_then(Value::as_object)
+            .map(|deps| deps.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    let mut deps = names("dependencies");
+    if parents.is_empty() {
+        deps.extend(names("devDependencies"));
+    }
+    for dep in deps {
+        if parents.contains(&dep) {
+            continue;
+        }
+        let Some(dep_manifest) = dep_manifest_path(&dep, manifest) else {
+            continue;
+        };
+        let Some(dep_json) = read_json(&dep_manifest) else {
+            continue;
+        };
+        if !found.contains(&dep) {
+            if !is_framework_pkg(&dep_json)? {
+                continue;
+            }
+            found.push(dep.clone());
+        }
+        let mut chain = parents.to_vec();
+        chain.push(dep);
+        crawl(&dep_manifest, &dep_json, &chain, found)?;
+    }
+    Ok(())
+}
+
+/// start-plugin-core's `isFrameworkPkgByJson`. A `peerDependencies` that is
+/// neither absent, null nor an object throws under its `in`, and the
+/// evaluation with it.
+fn is_framework_pkg(json: &Value) -> Result<bool, String> {
+    match json.get("peerDependencies") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Object(peers)) => Ok(peers.contains_key("@tanstack/react-start")
+            || peers.contains_key("@tanstack/start-client-core")),
+        Some(Value::Array(_)) => Ok(false),
+        Some(Value::String(s)) if s.is_empty() => Ok(false),
+        Some(Value::Number(n)) if n.as_f64() == Some(0.0) => Ok(false),
+        Some(_) => Err("a peerDependencies field that is no object fails the crawl".into()),
+    }
+}
+
+/// vitefu's `findDepPkgJsonPath`: `node_modules/<dep>/package.json` up from
+/// the importing package's manifest, by its real path.
+fn dep_manifest_path(dep: &str, manifest: &Path) -> Option<PathBuf> {
+    manifest.ancestors().skip(1).find_map(|dir| {
+        let path = dir.join("node_modules").join(dep).join("package.json");
+        path.exists().then(|| path.canonicalize().ok()).flatten()
+    })
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok()
+}
+
+/// What the accepted config says.
+#[derive(Default)]
+struct PackageConfig {
+    /// `tanstackStart.server.entry`, when given.
+    server_entry: Option<String>,
+}
+
+fn read_config(source: &str, file: &Path) -> Option<PackageConfig> {
+    let allocator = Allocator::default();
+    let source_type = SourceType::from_path(file).ok()?;
+    let parsed = Parser::new(&allocator, source, source_type).parse();
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let mut define_config: Option<String> = None;
+    let mut config = None;
+    for statement in &parsed.program.body {
+        match statement {
+            Statement::ImportDeclaration(import) => {
+                if import.import_kind.is_type() {
+                    continue;
+                }
+                if import.source.value.as_str()? != CONFIG_PACKAGE || define_config.is_some() {
+                    return None;
+                }
+                let [ImportDeclarationSpecifier::ImportSpecifier(specifier)] =
+                    import.specifiers.as_deref()?.as_slice()
+                else {
+                    return None;
+                };
+                let ModuleExportName::IdentifierName(name) = &specifier.imported else {
+                    return None;
+                };
+                if name.name != "defineConfig" {
+                    return None;
+                }
+                define_config = Some(specifier.local.name.to_string());
+            }
+            Statement::ExportDefaultDeclaration(export) if config.is_none() => {
+                let Expression::CallExpression(call) = export.declaration.as_expression()? else {
+                    return None;
+                };
+                let Expression::Identifier(callee) = &call.callee else {
+                    return None;
+                };
+                if callee.name != define_config.as_deref()? {
+                    return None;
+                }
+                config = Some(match call.arguments.as_slice() {
+                    [] => PackageConfig::default(),
+                    [Argument::ObjectExpression(options)] => read_options(options)?,
+                    _ => return None,
+                });
+            }
+            _ => return None,
+        }
+    }
+    config
+}
+
+/// `{}` or `{ tanstackStart: { server: { entry: "<name>" } } }`, each object
+/// allowed to leave its one key out.
+fn read_options(options: &ObjectExpression) -> Option<PackageConfig> {
+    let mut config = PackageConfig::default();
+    let Some(start) = only_key(options, "tanstackStart")? else {
+        return Some(config);
+    };
+    let Some(server) = only_key(start, "server")? else {
+        return Some(config);
+    };
+    let Some(entry) = properties(server)?
+        .into_iter()
+        .map(|(key, value)| (key == "entry").then_some(value))
+        .collect::<Option<Vec<_>>>()?
+        .pop()
+    else {
+        return Some(config);
+    };
+    let Expression::StringLiteral(text) = entry else {
+        return None;
+    };
+    config.server_entry = Some(entry_name(text.value.as_str()?)?.to_string());
+    Some(config)
+}
+
+/// The object under `key` when `obj` has that key alone, None of an empty
+/// object, and a decline (outer None) of anything else.
+fn only_key<'a, 'b>(
+    obj: &'b ObjectExpression<'a>,
+    key: &str,
+) -> Option<Option<&'b ObjectExpression<'a>>> {
+    let props = properties(obj)?;
+    match props.as_slice() {
+        [] => Some(None),
+        [(name, Expression::ObjectExpression(inner))] if name == key => Some(Some(inner)),
+        _ => None,
+    }
+}
+
+/// An entry name whose resolution is a path join: a file name without a
+/// directory part, URL syntax or a leading dot.
+fn entry_name(name: &str) -> Option<&str> {
+    let plain = !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    plain.then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{applies, escape_glob_path, is_sandbox, read_config};
+    use std::path::Path;
+
+    fn read(config: &str) -> Option<Option<String>> {
+        read_config(config, Path::new("/app/vite.config.ts")).map(|c| c.server_entry)
+    }
+
+    #[test]
+    fn the_accepted_configs() {
+        let import = "import { defineConfig } from \"@lovable.dev/vite-tanstack-config\";\n";
+        assert_eq!(
+            read(&format!("{import}export default defineConfig();")),
+            Some(None)
+        );
+        assert_eq!(
+            read(&format!("{import}export default defineConfig({{}});")),
+            Some(None)
+        );
+        assert_eq!(
+            read(&format!(
+                "// a comment\n{import}export default defineConfig({{ tanstackStart: {{ server: {{ entry: \"server\" }} }} }});"
+            )),
+            Some(Some("server".to_string()))
+        );
+        assert_eq!(
+            read(&format!(
+                "{import}export default defineConfig({{ tanstackStart: {{}} }});"
+            )),
+            Some(None)
+        );
+        assert_eq!(
+            read(&format!(
+                "import type {{ X }} from \"vite\";\n{import}export default defineConfig();"
+            )),
+            Some(None),
+            "a type import is erased"
+        );
+        assert_eq!(
+            read("import { defineConfig as dc } from \"@lovable.dev/vite-tanstack-config\";\nexport default dc();"),
+            Some(None),
+            "the binding's local name"
+        );
+    }
+
+    #[test]
+    fn a_config_that_imports_the_package_is_the_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |text: &str| {
+            let path = dir.path().join("vite.config.ts");
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        assert!(applies(&write(
+            "import { defineConfig } from \"@lovable.dev/vite-tanstack-config\";\nexport default defineConfig();"
+        )));
+        assert!(applies(&write(
+            "import { defineConfig } from '@lovable.dev/vite-tanstack-config';\nexport default defineConfig();"
+        )));
+        assert!(
+            !applies(&write(
+                "// replaces @lovable.dev/vite-tanstack-config\nimport { defineConfig } from \"vite\";\nexport default defineConfig({});"
+            )),
+            "a mention outside an import leaves the literal reader its config"
+        );
+        assert!(!applies(&dir.path().join("missing.ts")));
+    }
+
+    #[test]
+    fn the_declined_configs() {
+        let import = "import { defineConfig } from \"@lovable.dev/vite-tanstack-config\";\n";
+        for config in [
+            "import { defineConfig } from \"vite\";\nexport default defineConfig({});",
+            &format!("{import}export default defineConfig({{ nitro: false }});"),
+            &format!("{import}export default defineConfig({{ tanstackStart: {{ srcDirectory: \"app\" }} }});"),
+            &format!("{import}export default defineConfig({{ tanstackStart: {{ server: {{ entry: \"../server\" }} }} }});"),
+            &format!("{import}export default defineConfig({{ tanstackStart: {{ server: {{ entry: \"api/server\" }} }} }});"),
+            &format!("{import}export default defineConfig({{ tanstackStart: {{ server: {{ entry: name }} }} }});"),
+            &format!("{import}export default defineConfig({{ tanstackStart: {{ server: {{ entry: \"server\", base: \"/\" }} }} }});"),
+            &format!("{import}export default defineConfig(() => ({{}}));"),
+            &format!("{import}export default defineConfig({{}}, {{}});"),
+            &format!("{import}const o = {{}};\nexport default defineConfig(o);"),
+            &format!("{import}export default {{}};"),
+            &format!("{import}import react from \"@vitejs/plugin-react\";\nexport default defineConfig();"),
+            &format!("{import}{import}export default defineConfig();"),
+            "export default defineConfig();",
+        ] {
+            assert_eq!(read(config), None, "must decline:\n{config}");
+        }
+    }
+
+    #[test]
+    fn glob_escaping_is_tinyglobbys() {
+        assert_eq!(
+            escape_glob_path("/a/node_modules/@scope/pkg/x.tsx"),
+            "/a/node_modules/@scope/pkg/x.tsx"
+        );
+        assert_eq!(
+            escape_glob_path("/a/app (1)/src/router.tsx"),
+            "/a/app \\(1\\)/src/router.tsx"
+        );
+        assert_eq!(escape_glob_path("/a/[id]/x.ts"), "/a/\\[id\\]/x.ts");
+        assert_eq!(escape_glob_path("!x/y"), "\\!x/y");
+        assert_eq!(escape_glob_path("/a/@(b)/c"), "/a/\\@\\(b\\)/c");
+        assert_eq!(
+            escape_glob_path("/a/\\b"),
+            "/a/\\\\b",
+            "a backslash before a plain character is doubled"
+        );
+        assert_eq!(
+            escape_glob_path("/a/\\(b"),
+            "/a/\\(b",
+            "an escaped character stays as it is"
+        );
+    }
+
+    #[test]
+    fn the_sandbox_is_the_config_packages() {
+        let vars = |set: &'static [(&'static str, &'static str)]| {
+            move |key: &str| set.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+        };
+        assert!(is_sandbox(vars(&[("LOVABLE_SANDBOX", "1")])));
+        assert!(!is_sandbox(vars(&[("LOVABLE_SANDBOX", "true")])));
+        assert!(is_sandbox(vars(&[("DEV_SERVER__PROJECT_PATH", "/p")])));
+        assert!(!is_sandbox(vars(&[("DEV_SERVER__PROJECT_PATH", "")])));
+        assert!(!is_sandbox(vars(&[])));
+    }
+}

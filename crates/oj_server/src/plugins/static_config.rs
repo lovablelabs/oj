@@ -47,7 +47,7 @@ pub(crate) fn static_extraction(
     command: &str,
     mode: &str,
 ) -> Option<Value> {
-    match read_static(root, vite, command, mode) {
+    match read_any(root, vite, command, mode) {
         Ok(out) => Some(out),
         Err(reason) => {
             static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -58,6 +58,21 @@ pub(crate) fn static_extraction(
             }
             None
         }
+    }
+}
+
+/// The reader for `vite`: the config package's when the config imports
+/// it (static_start_config), else the literal one here.
+pub(crate) fn read_any(
+    root: &Path,
+    vite: &Path,
+    command: &str,
+    mode: &str,
+) -> Result<Value, String> {
+    if super::static_start_config::applies(vite) {
+        super::static_start_config::read_static(root, vite, command, mode)
+    } else {
+        read_static(root, vite, command, mode)
     }
 }
 
@@ -105,7 +120,7 @@ fn nearest_manifest(file: &Path) -> Result<Option<(PathBuf, Value)>, PathBuf> {
 /// JSON that serde's `Value` cannot hold (a lone surrogate escape, nesting
 /// past its limit) is declined too, though rolldown reads it: the cost is an
 /// evaluation.
-fn config_load_fails(vite: &Path, real: &Path) -> Option<String> {
+pub(super) fn config_load_fails(vite: &Path, real: &Path) -> Option<String> {
     let not_json = |path: PathBuf| format!("{} is not JSON", path.display());
     if let Err(path) = nearest_manifest(vite) {
         return Some(not_json(path));
@@ -240,7 +255,7 @@ pub(crate) fn read_static(
 }
 
 /// Vite's default `server.forwardConsole`: on when it runs under a coding agent.
-fn forward_console<'a>(var: impl Fn(&str) -> Option<&'a str>) -> Value {
+pub(super) fn forward_console<'a>(var: impl Fn(&str) -> Option<&'a str>) -> Value {
     if coding_agent(var) {
         serde_json::json!({ "unhandledErrors": true, "logLevels": ["error", "warn"] })
     } else {
@@ -396,7 +411,9 @@ fn config_object<'a, 'b>(
 /// Each property of a plain object literal, by its static key. A repeated
 /// key (JavaScript keeps the last) and `__proto__` (which sets the prototype
 /// instead of a property) are declined.
-fn properties<'a, 'b>(obj: &'b ObjectExpression<'a>) -> Option<Vec<(String, &'b Expression<'a>)>> {
+pub(super) fn properties<'a, 'b>(
+    obj: &'b ObjectExpression<'a>,
+) -> Option<Vec<(String, &'b Expression<'a>)>> {
     let mut seen = std::collections::HashSet::new();
     obj.properties
         .iter()
@@ -654,7 +671,7 @@ fn installed_version(root: &Path, name: &str) -> Option<String> {
 /// Vite's default `server.fs.allow` (resolveServerOptions): the workspace
 /// root, plus Vite's own client directory when the root does not hold it.
 /// Declined for Yarn PnP and pnpm virtual-store layouts, which add more.
-fn fs_allow(root: &Path) -> Result<Value, String> {
+pub(super) fn fs_allow(root: &Path) -> Result<Value, String> {
     let workspace = search_for_workspace_root(root);
     let package_root = search_for_package_root(root);
     if package_root.join(".pnp.cjs").exists() || package_root.join(".pnp.js").exists() {
@@ -691,7 +708,7 @@ fn is_parent_directory(dir: &str, file: &str) -> bool {
 }
 
 /// Vite's `searchForPackageRoot`: the nearest directory with a package.json.
-fn search_for_package_root(current: &Path) -> PathBuf {
+pub(super) fn search_for_package_root(current: &Path) -> PathBuf {
     current
         .ancestors()
         .find(|dir| dir.join("package.json").exists())
