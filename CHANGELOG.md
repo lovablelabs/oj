@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-07
+
 ### Fixed
 
 - `oj dev` of a file-routed TanStack Start app: a route file created or removed while the server boots, after its route tree was generated, is in the tree and the client bundle the first page gets. The dev server decided whether to generate the tree again against the route files as they were when its watcher's worker started, seconds after the tree, so a route that landed between the two counted as no change (`change outside every served graph`), and one that landed before the watcher was armed had no event at all: the browser 404'd on the route until another route was added or removed, or the server restarted. Every decision about the tree is now made against the state its last generation started from, as Start's generator decides against its last crawl, and the boot scan that takes up what moved before the watcher covered the root takes up the routes directory too, so the first page waits for the generation as it waits for the boot's rebuild.
