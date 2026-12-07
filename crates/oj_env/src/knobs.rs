@@ -49,6 +49,10 @@ pub struct Knobs {
     /// `OJ_FORWARD_CONSOLE` as an override for `server.forwardConsole`:
     /// `1`/`true` on, `0`/`false` off, anything else unset.
     pub forward_console: Option<bool>,
+    /// `OJ_FORWARD_CONSOLE_FILE`, when non-empty: where `oj dev
+    /// --forward-console-log` writes when the flag names no file. On its own
+    /// it turns nothing on.
+    pub forward_console_file: Option<PathBuf>,
     /// An AI-agent environment, per the env variables Vite's `determineAgent`
     /// checks (`server.forwardConsole` defaults on under one).
     pub agent_env: bool,
@@ -118,6 +122,10 @@ impl Knobs {
                 Some("0") | Some("false") => Some(false),
                 _ => None,
             },
+            forward_console_file: var("OJ_FORWARD_CONSOLE_FILE")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
             agent_env: [
                 "AI_AGENT",
                 "CURSOR_TRACE_ID",
@@ -211,6 +219,15 @@ mod tests {
         assert!(!knobs(&[("OJ_LOG_JSON", "0")]).log_json);
         assert!(!knobs(&[]).log_json);
         assert_eq!(knobs(&[]).forward_console, None);
+        assert_eq!(knobs(&[]).forward_console_file, None);
+        assert_eq!(
+            knobs(&[("OJ_FORWARD_CONSOLE_FILE", " /tmp/browser.jsonl ")]).forward_console_file,
+            Some(std::path::PathBuf::from("/tmp/browser.jsonl"))
+        );
+        assert_eq!(
+            knobs(&[("OJ_FORWARD_CONSOLE_FILE", "  ")]).forward_console_file,
+            None
+        );
         assert_eq!(
             knobs(&[("OJ_FORWARD_CONSOLE", "true")]).forward_console,
             Some(true)

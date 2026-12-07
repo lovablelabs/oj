@@ -98,10 +98,12 @@ enum Command {
         #[arg(long)]
         viewer_bridge: bool,
         /// Append every `server.forwardConsole` event the pages send (errors,
-        /// rejections, console lines) to this file as JSON lines, created
-        /// empty at boot; turns forwarding on where the config is silent.
-        #[arg(long, value_name = "PATH")]
-        forward_console_log: Option<PathBuf>,
+        /// rejections, console lines) to a file as JSON lines, created empty
+        /// at boot: `--forward-console-log=<path>`, or bare with the file
+        /// named by `OJ_FORWARD_CONSOLE_FILE` (which alone turns nothing on).
+        /// Turns forwarding on where the config is silent.
+        #[arg(long, value_name = "PATH", num_args = 0..=1, require_equals = true)]
+        forward_console_log: Option<Option<PathBuf>>,
     },
     Compile {
         file: PathBuf,
@@ -649,6 +651,8 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
             forward_console_log,
         } => {
             let root = root.unwrap_or_else(default_root);
+            let forward_console_log =
+                oj_server::forward_console_log_path(forward_console_log, &oj_env::get().knobs)?;
             let runtime_env = oj_server::RuntimeEnvConfig::from_knobs(&oj_env::get().knobs)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             if let Some(entry) = ssr {

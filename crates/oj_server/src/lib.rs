@@ -63,6 +63,7 @@ pub use viewer_bridge::{ExecuteRequest, Viewer, ViewerBridge, EXECUTE_PATH, EXEC
 mod typecheck;
 pub use typecheck::{check_via_server as typecheck_via_server, serve_worker as typecheck_worker};
 pub mod otel;
+pub use diagnostics::forward_console_log_path;
 use diagnostics::*;
 mod css_serve;
 pub use css_serve::*;

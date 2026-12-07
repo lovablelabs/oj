@@ -3446,3 +3446,34 @@ fn a_page_navigation_to_a_vite_url_is_not_the_dev_servers() {
         assert!(is_dev_server_request(own, &dest("document")), "{own}");
     }
 }
+
+#[test]
+fn the_forward_console_file_variable_names_the_file_but_turns_nothing_on() {
+    let unset = oj_env::Knobs::default();
+    let named = oj_env::Knobs {
+        forward_console_file: Some("/tmp/browser.jsonl".into()),
+        ..Default::default()
+    };
+    // No flag: nothing, whatever the variable says.
+    assert_eq!(forward_console_log_path(None, &unset).unwrap(), None);
+    assert_eq!(forward_console_log_path(None, &named).unwrap(), None);
+    // The bare flag takes the variable's file; the flag's own file beats it.
+    assert_eq!(
+        forward_console_log_path(Some(None), &named).unwrap(),
+        Some(PathBuf::from("/tmp/browser.jsonl"))
+    );
+    assert_eq!(
+        forward_console_log_path(Some(Some("/var/log/pages.jsonl".into())), &named).unwrap(),
+        Some(PathBuf::from("/var/log/pages.jsonl"))
+    );
+    assert_eq!(
+        forward_console_log_path(Some(Some("/var/log/pages.jsonl".into())), &unset).unwrap(),
+        Some(PathBuf::from("/var/log/pages.jsonl"))
+    );
+    // Bare, with no variable: an error that names both ways to say the file.
+    let err = forward_console_log_path(Some(None), &unset)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--forward-console-log=<path>"), "{err}");
+    assert!(err.contains("OJ_FORWARD_CONSOLE_FILE"), "{err}");
+}

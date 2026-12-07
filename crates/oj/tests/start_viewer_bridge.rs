@@ -137,11 +137,8 @@ async fn a_start_pages_console_reaches_the_forward_console_log() {
         return;
     }
     let log = app.0.join("logs/forward-console.jsonl");
-    let dev = Server::oj_dev_with_args(
-        &app.0,
-        &["--forward-console-log", log.to_str().unwrap()],
-        &[],
-    );
+    let flag = format!("--forward-console-log={}", log.display());
+    let dev = Server::oj_dev_with_args(&app.0, &[flag.as_str()], &[]);
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
     let page = open_mounted(&dev).await;
     page.eval::<bool>("(console.error('boom-start-console'), true)")
@@ -230,4 +227,69 @@ async fn a_snippet_sent_as_the_gates_flush_reloads_the_page_runs_in_the_reloaded
         "the reloaded page shows the edit: {out}"
     );
     page.close().await;
+}
+
+/// `OJ_FORWARD_CONSOLE_FILE` names the file for a bare `--forward-console-log`;
+/// on its own it turns nothing on, and the flag's own path beats it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_forward_console_file_variable_names_the_file_only_under_the_flag() {
+    let Some(app) = app("forward-console-env") else {
+        return;
+    };
+    let from_env = app.0.join("logs/from-env.jsonl");
+    let from_flag = app.0.join("logs/from-flag.jsonl");
+    let env = [("OJ_FORWARD_CONSOLE_FILE", from_env.to_str().unwrap())];
+    // The variable alone: no file, and the client is not told to forward
+    // on the variable's account (an agent environment or the gate still may).
+    {
+        let dev = Server::oj_dev_with(&app.0, &env);
+        assert!(!from_env.exists(), "the variable alone created the file");
+        let (status, _) = dev.request("GET", "/@oj/client.js", &[]);
+        assert_eq!(status, 200);
+    }
+    // The bare flag: the variable's file.
+    {
+        let dev = Server::oj_dev_with_args(&app.0, &["--forward-console-log"], &env);
+        assert_eq!(std::fs::read_to_string(&from_env).unwrap(), "");
+        let (_, client) = dev.request("GET", "/@oj/client.js", &[]);
+        assert!(
+            client.contains("const forwardConsole = {\"enabled\":true"),
+            "forwarding is on under the flag"
+        );
+    }
+    // The flag's own file beats the variable's.
+    let flag = format!("--forward-console-log={}", from_flag.display());
+    let _dev = Server::oj_dev_with_args(&app.0, &[flag.as_str()], &env);
+    assert_eq!(std::fs::read_to_string(&from_flag).unwrap(), "");
+    std::fs::remove_file(&from_env).unwrap();
+    let _again = Server::oj_dev_with_args(&app.0, &[flag.as_str()], &env);
+    assert!(!from_env.exists(), "the variable's file was not touched");
+}
+
+/// A bare flag with no variable fails the boot, naming both ways to say the file.
+#[test]
+fn a_bare_forward_console_log_flag_without_the_variable_refuses_to_start() {
+    let Some(app) = app("forward-console-bare") else {
+        return;
+    };
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_oj"))
+        .args([
+            "dev",
+            app.0.to_str().unwrap(),
+            "--forward-console-log",
+            "--port",
+            "0",
+        ])
+        .env_remove("OJ_FORWARD_CONSOLE_FILE")
+        .current_dir(&app.0)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("OJ_FORWARD_CONSOLE_FILE"), "{stderr}");
+    assert!(stderr.contains("--forward-console-log=<path>"), "{stderr}");
 }

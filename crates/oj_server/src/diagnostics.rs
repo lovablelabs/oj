@@ -227,6 +227,24 @@ pub struct ForwardConsoleLog {
     failed: std::sync::atomic::AtomicBool,
 }
 
+/// Where `--forward-console-log` writes: the path the flag names, else
+/// `OJ_FORWARD_CONSOLE_FILE` when the flag is bare. The variable alone
+/// (no flag) turns nothing on; the bare flag with no variable is an error.
+pub fn forward_console_log_path(
+    flag: Option<Option<PathBuf>>,
+    knobs: &oj_env::Knobs,
+) -> anyhow::Result<Option<PathBuf>> {
+    match flag {
+        None => Ok(None),
+        Some(Some(path)) => Ok(Some(path)),
+        Some(None) => knobs.forward_console_file.clone().map(Some).ok_or_else(|| {
+            anyhow::anyhow!(
+                "--forward-console-log names no file: give it one (--forward-console-log=<path>) or set OJ_FORWARD_CONSOLE_FILE"
+            )
+        }),
+    }
+}
+
 const FORWARD_CONSOLE_LINE_CAP: usize = 256 * 1024;
 
 impl ForwardConsoleLog {
