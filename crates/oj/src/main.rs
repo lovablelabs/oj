@@ -323,6 +323,31 @@ const PARENT_PID_ENV: &str = oj_server::plugins::PARENT_PID_ENV;
 #[cfg(not(unix))]
 fn reap_on_parent_death() {}
 
+/// A child oj spawns for itself leaves no core file. Its parent waits for
+/// its exit and reports a crash as what it is (a config evaluation that
+/// aborted fails the restart check at once), and the kernel writes a core
+/// before that exit: an engine's heap, which on a host that dumps cores
+/// takes longer than anyone waits, for a file nobody reads. A zero soft
+/// limit skips the dump under a file pattern, and the handlers behind a
+/// pipe pattern (systemd-coredump, apport) read it and discard the core at
+/// once. The hard limit stays as inherited, Nix's shape for its builders:
+/// a process that wants a core to debug a crash can raise its own.
+#[cfg(unix)]
+fn disable_core_dumps() {
+    let mut limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit/setrlimit with valid pointers to an owned rlimit.
+    unsafe {
+        if 0 != libc::getrlimit(libc::RLIMIT_CORE, &mut limits) {
+            return;
+        }
+        limits.rlim_cur = 0;
+        libc::setrlimit(libc::RLIMIT_CORE, &limits);
+    }
+}
+
 /// Raise the soft fd limit to the hard limit at startup, mirroring what the
 /// process embedding this engine always had: Node bumps it in
 /// `PlatformInit` (src/node.cc) and Deno's CLI in `cli/util/unix.rs`, and
@@ -588,6 +613,7 @@ fn main() -> anyhow::Result<()> {
         Some("engine-job") | Some("start-script") | Some("typecheck-worker")
     ) {
         reap_on_parent_death();
+        disable_core_dumps();
         std::env::remove_var(PARENT_PID_ENV);
     }
     // The startup writes above are oj's only direct process-env access. Snapshot
