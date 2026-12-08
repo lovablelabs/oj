@@ -53,6 +53,15 @@ pub struct Knobs {
 
     /// `OJ_HMR_GATE` or `LOVABLE_DEV_SERVER` is `1` / `true`.
     pub hmr_gate: bool,
+    /// `OJ_ASSETS_ORIGIN`, when not blank: the origin (`https://host`) that
+    /// serves the project's uploaded assets, which `oj dev` forwards to it.
+    /// Else `LOVABLE_PREVIEW_HOST`, the host a Lovable sandbox names (taken
+    /// as `https://host`, a scheme it carries kept), as the hmr gate reads
+    /// `LOVABLE_DEV_SERVER` beside `OJ_HMR_GATE`.
+    pub assets_origin: Option<String>,
+    /// `OJ_ASSETS_TOKEN`, else `LOVABLE_PREVIEW_TOKEN`, when not blank: the
+    /// token that forward carries.
+    pub assets_token: Option<String>,
     /// `OJ_HMR_FULL_RELOAD` (else `LOVABLE_HMR_FULL_RELOAD`) is not `false`.
     pub hmr_full_reload: bool,
     /// `OJ_HMR_PING_MS` as an integer: how often Start dev's page socket
@@ -116,6 +125,11 @@ impl Knobs {
         let truthy = |key: &str| var(key).is_some_and(|v| !v.is_empty() && v != "0");
         let one_or_true = |key: &str| matches!(var(key).as_deref(), Some("1") | Some("true"));
         let trimmed = |key: &str| var(key).and_then(|v| v.trim().parse::<u64>().ok());
+        let non_blank = |key: &str| {
+            var(key)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
         let debug = var("DEBUG").unwrap_or_default();
         Knobs {
             node_env: var("NODE_ENV").filter(|v| !v.is_empty()),
@@ -129,6 +143,17 @@ impl Knobs {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
             hmr_gate: one_or_true("OJ_HMR_GATE") || one_or_true("LOVABLE_DEV_SERVER"),
+            assets_origin: non_blank("OJ_ASSETS_ORIGIN").or_else(|| {
+                non_blank("LOVABLE_PREVIEW_HOST").map(|host| {
+                    if host.contains("://") {
+                        host
+                    } else {
+                        format!("https://{host}")
+                    }
+                })
+            }),
+            assets_token: non_blank("OJ_ASSETS_TOKEN")
+                .or_else(|| non_blank("LOVABLE_PREVIEW_TOKEN")),
             hmr_full_reload: var("OJ_HMR_FULL_RELOAD")
                 .or_else(|| var("LOVABLE_HMR_FULL_RELOAD"))
                 .as_deref()
@@ -257,6 +282,45 @@ mod tests {
         // Exactly "1" or "true".
         assert!(knobs(&[("LOVABLE_DEV_SERVER", "true")]).hmr_gate);
         assert!(!knobs(&[("OJ_HMR_GATE", "yes")]).hmr_gate);
+        // The assets origin and token: trimmed, blank is unset.
+        assert_eq!(knobs(&[]).assets_origin, None);
+        assert_eq!(
+            knobs(&[("OJ_ASSETS_ORIGIN", " https://p.example.test ")]).assets_origin,
+            Some("https://p.example.test".into())
+        );
+        assert_eq!(knobs(&[("OJ_ASSETS_ORIGIN", "  ")]).assets_origin, None);
+        assert_eq!(
+            knobs(&[("OJ_ASSETS_TOKEN", "tok")]).assets_token,
+            Some("tok".into())
+        );
+        assert_eq!(knobs(&[("OJ_ASSETS_TOKEN", "")]).assets_token, None);
+        // The sandbox's own names stand in, the host as an https origin;
+        // oj's names win over them.
+        assert_eq!(
+            knobs(&[("LOVABLE_PREVIEW_HOST", " id-preview--p.lovable.app ")]).assets_origin,
+            Some("https://id-preview--p.lovable.app".into())
+        );
+        assert_eq!(
+            knobs(&[("LOVABLE_PREVIEW_HOST", "http://127.0.0.1:9")]).assets_origin,
+            Some("http://127.0.0.1:9".into())
+        );
+        assert_eq!(knobs(&[("LOVABLE_PREVIEW_HOST", " ")]).assets_origin, None);
+        assert_eq!(
+            knobs(&[
+                ("OJ_ASSETS_ORIGIN", "https://own.test"),
+                ("LOVABLE_PREVIEW_HOST", "p.lovable.app")
+            ])
+            .assets_origin,
+            Some("https://own.test".into())
+        );
+        assert_eq!(
+            knobs(&[("LOVABLE_PREVIEW_TOKEN", " tok ")]).assets_token,
+            Some("tok".into())
+        );
+        assert_eq!(
+            knobs(&[("OJ_ASSETS_TOKEN", "own"), ("LOVABLE_PREVIEW_TOKEN", "tok")]).assets_token,
+            Some("own".into())
+        );
         // The first full-reload variable wins; only "false" turns it off.
         assert!(!knobs(&[("OJ_HMR_FULL_RELOAD", "false")]).hmr_full_reload);
         assert!(
