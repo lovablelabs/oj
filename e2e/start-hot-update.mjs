@@ -239,12 +239,16 @@ try {
       timeoutMs: 30000,
       pollMs: 50,
     }),
-    "the watcher never reported the stray file",
+    `the watcher never reported the stray file as outside every served graph:\n${log.slice(strayMark)}`,
   );
   await sleep(3000);
   must(
     (await page.evaluate(() => window.__hotProbe)) === "kept",
     `an unrelated file event reloaded the page:\n${log.slice(strayMark)}`,
+  );
+  must(
+    !/oj start: (rebuilt|updated|hot updated)/.test(log.slice(strayMark)),
+    `an unrelated file event rebundled or updated the pages:\n${log.slice(strayMark)}`,
   );
 
   // An edit no module accepts (a plain function the route imports): the page

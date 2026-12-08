@@ -4470,7 +4470,7 @@ function graphKnowsFile(environments, file) {
 }
 // The environments the invalidation walks: runner-backed ones, never oj's
 // stand-ins nor the client environment (see invalidateChange).
-function runnerEnvironments(environments) {
+function walkedEnvironments(environments) {
   return Object.values(environments || {}).filter((env) => env && !env.__ojStub && env.name !== "client");
 }
 // Vite keys a module's `file` by its canonical path (its resolver realpaths
@@ -4546,10 +4546,11 @@ async function invalidateChange(environments, watcher, file, type) {
   // and updates to send; oj's own HMR covers the stand-ins (`__ojStub`), and
   // the client environment is oj's: the dev server's pass runs its hooks
   // once (Vite's single pass per environment). When every environment is a
-  // stand-in (a plain app, a Start app whose pages oj serves itself) the
-  // host serves no graph of its own: nothing can go stale, so nothing to
-  // walk and nothing to report.
-  const runners = runnerEnvironments(environments);
+  // stand-in (a plain app, a Start app whose pages oj serves itself) this
+  // walk owns no graph: oj's own HMR keeps the stand-ins' graph fresh and
+  // the invalidate handler clears the ssrLoadModule runner's cache, so there
+  // is nothing to walk and nothing to report.
+  const runners = walkedEnvironments(environments);
   if (!runners.length) return false;
   // Re-classify at handling time: the early (pre-settle) send classifies from
   // a raw event, and an atomic-save editor's momentary delete may have been

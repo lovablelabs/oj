@@ -5,10 +5,10 @@
 // knows ("matched no module in any runner environment"): under a runner the
 // graph may be serving a stale copy (a casing or symlink spelling). Without
 // a runner-backed environment (a plain app, a TanStack Start app whose pages
-// oj serves itself) every environment is oj's stand-in, the host serves no
-// graph of its own, and the line fired on every save of every file: log
-// noise on the hottest path. It must be quiet there, and keep reporting
-// where a runner graph exists.
+// oj serves itself) every environment is oj's stand-in, the walk owns no
+// graph, and the line fired on every save of every file: log noise on the
+// hottest path. It must be quiet there, and keep reporting where a runner
+// graph exists.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -16,6 +16,7 @@ import path from "node:path";
 import { rpcSidecar, tmpProject } from "./harness.mjs";
 
 const UNMATCHED = "matched no module in any runner environment";
+const UNMATCHED_RE = /matched no module in any runner environment/;
 
 async function postChanges(port, changes) {
   const res = await fetch(`http://127.0.0.1:${port}/__oj_invalidate`, {
@@ -58,8 +59,10 @@ test("a change under a host without a runner-backed environment is not reported 
     // Twice, as oj sends each edit (the early send and the settled batch).
     assert.deepEqual(await postChanges(pushed.middlewarePort, changes), { matched: 0 });
     assert.deepEqual(await postChanges(pushed.middlewarePort, changes), { matched: 0 });
-    // The reply is the ack: by then the walk ran and its line, if any, is out.
-    assert.ok(!host.stderr().includes(UNMATCHED), `nothing to report without a runner graph:\n${host.stderr()}`);
+    // The reply is the ack of the walk; its line, if any, can still be in the
+    // stderr pipe, so give it a moment before asserting absence.
+    const quiet = await host.waitStderr(UNMATCHED_RE, 300);
+    assert.ok(!quiet.includes(UNMATCHED), `nothing to report without a runner graph:\n${quiet}`);
   } finally {
     host.close();
     fx.cleanup();
@@ -133,14 +136,13 @@ test("a change no runner-backed graph knows is still reported, once per file", a
     const known = path.join(fx.root, "src/route.ts");
     const unknown = path.join(fx.root, "src/other.ts");
     assert.deepEqual(await postChanges(pushed.middlewarePort, [{ path: known, type: "update" }]), { matched: 1 });
-    assert.ok(!host.stderr().includes(UNMATCHED), `a matched change is not reported:\n${host.stderr()}`);
+    const afterKnown = await host.waitStderr(UNMATCHED_RE, 300);
+    assert.ok(!afterKnown.includes(UNMATCHED), `a matched change is not reported:\n${afterKnown}`);
     assert.deepEqual(await postChanges(pushed.middlewarePort, [{ path: unknown, type: "update" }]), { matched: 0 });
     fx.write("src/other.ts", "export const o = 2;\n");
     assert.deepEqual(await postChanges(pushed.middlewarePort, [{ path: unknown, type: "update" }]), { matched: 0 });
-    const lines = host
-      .stderr()
-      .split("\n")
-      .filter((l) => l.includes(UNMATCHED));
+    // The reply can beat the stderr pipe under load: wait for the line.
+    const lines = (await host.waitStderr(UNMATCHED_RE)).split("\n").filter((l) => l.includes(UNMATCHED));
     assert.equal(lines.length, 1, `the unknown file is reported once:\n${host.stderr()}`);
     assert.ok(lines[0].includes(unknown), `the line names the file: ${lines[0]}`);
   } finally {
