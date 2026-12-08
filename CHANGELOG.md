@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `oj dev` forwards a project's uploaded assets (`/__l5e/assets-v1/<id>/<file>`, GET and HEAD) to the preview host named by `LOVABLE_PREVIEW_HOST`, with `LOVABLE_PREVIEW_TOKEN` as `__lovable_token`, before any handler of the app's and the SPA fallback could answer the URL: a page loaded from the dev server directly gets the asset rather than `index.html`. The path is resolved before it is matched, so a dot segment or a deeper path never carries the token to another route; the browser's cookies for the dev server are not sent upstream and the preview host's are not relayed; a redirect is answered 401 without its `Location`, since it would echo the token; a connection failure, a 15 s silence or a 502/503/504 is retried twice (200 ms, 600 ms), then answered 502; a body that stalls upstream ends the response. Without the variable nothing is forwarded. The sandbox's dev-server configs that ran this forward as a Vite plugin can leave it out under oj.
+
 ## [0.5.6] - 2026-12-07
 
 ### Added

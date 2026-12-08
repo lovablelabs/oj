@@ -101,6 +101,7 @@ mod postcss_from_vite;
 #[cfg(unix)]
 mod pre_resolve_id;
 mod preprocessors;
+mod preview_assets;
 mod public_asset_import;
 mod query_assets;
 mod redirect_passthrough;
@@ -203,6 +204,7 @@ impl App {
             typecheck: false,
             mode: None,
             runtime_env: None,
+            preview_assets: None,
             // The test's own runtime.
             rolldown: tokio::runtime::Handle::current(),
         }

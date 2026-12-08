@@ -383,6 +383,7 @@ pub async fn start_dev(
             typecheck,
             mode: Some(mode.clone()),
             runtime_env: None,
+            preview_assets: oj_server::PreviewAssets::from_knobs(&oj_env::get().knobs),
             rolldown: rolldown.clone(),
         };
         async move {

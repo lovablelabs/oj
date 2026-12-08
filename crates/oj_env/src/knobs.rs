@@ -31,6 +31,11 @@ pub struct Knobs {
 
     /// `OJ_HMR_GATE` or `LOVABLE_DEV_SERVER` is `1` / `true`.
     pub hmr_gate: bool,
+    /// `LOVABLE_PREVIEW_HOST`, when not blank: the host (no scheme) that
+    /// serves the project's uploaded assets, which `oj dev` forwards to it.
+    pub preview_host: Option<String>,
+    /// `LOVABLE_PREVIEW_TOKEN`, when not blank: the token that forward carries.
+    pub preview_token: Option<String>,
     /// `OJ_HMR_FULL_RELOAD` (else `LOVABLE_HMR_FULL_RELOAD`) is not `false`.
     pub hmr_full_reload: bool,
     /// `OJ_HMR_PING_MS` as an integer: how often Start dev's page socket
@@ -103,6 +108,12 @@ impl Knobs {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
             hmr_gate: one_or_true("OJ_HMR_GATE") || one_or_true("LOVABLE_DEV_SERVER"),
+            preview_host: var("LOVABLE_PREVIEW_HOST")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
+            preview_token: var("LOVABLE_PREVIEW_TOKEN")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
             hmr_full_reload: var("OJ_HMR_FULL_RELOAD")
                 .or_else(|| var("LOVABLE_HMR_FULL_RELOAD"))
                 .as_deref()
@@ -235,6 +246,18 @@ mod tests {
         // Exactly "1" or "true".
         assert!(knobs(&[("LOVABLE_DEV_SERVER", "true")]).hmr_gate);
         assert!(!knobs(&[("OJ_HMR_GATE", "yes")]).hmr_gate);
+        // The preview host and token: trimmed, blank is unset.
+        assert_eq!(knobs(&[]).preview_host, None);
+        assert_eq!(
+            knobs(&[("LOVABLE_PREVIEW_HOST", " p.example.test ")]).preview_host,
+            Some("p.example.test".into())
+        );
+        assert_eq!(knobs(&[("LOVABLE_PREVIEW_HOST", "  ")]).preview_host, None);
+        assert_eq!(
+            knobs(&[("LOVABLE_PREVIEW_TOKEN", "tok")]).preview_token,
+            Some("tok".into())
+        );
+        assert_eq!(knobs(&[("LOVABLE_PREVIEW_TOKEN", "")]).preview_token, None);
         // The first full-reload variable wins; only "false" turns it off.
         assert!(!knobs(&[("OJ_HMR_FULL_RELOAD", "false")]).hmr_full_reload);
         assert!(

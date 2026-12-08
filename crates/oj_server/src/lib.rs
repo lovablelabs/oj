@@ -165,10 +165,12 @@ pub use style_file::{
 mod middleware;
 pub use middleware::{RouteHook, RouteHookSlot};
 mod preview;
+mod preview_assets;
 mod proxy;
 use css_engine::CssEngine;
 use middleware::*;
 use oj_graph::ModuleGraph;
+pub use preview_assets::PreviewAssets;
 
 /// See `ServerState::watch_edges`.
 #[derive(Default)]
@@ -348,6 +350,9 @@ pub struct DevServer {
     pub mode: Option<String>,
     /// `import.meta.env` keys served at request time ([`runtime_env`]).
     pub runtime_env: Option<RuntimeEnvConfig>,
+    /// Where the project's uploaded assets are forwarded ([`preview_assets`]);
+    /// `None` serves nothing for them.
+    pub preview_assets: Option<PreviewAssets>,
     /// The runtime the dep optimizer's rolldown runs on (see
     /// [`rolldown_runtime`]).
     pub rolldown: tokio::runtime::Handle,
@@ -444,6 +449,7 @@ struct ServerState {
     /// for a plain prefix. Built once so request matching does not recompile.
     proxy_regex: Vec<Option<regex::Regex>>,
     http: reqwest::Client,
+    preview_assets: Option<PreviewAssets>,
     /// For `server.proxy` entries with `secure: false`: accepts any certificate.
     /// Built on first use, so projects that never opt in pay nothing.
     http_insecure: std::sync::OnceLock<reqwest::Client>,
@@ -2003,6 +2009,14 @@ fn build_router(
         Arc::clone(&route_hook),
         route_hook_middleware,
     ));
+    // Uploaded assets go to the preview host before any handler of the app's
+    // could answer the URL, as the forward ran first among Vite's plugins.
+    if state.preview_assets.is_some() {
+        app = app.layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            preview_assets::preview_assets_middleware,
+        ));
+    }
     if !state.host_policy.allow_all {
         app = app.layer(axum::middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -2571,6 +2585,7 @@ impl DevServer {
             proxy,
             proxy_regex,
             http: plugin_mw::browser_hop_client(false),
+            preview_assets: self.preview_assets.clone(),
             http_insecure: std::sync::OnceLock::new(),
             proxy_tls: [std::sync::OnceLock::new(), std::sync::OnceLock::new()],
             virtual_ids: Arc::new(
