@@ -233,10 +233,18 @@
     bus.onCustom = () => {};
     bus.customBacklog = [];
   };
-  try {
-    import(base + "/@oj-start/page-client.js").then(() => import(base + "/@oj/client.js")).catch(withoutDevClient);
-  } catch {
+  // A document a worker environment rendered (`data-oj-hmr="page"` on this
+  // client's tag): the page runs the client module graph, and the dev client
+  // holds its own socket, frames and all; nothing to import, nothing to hand on.
+  const ownTag = document.querySelector('script[src*="/@oj-start/live-reload.js"]');
+  if (ownTag && ownTag.getAttribute("data-oj-hmr") === "page") {
     withoutDevClient();
+  } else {
+    try {
+      import(base + "/@oj-start/page-client.js").then(() => import(base + "/@oj/client.js")).catch(withoutDevClient);
+    } catch {
+      withoutDevClient();
+    }
   }
   bus.onRuntime = (runtime) => send({ type: "oj:client", id: runtime.clientId });
   const notify = (event, data) => bus.runtime?.hmr?.notify(event, data);

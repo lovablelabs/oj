@@ -1261,3 +1261,15 @@ test("a dev client that cannot load leaves no backlog and takes no frames", asyn
   assert.equal(bus.customBacklog.length, 0);
   assert.deepEqual(JSON.parse(JSON.stringify(log)), [["notify", "app:pong", { n: 4 }]]);
 });
+
+test("a worker-rendered document leaves the socket to the dev client: nothing imported, frames to no one, at once", () => {
+  // The tag's mark (`data-oj-hmr="page"`) says the page runs the client
+  // module graph on the dev client's own socket. The decision is made as
+  // this script runs, with no import to wait for: `onCustom` is the no-op
+  // before any microtask, where a failed import would set it only later.
+  const { bus } = loadPage({
+    elements: { 'script[src*="/@oj-start/live-reload.js"]': { attrs: { "data-oj-hmr": "page" } } },
+  });
+  assert.equal(typeof bus.onCustom, "function");
+  assert.deepEqual(JSON.parse(JSON.stringify(bus.customBacklog)), []);
+});

@@ -687,7 +687,7 @@ async function lost(ws) {
 // "pending": the document was still parsing, so its tag may yet come.
 if (globalThis.__ojPageClient === "pending") {
   const decide = () => {
-    if (!document.querySelector('script[src*="/@oj-start/live-reload.js"]')) connect();
+    if (!document.querySelector('script[src*="/@oj-start/live-reload.js"]:not([data-oj-hmr="page"])')) connect();
   };
   // The mark outlives the parse it was made in: a copy of this client that
   // evaluates after it has no DOMContentLoaded left to wait for.

@@ -1323,12 +1323,20 @@ fn hot_has_now(state: &StartState) -> Option<u64> {
 /// document's stamp (see start_reloads) and the document's CSP nonce when it
 /// has one (see [`inject_reload_client`]), written as Vite's
 /// `injectNonceAttributeTagHook` writes it on the tags it injects.
-fn reload_client(url_base: &str, stamp: &str, nonce: Option<&str>) -> String {
+fn reload_client(url_base: &str, stamp: &str, nonce: Option<&str>, page_hmr: bool) -> String {
     // The stamp's query (`g`, then `&h=`) sits in an attribute: `&` escaped.
     let stamp = stamp.replace('&', "&amp;");
     let nonce = nonce.map_or(String::new(), |n| format!(" nonce=\"{n}\""));
+    // A document a worker environment rendered runs the client module graph:
+    // the dev client holds the page's socket and its HMR (page-client.js and
+    // this client both read the mark, and leave the socket to it).
+    let hmr = if page_hmr {
+        " data-oj-hmr=\"page\""
+    } else {
+        ""
+    };
     format!(
-        "<script type=\"module\" src=\"{url_base}/@oj-start/live-reload.js?g={stamp}\"{nonce}></script>"
+        "<script type=\"module\" src=\"{url_base}/@oj-start/live-reload.js?g={stamp}\"{nonce}{hmr}></script>"
     )
 }
 
@@ -4436,7 +4444,7 @@ fn page_client_js(base: &str, path: &str) -> Option<String> {
             "import \"{base}/@vite/env\";\nimport \"{base}/@oj-start/page-client.js\";\nexport * from \"{base}/@oj/client.js\";\n"
         )),
         "/@oj-start/page-client.js" => Some(
-            "if (document.querySelector('script[src*=\"/@oj-start/live-reload.js\"]')) globalThis.__ojPageClient = \"start\";\n\
+            "if (document.querySelector('script[src*=\"/@oj-start/live-reload.js\"]:not([data-oj-hmr=\"page\"])')) globalThis.__ojPageClient = \"start\";\n\
              else if (document.readyState === \"loading\") globalThis.__ojPageClient = \"pending\";\n"
                 .to_string(),
         ),
@@ -5022,7 +5030,14 @@ async fn forward_document(
                 }
                 // A worker-served document needs the live-reload client like the
                 // runner-served ones, or edits never reload the page.
-                return inject_reload_client(resp, &state.base, &stamp, state.csp_nonce.as_deref());
+                // The worker environment rendered it: the page's own HMR.
+                return inject_reload_client(
+                    resp,
+                    &state.base,
+                    &stamp,
+                    state.csp_nonce.as_deref(),
+                    true,
+                );
             }
             // A middleware rewrote `req.url` and passed the request on: the
             // document it named is the one to render, as Vite's own
@@ -5159,7 +5174,15 @@ async fn forward_with_body(state: &Arc<StartState>, req: Request) -> Response {
             "oj start: request fell through the plugin middleware without reaching the app",
         )
             .into_response(),
-        Ok(resp) => inject_reload_client(resp, &state.base, &stamp, state.csp_nonce.as_deref()),
+        // Answered by the middleware: a worker environment's document when
+        // one serves them (page HMR), else the runner's through the shim.
+        Ok(resp) => inject_reload_client(
+            resp,
+            &state.base,
+            &stamp,
+            state.csp_nonce.as_deref(),
+            state.lazy_runner(),
+        ),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("oj start: {e}")).into_response(),
     }
 }
@@ -6139,6 +6162,7 @@ async fn forward(
             &state.base,
             stamp,
             state.csp_nonce.as_deref(),
+            false,
         ),
         Err(e) => {
             // The runner's 500 page shape (Vite's errorMiddleware): message +
@@ -6216,6 +6240,7 @@ fn inject_reload_client(
     url_base: &str,
     stamp: &str,
     config_nonce: Option<&str>,
+    page_hmr: bool,
 ) -> Response {
     use tokio_stream::StreamExt;
     let is_html = resp
@@ -6242,6 +6267,7 @@ fn inject_reload_client(
                 &url_base,
                 &stamp,
                 document_nonce.or(config_nonce.as_deref()),
+                page_hmr,
             )
         }
     };
@@ -7981,19 +8007,27 @@ mod tests {
             b.body(axum::body::Body::from("<html></html>")).unwrap()
         };
         // Under the dev `base`, as Vite's urls are.
-        let tag = reload_client("/app", "1f-3", None);
+        let tag = reload_client("/app", "1f-3", None, false);
         assert!(
             tag.contains("src=\"/app/@oj-start/live-reload.js?g=1f-3\""),
             "{tag}"
         );
         assert!(!tag.contains("nonce"), "{tag}");
         // With the hot changes it has: the query's `&` escaped in the attribute.
-        let hot = reload_client("/app", "1f-3&h=7", None);
+        let hot = reload_client("/app", "1f-3&h=7", None, false);
         assert!(
             hot.contains("src=\"/app/@oj-start/live-reload.js?g=1f-3&amp;h=7\""),
             "{hot}"
         );
-        let inject = |r| body_of(inject_reload_client(r, "/app", "1f-3", None));
+        // A worker-rendered document: marked, so the page's own dev client
+        // keeps its socket (page-client.js, client.js and live-reload.js read it).
+        let page = reload_client("/app", "1f-3", None, true);
+        assert!(
+            page.contains("live-reload.js?g=1f-3\" data-oj-hmr=\"page\"></script>"),
+            "{page}"
+        );
+        assert!(!tag.contains("data-oj-hmr"), "{tag}");
+        let inject = |r| body_of(inject_reload_client(r, "/app", "1f-3", None, false));
         assert!(inject(resp("text/html", None)).contains(&tag));
         assert!(!inject(resp("text/html", Some("gzip"))).contains(&tag));
         assert!(inject(resp("text/html", Some("identity"))).contains(&tag));
@@ -8035,6 +8069,7 @@ mod tests {
                 "",
                 "1f-3",
                 config,
+                false,
             )))
         };
         // Start's `<Scripts>` writes the router's nonce double-quoted; its

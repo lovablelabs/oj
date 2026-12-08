@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A TanStack Start page loads oj's dev client beside Start's own (two module requests), without a socket of its own: its console forwarding and its `import.meta.hot.on` custom events now work as on a plain page, Start's socket carrying the frames.
+- A TanStack Start page loads oj's dev client beside Start's own (two module requests), without a socket of its own: its console forwarding and its `import.meta.hot.on` custom events now work as on a plain page, Start's socket carrying the frames. A document a worker environment renders (a Cloudflare app's) is not such a page: it runs the client module graph on the dev client's own socket, and its live-reload tag says so (`data-oj-hmr="page"`), so neither client claims the other's.
 
 ## [0.5.6] - 2026-12-07
 
