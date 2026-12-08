@@ -184,19 +184,29 @@ pub(crate) async fn ensure_module_as(
         return Ok((key, module));
     }
 
+    // The StyleX plugin is `enforce: 'pre'`: it compiles the module's own
+    // source, ahead of the app's transforms and oj's CJS-interop rewrite.
+    // Where neither an app plugin nor a hook stands between that and oj's
+    // compile, the compile job runs it (see `stylex_runs_in_compile`).
+    let stylex = state
+        .stylex
+        .as_ref()
+        .filter(|plugin| plugin.handles(transform_id, &source));
+    let stylex_in_compile = stylex.filter(|_| {
+        !is_dep && !is_preprocessor(url) && stylex_runs_in_compile(state, file, transform_id)
+    });
     // Source tags ahead of StyleX and the plugins, as their plugin runs ahead
     // of both: StyleX reprints the module, and a later plugin that claims it
     // has the host strip its JSX, after which the compile's own pass would
-    // tag reprinted code, or nothing. A module neither touches keeps the
-    // compile's pass, on the AST it parses anyway.
+    // tag reprinted code, or nothing. A module neither touches — or one whose
+    // StyleX compile runs inside oj's own compile (`stylex_in_compile`) —
+    // keeps the compile's pass, on the AST it parses anyway.
     let text_tags = match &state.source_tags {
         Some(tags)
             if !is_dep
                 && !is_stylesheet
-                && (state
-                    .stylex
-                    .as_ref()
-                    .is_some_and(|plugin| plugin.handles(transform_id, &source))
+                && stylex_in_compile.is_none()
+                && (stylex.is_some()
                     || state.plugins.as_ref().is_some_and(|host| {
                         state.plugins_have_transform
                             && host.hook_wants_transform(transform_id, &source)
@@ -225,20 +235,6 @@ pub(crate) async fn ensure_module_as(
         }
         None => (source, None),
     };
-    // The StyleX plugin is `enforce: 'pre'`: it compiles the module's own
-    // source, ahead of the app's transforms and oj's CJS-interop rewrite.
-    // Where neither an app plugin nor a hook stands between that and oj's
-    // compile, the compile job runs it (see `stylex_runs_in_compile`).
-    let stylex = state
-        .stylex
-        .as_ref()
-        .filter(|plugin| plugin.handles(transform_id, &source));
-    let stylex_in_compile = stylex.filter(|_| {
-        !is_dep
-            && !is_preprocessor(url)
-            && !text_tagged
-            && stylex_runs_in_compile(state, file, transform_id)
-    });
     let (source, stylex_map, stylex_rules) = match stylex {
         // Off the async workers: a large module's compile is real work.
         Some(_) if stylex_in_compile.is_none() => {

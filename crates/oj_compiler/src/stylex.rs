@@ -107,14 +107,62 @@ pub fn compile_stylex_module_with_pass(
                 // over from the source.
                 (None, StylexPass::Restarted)
             }
-            Some((program, _)) => (Some(module.stylex_step(&program)), StylexPass::Steps),
-            None => (None, StylexPass::Steps),
+            Some((program, source_type))
+                if opts.source_tags.is_none()
+                    || !source_type.is_jsx()
+                    || !source_text.contains('<') =>
+            {
+                (Some(module.stylex_step(&program)), StylexPass::Steps)
+            }
+            Some(_) | None => (None, StylexPass::Steps),
+        }
+    };
+    let (source_for_steps, tags_map, opts_without_tags);
+    let (step_source, step_opts) = match (&opts.source_tags, &compiled) {
+        (Some(tags), None) => {
+            let (src, map) = match crate::source_tags::tag_text(source_text, path, tags) {
+                Some(tagged) => {
+                    let map = opts
+                        .sourcemap
+                        .then(|| tagged.map(&path.to_string_lossy(), source_text));
+                    (Cow::Owned(tagged.code), map)
+                }
+                None => (Cow::Borrowed(source_text), None),
+            };
+            source_for_steps = src;
+            tags_map = map;
+            opts_without_tags = CompileOptions {
+                source_tags: None,
+                ..opts.clone()
+            };
+            (source_for_steps.as_ref(), &opts_without_tags)
+        }
+        (Some(_), Some(_)) => {
+            tags_map = None;
+            opts_without_tags = CompileOptions {
+                source_tags: None,
+                ..opts.clone()
+            };
+            (source_text, &opts_without_tags)
+        }
+        (None, _) => {
+            tags_map = None;
+            (source_text, opts)
         }
     };
     let compiled = compiled
-        .unwrap_or_else(|| stylex.transform_source_mapped(path, source_text, opts.sourcemap))
+        .unwrap_or_else(|| stylex.transform_source_mapped(path, step_source, step_opts.sourcemap))
         .map_err(StylexModuleError::Stylex)?;
-    finish_steps(path, source_text, opts, compiled, interop, rewriter).map(|output| (output, pass))
+    finish_steps(
+        path,
+        step_source,
+        step_opts,
+        tags_map,
+        compiled,
+        interop,
+        rewriter,
+    )
+    .map(|output| (output, pass))
 }
 
 struct Module<'a> {
@@ -177,6 +225,17 @@ impl<'a> Module<'a> {
         interop: &InteropPass<'_>,
         rewriter: &mut ImportRewriter,
     ) -> Option<CompileOutput> {
+        if source_type.is_jsx() {
+            if let Some(tags) = &self.opts.source_tags {
+                crate::source_tags::apply(
+                    self.allocator,
+                    &mut program,
+                    self.source_text,
+                    self.path,
+                    tags,
+                );
+            }
+        }
         let rules = self
             .stylex
             .compile_program(self.allocator, &mut program, self.path, self.source_text)
@@ -224,6 +283,7 @@ fn finish_steps(
     path: &Path,
     source_text: &str,
     opts: &CompileOptions,
+    tags_map: Option<oxc_sourcemap::SourceMap<'static>>,
     compiled: Option<MappedOutput>,
     interop: InteropPass<'_>,
     rewriter: &mut ImportRewriter,
@@ -241,10 +301,13 @@ fn finish_steps(
         interop.interop,
         interop.warn,
     );
-    let input_maps: Vec<InputMap> = mappings
-        .into_iter()
-        .map(|mappings| InputMap::Parsed(mappings.into_sourcemap(Some(source_text))))
-        .collect();
+    let mut input_maps: Vec<InputMap> = Vec::new();
+    if let Some(map) = tags_map {
+        input_maps.push(InputMap::Parsed(map));
+    }
+    if let Some(mappings) = mappings {
+        input_maps.push(InputMap::Parsed(mappings.into_sourcemap(Some(source_text))));
+    }
     let mut output = compile_text(
         path,
         interopped.as_deref().unwrap_or(&code),
@@ -894,5 +957,88 @@ export function Card({ title, children }: { title: string; children?: ReactNode 
             let other = SourceType::from_path(other).unwrap();
             assert!(!same_grammar(other.with_jsx(true), SourceType::tsx()));
         }
+    }
+
+    #[test]
+    fn source_tags_name_the_original_positions_on_every_pass() {
+        let later = LaterTransforms::default();
+        let tags = std::sync::Arc::new(crate::source_tags::SourceTags::new("/app"));
+        let mut opts = opts_under(&later);
+        opts.source_tags = Some(tags);
+        let stylex = plugin();
+
+        let run = |path: &str, source: &str, opts: &CompileOptions| {
+            let mut warn = |_| {};
+            let mut rewrite = served;
+            compile_stylex_module_with_pass(
+                Path::new(path),
+                source,
+                opts,
+                &stylex,
+                InteropPass {
+                    format: ImporterFormat::ESM,
+                    later: &later,
+                    may_need_interop: &needs_interop,
+                    interop: &interop,
+                    warn: &mut warn,
+                },
+                &mut rewrite,
+            )
+            .unwrap()
+        };
+
+        // OneParse (.tsx with no CJS interop): tags come from the AST before StyleX.
+        let (one, pass) = run("/app/src/Card.tsx", CARD, &opts);
+        assert_eq!(pass, StylexPass::OneParse);
+        assert!(
+            one.code
+                .contains("\"data-tsd-source\": \"/src/Card.tsx:25:5\"")
+                && one
+                    .code
+                    .contains("\"data-tsd-source\": \"/src/Card.tsx:26:7\""),
+            "OneParse positions:\n{}",
+            one.code
+        );
+
+        // Steps (.tsx with CJS interop): tagged ahead of StyleX's reprint
+        // (line 13 in `COUNTER`, where StyleX's reprint moves `<button` to line 8).
+        let (steps_tsx, pass) = run("/app/src/Counter.tsx", COUNTER, &opts);
+        assert_eq!(pass, StylexPass::Steps);
+        assert!(
+            steps_tsx
+                .code
+                .contains("\"data-tsd-source\": \"/src/Counter.tsx:13:10\""),
+            "Steps (.tsx) positions:\n{}",
+            steps_tsx.code
+        );
+
+        // Steps (.jsx, not TypeScript): tagged ahead of StyleX's reprint.
+        let jsx = "import * as stylex from \"@stylexjs/stylex\";\nconst styles = stylex.create({ box: { color: \"red\" } });\nexport const App = () => <div {...stylex.props(styles.box)}><span>hi</span></div>;\n";
+        let (steps_jsx, pass) = run("/app/src/App.jsx", jsx, &opts);
+        assert_eq!(pass, StylexPass::Steps);
+        assert!(
+            steps_jsx
+                .code
+                .contains("\"data-tsd-source\": \"/src/App.jsx:3:26\"")
+                && steps_jsx
+                    .code
+                    .contains("\"data-tsd-source\": \"/src/App.jsx:3:61\""),
+            "Steps (.jsx) positions:\n{}",
+            steps_jsx.code
+        );
+
+        // ignore_react_three leaves an R3F StyleX module untagged on OneParse.
+        let mut r3f_tags = crate::source_tags::SourceTags::new("/app");
+        r3f_tags.ignore_react_three = true;
+        let mut r3f_opts = opts.clone();
+        r3f_opts.source_tags = Some(std::sync::Arc::new(r3f_tags));
+        let r3f_source = "import * as stylex from '@stylexjs/stylex';\nimport * as THREE from 'three';\nconst s = stylex.create({ a: { color: 'red' } });\nexport const Scene = () => <div {...stylex.props(s.a)}>{THREE.REVISION}</div>;\n";
+        let (r3f, pass) = run("/app/src/Scene.tsx", r3f_source, &r3f_opts);
+        assert_eq!(pass, StylexPass::OneParse);
+        assert!(
+            !r3f.code.contains("data-tsd-source"),
+            "R3F should not be tagged:\n{}",
+            r3f.code
+        );
     }
 }
