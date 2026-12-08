@@ -89,9 +89,9 @@ static REACT_THREE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Whether the plugin's transform filter lets a file through (an id under
-/// `node_modules`, `dist` or `build` is excluded). Asked of the path as the
-/// attribute names it, so a root that sits under such a directory is no
-/// reason to leave its files alone.
+/// `node_modules`, `dist` or `build` is excluded). The plugin asks it of the
+/// absolute id; oj asks it of the path as the attribute names it, so a root
+/// that sits under such a directory is no reason to leave its files alone.
 fn tags_file(path: &str) -> bool {
     !path.contains("node_modules") && !path.contains("/dist/") && !path.contains("/build/")
 }
@@ -125,7 +125,9 @@ pub fn leaves_text(source_text: &str, tags: &SourceTags) -> bool {
 
 /// Whether a rewrite that keeps every line's number (the CJS interop's: a
 /// statement replaced in place, the bindings on the first line) may have
-/// moved an element: a line it changed holds what starts a tag. When it did
+/// moved an element: a line it changed holds a `<` (JSX allows a space, a
+/// line break or a letter outside ASCII after it, so any `<` counts; a
+/// comparison taken for a tag costs the text form, no more). When it did
 /// not, the AST pass over the rewritten text finds every element at its
 /// source line and column, and the text form's second parse is spared.
 pub fn rewrite_may_move_an_element(source_text: &str, rewritten: &str) -> bool {
@@ -133,20 +135,11 @@ pub fn rewrite_may_move_an_element(source_text: &str, rewritten: &str) -> bool {
     loop {
         match (before.next(), after.next()) {
             (None, None) => return false,
-            (Some(was), Some(now)) if was == now || !starts_a_tag(was) => {}
+            (Some(was), Some(now)) if was == now || !was.contains('<') => {}
             // A changed line with a tag on it, or a line count that differs.
             _ => return true,
         }
     }
-}
-
-fn starts_a_tag(line: &str) -> bool {
-    line.match_indices('<').any(|(at, _)| {
-        line[at + 1..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
-    })
 }
 
 /// Tags the program's JSX elements on the AST. Returns how many were tagged.
@@ -215,7 +208,11 @@ impl Tagged {
             emit(line, 0, line, 0);
             // Where the walk is: byte and UTF-16 column of the generated
             // line, the inserted units passed so far, the char before.
-            let (mut at, mut col, mut shifted) = (0usize, 0u32, 0u32);
+            // The first line's columns leave a byte order mark out (`line_col`):
+            // the walk starts past it, uncounted.
+            let bom =
+                (line == 0 && generated.starts_with('\u{FEFF}')) as usize * '\u{FEFF}'.len_utf8();
+            let (mut at, mut col, mut shifted) = (bom, 0u32, 0u32);
             let (mut prev, mut after_insertion) = (None::<char>, false);
             while at < generated.len() {
                 if let Some(insertion) =
@@ -396,8 +393,10 @@ struct Tagger<'a, 'b> {
 /// neither.
 fn props_name<'a>(params: &FormalParameters<'a>) -> Option<&'a str> {
     let first = params.items.first()?;
-    // A default value makes the parameter an AssignmentPattern to the plugin.
-    if first.initializer.is_some() {
+    // A default value makes the parameter an AssignmentPattern to the plugin,
+    // and an accessibility modifier or `readonly` a TSParameterProperty:
+    // neither is an Identifier it reads a name from.
+    if first.initializer.is_some() || first.has_modifier() {
         return None;
     }
     match &first.pattern {
@@ -483,7 +482,9 @@ impl<'a> Tagger<'a, '_> {
         });
         let line = lines.starts.partition_point(|&start| start <= offset);
         let mut start = lines.starts[line - 1];
-        // Vite strips a byte order mark before any transform: the first
+        // A byte order mark is no column of the first line: the plugin counts
+        // it (Vite hands a pre transform the text as read), an editor does
+        // not, and the tag is for the editor. The first
         // line's columns count past it.
         if line == 1 && source.starts_with('\u{FEFF}') {
             start = '\u{FEFF}'.len_utf8() as u32;
@@ -1284,5 +1285,168 @@ mod tests {
         )
         .is_none());
         assert!(tag_text("export const x = 1;\n", Path::new("/app/x.tsx"), &tags).is_none());
+    }
+    // Paste into `mod tests` of crates/oj_compiler/src/source_tags.rs.
+
+    // ---- bugs (fail today) ----
+
+    #[test]
+    fn a_typescript_parameter_property_is_no_props_name_to_the_plugin() {
+        // `constructor(private props)` is a TSParameterProperty in the ESTree
+        // the plugin reads, not an Identifier: `getPropsName` is null and the
+        // spread of `props` is tagged (the real plugin: 1:53 and 2:54).
+        let source = "class K { constructor(private props: P) { this.el = <div {...props} />; } }\nclass R { constructor(readonly props: P) { this.el = <div {...props} />; } }\n";
+        assert_eq!(
+            tagged(source, "k.tsx", &app()),
+            pairs(&[("div", "/k.tsx:1:53"), ("div", "/k.tsx:2:54")])
+        );
+    }
+
+    #[test]
+    fn the_text_forms_map_passes_a_byte_order_mark_as_the_tags_columns_do() {
+        // The tag's columns leave the mark out of the first line; the map's walk
+        // over the generated text must count it the same way, or the first
+        // insertion is never met and every insertion after it stays pending.
+        let source = "\u{FEFF}const A = () => <a />;\r\nconst B = () => <b />;\r\n";
+        let tagged = tag_text(source, Path::new("/app/bom.jsx"), &app()).unwrap();
+        assert!(
+            tagged
+                .code
+                .contains("<a  data-tsd-source=\"/bom.jsx:1:17\"/>")
+                && tagged
+                    .code
+                    .contains("<b  data-tsd-source=\"/bom.jsx:2:17\"/>"),
+            "{}",
+            tagged.code
+        );
+        let json = tagged.map_json("/app/bom.jsx", source);
+        let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
+        let table = map.generate_lookup_table();
+        let col16 = |text: &str, needle: &str| {
+            text[..text.find(needle).unwrap()].encode_utf16().count() as u32
+        };
+        let at = |line: u32, col: u32| {
+            let token = map.lookup_token(&table, line, col).unwrap();
+            (token.get_src_line(), token.get_src_col())
+        };
+        let (src, gen): (Vec<&str>, Vec<&str>) =
+            (source.lines().collect(), tagged.code.lines().collect());
+        // The second line, which the mark has nothing to do with.
+        for needle in ["const B", "<b", "/>;"] {
+            assert_eq!(
+                at(1, col16(gen[1], needle)),
+                (1, col16(src[1], needle)),
+                "{needle} ({json})"
+            );
+        }
+        // The first line: what follows the tag is three columns from the `<a`,
+        // whichever way the mark is counted.
+        let (open, close) = (at(0, col16(gen[0], "<a")).1, at(0, col16(gen[0], "/>;")).1);
+        assert_eq!(
+            close - open,
+            col16(src[0], "/>;") - col16(src[0], "<a"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn a_tag_the_rewrite_moves_is_seen_whatever_follows_its_angle_bracket() {
+        // The interop puts its bindings on the first line. JSX allows a space,
+        // a line break or a letter outside ASCII after `<` (the plugin tags each
+        // at the `<`): such a line, changed, moves the element.
+        let bindings = "import __ojcjs from \"/deps/cjs.js\"; const k = __ojcjs.default;";
+        for tail in [
+            " const A = () => < div />;\n",
+            " const A = () => <Ünterschrift />;\n",
+            " const A = () => <\n  div/>;\n",
+        ] {
+            let source = format!("import k from \"cjs\";{tail}");
+            let rewritten = format!("{bindings}{tail}");
+            assert!(
+                rewrite_may_move_an_element(&source, &rewritten),
+                "{source:?}"
+            );
+        }
+    }
+
+    // ---- coverage (pass today) ----
+
+    #[test]
+    fn only_a_line_feed_ends_a_line_as_in_the_plugins_offset_mapping() {
+        // The plugin counts lines by `\n` alone: a file with `\r` or U+2028 line
+        // terminators is one line to it, its columns counted across them.
+        assert_eq!(
+            tagged("function A() {\r  return <div />;\r}\r", "cr.jsx", &app()),
+            pairs(&[("div", "/cr.jsx:1:25")])
+        );
+        assert_eq!(
+            tagged(
+                "function A() {\u{2028}  return <div />;\u{2028}}\n",
+                "ls.jsx",
+                &app()
+            ),
+            pairs(&[("div", "/ls.jsx:1:25")])
+        );
+    }
+
+    #[test]
+    fn only_fragment_and_react_fragment_are_fragments_to_the_plugin() {
+        // The plugin compares the element's printed name: `R.Fragment` and
+        // `this.Fragment` are tagged, a `Fragment` spreading the props is not.
+        let source = "import * as R from 'react'; function A() { return <R.Fragment><div/></R.Fragment>; }\nfunction B(props) { return <this.Fragment><Fragment {...props}><i/></Fragment></this.Fragment>; }\n";
+        assert_eq!(
+            tagged(source, "f.tsx", &app()),
+            pairs(&[
+                ("R.Fragment", "/f.tsx:1:51"),
+                ("div", "/f.tsx:1:63"),
+                ("this.Fragment", "/f.tsx:2:28"),
+                ("i", "/f.tsx:2:64"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_class_field_and_a_static_block_are_tagged_only_inside_a_function() {
+        // Neither is a function body: at the module's level their JSX is
+        // nobody's; inside a function it is that function's.
+        let source = "class A { x = <div/>; static { const y = <i/>; } }\n";
+        assert_eq!(tagged(source, "c.jsx", &app()), pairs(&[]));
+        let source = "function f() { class A { x = <div/>; static { const y = <i/>; } } }\n";
+        assert_eq!(
+            tagged(source, "c.jsx", &app()),
+            pairs(&[("div", "/c.jsx:1:30"), ("i", "/c.jsx:1:57")])
+        );
+    }
+
+    #[test]
+    fn the_text_form_finds_the_closing_slash_past_an_attribute_holding_one() {
+        // A regex or a string in the last attribute may hold `/`, `/>` or `>`:
+        // the slash is sought from the attribute's end, not in the text.
+        let tagged = tag_text(
+            "const A = () => <a re={/\\/>/} href=\"/x/>\" />;\nconst B = () => <a title=\">\">x</a>;\n",
+            Path::new("/app/a.jsx"),
+            &app(),
+        )
+        .unwrap();
+        assert_eq!(
+            tagged.code,
+            "const A = () => <a re={/\\/>/} href=\"/x/>\"  data-tsd-source=\"/a.jsx:1:17\"/>;\nconst B = () => <a title=\">\" data-tsd-source=\"/a.jsx:2:17\">x</a>;\n"
+        );
+    }
+
+    #[test]
+    fn a_line_outside_ascii_counts_an_element_inside_anothers_attributes_right() {
+        // The walk meets the outer element's closing slash before the function
+        // in its attributes: the column count steps back on the line (the
+        // UTF-16 path, which the ASCII fast path hides).
+        let source = "const s = \"é\"; function A() { return <Foo icon={<Icon />} render={() => <b />} />; }\n";
+        assert_eq!(
+            tagged(source, "n.jsx", &app()),
+            pairs(&[("Foo", "/n.jsx:1:38"), ("b", "/n.jsx:1:73")])
+        );
+        assert_eq!(
+            tag_text(source, Path::new("/app/n.jsx"), &app()).unwrap().code,
+            "const s = \"é\"; function A() { return <Foo icon={<Icon />} render={() => <b  data-tsd-source=\"/n.jsx:1:73\"/>}  data-tsd-source=\"/n.jsx:1:38\"/>; }\n"
+        );
     }
 }

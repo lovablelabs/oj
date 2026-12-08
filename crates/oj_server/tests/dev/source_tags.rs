@@ -490,3 +490,254 @@ async fn a_module_the_cjs_interop_rewrites_is_tagged_at_its_source_columns() {
         assert!(ssr.contains(&tag), "{needle} on the server, {tag}:\n{ssr}");
     }
 }
+
+/// The interop rewrite touches the import's line only; the elements below
+/// keep their lines and columns, so the compile's own pass tags them on the
+/// rewritten text, with no text form ahead of it, at the source's positions.
+#[tokio::test]
+async fn a_module_the_interop_rewrites_above_its_elements_is_tagged_on_the_ast() {
+    crate::require_fixture!("react");
+    let app = app("export default {};\n");
+    let app_jsx = "import kit from \"plain-cjs\";\n\nexport const App = () => (\n  <div>\n    {kit.a}<i />\n  </div>\n);\n";
+    app.write(&[
+        ("src/App.jsx", app_jsx),
+        (
+            "node_modules/plain-cjs/package.json",
+            r#"{"name":"plain-cjs","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/plain-cjs/index.js", "exports.a = \"a\";\n"),
+    ]);
+    let mut dev = app.dev();
+    dev.source_tags = true;
+    let server = crate::serve(dev).await;
+    let client = server.text("/src/App.jsx").await;
+    let ssr = server
+        .text(&format!(
+            "/@ssr-module?id={}",
+            app.root.join("src/App.jsx").display()
+        ))
+        .await;
+    assert!(
+        client.contains("__ojcjs"),
+        "the module took the interop rewrite:\n{client}"
+    );
+    for needle in ["<div", "<i"] {
+        let (line, column) = position(app_jsx, needle);
+        let tag = format!("\"data-tsd-source\": \"/src/App.jsx:{line}:{column}\"");
+        assert!(
+            client.contains(&tag),
+            "{needle} on the client, {tag}:\n{client}"
+        );
+        assert!(ssr.contains(&tag), "{needle} on the server, {tag}:\n{ssr}");
+    }
+}
+
+/// 1-based line and UTF-16 column of `needle` in `source`.
+fn position(source: &str, needle: &str) -> (usize, usize) {
+    let at = source.find(needle).unwrap();
+    let line = source[..at].matches('\n').count() + 1;
+    let column = source[..at]
+        .rsplit('\n')
+        .next()
+        .unwrap()
+        .encode_utf16()
+        .count()
+        + 1;
+    (line, column)
+}
+
+/// A dynamic `import()` of a CJS dep is rewritten in place, longer than it
+/// was, on a line that also holds an element after it: that line changed
+/// where a tag starts, so the module is tagged in its text at the source's
+/// columns; the element on the line below is untouched either way. The
+/// server tags the source as written. (The existing interop test's doc
+/// names a dynamic import; its module has none.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dynamic_import_rewritten_on_an_elements_line_keeps_the_sources_columns() {
+    crate::require_fixture!("react");
+    let app = app("export default {};\n");
+    let app_jsx = "export const App = () => (\n  <div onClick={() => import(\"plain-cjs\")}>{1}<i /></div>\n);\nexport const B = () => <b />;\n";
+    app.write(&[
+        ("src/App.jsx", app_jsx),
+        (
+            "node_modules/plain-cjs/package.json",
+            r#"{"name":"plain-cjs","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/plain-cjs/index.js", "exports.a = \"a\";\n"),
+    ]);
+    let mut dev = app.dev();
+    dev.source_tags = true;
+    let server = crate::serve(dev).await;
+    let client = server.text("/src/App.jsx").await;
+    let ssr = server
+        .text(&format!(
+            "/@ssr-module?id={}",
+            app.root.join("src/App.jsx").display()
+        ))
+        .await;
+    assert!(
+        client.contains("__oj_dyn_interop"),
+        "the dynamic import took the interop rewrite:\n{client}"
+    );
+    for needle in ["<div", "<i", "<b"] {
+        let (line, column) = position(app_jsx, needle);
+        let tag = format!("\"data-tsd-source\": \"/src/App.jsx:{line}:{column}\"");
+        assert!(
+            client.contains(&tag),
+            "{needle} on the client, {tag}:\n{client}"
+        );
+        assert!(ssr.contains(&tag), "{needle} on the server, {tag}:\n{ssr}");
+    }
+}
+
+/// A file that uses react-three-fiber by its import alone (`Box` is no
+/// intrinsic the rule knows), from a CommonJS package: the interop rewrite
+/// replaces that import before the compile's own pass reads the text, so
+/// the rule must be asked of the source as written. With the plugin's
+/// ignore on, the file is left alone on the client and on the server, and
+/// its sibling is tagged: the ignore is the file's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_react_three_file_known_by_its_import_alone_is_left_alone_through_the_interop_rewrite() {
+    crate::require_fixture!("react");
+    let app = app(SOURCE_TAGS_PLUGIN);
+    let scene_jsx = "import { Canvas } from \"@react-three/fiber\";\nexport const Scene = () => <Canvas><Box /></Canvas>;\nconst Box = () => null;\n";
+    app.write(&[
+        ("src/Scene.jsx", scene_jsx),
+        (
+            "node_modules/@react-three/fiber/package.json",
+            r#"{"name":"@react-three/fiber","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/@react-three/fiber/index.js",
+            "exports.Canvas = function Canvas() { return null; };\n",
+        ),
+    ]);
+    let server = app.serve().await;
+    assert!(
+        server.built.plugin_host.is_none(),
+        "the plugin's work is oj's: no host"
+    );
+    let client = server.text("/src/Scene.jsx").await;
+    assert!(
+        client.contains("__ojcjs"),
+        "the module took the interop rewrite (its import is what names react-three):\n{client}"
+    );
+    assert!(
+        !client.contains("data-tsd-source"),
+        "a react-three file is left alone on the client, its import rewritten or not:\n{client}"
+    );
+    let ssr = server
+        .text(&format!(
+            "/@ssr-module?id={}",
+            app.root.join("src/Scene.jsx").display()
+        ))
+        .await;
+    assert!(
+        !ssr.contains("data-tsd-source"),
+        "and on the server:\n{ssr}"
+    );
+    let module = server.text("/src/App.jsx").await;
+    assert!(
+        module.contains("\"data-tsd-source\": \"/src/App.jsx:1:26\""),
+        "the sibling with no such import is tagged:\n{module}"
+    );
+}
+
+/// The plugin's filter leaves `node_modules`, `dist` and `build` alone by the
+/// path from the root (the cwd under an editor): an app whose root sits under
+/// a `build` directory is tagged, on the client and on the server, and its
+/// own `dist` is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_under_a_build_directory_is_tagged_and_its_own_dist_left_alone() {
+    crate::require_fixture!("react");
+    let outer = App::new(&[]);
+    let nested: Vec<(String, String)> = files("export default {};\n")
+        .into_iter()
+        .map(|(rel, body)| (format!("build/app/{rel}"), body))
+        .collect();
+    let refs: Vec<(&str, &str)> = nested
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    outer.write(&refs);
+    outer.write(&[
+        ("build/app/dist/Lib.jsx", "export const Lib = () => <em>lib</em>;\n"),
+        (
+            "build/app/src/main.js",
+            "import { App } from \"./App.jsx\";\nimport { Lib } from \"../dist/Lib.jsx\";\nwindow.__APP = [App, Lib];\n",
+        ),
+    ]);
+    let app = App {
+        root: outer.root.join("build/app"),
+    };
+    // The JSX runtime under the nested root itself.
+    app.link_fixture("react");
+    let mut dev = app.dev();
+    dev.source_tags = true;
+    let server = crate::serve(dev).await;
+    let module = server.text("/src/App.jsx").await;
+    assert!(
+        module.contains("\"data-tsd-source\": \"/src/App.jsx:1:26\"")
+            && module.contains("\"data-tsd-source\": \"/src/App.jsx:1:45\""),
+        "a root under `build` is no reason to leave its files alone:\n{module}"
+    );
+    let ssr = server
+        .text(&format!(
+            "/@ssr-module?id={}",
+            app.root.join("src/App.jsx").display()
+        ))
+        .await;
+    assert!(
+        ssr.contains("\"data-tsd-source\": \"/src/App.jsx:1:26\""),
+        "on the server too:\n{ssr}"
+    );
+    let lib = server.text("/dist/Lib.jsx").await;
+    assert!(
+        lib.contains("\"em\"") && !lib.contains("data-tsd-source"),
+        "the app's own `dist` is left alone, as the plugin's filter leaves it:\n{lib}"
+    );
+}
+
+/// An edit that adds an element above the others: the new element is tagged
+/// at its position and the others at theirs, on the client module and on the
+/// server's, which must agree for hydration after the update.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_that_adds_an_element_tags_it_on_the_client_and_the_server() {
+    crate::require_fixture!("react");
+    let app = app("export default {};\n");
+    let mut dev = app.dev();
+    dev.source_tags = true;
+    let server = crate::serve(dev).await;
+    let ssr_url = format!("/@ssr-module?id={}", app.root.join("src/App.jsx").display());
+    let before = "\"data-tsd-source\": \"/src/App.jsx:1:26\"";
+    assert!(server.text("/src/App.jsx").await.contains(before));
+    assert!(server.text(&ssr_url).await.contains(before));
+
+    // `<p` at column 27 of the new first line; the old line's elements move
+    // to line 2, columns kept.
+    let edited = format!("export const Note = () => <p>new</p>;\n{APP_JSX}");
+    app.write(&[("src/App.jsx", &edited)]);
+    let wanted = [
+        "\"data-tsd-source\": \"/src/App.jsx:1:27\"",
+        "\"data-tsd-source\": \"/src/App.jsx:2:26\"",
+        "\"data-tsd-source\": \"/src/App.jsx:2:45\"",
+    ];
+    let current = |module: &str| wanted.iter().all(|tag| module.contains(tag));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let client = server.text("/src/App.jsx").await;
+        let ssr = server.text(&ssr_url).await;
+        if current(&client) && current(&ssr) {
+            assert!(
+                !client.contains(before) && !ssr.contains(before),
+                "no stale tag:\n{client}\n{ssr}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the tags follow the edit on both sides:\nclient:\n{client}\nserver:\n{ssr}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}

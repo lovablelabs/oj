@@ -1503,7 +1503,11 @@ impl CompileJob {
                     chain.push(tagged.map_json(&self.file.to_string_lossy(), &self.source));
                     maps = Some(chain);
                     interopped = interop(&tagged.code).or(Some(tagged.code));
+                    // Tagged: the compile's pass would find nothing to do.
+                    opts.source_tags = None;
                 }
+                // No text form (a name the form cannot quote, a parse the
+                // plugin's would also refuse): the compile's pass stands.
             }
         }
         oj_compiler::compile_module_with_maps(
