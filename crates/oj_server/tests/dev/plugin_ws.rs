@@ -7,6 +7,8 @@
 //! `/__ws` and on a root-dialed vite-hmr socket, over real sockets so hmr.rs's
 //! accept and client message routing run.
 
+use std::time::Duration;
+
 use serde_json::json;
 
 use crate::listen::{close, custom_event, echoed_protocol, next_frame, send_custom};
@@ -69,4 +71,86 @@ async fn plugin_ws_connection_and_custom_event_round_trip() {
         "plugin ws relay round-trips over the vite-hmr socket"
     );
     close(vws).await;
+}
+
+/// Vite's notifyListeners settles each listener apart: one `hot.on` listener
+/// throwing costs the others nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_throwing_hot_on_listener_does_not_cost_the_next_one_the_frame() {
+    if crate::browser::skip() {
+        return;
+    }
+    let app = App::new(&[
+        ("package.json", r#"{"name":"ws-app","version":"1.0.0"}"#),
+        ("oj.plugins.mjs", PLUGINS),
+        (
+            "src.js",
+            "import { createHotContext } from \"/@vite/client\";\nconst hot = createHotContext(\"/src.js\");\nwindow.__first = false; window.__second = false;\nhot.on(\"server:pong\", () => { window.__first = true; throw new Error(\"first listener\"); });\nhot.on(\"server:pong\", () => { window.__second = true; });\nwindow.__hot = hot;\nwindow.__READY = true;\n",
+        ),
+        (
+            "index.html",
+            r#"<!doctype html><html><head><title>t</title></head><body><script type="module" src="/src.js"></script></body></html>"#,
+        ),
+    ]);
+    let server = app.serve().await;
+    let listening = server.listen().await;
+    let page =
+        crate::browser::Page::open(&format!("http://127.0.0.1:{}/", listening.addr.port())).await;
+    page.wait_for("window.__READY === true", Duration::from_secs(20))
+        .await;
+    // The socket opens in its own time: ask until the reply came.
+    for _ in 0..50 {
+        page.eval::<bool>("(window.__hot.send('client:ping', { n: 1 }), true)")
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if page.eval::<bool>("window.__first === true").await {
+            break;
+        }
+    }
+    assert!(
+        page.eval::<bool>("window.__first === true").await,
+        "the reply never came"
+    );
+    assert!(
+        page.eval::<bool>("window.__second === true").await,
+        "the second listener lost the frame to the first's throw"
+    );
+    page.close().await;
+}
+
+/// Vite's transport awaits the connection: a `hot.send` from a module that
+/// evaluates before the socket opened still reaches the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hot_send_from_module_evaluation_waits_for_the_socket() {
+    if crate::browser::skip() {
+        return;
+    }
+    let app = App::new(&[
+        ("package.json", r#"{"name":"ws-app","version":"1.0.0"}"#),
+        ("oj.plugins.mjs", PLUGINS),
+        (
+            "src.js",
+            "import { createHotContext } from \"/@vite/client\";\nconst hot = createHotContext(\"/src.js\");\nhot.on(\"server:pong\", (d) => { window.__pong = d; });\nhot.send(\"client:ping\", { early: true });\nwindow.__READY = true;\n",
+        ),
+        (
+            "index.html",
+            r#"<!doctype html><html><head><title>t</title></head><body><script type="module" src="/src.js"></script></body></html>"#,
+        ),
+    ]);
+    let server = app.serve().await;
+    let listening = server.listen().await;
+    let page =
+        crate::browser::Page::open(&format!("http://127.0.0.1:{}/", listening.addr.port())).await;
+    page.wait_for("window.__READY === true", Duration::from_secs(20))
+        .await;
+    assert!(
+        page.poll(
+            "window.__pong && window.__pong.echo && window.__pong.echo.early === true",
+            Duration::from_secs(5)
+        )
+        .await,
+        "the early send was dropped: {:?}",
+        page.console()
+    );
+    page.close().await;
 }

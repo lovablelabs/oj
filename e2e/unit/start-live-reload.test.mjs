@@ -1286,3 +1286,18 @@ test("a marked tag's socket dials with hmr=page, an unmarked one's does not", ()
   });
   assert.doesNotMatch(plain.url, /hmr=page/);
 });
+
+test("a frame the dev client left in the outbox before this script ran goes out once the socket opens, after oj:client", () => {
+  const frame = {
+    type: "custom",
+    event: "vite:forward-console",
+    data: { type: "log", data: { level: "error", message: "early" } },
+  };
+  const { log, open } = loadPage({ bus: { outbox: [frame] } });
+  assert.deepEqual(log, []);
+  open();
+  assert.deepEqual(JSON.parse(JSON.stringify(log)), [
+    ["send", { type: "oj:client", id: "c1" }],
+    ["send", frame],
+  ]);
+});

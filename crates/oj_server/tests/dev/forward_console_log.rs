@@ -357,3 +357,76 @@ async fn an_unhandled_rejection_is_logged_and_console_log_only_when_the_config_n
     );
     page.close().await;
 }
+
+/// Vite's formatConsoleArgs prints a cycle as `[Circular]` inside the object
+/// and keeps a BigInt's `n` under `%s`; this client prints JSON-shaped, and
+/// neither may collapse to `[object Object]` or lose the `n`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cyclic_argument_and_a_bigint_under_s_are_forwarded_whole() {
+    if crate::browser::skip() {
+        return;
+    }
+    let app = App::new(&files());
+    app.write(&[(
+        "src/main.js",
+        "const c = { a: 1 }; c.self = c;\nconsole.error(\"cyc\", c);\nconsole.error(\"%s\", 10n);\nconsole.error(\"fn\", function named() {});\nwindow.__READY = true;\n",
+    )]);
+    let log = app.root.join("forward-console.jsonl");
+    let server = logging(&app, &log).await;
+    let listening = server.listen().await;
+    let page =
+        crate::browser::Page::open(&format!("http://127.0.0.1:{}/", listening.addr.port())).await;
+    page.wait_for("window.__READY === true", Duration::from_secs(20))
+        .await;
+    let lines = lines_at(&log, 3).await;
+    let messages: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| l["data"]["message"].as_str())
+        .collect();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.starts_with("cyc ") && m.contains("[Circular]") && m.contains("\"a\":1")),
+        "{messages:?}"
+    );
+    assert!(messages.iter().any(|m| *m == "10n"), "{messages:?}");
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.starts_with("fn ") && m.contains("[Function: named]")),
+        "{messages:?}"
+    );
+    page.close().await;
+}
+
+/// Vite's truncateConsoleMessage never splits a surrogate pair. A message
+/// cut inside one is not a JSON string the server can read: the line must
+/// still arrive, shortened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_cut_at_the_cap_inside_a_surrogate_pair_still_arrives() {
+    if crate::browser::skip() {
+        return;
+    }
+    let app = App::new(&files());
+    app.write(&[(
+        "src/main.js",
+        "console.error(\"x\".repeat(4095) + \"\\u{1F600}\");\nwindow.__READY = true;\n",
+    )]);
+    let log = app.root.join("forward-console.jsonl");
+    let server = logging(&app, &log).await;
+    let listening = server.listen().await;
+    let page =
+        crate::browser::Page::open(&format!("http://127.0.0.1:{}/", listening.addr.port())).await;
+    page.wait_for("window.__READY === true", Duration::from_secs(20))
+        .await;
+    let lines = lines_at(&log, 1).await;
+    assert_eq!(lines[0]["data"]["level"], "error", "{}", lines[0]);
+    let message = lines[0]["data"]["message"].as_str().unwrap();
+    assert!(message.starts_with("xxxx"), "{message}");
+    assert!(message.ends_with('…'), "shortened, and said so: {message}");
+    assert!(
+        !message.contains('\u{FFFD}'),
+        "a replacement char where the pair was split: {message}"
+    );
+    page.close().await;
+}

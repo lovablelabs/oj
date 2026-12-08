@@ -15,9 +15,18 @@ const wsToken = __WS_TOKEN__;
 const forwardConsole = __FORWARD_CONSOLE__;
 
 const customListeners = new Map();
+// Each listener on its own, as Vite's notifyListeners settles them apart: one
+// that throws costs the next one nothing.
 function emit(event, data) {
   const set = customListeners.get(event);
-  if (set) for (const cb of [...set]) cb(data);
+  if (!set) return;
+  for (const cb of [...set]) {
+    try {
+      cb(data);
+    } catch (err) {
+      console.error(`[oj] hot.on("${event}") listener:`, err);
+    }
+  }
 }
 
 export function createHotContext(ownerId) {
@@ -71,12 +80,9 @@ export function createHotContext(ownerId) {
       const data = { path: id, message, firstInvalidatedBy };
       emit("vite:invalidate", data);
       console.warn(`[oj] ${id} invalidated${message ? ": " + message : ""}`);
-      const live = liveSocket();
-      if (live) {
-        live.send(JSON.stringify({ type: "custom", event: "vite:invalidate", data }));
-      } else {
-        location.reload();
-      }
+      // On a Start page the frame takes Start's socket (sendCustom); with no
+      // socket at all the page reloads itself, as Vite's does when disconnected.
+      if (!sendCustom("vite:invalidate", data)) location.reload();
     },
     on(event, cb) {
       if (!customListeners.has(event)) customListeners.set(event, new Set());
@@ -87,8 +93,11 @@ export function createHotContext(ownerId) {
       customListeners.get(event)?.delete(cb);
     },
     send(event, payload) {
-      // On a Start page, through Start's socket, as `on` hears through it.
-      sendCustom(event, payload);
+      // On a Start page, through Start's socket, as `on` hears through it; on a
+      // plain page before its socket opened, kept for the open (Vite awaits it).
+      if (!sendCustom(event, payload) && customQueue.length < 100) {
+        customQueue.push(JSON.stringify({ type: "custom", event, data: payload }));
+      }
     },
   };
 }
@@ -347,6 +356,8 @@ function liveSocket() {
 // opens — a page-boot error predates it — and are budgeted so a render loop
 // cannot flood the socket.
 const forwardQueue = [];
+// `hot.send` frames from before the socket opened, sent at the open.
+const customQueue = [];
 let forwardSpent = 0;
 let forwardWindow = Date.now();
 function forwardSend(data) {
@@ -398,15 +409,57 @@ function forwardError(type, error) {
   });
 }
 
+// JSON-shaped (as this client always printed), with Vite's prettyFormat's
+// markers where JSON has none: a reference seen again as "[Circular]", a
+// function as "[Function: name]", a BigInt with its "n", and nothing below a
+// depth of 3 ("[Object]", "[Array]"), so a cyclic React element or a store
+// prints as a line rather than as "[object Object]" or the whole graph.
+function consoleSafe(value, seen, depth) {
+  if (typeof value === "bigint") return value + "n";
+  if (typeof value === "function") return `[Function: ${value.name || "anonymous"}]`;
+  if (typeof value === "symbol") return String(value);
+  if (typeof value === "undefined") return "undefined";
+  if (value === null || typeof value !== "object") return value;
+  if (value instanceof Error) return value.stack || String(value);
+  if (seen.has(value)) return "[Circular]";
+  if (depth >= 3) return Array.isArray(value) ? "[Array]" : "[Object]";
+  if (typeof value.toJSON === "function") return consoleSafe(value.toJSON(), seen, depth);
+  seen.add(value);
+  let out;
+  if (Array.isArray(value)) {
+    out = value.map((item) => consoleSafe(item, seen, depth + 1));
+  } else {
+    out = {};
+    for (const key of Object.keys(value)) {
+      try {
+        out[key] = consoleSafe(value[key], seen, depth + 1);
+      } catch {
+        out[key] = "[Throws]";
+      }
+    }
+  }
+  seen.delete(value);
+  return out;
+}
 function stringifyConsoleArg(arg) {
   if (typeof arg === "string") return arg;
   if (typeof arg === "bigint") return arg + "n";
   if (arg instanceof Error) return arg.stack || String(arg);
   try {
-    return JSON.stringify(arg) ?? String(arg);
+    return JSON.stringify(consoleSafe(arg, new Set(), 0)) ?? String(arg);
   } catch {
     return String(arg);
   }
+}
+
+// At most `max` UTF-16 units, never cut inside a surrogate pair: a lone half
+// is no JSON string the server reads, and the whole event would be lost.
+function clipMessage(text, max) {
+  if (text.length <= max) return text;
+  let end = max;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return text.slice(0, end) + "…";
 }
 
 // A compact take on Vite's formatConsoleArgs: the leading format string's
@@ -421,6 +474,7 @@ function formatConsoleArgs(args) {
     const arg = args[i++];
     switch (spec) {
       case "%s":
+        if (typeof arg === "bigint") return arg + "n";
         return typeof arg === "object" && arg != null ? stringifyConsoleArg(arg) : String(arg);
       case "%d":
         if (typeof arg === "bigint") return arg + "n";
@@ -453,7 +507,7 @@ if (forwardConsole && forwardConsole.enabled) {
       // throwing toString): a wrapped console must never throw where the
       // stock one did not (Vite contains the same throws in sendLog's try).
       try {
-        forwardSend({ type: "log", data: { level, message: formatConsoleArgs(args).slice(0, 4096) } });
+        forwardSend({ type: "log", data: { level, message: clipMessage(formatConsoleArgs(args), 4096) } });
       } catch {}
     };
   }
@@ -576,7 +630,7 @@ async function runExecute(payload) {
     };
   }
   data.duration_ms = Math.round(performance.now() - started);
-  // A value past the server's cap (1 MiB as JSON) is refused there; one the
+  // A value past the server's cap (512 KiB as JSON) is refused there; one the
   // socket would not carry at all is answered as a failure here, since
   // `send` does not throw on size.
   let frame;
@@ -626,7 +680,7 @@ function reportHmrFailure(path, error) {
       JSON.stringify({
         type: "custom",
         event: "oj:hmr-result",
-        data: { ok: false, path, error: String(error).slice(0, 4096) },
+        data: { ok: false, path, error: clipMessage(String(error), 4096) },
       }),
     );
   }
@@ -717,6 +771,7 @@ function connect() {
     hadConnection = true;
     emit("vite:ws:connect", { webSocket: ws });
     for (const frame of forwardQueue.splice(0)) ws.send(frame);
+    for (const frame of customQueue.splice(0)) ws.send(frame);
     console.log("[oj] dev server connected");
   });
   ws.addEventListener("close", () => {

@@ -1136,7 +1136,8 @@ pub(crate) async fn hmr_flush(State(state): State<Arc<ServerState>>) -> Response
 /// Whether a flush reloads the pages for sure: it released something under
 /// the full-reload gate. The granular gate applies changes in place, and a
 /// reload it still holds (Start holds every batch as one until the run
-/// decides) reaches the pages as a frame the socket marks on its own.
+/// decides, and the run may end in a patch) reaches the pages as a frame the
+/// socket marks on its own; a snippet in between runs in the page as it is.
 pub(crate) fn flush_reloads_pages(held_reload: bool, count: usize, full_reload: bool) -> bool {
     full_reload && (held_reload || count > 0)
 }
@@ -1155,6 +1156,9 @@ pub(crate) async fn hmr_gate_status(
     if let Some(bridge) = &state.viewer_bridge {
         if crate::runtime_env::local_caller(&headers) {
             status["viewerCount"] = bridge.viewer_count().into();
+            // Connections so far: a page that reloads leaves the count where it
+            // was and moves this, so a tool tells a page back from one that stayed.
+            status["connectionSeq"] = bridge.connection_seq().into();
         }
     }
     js_response_json(status)
@@ -2062,6 +2066,24 @@ mod ping_tests {
 mod gate_tests {
     use super::*;
     use crate::Baseline::Flushed;
+    /// A flush marks the pages only when it reloads them for sure: under the
+    /// full-reload gate, for anything it released. A held reload under the
+    /// granular gate may still end in a patch (Start decides per run), so the
+    /// socket marks it when the reload frame goes out, not the flush.
+    #[test]
+    fn a_flush_marks_the_pages_only_under_the_full_reload_gate() {
+        assert!(flush_reloads_pages(true, 0, true));
+        assert!(flush_reloads_pages(false, 2, true));
+        assert!(
+            !flush_reloads_pages(true, 0, false),
+            "a held reload Start may patch"
+        );
+        assert!(
+            !flush_reloads_pages(false, 2, false),
+            "changes applied in place"
+        );
+        assert!(!flush_reloads_pages(false, 0, true), "nothing released");
+    }
 
     fn gate() -> HmrGate {
         HmrGate {

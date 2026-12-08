@@ -224,7 +224,7 @@
   bus.send = send;
   // `import.meta.hot.send`: one sent before the socket opens waits for it.
   const outbox = (bus.outbox ??= []);
-  bus.post = (msg) => send(msg) || outbox.push(msg);
+  bus.post = (msg) => send(msg) || (outbox.length < 100 && outbox.push(msg));
   // oj's dev client beside this one: its forwardConsole and the viewer
   // bridge's runner, their frames carried by this socket (page-client.js
   // marks the document as Start's first, so it opens no socket of its own).

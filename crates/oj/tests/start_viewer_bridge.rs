@@ -534,3 +534,80 @@ window.WebSocket = class extends OjWebSocket {
     page.close().await;
     viewers_at(&dev, 0).await;
 }
+
+/// Vite: `hot.send` reaches the server's listeners and no page, the sender
+/// included. On a Start page it travels Start's socket, which fans out nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_tabs_hot_send_reaches_no_tab_not_even_itself() {
+    let Some(app) = app("viewer-bridge-fanout") else {
+        return;
+    };
+    if browser::skip() {
+        return;
+    }
+    let dev = Server::oj_dev_with_args(&app.0, &["--viewer-bridge"], &[]);
+    let a = open_mounted(&dev).await;
+    let b = open_mounted(&dev).await;
+    viewers_at(&dev, 2).await;
+    a.eval::<bool>("(window.__sender = true, true)").await;
+    let (_, out) = post_json(
+        &dev,
+        "/__oj/execute",
+        r#"{"code":"window.__heard = []; const m = await import('/@vite/client'); window.__hot = m.createHotContext('/probe.js'); window.__hot.on('app:x', (d) => window.__heard.push(d)); return true","timeout_ms":5000}"#,
+    );
+    assert_eq!(out["responded_count"], 2, "{out}");
+    let (_, out) = post_json(
+        &dev,
+        "/__oj/execute",
+        r#"{"code":"if (window.__sender) window.__hot.send('app:x', { from: 'a' }); return true","timeout_ms":5000}"#,
+    );
+    assert_eq!(out["responded_count"], 2, "{out}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (_, out) = post_json(
+        &dev,
+        "/__oj/execute",
+        r#"{"code":"return window.__heard","timeout_ms":5000}"#,
+    );
+    assert_eq!(out["responded_count"], 2, "{out}");
+    for r in out["results"].as_array().unwrap() {
+        assert_eq!(
+            r["value"],
+            serde_json::json!([]),
+            "a tab heard a tab: {out}"
+        );
+    }
+    a.close().await;
+    b.close().await;
+}
+
+/// Vite's `invalidate()` sends `vite:invalidate` and leaves the reload to the
+/// server. On a Start page the dev client has no socket of its own: the frame
+/// must take Start's, not reload the page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dev_client_invalidate_on_a_start_page_does_not_reload_it() {
+    let Some(app) = app("viewer-bridge-invalidate") else {
+        return;
+    };
+    if browser::skip() {
+        return;
+    }
+    let dev = Server::oj_dev_with_args(&app.0, &["--viewer-bridge"], &[]);
+    let page = open_mounted(&dev).await;
+    viewers_at(&dev, 1).await;
+    page.eval::<bool>("(window.__mark = 'kept', true)").await;
+    let (_, out) = post_json(
+        &dev,
+        "/__oj/execute",
+        r#"{"code":"const m = await import('/@vite/client'); m.createHotContext('/probe.js').invalidate('from test'); return true","timeout_ms":5000}"#,
+    );
+    assert_eq!(out["responded_count"], 1, "{out}");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        page.eval::<serde_json::Value>("window.__mark ?? null")
+            .await,
+        "kept",
+        "the page reloaded:\n{}",
+        dev.output()
+    );
+    page.close().await;
+}

@@ -28,8 +28,9 @@ pub const EXECUTE_RESULT_EVENT: &str = "oj:execute-result";
 
 pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024;
 /// A page's answer value, as JSON, at most: past it the page's answer is a
-/// `TooLarge` failure (the socket's own frame limit is far above).
-const MAX_VALUE_BYTES: usize = 1024 * 1024;
+/// `TooLarge` failure. Under the 1 MiB a tool typically reads of the whole
+/// answer, with the envelope's room (the socket's own frame limit is far above).
+const MAX_VALUE_BYTES: usize = 512 * 1024;
 const MAX_CODE_CHARS: usize = 50 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 1500;
 const MAX_TIMEOUT_MS: u64 = 5000;
@@ -172,6 +173,12 @@ impl ViewerBridge {
     /// The pages connected now.
     pub fn viewer_count(&self) -> usize {
         self.viewers.lock().unwrap().len()
+    }
+
+    /// How many pages have connected so far: a page that reloads leaves the
+    /// count where it was and moves this.
+    pub fn connection_seq(&self) -> u64 {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The pages told to reload and not yet replaced (a test's window on the marks).
