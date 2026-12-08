@@ -168,15 +168,9 @@ impl Plugin for RefreshTransform {
         {
             return Ok(None);
         }
-        let (code, map) = oj_compiler::transform_for_bundle_map(
-            Path::new(path),
-            args.code,
-            &self.jsx,
-            true,
-            // The source tags went in ahead (`SourceTagsPre`).
-            None,
-        )
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (code, map) =
+            oj_compiler::transform_for_bundle_map(Path::new(path), args.code, &self.jsx, true)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(Some(HookTransformOutput {
             code: Some(code),
             map: match map {
@@ -323,7 +317,6 @@ mod tests {
             "export function App(): JSX.Element { return <div />; }",
             &oj_compiler::JsxConfig::default(),
             true,
-            None,
         )
         .unwrap();
         assert!(code.contains("$RefreshReg$("), "{code}");
@@ -384,6 +377,15 @@ impl Plugin for SourceTagsPre {
 
     fn register_hook_usage(&self) -> rolldown_plugin::HookUsage {
         rolldown_plugin::HookUsage::Transform
+    }
+
+    // rolldown runs the transforms by group (pre, normal, post), not by the
+    // order they were given: StyleX's reprint is in the pre group, and the
+    // tags go in ahead of it, as on the server.
+    fn transform_meta(&self) -> Option<PluginHookMeta> {
+        Some(PluginHookMeta {
+            order: Some(PluginOrder::Pre),
+        })
     }
 
     async fn transform(

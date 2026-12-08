@@ -1483,20 +1483,27 @@ impl CompileJob {
             opts.source_tags = None;
         }
         // The interop rewrite moves text on a line (its bindings onto the
-        // first statement's, a dynamic import in place), so a module it
-        // rewrites is tagged in its text first, at the source's columns, as
-        // the server tags it; the tags' map is the last before the compile's.
+        // first statement's, a dynamic import in place) and keeps every line's
+        // number. A module whose rewritten lines hold an element is tagged in
+        // its text first, at the source's columns, as the server tags it (the
+        // tags' map is the last before the compile's); any other is tagged by
+        // the compile's own pass over the rewritten text, where every element
+        // keeps its line and column. The react-three rule is asked of the
+        // source as written: the rewrite moves the imports it looks for.
         let mut maps = None;
-        if interopped.is_some() {
-            if let Some(tagged) = opts
-                .source_tags
-                .as_deref()
-                .and_then(|tags| oj_compiler::source_tags::tag_text(&self.source, &self.file, tags))
+        if let (Some(rewritten), Some(tags)) = (interopped.as_deref(), opts.source_tags.clone()) {
+            if oj_compiler::source_tags::leaves_text(&self.source, &tags) {
+                opts.source_tags = None;
+            } else if oj_compiler::source_tags::rewrite_may_move_an_element(&self.source, rewritten)
             {
-                let mut chain = self.plugin_maps.clone();
-                chain.push(tagged.map_json(&self.file.to_string_lossy(), &self.source));
-                maps = Some(chain);
-                interopped = interop(&tagged.code).or(Some(tagged.code));
+                if let Some(tagged) =
+                    oj_compiler::source_tags::tag_text(&self.source, &self.file, &tags)
+                {
+                    let mut chain = self.plugin_maps.clone();
+                    chain.push(tagged.map_json(&self.file.to_string_lossy(), &self.source));
+                    maps = Some(chain);
+                    interopped = interop(&tagged.code).or(Some(tagged.code));
+                }
             }
         }
         oj_compiler::compile_module_with_maps(

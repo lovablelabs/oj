@@ -89,7 +89,9 @@ static REACT_THREE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Whether the plugin's transform filter lets a file through (an id under
-/// `node_modules`, `dist` or `build` is excluded, wherever in the path).
+/// `node_modules`, `dist` or `build` is excluded). Asked of the path as the
+/// attribute names it, so a root that sits under such a directory is no
+/// reason to leave its files alone.
 fn tags_file(path: &str) -> bool {
     !path.contains("node_modules") && !path.contains("/dist/") && !path.contains("/build/")
 }
@@ -106,17 +108,45 @@ fn location(root: &Path, path: &Path) -> String {
 
 /// Whether `tags` apply to the file at `path` with `source_text` at all.
 fn applies(source_text: &str, path: &Path, tags: &SourceTags) -> bool {
-    let shown = path.to_string_lossy();
-    let shown = match shown.contains('\\') {
-        true => std::borrow::Cow::Owned(shown.replace('\\', "/")),
-        false => shown,
-    };
-    tags_file(&shown)
+    tags_file(&location(&tags.root, path))
         && !tags
             .exclude
             .as_ref()
             .is_some_and(|dir| path.starts_with(dir))
         && !(tags.ignore_react_three && REACT_THREE.is_match(source_text))
+}
+
+/// Whether `tags` leave the file alone for what it uses (react-three-fiber),
+/// asked of its text as the author wrote it: a rewrite that moved its imports
+/// (the CJS interop's) no longer shows the plugin's pattern.
+pub fn leaves_text(source_text: &str, tags: &SourceTags) -> bool {
+    tags.ignore_react_three && REACT_THREE.is_match(source_text)
+}
+
+/// Whether a rewrite that keeps every line's number (the CJS interop's: a
+/// statement replaced in place, the bindings on the first line) may have
+/// moved an element: a line it changed holds what starts a tag. When it did
+/// not, the AST pass over the rewritten text finds every element at its
+/// source line and column, and the text form's second parse is spared.
+pub fn rewrite_may_move_an_element(source_text: &str, rewritten: &str) -> bool {
+    let (mut before, mut after) = (source_text.split('\n'), rewritten.split('\n'));
+    loop {
+        match (before.next(), after.next()) {
+            (None, None) => return false,
+            (Some(was), Some(now)) if was == now || !starts_a_tag(was) => {}
+            // A changed line with a tag on it, or a line count that differs.
+            _ => return true,
+        }
+    }
+}
+
+fn starts_a_tag(line: &str) -> bool {
+    line.match_indices('<').any(|(at, _)| {
+        line[at + 1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+    })
 }
 
 /// Tags the program's JSX elements on the AST. Returns how many were tagged.
@@ -165,6 +195,8 @@ struct Insertion {
     column: u32,
     /// UTF-16 length of what went in.
     len: u32,
+    /// Its length in bytes: the walk over the generated text is by byte.
+    bytes: u32,
 }
 
 impl Tagged {
@@ -190,7 +222,7 @@ impl Tagged {
                     insertions.next_if(|i| i.line == line && i.column + shifted == col)
                 {
                     emit(line, col, line, insertion.column);
-                    at += insertion.len as usize;
+                    at += insertion.bytes as usize;
                     col += insertion.len;
                     shifted += insertion.len;
                     after_insertion = true;
@@ -277,6 +309,11 @@ pub fn tag_text(source_text: &str, path: &Path, tags: &SourceTags) -> Option<Tag
         return None;
     }
     let file = location(&tags.root, path);
+    // The text form writes the file between double quotes, unescaped, as the
+    // plugin does; a name with one in it is left alone (the AST form escapes).
+    if file.contains('"') {
+        return None;
+    }
     let mut tagger = Tagger {
         allocator: &allocator,
         source: source_text,
@@ -492,6 +529,7 @@ impl<'a> Tagger<'a, '_> {
                 line: line as u32 - 1,
                 column: column as u32 - 1,
                 len: text.encode_utf16().count() as u32,
+                bytes: text.len() as u32,
             };
             if let Some(insertions) = self.insertions.as_mut() {
                 insertions.push((insertion, text));
@@ -1136,6 +1174,101 @@ mod tests {
             tagged(source, "bom.jsx", &app()),
             pairs(&[("a", "/bom.jsx:1:17"), ("b", "/bom.jsx:2:17")])
         );
+    }
+
+    #[test]
+    fn the_text_forms_map_walks_an_insertion_by_its_bytes() {
+        // A file name outside ASCII: the insertion is longer in bytes than in
+        // UTF-16 units, and the walk after it must not land inside a character.
+        let source = "const A = () => <div><i /></div>;\n";
+        let path = Path::new("/app/src/コンポーネント.tsx");
+        let tagged = tag_text(source, path, &app()).unwrap();
+        assert!(
+            tagged
+                .code
+                .contains("<div data-tsd-source=\"/src/コンポーネント.tsx:1:17\">"),
+            "{}",
+            tagged.code
+        );
+        let json = tagged.map_json("/app/src/コンポーネント.tsx", source);
+        let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
+        let table = map.generate_lookup_table();
+        let col16 = |text: &str, needle: &str| {
+            text[..text.find(needle).unwrap()].encode_utf16().count() as u32
+        };
+        let generated = tagged.code.lines().next().unwrap();
+        for needle in ["<i", "</div>", ";"] {
+            let token = map
+                .lookup_token(&table, 0, col16(generated, needle))
+                .unwrap();
+            assert_eq!(
+                (token.get_src_line(), token.get_src_col()),
+                (0, col16(source, needle)),
+                "{needle} ({json})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rewrite_that_keeps_the_lines_moves_an_element_only_on_a_changed_line_with_one() {
+        let hoisted_above = (
+            "import kit from \"plain-cjs\";\nexport const App = () => <div>{kit.a}</div>;\n",
+            "import __ojcjs from \"/deps/plain-cjs.js\"; const kit = __ojcjs.default;\nexport const App = () => <div>{kit.a}</div>;\n",
+        );
+        assert!(!rewrite_may_move_an_element(
+            hoisted_above.0,
+            hoisted_above.1
+        ));
+        let same_line = (
+            "import kit from \"plain-cjs\"; export const App = () => <div>{kit.a}</div>;\n",
+            "import __ojcjs from \"/deps/plain-cjs.js\"; const kit = __ojcjs.default; export const App = () => <div>{kit.a}</div>;\n",
+        );
+        assert!(rewrite_may_move_an_element(same_line.0, same_line.1));
+        // A comparison passes for a tag: the text form, never an element missed.
+        assert!(rewrite_may_move_an_element(
+            "import a from \"b\"; if (a <b) {}\n",
+            "import __ojcjs from \"b\"; if (a <b) {}\n"
+        ));
+        // A line count that differs moves every later line.
+        assert!(rewrite_may_move_an_element(
+            "import a from \"b\";\nconst el = <div />;\n",
+            "const a = 1;\nimport a from \"b\";\nconst el = <div />;\n"
+        ));
+        assert!(!rewrite_may_move_an_element(
+            "const x = 1;\n",
+            "const x = 1;\n"
+        ));
+    }
+
+    #[test]
+    fn the_filter_reads_the_path_from_the_root_and_a_name_the_text_form_cannot_quote_is_left() {
+        // A root under a `build` directory: its files are tagged, its own
+        // `dist` is not; a file name with a double quote has no text form.
+        let under_build = SourceTags::new("/home/u/build/app");
+        let source = "const A = () => <div />;\n";
+        assert!(tag_text(
+            source,
+            Path::new("/home/u/build/app/src/A.tsx"),
+            &under_build
+        )
+        .is_some());
+        assert!(tag_text(
+            source,
+            Path::new("/home/u/build/app/dist/A.tsx"),
+            &under_build
+        )
+        .is_none());
+        assert!(tag_text(source, Path::new("/app/src/a\"b.tsx"), &app()).is_none());
+        let mut r3f = app();
+        r3f.ignore_react_three = true;
+        assert!(leaves_text(
+            "import { Canvas } from \"@react-three/fiber\";\n",
+            &r3f
+        ));
+        assert!(!leaves_text(
+            "import { Canvas } from \"@react-three/fiber\";\n",
+            &app()
+        ));
     }
 
     #[test]

@@ -381,9 +381,8 @@ pub fn transform_for_bundle(
     source_text: &str,
     jsx: &JsxConfig,
     dev: bool,
-    source_tags: Option<&crate::source_tags::SourceTags>,
 ) -> Result<(String, Option<String>), CompileError> {
-    let (code, map) = transform_for_bundle_map(path, source_text, jsx, dev, source_tags)?;
+    let (code, map) = transform_for_bundle_map(path, source_text, jsx, dev)?;
     Ok((
         code,
         map.map(|map| {
@@ -403,7 +402,6 @@ pub fn transform_for_bundle_map(
     source_text: &str,
     jsx: &JsxConfig,
     dev: bool,
-    source_tags: Option<&crate::source_tags::SourceTags>,
 ) -> Result<(String, Option<oxc_sourcemap::SourceMap<'static>>), CompileError> {
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
     let opts = CompileOptions {
@@ -415,9 +413,6 @@ pub fn transform_for_bundle_map(
     };
     let allocator = Allocator::default();
     let mut program = parse(&allocator, path, source_text, source_type)?;
-    if let (true, Some(tags)) = (dev, source_tags) {
-        crate::source_tags::apply(&allocator, &mut program, source_text, path, tags);
-    }
     let check_emitted = transform(&allocator, path, source_text, &opts, &mut program)?;
     let codegen_options = CodegenOptions {
         source_map_path: Some(path.to_path_buf()),

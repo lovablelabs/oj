@@ -135,3 +135,84 @@ fn the_page_and_the_client_bundle_tag_their_elements_with_the_flag_only() {
         chunks.len()
     );
 }
+
+/// A private copy of the StyleX Start fixture (e2e/fixtures/start-stylex-app)
+/// sharing its installed `node_modules`; None (after saying why) when the
+/// fixture is not installed.
+fn stylex_app(name: &str) -> Option<std::path::PathBuf> {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../e2e/fixtures/start-stylex-app")
+        .canonicalize()
+        .unwrap();
+    if !fixture.join("node_modules/@stylexjs/unplugin").is_dir() {
+        assert!(
+            std::env::var_os("OJ_REQUIRE_FIXTURES").is_none(),
+            "OJ_REQUIRE_FIXTURES is set but the start-stylex-app fixture is not installed"
+        );
+        eprintln!("skipping: npm ci --prefix e2e/fixtures/start-stylex-app");
+        return None;
+    }
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "oj-start-stylex-tags-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            if matches!(
+                entry.file_name().to_str(),
+                Some("node_modules" | "dist" | ".oj-cache")
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            let target = to.join(entry.file_name());
+            if path.is_dir() {
+                copy(&path, &target);
+            } else {
+                std::fs::copy(&path, &target).unwrap();
+            }
+        }
+    }
+    copy(&fixture, &root);
+    std::os::unix::fs::symlink(fixture.join("node_modules"), root.join("node_modules")).unwrap();
+    Some(root)
+}
+
+/// The client bundle runs StyleX's reprint among its transforms; the tags go
+/// in ahead of it, as the page's do, or the two name different columns and
+/// hydration finds attributes the server never rendered.
+#[test]
+fn the_client_bundle_tags_a_stylex_module_where_the_page_does() {
+    let Some(root) = stylex_app("source-tags") else {
+        return;
+    };
+    let server = Server::oj_dev_with_args(&root, &["--source-tags"], &[]);
+    let (status, html) = server.request("GET", "/", &[]);
+    assert_eq!(status, 200, "{html}");
+    let (line, column) = first_tag(&html, "/src/Card.tsx")
+        .unwrap_or_else(|| panic!("the StyleX module's elements are tagged:\n{html}"));
+    let at = text_at(&root.join("src/Card.tsx"), line, column);
+    assert!(
+        at.starts_with('<'),
+        "the page names the source's `<` ({line}:{column}): {at:?}"
+    );
+    let page_tags: Vec<&str> = html
+        .match_indices("data-tsd-source=\"/src/Card.tsx:")
+        .map(|(at, _)| {
+            let value = &html[at + "data-tsd-source=\"".len()..];
+            &value[..value.find('"').unwrap()]
+        })
+        .collect();
+    assert!(page_tags.len() >= 3, "{page_tags:?}");
+    let chunks = client_chunks(&root);
+    for tag in &page_tags {
+        assert!(
+            chunks.contains(&format!("\"data-tsd-source\": \"{tag}\"")),
+            "{tag} is in the client bundle too"
+        );
+    }
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}

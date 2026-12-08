@@ -130,7 +130,7 @@ pub(crate) fn module_code_as_js(id: &str, code: &str, jsx: &oj_compiler::JsxConf
     if !lowers {
         return code.to_string();
     }
-    oj_compiler::transform_for_bundle(Path::new(file), code, jsx, false, None)
+    oj_compiler::transform_for_bundle(Path::new(file), code, jsx, false)
         .map_or_else(|_| code.to_string(), |(js, _)| js)
 }
 
