@@ -685,6 +685,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                     typecheck,
                     mode,
                     runtime_env,
+                    preview_assets: oj_server::PreviewAssets::from_knobs(&oj_env::get().knobs),
                     rolldown,
                 }
                 .run()
