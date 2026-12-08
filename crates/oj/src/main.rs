@@ -108,7 +108,8 @@ enum Command {
         /// rejections, console lines) to a file as JSON lines, created empty
         /// at boot: `--forward-console-log=<path>`, or bare with the file
         /// named by `OJ_FORWARD_CONSOLE_FILE` (which alone turns nothing on).
-        /// Turns forwarding on, over the config, keeping the levels it names.
+        /// Turns forwarding on, over the config, keeping the levels it names
+        /// (`error` and `warn` when it names none: no `console.log` unsaid).
         #[arg(long, value_name = "PATH", num_args = 0..=1, require_equals = true)]
         forward_console_log: Option<Option<PathBuf>>,
     },

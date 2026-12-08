@@ -4625,10 +4625,17 @@ async fn start_route(State(state): State<Arc<StartState>>, req: Request, next: N
                     .get(header::SEC_WEBSOCKET_PROTOCOL)
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|v| v.split(',').any(|p| p.trim() == "oj-hmr"));
+                // Nor is the Start client of a document a worker environment
+                // rendered (`hmr=page` on its dial): the dev client's own socket
+                // is that page's viewer, counted by the inner server.
+                let page_hmr = parts
+                    .uri
+                    .query()
+                    .is_some_and(|q| q.split('&').any(|kv| kv == "hmr=page"));
                 let events = PageEvents {
                     frames: state.ws_tx.subscribe(),
                     to_plugins: Arc::clone(&state.to_plugins),
-                    viewer: if offers_protocol {
+                    viewer: if offers_protocol || page_hmr {
                         None
                     } else {
                         state.client_events.viewer()

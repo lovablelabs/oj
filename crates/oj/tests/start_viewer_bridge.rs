@@ -404,3 +404,69 @@ async fn a_snippet_after_a_granular_flush_runs_at_once_in_the_page_that_stayed()
     );
     page.close().await;
 }
+
+/// Two tabs on a Start app: two viewers, two answers under distinct ids,
+/// each page's own value (answers key on the connection, not the page url).
+#[tokio::test(flavor = "multi_thread")]
+async fn two_start_pages_answer_each_for_itself() {
+    let Some(app) = app("viewer-bridge-two") else {
+        return;
+    };
+    if browser::skip() {
+        return;
+    }
+    let dev = Server::oj_dev_with_args(&app.0, &["--viewer-bridge"], &[]);
+    let first = open_mounted(&dev).await;
+    let second = open_mounted(&dev).await;
+    viewers_at(&dev, 2).await;
+    first.eval::<bool>("(window.__who = 'first', true)").await;
+    second.eval::<bool>("(window.__who = 'second', true)").await;
+    let (status, out) = post_json(
+        &dev,
+        "/__oj/execute",
+        r#"{"code":"return window.__who","timeout_ms":5000}"#,
+    );
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["viewer_count"], 2, "{out}");
+    assert_eq!(out["responded_count"], 2, "{out}\n{}", dev.output());
+    let results = out["results"].as_array().unwrap();
+    let mut values: Vec<&str> = results
+        .iter()
+        .map(|r| r["value"].as_str().unwrap())
+        .collect();
+    values.sort();
+    assert_eq!(values, ["first", "second"], "{out}");
+    assert_ne!(results[0]["viewer_id"], results[1]["viewer_id"], "{out}");
+    first.close().await;
+    viewers_at(&dev, 1).await;
+    second.close().await;
+    viewers_at(&dev, 0).await;
+}
+
+/// `--forward-console-log <path>` (a space) names no file to the flag: the
+/// path is read as the root, and with no variable the boot says so.
+#[test]
+fn a_path_after_a_space_is_not_the_flags_file() {
+    let Some(app) = app("forward-console-space") else {
+        return;
+    };
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_oj"))
+        .args([
+            "dev",
+            "--forward-console-log",
+            app.0.join("logs/by-space.jsonl").to_str().unwrap(),
+            "--port",
+            "0",
+        ])
+        .env_remove("OJ_FORWARD_CONSOLE_FILE")
+        .current_dir(&app.0)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("read as the root"), "{stderr}");
+    assert!(
+        !app.0.join("logs/by-space.jsonl").exists(),
+        "no file was made for it"
+    );
+}

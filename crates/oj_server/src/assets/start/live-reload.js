@@ -237,7 +237,8 @@
   // client's tag): the page runs the client module graph, and the dev client
   // holds its own socket, frames and all; nothing to import, nothing to hand on.
   const ownTag = document.querySelector('script[src*="/@oj-start/live-reload.js"]');
-  if (ownTag && ownTag.getAttribute("data-oj-hmr") === "page") {
+  const pageHmr = !!ownTag && ownTag.getAttribute("data-oj-hmr") === "page";
+  if (pageHmr) {
     withoutDevClient();
   } else {
     try {
@@ -506,6 +507,8 @@
     const query = [];
     if (stamp != null) query.push("g=" + encodeURIComponent(stamp));
     if (hotHas != null) query.push("h=" + hotHas);
+    // The dev client's socket is this page's viewer: this one is not counted.
+    if (pageHmr) query.push("hmr=page");
     ws = new WebSocket(
       (location.protocol === "https:" ? "wss" : "ws") +
         "://" +

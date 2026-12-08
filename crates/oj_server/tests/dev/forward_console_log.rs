@@ -296,3 +296,64 @@ async fn a_pages_console_error_and_uncaught_throw_reach_the_file() {
     );
     page.close().await;
 }
+
+/// The third event kind, and the levels: an unhandled rejection is a line of
+/// its own; `console.log` is not forwarded under the bare flag (error and
+/// warn are the levels unsaid), and is once a config names `log`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unhandled_rejection_is_logged_and_console_log_only_when_the_config_names_it() {
+    if crate::browser::skip() {
+        return;
+    }
+    let main = "window.__READY = true;\nconsole.log(\"quiet-line\");\nconsole.warn(\"warn-line\");\nPromise.reject(new Error(\"boom-rejection\"));\n";
+    let app = App::new(&files());
+    app.write(&[("src/main.js", main)]);
+    let log = app.root.join("forward-console.jsonl");
+    let server = logging(&app, &log).await;
+    let listening = server.listen().await;
+    let page =
+        crate::browser::Page::open(&format!("http://127.0.0.1:{}/", listening.addr.port())).await;
+    page.wait_for("window.__READY === true", Duration::from_secs(20))
+        .await;
+    let lines = lines_at(&log, 2).await;
+    let rejected = lines
+        .iter()
+        .find(|l| l["type"] == "unhandled-rejection")
+        .expect("the rejection's line");
+    assert_eq!(rejected["data"]["message"], "boom-rejection", "{rejected}");
+    assert!(
+        lines.iter().any(|l| l["data"]["level"] == "warn"),
+        "{lines:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        !text.contains("quiet-line"),
+        "console.log is not a default level:\n{text}"
+    );
+    page.close().await;
+
+    let named = App::new(&files());
+    named.write(&[
+        ("src/main.js", main),
+        (
+            "oj.config.json",
+            r#"{"server":{"forwardConsole":{"logLevels":["log"]}}}"#,
+        ),
+    ]);
+    let log = named.root.join("forward-console.jsonl");
+    let server = logging(&named, &log).await;
+    let listening = server.listen().await;
+    let page =
+        crate::browser::Page::open(&format!("http://127.0.0.1:{}/", listening.addr.port())).await;
+    page.wait_for("window.__READY === true", Duration::from_secs(20))
+        .await;
+    let lines = lines_at(&log, 2).await;
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["data"]["level"] == "log" && l["data"]["message"] == "quiet-line"),
+        "the config's level is kept: {lines:?}"
+    );
+    page.close().await;
+}

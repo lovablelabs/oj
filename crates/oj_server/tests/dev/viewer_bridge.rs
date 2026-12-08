@@ -634,3 +634,193 @@ async fn a_worker_running_the_dev_client_is_not_a_viewer() {
     assert_eq!(out["viewer_count"], 1, "{out}");
     assert_eq!(out["timed_out_count"], 0, "{out}");
 }
+
+/// A page (or a worker running the dev client) that sends the `oj:execute`
+/// event itself runs nothing in the other pages: the frame is the bridge's
+/// to send, and a client's copy is dropped, not re-broadcast.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pages_own_execute_frame_reaches_no_other_page() {
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    let listening = server.listen().await;
+    let (mut sender, _) = server.ws(listening.addr, "/__ws", None).await;
+    let (mut other, _) = server.ws(listening.addr, "/__ws", None).await;
+    viewers_at(&server, 2).await;
+    let forged = serde_json::json!({
+        "type": "custom",
+        "event": "oj:execute",
+        "data": { "request_id": "forged", "code": "document.title = 'owned'" },
+    });
+    sender
+        .send(Message::Text(forged.to_string().into()))
+        .await
+        .unwrap();
+    // A frame the pages do see, sent after: the first execute frame the
+    // other page hears is this one, the forged one never arrived.
+    let post = tokio::spawn(execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return 1", "timeout_ms": 500 }),
+    ));
+    let first = frame_matching(&mut other, "the first execute frame", is_execute).await;
+    assert_ne!(first["data"]["request_id"], "forged", "{first}");
+    let (_, out) = post.await.unwrap();
+    assert_eq!(out["viewer_count"], 2, "{out}");
+}
+
+/// The route takes POST alone, and a body over the cap is refused by its
+/// size before it is read as a request: no page hears of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn execute_takes_post_only_and_refuses_an_oversized_body_unread() {
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    assert_eq!(server.get("/__oj/execute").await.status, 405);
+    let body = format!(r#"{{"code":"{}"}}"#, "a".repeat(70 * 1024));
+    let res = execute_with(&server, &body, &[]).await;
+    assert_eq!(res.status, 413, "{}", res.body);
+}
+
+/// A returned value whose graph shares references without cycles (a React
+/// fiber tree's alternates, reachable from any DOM node of a React app): the
+/// answer stays bounded, the page stays, and the socket with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_sharing_references_answers_bounded_and_keeps_the_page() {
+    if crate::browser::skip() {
+        return;
+    }
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    let listening = server.listen().await;
+    let page =
+        crate::browser::Page::open(&format!("http://127.0.0.1:{}/", listening.addr.port())).await;
+    page.wait_for("window.__READY === true", Duration::from_secs(20))
+        .await;
+    viewers_at(&server, 1).await;
+    let (_, before) = execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return 1", "timeout_ms": 5000 }),
+    )
+    .await;
+    let viewer = before["results"][0]["viewer_id"].clone();
+    let code = r#"
+        const make = (d, parent) => { const n = { d, parent, child: null, alternate: null }; if (d < 18) n.child = make(d + 1, n); return n; };
+        const a = make(0, null), b = make(0, null);
+        const link = (x, y) => { x.alternate = y; y.alternate = x; if (x.child) link(x.child, y.child); };
+        link(a, b);
+        return a;
+    "#;
+    let started = tokio::time::Instant::now();
+    let (status, out) = execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": code, "timeout_ms": 5000 }),
+    )
+    .await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["responded_count"], 1, "the page answered: {out}");
+    assert_eq!(out["left_count"], 0, "the page did not reload: {out}");
+    assert!(
+        out["results"][0].to_string().len() < 1024 * 1024,
+        "a bounded answer, not {} bytes",
+        out["results"][0].to_string().len()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    // The same page, on the same socket.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, after) = execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return 2", "timeout_ms": 5000 }),
+    )
+    .await;
+    assert_eq!(
+        after["results"][0]["viewer_id"], viewer,
+        "no reload: {after}"
+    );
+    assert!(page.errors().is_empty(), "page errors: {:?}", page.errors());
+    page.close().await;
+}
+
+/// What the runner makes of the other ways a snippet ends: a promise it
+/// returns rejected, a thrown non-Error, `null` (not the undefined marker),
+/// and one that never settles, which costs only its timeout and leaves the
+/// page answering the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dev_client_reports_a_rejection_a_plain_throw_null_and_outlives_a_hang() {
+    if crate::browser::skip() {
+        return;
+    }
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    let listening = server.listen().await;
+    let page =
+        crate::browser::Page::open(&format!("http://127.0.0.1:{}/", listening.addr.port())).await;
+    page.wait_for("window.__READY === true", Duration::from_secs(20))
+        .await;
+    viewers_at(&server, 1).await;
+    let run = |code: &str, timeout: u64| {
+        execute_over_tcp(
+            listening.addr,
+            serde_json::json!({ "code": code, "timeout_ms": timeout }),
+        )
+    };
+    let (_, out) = run("return Promise.reject(new Error('later'))", 5000).await;
+    assert_eq!(out["results"][0]["ok"], false, "{out}");
+    assert_eq!(out["results"][0]["error"]["message"], "later", "{out}");
+    let (_, out) = run("throw 'plain'", 5000).await;
+    assert_eq!(out["results"][0]["ok"], false, "{out}");
+    assert_eq!(out["results"][0]["error"]["message"], "plain", "{out}");
+    assert!(
+        out["results"][0]["error"]
+            .get("name")
+            .is_none_or(|n| n.is_null()),
+        "{out}"
+    );
+    let (_, out) = run("return null", 5000).await;
+    assert_eq!(out["results"][0]["ok"], true, "{out}");
+    assert_eq!(out["results"][0]["value"], serde_json::Value::Null, "{out}");
+    let started = tokio::time::Instant::now();
+    let (_, out) = run("await new Promise(() => {}); return 'never'", 500).await;
+    assert!(started.elapsed() >= Duration::from_millis(500));
+    assert_eq!(out["viewer_count"], 1, "{out}");
+    assert_eq!(out["responded_count"], 0, "{out}");
+    assert_eq!(out["timed_out_count"], 1, "{out}");
+    // The hung snippet holds nothing: the next one answers.
+    let (_, out) = run("return 'after-hang'", 5000).await;
+    assert_eq!(out["results"][0]["value"], "after-hang", "{out}");
+    assert!(page.errors().is_empty(), "page errors: {:?}", page.errors());
+    page.close().await;
+}
+
+/// A request's frame reaching the page twice (a backlog drained beside a live
+/// delivery) runs the snippet once: `executeHandled` keys on the request id.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_frame_delivered_twice_runs_once() {
+    if crate::browser::skip() {
+        return;
+    }
+    let app = App::new(&files());
+    let server = bridged(&app).await;
+    let listening = server.listen().await;
+    let page =
+        crate::browser::Page::open(&format!("http://127.0.0.1:{}/", listening.addr.port())).await;
+    page.wait_for("window.__READY === true", Duration::from_secs(20))
+        .await;
+    viewers_at(&server, 1).await;
+    let frame = serde_json::json!({
+        "type": "custom", "event": "oj:execute",
+        "data": { "request_id": "exec-twice", "code": "window.__n = (window.__n || 0) + 1; return window.__n" },
+    })
+    .to_string();
+    server.built.reload_tx.send(frame.clone()).unwrap();
+    server.built.reload_tx.send(frame).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, out) = execute_over_tcp(
+        listening.addr,
+        serde_json::json!({ "code": "return window.__n", "timeout_ms": 5000 }),
+    )
+    .await;
+    assert_eq!(out["results"][0]["value"], 1, "ran once: {out}");
+    page.close().await;
+}

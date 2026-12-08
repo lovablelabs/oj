@@ -482,3 +482,27 @@ async fn a_stale_mark_wakes_the_settle_wait_when_it_expires() {
     );
     assert_eq!(out["viewer_count"], 0);
 }
+
+#[test]
+fn an_answer_past_the_value_cap_is_recorded_as_a_failure() {
+    let bridge = bridge();
+    let viewer = bridge.connect();
+    bridge.pending.lock().unwrap().insert(
+        "exec-1".into(),
+        Pending {
+            asked: [viewer.id()].into_iter().collect(),
+            results: Default::default(),
+        },
+    );
+    let big = "x".repeat(MAX_VALUE_BYTES + 1);
+    bridge.record(
+        &viewer,
+        &serde_json::json!({ "request_id": "exec-1", "ok": true, "value": big, "duration_ms": 1 }),
+    );
+    let pending = bridge.pending.lock().unwrap();
+    let result = &pending["exec-1"].results[&viewer.id()];
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["error"]["name"], "TooLarge", "{result}");
+    assert!(result.get("value").is_none(), "{result}");
+    assert!(result.to_string().len() < 4096, "{result}");
+}

@@ -344,6 +344,11 @@ pub(crate) fn handle_client_message(state: &Arc<ServerState>, text: &str, viewer
         }
         return;
     }
+    // A snippet is the bridge's to send: a page (or a worker) that sends the
+    // event itself runs nothing in the other pages.
+    if msg["type"] == "custom" && msg["event"] == viewer_bridge::EXECUTE_EVENT {
+        return;
+    }
     // Vite's client sends `import.meta.hot.invalidate()` as the custom event
     // `vite:invalidate` (`{path, message, firstInvalidatedBy}`).
     if msg["type"] == "custom" && msg["event"] == "vite:invalidate" {
@@ -413,7 +418,7 @@ pub(crate) fn handle_client_message(state: &Arc<ServerState>, text: &str, viewer
     } else if msg["type"] == "custom" && msg["event"] == "vite:forward-console" {
         // One page's console, not app state: handled server-side (logged and
         // recorded) and offered to plugins, never re-broadcast to other clients.
-        ingest_forward_console(state, &msg["data"]);
+        ingest_forward_console(state, &msg["data"], viewer);
         forward_custom_to_host(state, &msg);
     } else if msg["type"] == "custom" && msg["event"] == "oj:hmr-result" {
         ingest_hmr_result(&msg["data"]);
@@ -2270,7 +2275,7 @@ impl ClientEvents {
                     bridge.record(viewer, data);
                 }
             }
-            "vite:forward-console" => ingest_forward_console(&self.state, data),
+            "vite:forward-console" => ingest_forward_console(&self.state, data, viewer),
             "oj:hmr-result" => ingest_hmr_result(data),
             _ => {}
         }

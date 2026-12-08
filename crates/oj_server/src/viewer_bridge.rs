@@ -26,7 +26,10 @@ pub const EXECUTE_PATH: &str = "/__oj/execute";
 pub const EXECUTE_EVENT: &str = "oj:execute";
 pub const EXECUTE_RESULT_EVENT: &str = "oj:execute-result";
 
-const MAX_BODY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024;
+/// A page's answer value, as JSON, at most: past it the page's answer is a
+/// `TooLarge` failure (the socket's own frame limit is far above).
+const MAX_VALUE_BYTES: usize = 1024 * 1024;
 const MAX_CODE_CHARS: usize = 50 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 1500;
 const MAX_TIMEOUT_MS: u64 = 5000;
@@ -257,11 +260,20 @@ impl ViewerBridge {
             "ok": data["ok"],
             "duration_ms": data["duration_ms"],
         });
-        if data["ok"] == true {
-            result["value"] = data
-                .get("value")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
+        let value = data
+            .get("value")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        // A value past the cap is a failure answer, not a payload the tool
+        // (and this server's memory, per request and viewer) has to carry.
+        if data["ok"] == true && value.to_string().len() > MAX_VALUE_BYTES {
+            result["ok"] = serde_json::Value::Bool(false);
+            result["error"] = serde_json::json!({
+                "name": "TooLarge",
+                "message": format!("the value is over {MAX_VALUE_BYTES} bytes as JSON"),
+            });
+        } else if data["ok"] == true {
+            result["value"] = value;
         } else {
             result["error"] = match data.get("error") {
                 Some(error @ serde_json::Value::Object(_)) => error.clone(),

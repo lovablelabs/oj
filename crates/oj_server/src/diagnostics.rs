@@ -68,9 +68,13 @@ fn client_text(s: &str, cap: usize) -> String {
 /// lines. Printed to stderr like Vite's server does, with stack frames
 /// remapped through the served modules' source maps, and recorded as
 /// client-sourced diagnostics.
-pub(crate) fn ingest_forward_console(state: &Arc<ServerState>, data: &serde_json::Value) {
+pub(crate) fn ingest_forward_console(
+    state: &Arc<ServerState>,
+    data: &serde_json::Value,
+    viewer: Option<&crate::viewer_bridge::Viewer>,
+) {
     if let Some(log) = &state.forward_console_log {
-        log.append(data);
+        log.append(data, viewer.map(|v| v.id()));
     }
     match data["type"].as_str() {
         Some(kind @ ("error" | "unhandled-rejection")) => {
@@ -252,7 +256,15 @@ impl ForwardConsoleLog {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let file = std::fs::File::create(path)?;
+        // The file holds whatever the pages log: the owner's to read, no one else's.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
         Ok(Self {
             path: path.to_path_buf(),
             file: Mutex::new(file),
@@ -260,22 +272,28 @@ impl ForwardConsoleLog {
         })
     }
 
-    pub fn append(&self, data: &serde_json::Value) {
+    /// `viewer_id`: the page's connection, as the bridge numbers it, so two
+    /// tabs (or a preview frame) tell apart in the file; absent for a worker.
+    pub fn append(&self, data: &serde_json::Value, viewer_id: Option<u64>) {
         use std::io::Write;
         let received_at = now_millis() as u64;
-        let mut line = serde_json::json!({
-            "type": data["type"],
-            "data": data["data"],
-            "receivedAt": received_at,
-        })
-        .to_string();
+        let line_of = |data: serde_json::Value| {
+            let mut line = serde_json::json!({
+                "type": data["type"],
+                "data": data["data"],
+                "receivedAt": received_at,
+            });
+            if let Some(id) = viewer_id {
+                line["viewerId"] = serde_json::Value::String(id.to_string());
+            }
+            line.to_string()
+        };
+        let mut line = line_of(data.clone());
         if line.len() > FORWARD_CONSOLE_LINE_CAP {
-            line = serde_json::json!({
+            line = line_of(serde_json::json!({
                 "type": data["type"],
                 "data": { "dropped": format!("a line of {} bytes", line.len()) },
-                "receivedAt": received_at,
-            })
-            .to_string();
+            }));
         }
         line.push('\n');
         let written = self.file.lock().unwrap().write_all(line.as_bytes());

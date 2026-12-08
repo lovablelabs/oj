@@ -1980,7 +1980,14 @@ fn build_router(
             .route(HMR_WS_PATH, get(ws_upgrade))
             .route(HMR_FLUSH_PATH, post(hmr_flush))
             .route(HMR_GATE_PATH, get(hmr_gate_status))
-            .route(EXECUTE_PATH, post(viewer_bridge::serve_execute))
+            // The body is bounded before it is read, not after (the caller check
+            // runs on the headers; a refused caller costs no buffering).
+            .route(
+                EXECUTE_PATH,
+                post(viewer_bridge::serve_execute).layer(axum::extract::DefaultBodyLimit::max(
+                    viewer_bridge::MAX_BODY_BYTES,
+                )),
+            )
             .route_layer(axum::middleware::from_fn_with_state(
                 Arc::clone(&state),
                 page_navigation_middleware,

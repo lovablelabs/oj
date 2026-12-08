@@ -87,7 +87,8 @@ export function createHotContext(ownerId) {
       customListeners.get(event)?.delete(cb);
     },
     send(event, payload) {
-      liveSocket()?.send(JSON.stringify({ type: "custom", event, data: payload }));
+      // On a Start page, through Start's socket, as `on` hears through it.
+      sendCustom(event, payload);
     },
   };
 }
@@ -375,7 +376,7 @@ function sendCustom(event, data) {
     // app's import first): its outbox goes out when its socket opens.
     const bus = (globalThis.__ojStartHmr ??= {});
     if (typeof bus.post === "function") bus.post({ type: "custom", event, data });
-    else (bus.outbox ??= []).push({ type: "custom", event, data });
+    else if ((bus.outbox ??= []).length < 100) bus.outbox.push({ type: "custom", event, data });
     return true;
   }
   return false;
@@ -470,39 +471,80 @@ if (forwardConsole && forwardConsole.enabled) {
 // returned or threw. A request is run once however many times its frame
 // arrives; the answer rides the socket under the request's id.
 const executeHandled = new Set();
+// The most a page answers with, as JSON characters: the server caps a value
+// at 1 MiB, and a frame several times that would close the socket instead.
+const EXECUTE_FRAME_MAX = 4 * 1024 * 1024;
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 // What the answer can carry is JSON: a BigInt as its digits, an Error (at
-// any depth) as its name, message and stack, a cycle as "[Circular]" (a
-// reference repeated outside its own ancestors is copied); else its string.
-function jsonSafe(value, ancestors) {
+// any depth) as its name, message and stack, a DOM node as its tag, a cycle
+// or a reference already written as "[Circular]" (a React tree reaches every
+// other node from any one: copying shared references again would double the
+// output per level), else its string. The walk stops at a depth and at a
+// budget of output characters ("[Truncated]"), so a snippet that returns a
+// large graph answers in bounded time and size.
+const EXECUTE_DEPTH_MAX = 20;
+const EXECUTE_OUTPUT_MAX = 256 * 1024;
+function nodeTag(node) {
+  const name = String(node.nodeName || "node").toLowerCase();
+  const id = node.id ? "#" + node.id : "";
+  return "<" + name + id + ">";
+}
+function jsonSafe(value, seen, depth, budget) {
   if (typeof value === "bigint") return value.toString();
   if (value === null || typeof value !== "object") {
     return typeof value === "function" || typeof value === "symbol" ? undefined : value;
   }
   if (value instanceof Error) return { name: value.name, message: value.message, stack: value.stack };
-  if (ancestors.includes(value)) return "[Circular]";
-  if (typeof value.toJSON === "function") return jsonSafe(value.toJSON(), ancestors);
-  ancestors.push(value);
+  if (typeof Node !== "undefined" && value instanceof Node) return nodeTag(value);
+  if (seen.has(value)) return "[Circular]";
+  if (depth >= EXECUTE_DEPTH_MAX || budget.used > EXECUTE_OUTPUT_MAX) return "[Truncated]";
+  if (typeof value.toJSON === "function") return jsonSafe(value.toJSON(), seen, depth, budget);
+  seen.add(value);
   let out;
   if (Array.isArray(value)) {
-    out = value.map((item) => jsonSafe(item, ancestors) ?? null);
+    out = [];
+    for (const item of value) {
+      if (budget.used > EXECUTE_OUTPUT_MAX) {
+        out.push("[Truncated]");
+        break;
+      }
+      budget.used += 1;
+      out.push(jsonSafe(item, seen, depth + 1, budget) ?? null);
+    }
   } else {
     out = {};
     for (const key of Object.keys(value)) {
-      const item = jsonSafe(value[key], ancestors);
-      if (item !== undefined) out[key] = item;
+      if (budget.used > EXECUTE_OUTPUT_MAX) {
+        out["[Truncated]"] = true;
+        break;
+      }
+      budget.used += key.length + 1;
+      let item;
+      try {
+        item = jsonSafe(value[key], seen, depth + 1, budget);
+      } catch {
+        // A getter that throws: its key is left out.
+        continue;
+      }
+      if (item !== undefined) {
+        if (typeof item === "string") budget.used += item.length;
+        out[key] = item;
+      }
     }
   }
-  ancestors.pop();
   return out;
 }
 function serializeExecuteValue(value) {
   if (value === undefined) return { type: "undefined" };
   try {
-    const safe = jsonSafe(value, []);
+    const safe = jsonSafe(value, new Set(), 0, { used: 0 });
     return safe === undefined ? String(value) : safe;
   } catch {
-    return String(value);
+    try {
+      return String(value);
+    } catch {
+      return "[Unserializable]";
+    }
   }
 }
 async function runExecute(payload) {
@@ -529,18 +571,30 @@ async function runExecute(payload) {
     };
   }
   data.duration_ms = Math.round(performance.now() - started);
+  // A value past the server's cap (1 MiB as JSON) is refused there; one the
+  // socket would not carry at all is answered as a failure here, since
+  // `send` does not throw on size.
+  let frame;
   try {
-    sendCustom("oj:execute-result", data);
+    frame = JSON.stringify(data);
   } catch (err) {
-    // The socket would not take the frame (its size, say): a failure answer
-    // in its place, which may fail the same way, rather than silence.
-    sendCustom("oj:execute-result", {
+    frame = null;
+    data = {
       request_id: requestId,
       ok: false,
       error: { name: "SerializationError", message: err instanceof Error ? err.message : String(err) },
       duration_ms: data.duration_ms,
-    });
+    };
   }
+  if (frame && frame.length > EXECUTE_FRAME_MAX) {
+    data = {
+      request_id: requestId,
+      ok: false,
+      error: { name: "TooLarge", message: "the value is over " + EXECUTE_FRAME_MAX + " characters as JSON" },
+      duration_ms: data.duration_ms,
+    };
+  }
+  sendCustom("oj:execute-result", data);
 }
 // A page runs snippets; a worker running this client (it dials with
 // `scope=worker`, and is not counted) has no document to ask about.
@@ -687,7 +741,12 @@ async function lost(ws) {
 // "pending": the document was still parsing, so its tag may yet come.
 if (globalThis.__ojPageClient === "pending") {
   const decide = () => {
-    if (!document.querySelector('script[src*="/@oj-start/live-reload.js"]:not([data-oj-hmr="page"])')) connect();
+    if (!document.querySelector('script[src*="/@oj-start/live-reload.js"]:not([data-oj-hmr="page"])')) {
+      // This client holds the socket after all: its frames go on it, never
+      // through Start's bus.
+      globalThis.__ojPageClient = "";
+      connect();
+    }
   };
   // The mark outlives the parse it was made in: a copy of this client that
   // evaluates after it has no DOMContentLoaded left to wait for.

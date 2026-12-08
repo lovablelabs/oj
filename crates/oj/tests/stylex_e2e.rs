@@ -17,6 +17,7 @@
 #[allow(dead_code)]
 mod browser;
 
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -521,4 +522,75 @@ async fn a_start_build_styles_the_page_with_vites_sheet() {
     drop(server);
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&vite_root);
+}
+/// `--viewer-bridge` on a document a worker environment renders: the page
+/// runs the dev client on its own socket, and Start's live-reload socket is
+/// beside it. One tab is one viewer, and a snippet answers without waiting
+/// out its timeout for a socket that never runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_rendered_document_is_one_viewer_and_answers_at_once() {
+    let Some((parent, root)) = cloudflare_app("start-cf-bridge") else {
+        return;
+    };
+    let server = Server::start(&root, &["dev", "--viewer-bridge"]);
+    let page = Page::open(&server.url()).await;
+    assert_styled(&page).await;
+    // The live-reload tag says the page keeps the dev client's socket.
+    let marked: bool = page
+        .eval(r#"!!document.querySelector('script[src*="/@oj-start/live-reload.js"][data-oj-hmr="page"]')"#)
+        .await;
+    assert!(
+        marked,
+        "the worker document's live-reload tag carries the mark"
+    );
+    let gate = |path: &str, body: Option<&str>| -> (u16, serde_json::Value) {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        let (method, body) = match body {
+            Some(b) => ("POST", b),
+            None => ("GET", ""),
+        };
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            server.port,
+            body.len()
+        )
+        .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let status: u16 = raw.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+        (status, serde_json::from_str(body).unwrap())
+    };
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (_, status) = gate("/__hmr_gate", None);
+        if status["viewerCount"].as_u64().is_some_and(|n| n >= 1) {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let (_, status) = gate("/__hmr_gate", None);
+            assert_eq!(status["viewerCount"], 1, "one tab, one viewer: {status}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no viewer: {status}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let started = Instant::now();
+    let (status, out) = gate(
+        "/__oj/execute",
+        Some(
+            r#"{"code":"return document.querySelector('#card') ? 'card' : 'none'","timeout_ms":4000}"#,
+        ),
+    );
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["viewer_count"], 1, "{out}");
+    assert_eq!(out["responded_count"], 1, "{out}");
+    assert_eq!(out["timed_out_count"], 0, "{out}");
+    assert_eq!(out["results"][0]["value"], "card", "{out}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "answered at once, not at the timeout"
+    );
+    page.close().await;
+    drop(server);
+    let _ = std::fs::remove_dir_all(&parent);
 }
