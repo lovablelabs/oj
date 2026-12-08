@@ -4468,6 +4468,11 @@ function graphKnowsFile(environments, file) {
   }
   return false;
 }
+// The environments the invalidation walks: runner-backed ones, never oj's
+// stand-ins nor the client environment (see invalidateChange).
+function runnerEnvironments(environments) {
+  return Object.values(environments || {}).filter((env) => env && !env.__ojStub && env.name !== "client");
+}
 // Vite keys a module's `file` by its canonical path (its resolver realpaths
 // every file it resolves unless `resolve.preserveSymlinks` is set), while a
 // watcher reports the spelling it watched: a file reached through a symlink
@@ -4537,6 +4542,15 @@ async function invalidateEnvironments(environments, watcher, changes) {
 // each runner-backed environment's hotUpdate pipeline. Returns whether a
 // graph matched it.
 async function invalidateChange(environments, watcher, file, type) {
+  // Only a runner-backed (real Vite) environment has a graph to invalidate
+  // and updates to send; oj's own HMR covers the stand-ins (`__ojStub`), and
+  // the client environment is oj's: the dev server's pass runs its hooks
+  // once (Vite's single pass per environment). When every environment is a
+  // stand-in (a plain app, a Start app whose pages oj serves itself) the
+  // host serves no graph of its own: nothing can go stale, so nothing to
+  // walk and nothing to report.
+  const runners = runnerEnvironments(environments);
+  if (!runners.length) return false;
   // Re-classify at handling time: the early (pre-settle) send classifies from
   // a raw event, and an atomic-save editor's momentary delete may have been
   // recreated by the time this runs; a stale "delete" would prune a live
@@ -4547,15 +4561,9 @@ async function invalidateChange(environments, watcher, file, type) {
     type = "update";
   if (!freshChange({ file, real, type }, environments)) return false;
   // The watcher's listeners heard the change from `watcherEvents`.
-  if (!environments) return false;
   const timestamp = Date.now();
   let matched = false;
-  for (const env of Object.values(environments)) {
-    // oj's own HMR already covers the stub environments; only runner-backed
-    // (real Vite) environments need their graph invalidated and updates sent.
-    // The client environment is oj's own: the dev server's pass runs its
-    // hooks once (Vite's single pass per environment).
-    if (!env || env.__ojStub || env.name === "client") continue;
+  for (const env of runners) {
     try {
       let hit = await hotUpdateEnvironment(env, file, timestamp, type);
       if (!hit && real) hit = await hotUpdateEnvironment(env, real, timestamp, type);
