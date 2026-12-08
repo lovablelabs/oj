@@ -389,7 +389,7 @@ async fn a_cyclic_argument_and_a_bigint_under_s_are_forwarded_whole() {
             .any(|m| m.starts_with("cyc ") && m.contains("[Circular]") && m.contains("\"a\":1")),
         "{messages:?}"
     );
-    assert!(messages.iter().any(|m| *m == "10n"), "{messages:?}");
+    assert!(messages.contains(&"10n"), "{messages:?}");
     assert!(
         messages
             .iter()
