@@ -863,7 +863,7 @@ pub fn static_extraction(root: &Path, vite: &Path) -> Option<serde_json::Value> 
 /// Why Rust's reading of `vite` declines it, when it does.
 #[doc(hidden)]
 pub fn static_extraction_declined(root: &Path, vite: &Path) -> Option<String> {
-    super::static_config::read_static(root, vite, "serve", "development").err()
+    super::static_config::read_any(root, vite, "serve", "development").err()
 }
 
 #[doc(hidden)]
@@ -1128,8 +1128,10 @@ fn store_extraction(
     );
 }
 
-/// The env the evaluation read (`__envReads`, `__envEnumerated`,
-/// `__envPrefixes` from vite-extract.mjs), which the cache stamps by value.
+/// The env the evaluation read (`__envReads`, `__envProbed`, `__envListed`,
+/// `__envEnumerated`, `__envPrefixes` from vite-extract.mjs), which the
+/// cache stamps: values for what was read, presence and names for what was
+/// probed and listed.
 fn env_reads_of(json: &serde_json::Value) -> oj_cache::config_extract::EnvReads {
     let strings = |key: &str| -> Vec<String> {
         json.get(key)
@@ -1143,7 +1145,9 @@ fn env_reads_of(json: &serde_json::Value) -> oj_cache::config_extract::EnvReads 
     };
     oj_cache::config_extract::EnvReads {
         names: strings("__envReads"),
+        probed: strings("__envProbed"),
         prefixes: strings("__envPrefixes"),
+        listed: json.get("__envListed").and_then(|v| v.as_bool()) == Some(true),
         enumerated: json.get("__envEnumerated").and_then(|v| v.as_bool()) == Some(true),
     }
 }

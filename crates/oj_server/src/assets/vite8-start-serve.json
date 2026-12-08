@@ -1,0 +1,467 @@
+{
+  "__ok": true,
+  "activePlugins": null,
+  "editorHmrGate": false,
+  "stylex": null,
+  "resolveError": null,
+  "base": "/",
+  "publicDir": null,
+  "cacheDir": null,
+  "port": 8080,
+  "origin": null,
+  "host": "::",
+  "hmr": null,
+  "fsAllow": null,
+  "fsStrict": true,
+  "watchIgnored": null,
+  "define": {
+    "process.env.TSS_SERVER_FN_BASE": "\"/_serverFn/\"",
+    "import.meta.env.TSS_SERVER_FN_BASE": "\"/_serverFn/\"",
+    "process.env.TSS_ROUTER_BASEPATH": "\"\"",
+    "import.meta.env.TSS_ROUTER_BASEPATH": "\"\"",
+    "process.env.TSS_SHELL": "\"false\"",
+    "import.meta.env.TSS_SHELL": "\"false\"",
+    "process.env.TSS_DEV_SERVER": "\"true\"",
+    "import.meta.env.TSS_DEV_SERVER": "\"true\"",
+    "process.env.TSS_DEV_SSR_STYLES_ENABLED": "\"true\"",
+    "import.meta.env.TSS_DEV_SSR_STYLES_ENABLED": "\"true\"",
+    "process.env.TSS_DEV_SSR_STYLES_BASEPATH": "\"/\"",
+    "import.meta.env.TSS_DEV_SSR_STYLES_BASEPATH": "\"/\"",
+    "process.env.TSS_INLINE_CSS_ENABLED": "\"false\"",
+    "import.meta.env.TSS_INLINE_CSS_ENABLED": "\"false\"",
+    "process.env.TSS_DISABLE_CSRF_MIDDLEWARE_WARNING": "\"false\"",
+    "import.meta.env.TSS_DISABLE_CSRF_MIDDLEWARE_WARNING": "\"false\""
+  },
+  "alias": null,
+  "headers": null,
+  "proxy": null,
+  "rollupOptions": {
+    "platform": "node",
+    "onwarn": "__oj_fn__"
+  },
+  "input": null,
+  "environments": {
+    "client": {
+      "build": {
+        "sourcemap": false,
+        "minify": "oxc",
+        "outDir": "dist/client",
+        "assetsDir": "assets",
+        "manifest": false,
+        "copyPublicDir": true,
+        "cssCodeSplit": true,
+        "emitAssets": true,
+        "target": [
+          "chrome111",
+          "edge111",
+          "firefox114",
+          "safari16.4",
+          "ios16.4"
+        ],
+        "cssTarget": [
+          "chrome111",
+          "edge111",
+          "firefox114",
+          "safari16.4",
+          "ios16.4"
+        ],
+        "cssMinify": true,
+        "assetsInlineLimit": 4096
+      }
+    },
+    "ssr": {
+      "build": {
+        "sourcemap": false,
+        "minify": false,
+        "outDir": "dist/server",
+        "assetsDir": "assets",
+        "manifest": false,
+        "copyPublicDir": false,
+        "cssCodeSplit": true,
+        "emitAssets": false,
+        "target": [
+          "chrome111",
+          "edge111",
+          "firefox114",
+          "safari16.4",
+          "ios16.4"
+        ],
+        "cssTarget": [
+          "chrome111",
+          "edge111",
+          "firefox114",
+          "safari16.4",
+          "ios16.4"
+        ],
+        "cssMinify": "lightningcss",
+        "assetsInlineLimit": 4096
+      }
+    }
+  },
+  "assetsInlineLimit": 4096,
+  "assetsInlineLimitFn": null,
+  "experimental": null,
+  "assetsInlineLimitEnvs": {
+    "client": 4096,
+    "ssr": 4096
+  },
+  "dedupe": [
+    "react",
+    "react-dom",
+    "react/jsx-runtime",
+    "react/jsx-dev-runtime",
+    "@tanstack/react-query",
+    "@tanstack/query-core"
+  ],
+  "clientDedupe": [
+    "react",
+    "react-dom",
+    "react/jsx-runtime",
+    "react/jsx-dev-runtime",
+    "@tanstack/react-query",
+    "@tanstack/query-core",
+    "react",
+    "react-dom",
+    "@tanstack/react-start",
+    "@tanstack/react-router"
+  ],
+  "ssrDedupe": [
+    "react",
+    "react-dom",
+    "react/jsx-runtime",
+    "react/jsx-dev-runtime",
+    "@tanstack/react-query",
+    "@tanstack/query-core",
+    "react",
+    "react-dom",
+    "@tanstack/react-start",
+    "@tanstack/react-router"
+  ],
+  "optimizeDeps": {
+    "include": [
+      "react",
+      "react-dom",
+      "react-dom/client",
+      "react/jsx-runtime",
+      "react/jsx-dev-runtime",
+      "react",
+      "react-dom",
+      "react/jsx-dev-runtime",
+      "react/jsx-runtime",
+      "react",
+      "react/jsx-runtime",
+      "react/jsx-dev-runtime",
+      "react-dom",
+      "react-dom/client",
+      "@tanstack/react-router > @tanstack/react-store"
+    ],
+    "exclude": null,
+    "entries": null,
+    "needsInterop": [],
+    "force": false,
+    "holdUntilCrawlEnd": true,
+    "esbuildOptions": {
+      "preserveSymlinks": false
+    },
+    "rolldownOptions": {
+      "transform": {
+        "jsx": {
+          "runtime": "automatic"
+        }
+      },
+      "resolve": {
+        "symlinks": true
+      },
+      "output": {
+        "topLevelVar": true
+      }
+    }
+  },
+  "build": {
+    "outDir": "dist",
+    "sourcemap": false,
+    "minify": "oxc",
+    "cssCodeSplit": true,
+    "target": [
+      "chrome111",
+      "edge111",
+      "firefox114",
+      "safari16.4",
+      "ios16.4"
+    ],
+    "cssTarget": [
+      "chrome111",
+      "edge111",
+      "firefox114",
+      "safari16.4",
+      "ios16.4"
+    ],
+    "cssMinify": true,
+    "modulePreload": {
+      "polyfill": true
+    },
+    "ssr": false,
+    "ssrManifest": false,
+    "copyPublicDir": true,
+    "manifest": false,
+    "assetsDir": "assets",
+    "reportCompressedSize": true,
+    "chunkSizeWarningLimit": 500
+  },
+  "workerFormat": "iife",
+  "workerRolldownOptions": {},
+  "oxc": {
+    "jsx": {
+      "runtime": "automatic"
+    }
+  },
+  "esbuild": null,
+  "json": {
+    "namedExports": true,
+    "stringify": "auto"
+  },
+  "ssr": {
+    "noExternal": null,
+    "target": "node",
+    "builtins": [
+      "buffer",
+      "console",
+      "diagnostics_channel",
+      "events",
+      "module",
+      "path/posix",
+      "path/win32",
+      "path",
+      "sys",
+      "url",
+      "util",
+      "worker_threads",
+      "assert",
+      "async_hooks",
+      "cluster",
+      "constants",
+      "dns",
+      "dns/promises",
+      "domain",
+      "fs",
+      "os",
+      "punycode",
+      "string_decoder",
+      "timers",
+      "timers/promises",
+      "util/types",
+      "vm",
+      "_http_agent",
+      "_http_common",
+      "_http_outgoing",
+      "_http_server",
+      "http",
+      "http2",
+      "https",
+      "child_process",
+      "crypto",
+      "dgram",
+      "zlib",
+      "tls",
+      "_tls_common",
+      "_tls_wrap",
+      "repl",
+      "fs/promises",
+      "assert/strict",
+      "readline",
+      "readline/promises",
+      "stream/web",
+      "net",
+      "process",
+      "stream",
+      "stream/consumers",
+      "stream/promises",
+      "tty",
+      "inspector",
+      "inspector/promises",
+      "perf_hooks",
+      "querystring",
+      "trace_events",
+      "v8",
+      "wasi",
+      "_stream_duplex",
+      "_stream_passthrough",
+      "_stream_readable",
+      "_stream_transform",
+      "_stream_writable",
+      {
+        "regex": "^node:",
+        "flags": ""
+      },
+      {
+        "regex": "^bun:",
+        "flags": ""
+      }
+    ],
+    "resolve": {
+      "extensions": [
+        ".mjs",
+        ".js",
+        ".mts",
+        ".ts",
+        ".jsx",
+        ".tsx",
+        ".json"
+      ],
+      "mainFields": [
+        "module",
+        "jsnext:main",
+        "jsnext"
+      ],
+      "conditions": [
+        "module",
+        "node",
+        "development|production"
+      ],
+      "externalConditions": [
+        "node",
+        "module-sync"
+      ],
+      "preserveSymlinks": false
+    }
+  },
+  "mode": "development",
+  "resolve": {
+    "extensions": [
+      ".mjs",
+      ".js",
+      ".mts",
+      ".ts",
+      ".jsx",
+      ".tsx",
+      ".json"
+    ],
+    "mainFields": [
+      "browser",
+      "module",
+      "jsnext:main",
+      "jsnext"
+    ],
+    "conditions": [
+      "module",
+      "browser",
+      "development|production"
+    ],
+    "externalConditions": [
+      "node",
+      "module-sync"
+    ],
+    "preserveSymlinks": false,
+    "tsconfigPaths": false,
+    "tsconfigPathsPlugin": true,
+    "tsconfigFile": null
+  },
+  "rawResolve": null,
+  "serverFlags": {
+    "appType": "custom",
+    "strictPort": false,
+    "open": false,
+    "fsStrict": true,
+    "fsDeny": [
+      ".env",
+      ".env.*",
+      "*.{crt,pem,key,p12,pfx,cer,der}",
+      ".npmrc",
+      ".yarnrc.yml",
+      "**/.git/**"
+    ],
+    "forwardConsole": null
+  },
+  "css": {
+    "transformer": "lightningcss",
+    "preprocessorMaxWorkers": true,
+    "devSourcemap": false,
+    "lightningcss": {
+      "targets": {
+        "chrome": 7274496,
+        "edge": 7274496,
+        "firefox": 7471104,
+        "safari": 1049600,
+        "ios_saf": 1049600
+      }
+    }
+  },
+  "envPrefix": null,
+  "envDir": null,
+  "startRouter": {
+    "routesDirectory": null,
+    "generatedRouteTree": null,
+    "options": {
+      "routeFileIgnorePrefix": "-",
+      "quoteStyle": "single",
+      "semicolons": false,
+      "routeTreeFileHeader": [
+        "/* eslint-disable */",
+        "// @ts-nocheck",
+        "// noinspection JSUnusedGlobalSymbols"
+      ],
+      "indexToken": "index",
+      "routeToken": "route",
+      "disableTypes": false,
+      "addExtensions": false,
+      "enableRouteTreeFormatting": true,
+      "tmpDir": null,
+      "importRoutesUsingAbsolutePaths": false,
+      "routeTreeFileFooter": []
+    }
+  },
+  "startImportProtection": {
+    "version": null,
+    "srcDirectory": "src",
+    "routerEntry": null,
+    "startEntry": null,
+    "enabled": true,
+    "devBehavior": "error",
+    "mockAccess": "error",
+    "onViolation": false,
+    "include": [],
+    "exclude": [],
+    "ignoreImporters": [],
+    "client": {
+      "specifiers": [
+        {
+          "text": "server-only"
+        }
+      ],
+      "files": [
+        {
+          "text": "**/server/**"
+        }
+      ],
+      "excludeFiles": null
+    },
+    "server": {
+      "specifiers": null,
+      "files": null,
+      "excludeFiles": null
+    },
+    "maxTraceDepth": null
+  },
+  "cors": {},
+  "allowedHosts": [
+    "::",
+    "::",
+    "::",
+    "::"
+  ],
+  "preview": {
+    "port": 4173,
+    "host": "::",
+    "strictPort": false,
+    "cors": {},
+    "allowedHosts": [
+      "::",
+      "::",
+      "::",
+      "::"
+    ]
+  },
+  "appType": "custom",
+  "html": null,
+  "assetsInclude": null
+}

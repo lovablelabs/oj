@@ -204,6 +204,7 @@ mod extract;
 mod hook_plan;
 mod host;
 pub(crate) mod static_config;
+pub(crate) mod static_start_config;
 pub use self::extract::*;
 pub use self::hook_plan::*;
 pub use self::host::*;
