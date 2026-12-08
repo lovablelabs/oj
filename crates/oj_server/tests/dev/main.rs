@@ -109,6 +109,7 @@ mod resolve_created_files;
 mod restart_check;
 mod runtime_env;
 mod silent_proxy;
+mod source_tags;
 mod spa_socket_keepalive;
 mod ssr_externalize;
 mod stylex;
@@ -201,6 +202,7 @@ impl App {
             config: None,
             lazy: false,
             typecheck: false,
+            source_tags: false,
             mode: None,
             runtime_env: None,
             // The test's own runtime.

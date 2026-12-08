@@ -28,6 +28,7 @@ pub async fn ssr_dev(
     port: Option<u16>,
     host: Option<String>,
     typecheck: bool,
+    source_tags: bool,
     rolldown: tokio::runtime::Handle,
 ) -> anyhow::Result<()> {
     // Before boot: a signal while plugins are still spawning must still sweep.
@@ -40,6 +41,7 @@ pub async fn ssr_dev(
         config: None,
         lazy: false,
         typecheck,
+        source_tags,
         mode: None,
         runtime_env: None,
         rolldown,

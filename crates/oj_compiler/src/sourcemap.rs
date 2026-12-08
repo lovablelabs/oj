@@ -184,11 +184,11 @@ fn line_segments(original: &str, generated: &str, emit: &mut dyn FnMut(u32, u32,
     }
 }
 
-fn is_word(c: char) -> bool {
+pub(crate) fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
-fn vlq(out: &mut String, value: i64) {
+pub(crate) fn vlq(out: &mut String, value: i64) {
     const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut v = if value < 0 {
         ((-value) << 1) | 1

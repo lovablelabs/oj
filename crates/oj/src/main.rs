@@ -88,6 +88,13 @@ enum Command {
         /// code-split so the first route needs only a fraction of the graph.
         #[arg(long)]
         lazy: bool,
+        /// Tag every JSX element of an app module with its source
+        /// (`data-tsd-source="file:line:col"`, what TanStack Devtools' Vite
+        /// plugin writes), in any mode, for an editor that maps a rendered
+        /// element to its source. A development-mode config with that
+        /// plugin gets it without the flag.
+        #[arg(long)]
+        source_tags: bool,
         /// Keep a TypeScript checker warm beside the dev server, for
         /// `oj dev-typecheck` and `/@oj/typecheck`.
         #[arg(long)]
@@ -661,6 +668,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
             mode,
             lazy,
             typecheck,
+            source_tags,
         } => {
             let root = root.unwrap_or_else(default_root);
             let runtime_env = oj_server::RuntimeEnvConfig::from_knobs(&oj_env::get().knobs)
@@ -669,12 +677,22 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                 if runtime_env.is_some() {
                     eprintln!("oj: OJ_RUNTIME_ENV_KEYS is not applied by `oj dev --ssr` yet; the keys keep their literals");
                 }
-                ssr_dev::ssr_dev(root, entry, port, host, typecheck, rolldown).await
+                ssr_dev::ssr_dev(root, entry, port, host, typecheck, source_tags, rolldown).await
             } else if oj_server::is_tanstack_start_app(&root) {
                 if runtime_env.is_some() {
                     eprintln!("oj: OJ_RUNTIME_ENV_KEYS is not applied to a TanStack Start app yet; the keys keep their literals");
                 }
-                start_dev::start_dev(root, port, host, config, mode, typecheck, rolldown).await
+                start_dev::start_dev(
+                    root,
+                    port,
+                    host,
+                    config,
+                    mode,
+                    typecheck,
+                    source_tags,
+                    rolldown,
+                )
+                .await
             } else {
                 oj_server::DevServer {
                     root,
@@ -683,6 +701,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                     config,
                     lazy,
                     typecheck,
+                    source_tags,
                     mode,
                     runtime_env,
                     rolldown,

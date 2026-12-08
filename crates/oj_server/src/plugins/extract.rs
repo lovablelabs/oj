@@ -93,6 +93,9 @@ pub struct ViteValues {
     /// The config has an editor's HMR gate plugin: oj's native gate stands
     /// in for it.
     pub editor_hmr_gate: bool,
+    /// The config has TanStack Devtools' source-tags plugin, and what it
+    /// ignores (`sourceTags`): oj tags the elements itself in a serve.
+    pub source_tags: Option<oj_config::SourceTagsFact>,
     /// The routes directory, route tree and options TanStack Start's router
     /// generator ran with (`startRouter`).
     pub start_router: Option<oj_config::StartRouterPaths>,
@@ -1188,15 +1191,18 @@ pub(crate) fn unseen_extraction_lines(stderr: &str) -> String {
     out
 }
 
-/// Extraction cache key: oj version, engine marker ("deno"), script hash and
-/// observable env; entries from another engine era must never serve.
+/// Extraction cache key: oj version, engine marker ("deno"), the hashes of the
+/// extract script and of native-plugins.mjs (which decides what counts as
+/// hosted and what a source-tags plugin is), and the observable env; entries
+/// from another engine era must never serve.
 pub(crate) fn extraction_store(root: &Path) -> oj_cache::config_extract::ConfigExtractStore {
     oj_cache::config_extract::ConfigExtractStore::new(
         root,
         &format!(
-            "{}:deno:{}:{}",
+            "{}:deno:{}:{}:{}",
             env!("CARGO_PKG_VERSION"),
             blake3::hash(VITE_EXTRACT_JS.as_bytes()).to_hex(),
+            blake3::hash(super::NATIVE_PLUGINS_JS.as_bytes()).to_hex(),
             extraction_env_hash(
                 oj_env::get()
                     .vars()
@@ -1356,6 +1362,10 @@ pub(crate) fn parse_vite_values(json: &serde_json::Value) -> ViteValues {
             .get("editorHmrGate")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        source_tags: json
+            .get("sourceTags")
+            .filter(|v| v.is_object())
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
         start_router: json.get("startRouter").and_then(|v| {
             Some(oj_config::StartRouterPaths {
                 routes_directory: v.get("routesDirectory")?.as_str()?.into(),
@@ -1487,6 +1497,7 @@ pub(crate) fn merge_vite_values(config: &mut oj_config::OjConfig, v: ViteValues)
         server.hmr_gate.get_or_insert(true);
     }
     config.vite_stylex = v.stylex;
+    config.vite_source_tags = v.source_tags;
     config.vite_start_router = v.start_router;
     config.vite_start_import_protection = v.start_import_protection;
     if config.base.is_none() {

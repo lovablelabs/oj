@@ -105,7 +105,11 @@ fn the_fixture_app_read_in_rust_equals_the_engine_evaluation() {
         )
     });
     assert_eq!(read, evaluated);
-    assert_eq!(evaluated["activePlugins"], 43);
+    assert_eq!(evaluated["activePlugins"], 42);
+    assert_eq!(
+        evaluated["sourceTags"]["ignoreReactThree"], true,
+        "the package's source-tags plugin is oj's, with its react-three ignore"
+    );
     assert_eq!(evaluated["editorHmrGate"], false);
     assert_eq!(
         evaluated["define"]["import.meta.env.VITE_EXPANDED"], "\"overridden-by-mode/app\"",
@@ -181,9 +185,9 @@ fn shape_case() {
     });
     assert_eq!(read, evaluated, "shape {shape}");
     let (plugins, gate, strict) = match shape.as_str() {
-        "plain" => (43, false, false),
-        "sandbox" => (45, true, true),
-        "sandbox-supabase" => (46, true, true),
+        "plain" => (42, false, false),
+        "sandbox" => (44, true, true),
+        "sandbox-supabase" => (45, true, true),
         other => panic!("unknown shape {other}"),
     };
     assert_eq!(evaluated["activePlugins"], plugins, "shape {shape}");
@@ -291,7 +295,7 @@ fn what_the_reader_declines_goes_to_the_engine() {
     assert!(declined(&root, &vite).contains("outside the config package shape"));
     let (_, evaluated) = both(&root, &vite);
     assert_eq!(
-        evaluated["activePlugins"], 43,
+        evaluated["activePlugins"], 42,
         "the engine reads it as before"
     );
 
@@ -307,7 +311,7 @@ fn what_the_reader_declines_goes_to_the_engine() {
     assert!(declined(&root, &vite).contains("tsr.config.json"));
     let (_, evaluated) = both(&root, &vite);
     assert_eq!(
-        evaluated["activePlugins"], 43,
+        evaluated["activePlugins"], 42,
         "the engine reads it as before"
     );
 

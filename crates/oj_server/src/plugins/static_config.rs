@@ -250,6 +250,8 @@ pub(crate) fn read_static(
             .map(|options| serde_json::json!({ "options": options }))
             .unwrap_or(Value::Null),
     );
+    // The source tags plugin is none of the plugins this reader reads.
+    fields.insert("sourceTags".into(), Value::Null);
     let _ = super::CONFIG_DEPS.set(vec![vite.to_path_buf()]);
     Ok(out)
 }

@@ -34,6 +34,23 @@ pub struct SsrBridge {
 }
 
 impl SsrBridge {
+    /// The source tags a development serve writes, for a loader that
+    /// rewrites a module before handing it to [`Self::transform_module`].
+    pub fn source_tags(&self) -> Option<Arc<oj_compiler::source_tags::SourceTags>> {
+        self.state.source_tags.clone()
+    }
+
+    /// Whether a module's source tags must go into its text ahead of the
+    /// plugins (a hosted transform wants the module, after which the host
+    /// strips its JSX); otherwise the compile's own pass tags it on the AST
+    /// it parses anyway.
+    pub async fn wants_text_tags(&self, id: &str, source: &str) -> bool {
+        self.state.source_tags.is_some()
+            && ssr_plugin_host(&self.state)
+                .await
+                .is_some_and(|host| host.hook_wants_transform(id, source))
+    }
+
     /// The dev server's engine registry, for hosts on the other side of the
     /// bridge to register their engines in (SSR, Start).
     pub fn engine_registry(&self) -> oj_js::EngineRegistry {
@@ -171,6 +188,17 @@ impl SsrBridge {
         } else {
             ssr_compile_source(&self.state, id, source, from_plugin, false)
         }
+    }
+
+    /// [`Self::transform_module`] with every plugin run, for a loader that
+    /// put the source tags in itself (see [`Self::source_tags`]).
+    pub async fn transform_tagged_module(
+        &self,
+        id: &str,
+        source: String,
+        from_plugin: bool,
+    ) -> Result<String, SsrModuleError> {
+        ssr_transform_source_tagged(&self.state, id, source, from_plugin, false, true).await
     }
 
     /// The lazily spawned ssr-environment plugin host, when the app has one.
@@ -962,7 +990,60 @@ pub(crate) async fn ssr_transform_source(
     from_plugin: bool,
     runner: bool,
 ) -> Result<String, SsrModuleError> {
+    ssr_transform_source_tagged(state, id, source, from_plugin, runner, false).await
+}
+
+/// The ids a serve tags on the server: a real source file that can carry
+/// JSX, which a plugin may have loaded, never a virtual id, a TypeScript
+/// file (`.ts` has no JSX) or a generated component (an svg's, an MDX
+/// page's: the plugin sees the raw file there and bails).
+fn taggable_ssr_file(id: &str) -> Option<&Path> {
+    let path = id.split('?').next().unwrap_or(id);
+    let file = Path::new(path);
+    let source = matches!(
+        file.extension().and_then(|e| e.to_str()),
+        Some("jsx" | "tsx" | "js" | "mjs" | "cjs")
+    );
+    (file.is_absolute() && !path.starts_with('\0') && source).then_some(file)
+}
+
+/// `source` with its source tags in, when the serve writes them and `id` is
+/// a file to tag.
+fn pre_tag(state: &ServerState, id: &str, source: String) -> String {
+    match (&state.source_tags, taggable_ssr_file(id)) {
+        (Some(tags), Some(file)) => match oj_compiler::source_tags::tag_text(&source, file, tags) {
+            Some(tagged) => tagged.code,
+            None => source,
+        },
+        _ => source,
+    }
+}
+
+/// [`ssr_transform_source`]; `pre_tagged` when the caller put the source
+/// tags in already.
+pub(crate) async fn ssr_transform_source_tagged(
+    state: &Arc<ServerState>,
+    id: &str,
+    source: String,
+    from_plugin: bool,
+    runner: bool,
+    pre_tagged: bool,
+) -> Result<String, SsrModuleError> {
     let host = ssr_plugin_host(state).await;
+    // Source tags ahead of the plugins, as their plugin runs ahead of them
+    // (see `plugin_transform_phase`); and for a module a plugin loaded,
+    // which compiles under a synthetic path the compile's own pass leaves
+    // alone. A Start app's loader tagged its modules already.
+    let tagging = state.source_tags.is_some() && !pre_tagged;
+    let wants = |source: &str| {
+        host.as_ref()
+            .is_some_and(|host| host.hook_wants_transform(id, source))
+    };
+    let (source, pre_tagged) = if tagging && (from_plugin || wants(&source)) {
+        (pre_tag(state, id, source), true)
+    } else {
+        (source, pre_tagged)
+    };
     // StyleX ahead of the app's transforms, as the client path runs it.
     let pre_stylex = match &host {
         Some(host) if host.hook_wants_transform(id, &source) => {
@@ -1001,7 +1082,15 @@ pub(crate) async fn ssr_transform_source(
         }
         None => source,
     };
-    compile_ssr(state, id, source, from_plugin, runner, stylex_rules)
+    compile_ssr(
+        state,
+        id,
+        source,
+        from_plugin,
+        pre_tagged,
+        runner,
+        stylex_rules,
+    )
 }
 
 /// The dev-ssr compile alone (no plugin transforms): TS/JSX strip, define,
@@ -1013,16 +1102,26 @@ pub(crate) fn ssr_compile_source(
     from_plugin: bool,
     runner: bool,
 ) -> Result<String, SsrModuleError> {
-    compile_ssr(state, id, source, from_plugin, runner, None)
+    // A module a plugin loaded compiles under a synthetic path: its tags go
+    // in here (see `ssr_transform_source_tagged`).
+    let source = if from_plugin {
+        pre_tag(state, id, source)
+    } else {
+        source
+    };
+    compile_ssr(state, id, source, from_plugin, false, runner, None)
 }
 
 /// [`ssr_compile_source`]; `stylex_rules` when StyleX already compiled the
 /// source (ahead of the app's plugins), which the compile then skips.
+/// `tagged`: the source tags went into the text already; the compile's own
+/// pass is off, as for a plugin's source (compiled under a synthetic path).
 fn compile_ssr(
     state: &Arc<ServerState>,
     id: &str,
     source: String,
     from_plugin: bool,
+    tagged: bool,
     runner: bool,
     stylex_rules: Option<Vec<oj_stylex::rules::StylexRule>>,
 ) -> Result<String, SsrModuleError> {
@@ -1055,6 +1154,11 @@ fn compile_ssr(
     let mut opts = dev_compile_opts(state);
     opts.refresh = false;
     opts.ssr = true;
+    if from_plugin || tagged {
+        // A synthetic path (`virtual.tsx`), or a text tagged ahead: no
+        // source to tag.
+        opts.source_tags = None;
+    }
     if stylex_rules.is_some() {
         opts.stylex = None;
     }
@@ -1232,5 +1336,35 @@ mod module_imports_tests {
             Path::new("/app/src/routes/index.tsx"),
             "../lib/other"
         ));
+    }
+}
+
+#[cfg(test)]
+mod source_tags_tests {
+    use super::taggable_ssr_file;
+    use std::path::Path;
+
+    /// The server tags a real source file, which a plugin may have loaded,
+    /// never a virtual id or a generated component's file.
+    #[test]
+    fn only_a_real_source_file_is_tagged_on_the_server() {
+        assert_eq!(
+            taggable_ssr_file("/app/src/A.jsx"),
+            Some(Path::new("/app/src/A.jsx"))
+        );
+        assert_eq!(
+            taggable_ssr_file("/app/src/routes/map.tsx?tsr-split=component"),
+            Some(Path::new("/app/src/routes/map.tsx"))
+        );
+        for id in [
+            "\0virtual:routes",
+            "virtual:routes",
+            "/app/src/logo.svg",
+            "/app/src/logo.svg?react",
+            "/app/src/page.mdx",
+            "\0/app/src/A.jsx",
+        ] {
+            assert_eq!(taggable_ssr_file(id), None, "{id:?}");
+        }
     }
 }
