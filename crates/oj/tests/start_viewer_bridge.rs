@@ -470,3 +470,67 @@ fn a_path_after_a_space_is_not_the_flags_file() {
         "no file was made for it"
     );
 }
+
+/// A document whose live-reload tag carries `data-oj-hmr="page"` (the one a
+/// worker environment renders; here a harness page that writes the tag
+/// itself): the dev client opens the page's socket and is its one viewer,
+/// Start's client dials with `hmr=page` and is none, and a snippet answers
+/// at once rather than at the timeout for a socket that runs nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_whose_tag_is_marked_is_one_viewer_on_the_dev_clients_socket() {
+    let Some(app) = app("viewer-bridge-marked") else {
+        return;
+    };
+    if browser::skip() {
+        return;
+    }
+    std::fs::write(
+        app.0.join("public/marked.html"),
+        r#"<!doctype html><html><head>
+<script type="module" src="/@vite/client"></script>
+<script type="module" src="/@oj-start/live-reload.js?g=0" data-oj-hmr="page"></script>
+</head><body><p id="marked">marked</p></body></html>
+"#,
+    )
+    .unwrap();
+    let dev = Server::oj_dev_with_args(&app.0, &["--viewer-bridge"], &[]);
+    let sockets = r#"window.__sockets = [];
+const OjWebSocket = window.WebSocket;
+window.WebSocket = class extends OjWebSocket {
+  constructor(url, protocols) {
+    super(url, protocols);
+    window.__sockets.push(String(url));
+  }
+};"#;
+    let page = Page::open_with_script(&dev.url("/marked.html"), Some(sockets)).await;
+    page.wait_for("window.__sockets.length >= 2", WAIT).await;
+    viewers_at(&dev, 1).await;
+    let urls: Vec<String> = page.eval("window.__sockets").await;
+    assert!(
+        urls.iter()
+            .any(|u| u.contains("/@oj-start/hmr?") && u.contains("hmr=page")),
+        "Start's client says the dev client holds the page: {urls:?}"
+    );
+    assert!(
+        urls.iter().any(|u| !u.contains("/@oj-start/hmr")),
+        "the dev client's own socket: {urls:?}"
+    );
+    let started = std::time::Instant::now();
+    let (status, out) = post_json(
+        &dev,
+        "/__oj/execute",
+        r#"{"code":"return document.getElementById('marked').textContent","timeout_ms":4000}"#,
+    );
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["viewer_count"], 1, "{out}");
+    assert_eq!(out["responded_count"], 1, "{out}\n{}", dev.output());
+    assert_eq!(out["timed_out_count"], 0, "{out}");
+    assert_eq!(out["results"][0]["value"], "marked", "{out}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "answered at once, not at the timeout: {:?}",
+        started.elapsed()
+    );
+    page.close().await;
+    viewers_at(&dev, 0).await;
+}

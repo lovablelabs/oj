@@ -362,6 +362,11 @@ function forwardSend(data) {
   if (forwardQueue.length < 50) forwardQueue.push(frame);
 }
 
+// Whether this client opened the page's socket itself: on a Start document
+// it does not (Start's client holds it), unless the document is a worker's
+// (`decide`), when the mark stays but the frames are this socket's.
+let holdsSocket = false;
+
 // A custom frame to the server: on this client's socket, or, on a TanStack
 // Start document, where Start's client holds the page's socket, through
 // that client (live-reload.js, `bus.post`). False when neither can take it.
@@ -371,7 +376,7 @@ function sendCustom(event, data) {
     live.send(JSON.stringify({ type: "custom", event, data }));
     return true;
   }
-  if (globalThis.__ojPageClient) {
+  if (globalThis.__ojPageClient && !holdsSocket) {
     // Start's client may not have run yet (this module evaluated through an
     // app's import first): its outbox goes out when its socket opens.
     const bus = (globalThis.__ojStartHmr ??= {});
@@ -644,6 +649,7 @@ function socketUrl() {
 }
 
 function connect() {
+  holdsSocket = true;
   const ws = new WebSocket(socketUrl());
   socket = ws;
   watchdog.heard();
@@ -743,8 +749,12 @@ if (globalThis.__ojPageClient === "pending") {
   const decide = () => {
     if (!document.querySelector('script[src*="/@oj-start/live-reload.js"]:not([data-oj-hmr="page"])')) {
       // This client holds the socket after all: its frames go on it, never
-      // through Start's bus.
-      globalThis.__ojPageClient = "";
+      // through Start's bus, and Start's client hands it no frames (the mark
+      // stays: it says the client ran while the document parsed).
+      holdsSocket = true;
+      const bus = (globalThis.__ojStartHmr ??= {});
+      bus.onCustom = () => {};
+      bus.customBacklog = [];
       connect();
     }
   };

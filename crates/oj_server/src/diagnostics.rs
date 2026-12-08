@@ -310,7 +310,39 @@ impl ForwardConsoleLog {
 
 #[cfg(test)]
 mod tests {
-    use super::{client_text, remap_stack, truncated};
+    use super::{client_text, remap_stack, truncated, ForwardConsoleLog};
+
+    /// A line names the page it came from, when the socket knew one, and the
+    /// file is the owner's alone: it holds whatever the pages log.
+    #[test]
+    fn a_log_line_names_its_viewer_and_the_file_is_the_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs/forward-console.jsonl");
+        let log = ForwardConsoleLog::open(&path).unwrap();
+        let event =
+            serde_json::json!({ "type": "log", "data": { "level": "warn", "message": "careful" } });
+        log.append(&event, Some(7));
+        log.append(&event, None);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert_eq!(lines[0]["viewerId"], "7", "{text}");
+        assert!(
+            lines[1].get("viewerId").is_none(),
+            "a worker's event names no page: {text}"
+        );
+        assert_eq!(lines[1]["data"]["message"], "careful");
+        assert!(lines[0]["receivedAt"].is_u64());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
+    }
 
     /// A compile of a known source yields a map whose tokens remap a stack
     /// frame in the served output back to the original file and position.

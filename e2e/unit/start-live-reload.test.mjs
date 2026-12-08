@@ -1273,3 +1273,16 @@ test("a worker-rendered document leaves the socket to the dev client: nothing im
   assert.equal(typeof bus.onCustom, "function");
   assert.deepEqual(JSON.parse(JSON.stringify(bus.customBacklog)), []);
 });
+
+test("a marked tag's socket dials with hmr=page, an unmarked one's does not", () => {
+  // The server reads `hmr=page` off the dial and counts no viewer for it:
+  // the dev client's own socket is that page's.
+  const marked = loadPage({
+    elements: { 'script[src*="/@oj-start/live-reload.js"]': { attrs: { "data-oj-hmr": "page" } } },
+  });
+  assert.match(marked.url, /\/@oj-start\/hmr\?.*\bhmr=page\b/);
+  const plain = loadPage({
+    elements: { 'script[src*="/@oj-start/live-reload.js"]': { attrs: {} } },
+  });
+  assert.doesNotMatch(plain.url, /hmr=page/);
+});
