@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.7] - 2026-12-08
+
 ### Added
 
 - `oj dev --viewer-bridge`: `POST /__oj/execute` runs a snippet (an async function body) in every page whose dev client is connected, over that client's socket, and answers with each page's value or error (`viewer_count`, `responded_count`, `left_count`, `timed_out_count`); `GET /__hmr_gate` carries `viewerCount` under the flag. A snippet sent on the heels of a reload the server caused (a flush of the full-reload gate, a full-reload for every page or the SPA shell) waits, up to its timeout, for the pages to be back, and asks those. Served only under the flag, never to a browser or through a proxy, and only from a connection this machine made. A TanStack Start page takes part through Start's own socket.
