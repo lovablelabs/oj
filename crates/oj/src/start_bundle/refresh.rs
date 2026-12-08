@@ -359,3 +359,64 @@ mod tests {
         assert!(!out.contains("$RefreshReg$("), "{out}");
     }
 }
+
+/// Source tags on the app's JSX modules ahead of every other transform of
+/// the client bundle, as TanStack Devtools' plugin runs ahead of them: a
+/// hosted plugin that claims a module has the host strip its JSX, after
+/// which [`RefreshTransform`]'s own pass finds no element (and finds these
+/// tagged, and leaves them). See `oj_compiler::source_tags`.
+#[derive(Debug)]
+pub(crate) struct SourceTagsPre {
+    pub tags: std::sync::Arc<oj_compiler::source_tags::SourceTags>,
+}
+
+impl Plugin for SourceTagsPre {
+    fn name(&self) -> Cow<'static, str> {
+        Cow::Borrowed("oj:source-tags")
+    }
+
+    fn register_hook_usage(&self) -> rolldown_plugin::HookUsage {
+        rolldown_plugin::HookUsage::Transform
+    }
+
+    // rolldown runs the transforms by group (pre, normal, post), not by the
+    // order they were given: StyleX's reprint is in the pre group, and the
+    // tags go in ahead of it, as on the server.
+    fn transform_meta(&self) -> Option<PluginHookMeta> {
+        Some(PluginHookMeta {
+            order: Some(PluginOrder::Pre),
+        })
+    }
+
+    async fn transform(
+        &self,
+        _ctx: SharedTransformPluginContext,
+        args: &HookTransformArgs<'_>,
+    ) -> HookTransformReturn {
+        if rolldown_common::is_lazy_proxy(args.id) {
+            return Ok(None);
+        }
+        let id = args.id;
+        let path = clean(id);
+        if id.contains('\0')
+            || path.contains("/node_modules/")
+            || !matches!(
+                Path::new(path).extension().and_then(|e| e.to_str()),
+                Some("jsx" | "tsx")
+            )
+        {
+            return Ok(None);
+        }
+        let Some(tagged) =
+            oj_compiler::source_tags::tag_text(args.code, Path::new(path), &self.tags)
+        else {
+            return Ok(None);
+        };
+        let map = tagged.map(path, args.code);
+        Ok(Some(HookTransformOutput {
+            code: Some(tagged.code),
+            map: HookTransformOutputMap::Sourcemap(Box::new(map)),
+            ..Default::default()
+        }))
+    }
+}

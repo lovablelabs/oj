@@ -341,6 +341,7 @@ pub async fn start_dev(
     typecheck: bool,
     viewer_bridge: bool,
     forward_console_log: Option<PathBuf>,
+    source_tags: bool,
     rolldown: tokio::runtime::Handle,
 ) -> anyhow::Result<()> {
     let root = root
@@ -364,7 +365,15 @@ pub async fn start_dev(
     // The dev server's plugin host engine, before the config is first read
     // below and in the dev server build alongside: that first evaluation runs
     // on it, so the config and its hooks run once, as in Vite.
-    oj_server::start_host_engine_early(&root, config_file.as_deref(), &mode, port, host.as_deref());
+    // The engine comes back for the route tree generation below, which runs
+    // on it while it imports vite, instead of in a child node process.
+    let host_engine = oj_server::start_host_engine_early(
+        &root,
+        config_file.as_deref(),
+        &mode,
+        port,
+        host.as_deref(),
+    );
     // Before boot: the long start boot is where supervisor signals land, and
     // plugin children (workerd) spawn well before the server listens.
     let host_slot = std::sync::Arc::new(std::sync::OnceLock::new());
@@ -375,12 +384,13 @@ pub async fn start_dev(
         let dev_server = oj_server::DevServer {
             root: root.clone(),
             port,
-            host,
+            host: host.clone(),
             config: config_file.clone(),
             lazy: false,
             typecheck,
             viewer_bridge,
             forward_console_log,
+            source_tags,
             mode: Some(mode.clone()),
             runtime_env: None,
             rolldown: rolldown.clone(),
@@ -408,19 +418,50 @@ pub async fn start_dev(
     // them concurrently would let the resolver scan half-written files and
     // persist a cache key over content that was still moving.
     // The scripts' env, resolved once and shared by boot and every rebundle.
-    let (script_vars, routes) = {
+    let (script_vars, routes, socket) = {
         let inputs = script_inputs(oj_env::get(), &root, config_file.as_deref(), "serve", &mode)?;
         let vars: Arc<[(String, String)]> =
             script_vars(oj_env::get(), &root, &inputs.app_env).into();
-        (vars, RoutePaths::of(&inputs.config, &root))
+        // The dev socket as the dev server build resolves it (`build_app_with`):
+        // the command line over `server.host` and `server.port`.
+        let server = inputs.config.server.clone().unwrap_or_default();
+        let socket = (
+            oj_server::resolve_host(host.as_deref().or(server.host.as_deref())),
+            port.or(server.port).unwrap_or(5199),
+            oj_config::server_strict_port(&inputs.config),
+        );
+        (vars, RoutePaths::of(&inputs.config, &root), socket)
     };
+    // The dev socket, bound now rather than once the dev server is built and
+    // the route tree and resolver are made: a host that waits for the port (a
+    // sandbox's readiness probe) connects at once, and its request waits in
+    // the socket's queue until the server accepts below, then in the hold
+    // until the app answers, as a request during the client bundle already
+    // does. The built server takes the socket over when it resolved the same
+    // interface, port and strictness, and binds afresh otherwise. A bind that
+    // fails now (a strict port in use) is reported by that later bind, as
+    // before.
+    let early_listener =
+        match oj_server::bind_dev_listener_early(socket.0, socket.1, socket.2).await {
+            Ok(early) => {
+                oj_server::boot_phase(&format!("socket bound (port {})", early.port()));
+                Some(early)
+            }
+            Err(e) => {
+                oj_server::boot_phase(&format!("socket not bound early: {e}"));
+                None
+            }
+        };
     let dev_route_tree = Arc::new(DevRouteTree::default());
     let route_tree = {
         let (root, cache, env) = (root.clone(), cache.clone(), Arc::clone(&script_vars));
         let routes = routes.clone();
         let dev_tree = Arc::clone(&dev_route_tree);
+        // Moved in: the generation done, the engine is the host's alone (or
+        // nobody's, when the dev server build drops the prewarmed one).
+        let engine = host_engine;
         tokio::task::spawn_blocking(move || {
-            generate_dev_route_tree(&dev_tree, &root, &routes, &cache, &env)
+            generate_dev_route_tree(&dev_tree, &root, &routes, &cache, &env, engine.as_deref())
         })
     };
     // A tree the app's routes cannot make is the app's to fix, not a reason
@@ -457,6 +498,19 @@ pub async fn start_dev(
             mode: mode.clone(),
             stylex: oj_server::stylex::plugin_for(&root, &inputs.config, "serve")
                 .map_err(|e| anyhow::anyhow!(e))?,
+            // As the dev server: the flag or the config's plugin, in development.
+            source_tags: (source_tags
+                || (mode == "development" && inputs.config.vite_source_tags.is_some()))
+            .then(|| {
+                let mut tags = oj_compiler::source_tags::SourceTags::new(root.clone());
+                tags.exclude = Some(oj_cache::cache_base(&root));
+                tags.ignore_react_three = inputs
+                    .config
+                    .vite_source_tags
+                    .as_ref()
+                    .is_some_and(|fact| fact.ignore_react_three);
+                Arc::new(tags)
+            }),
             config: inputs.config,
             app_env: inputs.app_env,
             rolldown,
@@ -500,7 +554,7 @@ pub async fn start_dev(
     // once; here it names the bundle's chunks).
     let bundle = tokio::spawn(bundle);
     let (built, watch_rx) = built_task.await??;
-    let (listener, port, interface) = built.bind_listener_unannounced().await?;
+    let (listener, port, interface) = built.bind_listener_unannounced_from(early_listener).await?;
     let (app_ready, held) = tokio::sync::watch::channel(None);
     let serving = tokio::spawn(built.serve_owned(listener, held_until_ready(held)));
     oj_server::boot_phase(&format!("listening (port {port})"));
@@ -1167,9 +1221,16 @@ fn is_virtual_config_file(name: &str) -> bool {
         .is_some_and(|(_, ext)| matches!(ext, "ts" | "js" | "mts" | "mjs" | "cts" | "cjs"))
 }
 
-/// The route files under `dir` (the routes directory): the extensions the
-/// generator takes for route files (router-generator's physical
+/// Whether a file under the routes directory is one the generator takes for
+/// a route file, by its extension (router-generator's physical
 /// `getRouteNodes`), `.vue` aside.
+fn is_route_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| matches!(x, "ts" | "tsx" | "js" | "jsx"))
+}
+
+/// The route files under `dir` (the routes directory).
 fn list_route_files(dir: &Path) -> std::collections::BTreeSet<PathBuf> {
     let mut out = std::collections::BTreeSet::new();
     fn walk(dir: &Path, out: &mut std::collections::BTreeSet<PathBuf>) {
@@ -1180,11 +1241,7 @@ fn list_route_files(dir: &Path) -> std::collections::BTreeSet<PathBuf> {
             let p = e.path();
             if p.is_dir() {
                 walk(&p, out);
-            } else if p
-                .extension()
-                .and_then(|x| x.to_str())
-                .is_some_and(|x| matches!(x, "ts" | "tsx" | "js" | "jsx"))
-            {
+            } else if is_route_file(&p) {
                 out.insert(p);
             }
         }
@@ -1670,10 +1727,16 @@ fn boot_scan_delay_for_tests() {
     }
 }
 
-/// What changed under the boot bundle before the watcher covered the root:
-/// its files saved since it read them (or its restore verified them), and
-/// the files its globs match today that it never read, as the restore's own
-/// glob check finds them.
+/// What changed before the watcher covered the root, as (moved, created):
+/// under the boot bundle, its files saved since it read them (or its
+/// restore verified them) and the files its globs match today that it never
+/// read, as the restore's own glob check finds them; under the routes
+/// directory, what moved since the boot's route tree was generated from it
+/// (a route created while the server booted is in no closure, and reaches
+/// the client only through a tree generated again). A route of the bundle
+/// saved since is the bundle's own question, answered by its bytes: the
+/// directory's state tells a file written again with the same bytes from a
+/// save, the bundle's digest does not.
 fn boot_changes(
     state: &StartState,
     cache: &Path,
@@ -1681,19 +1744,32 @@ fn boot_changes(
     std::collections::HashSet<PathBuf>,
     std::collections::HashSet<PathBuf>,
 ) {
-    let moved = state.bundler.moved_inputs().into_iter().collect();
+    let mut moved: std::collections::HashSet<PathBuf> =
+        state.bundler.moved_inputs().into_iter().collect();
+    let mut added = std::collections::HashSet::new();
     let inputs = state.bundler.input_files();
+    if let Some((then, failed)) = state.route_tree.generated_from() {
+        let now = route_files_state(&state.routes.dir);
+        for path in routes_moved_since(&then, failed, &now) {
+            if !then.contains_key(&path) {
+                added.insert(path);
+            } else if failed || !now.contains_key(&path) || !inputs.contains(&path) {
+                moved.insert(path);
+            }
+        }
+    }
     if inputs.is_empty() {
-        return (moved, Default::default());
+        return (moved, added);
     }
     let scopes = state
         .client_glob_scopes
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let added = restorable_glob_members(&cache.join("glob-scopes.json"), cache)
-        .into_iter()
-        .filter(|f| added_to_glob(&scopes, &inputs, f))
-        .collect();
+    added.extend(
+        restorable_glob_members(&cache.join("glob-scopes.json"), cache)
+            .into_iter()
+            .filter(|f| added_to_glob(&scopes, &inputs, f)),
+    );
     (moved, added)
 }
 
@@ -2043,40 +2119,24 @@ async fn rebundle_worker(
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let routes = state.routes.clone();
-    // The route files as of the last run, shared with it: a run that touches
-    // nothing under the routes directory keeps the set as it is.
-    let mut prev_routes = Arc::new(list_route_files(&routes.dir));
-    // Each route file's server-only shape, for the edits that flip it.
+    // Each route file's server-only shape, for the edits that flip it, as
+    // the boot's tree was generated from them: a route saved since (while
+    // the server booted, which no event reports) is left out, so the boot
+    // batch, which names it, reads its shape as a change and generates.
     let shapes = {
         let dir = routes.dir.clone();
-        let seeded = tokio::task::spawn_blocking(move || route_shapes(&list_route_files(&dir)))
-            .await
-            .unwrap_or_default();
+        let then = state.route_tree.generated_from();
+        let seeded = tokio::task::spawn_blocking(move || {
+            let now = route_files_state(&dir);
+            route_shapes(&match then {
+                Some((then, _)) => routes_as_generated(&then, &now),
+                None => list_route_files(&dir),
+            })
+        })
+        .await
+        .unwrap_or_default();
         Arc::new(std::sync::Mutex::new(seeded))
     };
-    // Route files fixed while the server booted over a tree they could not
-    // make: no watcher event names them (the watcher was not armed yet), so
-    // the first run is theirs.
-    {
-        let then = state.route_tree.failed_on();
-        if let Some(then) = then {
-            let now = route_files_state(&routes.dir);
-            let moved: Vec<PathBuf> = now
-                .iter()
-                .filter(|(path, meta)| then.get(*path) != Some(*meta))
-                .map(|(path, _)| path.clone())
-                .chain(then.keys().filter(|p| !now.contains_key(*p)).cloned())
-                .collect();
-            if !moved.is_empty() {
-                let mut slot = pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                slot.get_or_insert_with(PendingRebundle::default)
-                    .paths
-                    .extend(moved);
-            }
-        }
-    }
     loop {
         let run = pending
             .lock()
@@ -2112,7 +2172,6 @@ async fn rebundle_worker(
             let (r, c, m) = (root.clone(), cache.clone(), state.mode.clone());
             let env = Arc::clone(&state.script_env);
             let bundler = Arc::clone(&state.bundler);
-            let routes_prev = Arc::clone(&prev_routes);
             let changed: Vec<PathBuf> = paths.clone();
             let generation = state.bundler.hot.generation();
             let deferral = Arc::clone(&state);
@@ -2123,12 +2182,17 @@ async fn rebundle_worker(
             // must still recompile at the next bundle.
             bundler.note_changes(&changed);
             tokio::task::spawn_blocking(move || {
-                // Listed again every batch, whatever paths it names: a route
-                // file the watcher never reported (a copy the editor made
-                // under a name it was not watching yet) still counts at the
-                // next edit.
-                let routes_now = Arc::new(list_route_files(&routes.dir));
-                let routes_changed = routes_now != routes_prev;
+                // Listed again every batch, whatever paths it names, and
+                // held against the tree's last generation, not the last
+                // run: a route file the watcher never reported (a copy the
+                // editor made under a name it was not watching yet, one
+                // created while the server booted) is a change to the routes
+                // until a generation takes it up.
+                let state_now = route_files_state(&routes.dir);
+                let RouteTreeCheck {
+                    routes_changed,
+                    stale,
+                } = dev_tree.check(&state_now);
                 // An edit that flips a route's only-`server` shape moves it in
                 // or out of the client's tree: Start invalidates the tree and
                 // reloads the client only then (its generator plugin's
@@ -2138,7 +2202,8 @@ async fn rebundle_worker(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let mut flipped = false;
-                    for p in changed.iter().filter(|p| routes_now.contains(*p)) {
+                    let is_route = |p: &&PathBuf| is_route_file(p) && state_now.contains_key(*p);
+                    for p in changed.iter().filter(is_route) {
                         if let Some(now) = route_shape(p) {
                             flipped |= known.insert(p.clone(), now) != Some(now);
                         }
@@ -2147,14 +2212,11 @@ async fn rebundle_worker(
                 };
                 let client_tree = c.join(crate::start_bundle::CLIENT_ROUTE_TREE);
                 let client_tree_before = std::fs::read(&client_tree).ok();
-                // A tree whose last generation failed is generated again
-                // once the route files are not the ones it failed on: the
-                // fix need change neither the set of routes nor a shape.
-                let failed_on_others = dev_tree
-                    .failed_on()
-                    .is_some_and(|then| then != route_files_state(&routes.dir));
-                if routes_changed || shape_flipped || failed_on_others {
-                    let _ = generate_dev_route_tree(&dev_tree, &r, &routes, &c, &env);
+                // Stale: the route files moved, or the last generation failed
+                // and anything under the directory did (the fix need change
+                // neither the set of routes nor a shape).
+                if shape_flipped || stale {
+                    let _ = generate_dev_route_tree(&dev_tree, &r, &routes, &c, &env, None);
                 }
                 let client_tree_changed = std::fs::read(&client_tree).ok() != client_tree_before;
                 let mut inputs = inputs;
@@ -2224,14 +2286,7 @@ async fn rebundle_worker(
                     Some(Err(e)) => ClientRun::Failed(format!("{e:#}")),
                 };
                 let declares = trigger == ServerFnTrigger::Declares;
-                (
-                    routes_now,
-                    server_fn_changed,
-                    declares,
-                    bundling,
-                    outcome,
-                    generation,
-                )
+                (server_fn_changed, declares, bundling, outcome, generation)
             })
         };
         let side = async {
@@ -2250,8 +2305,7 @@ async fn rebundle_worker(
         let mut failure: Option<String> = None;
         let mut hot = false;
         let mut fresh = false;
-        if let Ok((routes_now, fn_changed, declaring, bundling, outcome, generation)) = client {
-            prev_routes = routes_now;
+        if let Ok((fn_changed, declaring, bundling, outcome, generation)) = client {
             server_fn_changed = fn_changed;
             declares = declaring;
             bundled = bundling;
@@ -2916,7 +2970,7 @@ pub async fn start_build(
         let (r, c) = (root.clone(), cache.clone());
         let routes = RoutePaths::of(&config, &root);
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            generate_route_tree(&r, &routes, &c, &gen_env, false)?;
+            generate_route_tree(&r, &routes, &c, &gen_env, false, None)?;
             generate_server_fn_resolver(&r, &c, false)
         })
         .await??;
@@ -2941,6 +2995,7 @@ pub async fn start_build(
         mode: mode.to_string(),
         stylex: oj_server::stylex::plugin_for(&root, &config, "build")
             .map_err(|e| anyhow::anyhow!(e))?,
+        source_tags: None,
         config,
         app_env,
         rolldown,
@@ -3062,16 +3117,34 @@ fn route_shapes(
 /// path under the directory (its `isFileRelevantForRouteTreeGeneration`).
 type RouteFilesState = std::collections::BTreeMap<PathBuf, (Option<std::time::SystemTime>, u64)>;
 
+/// One stat per entry, the walk's own (`list_route_files` costs as much):
+/// the rebundle worker takes the state every batch.
 fn route_files_state(dir: &Path) -> RouteFilesState {
-    list_files_under(dir)
-        .into_iter()
-        .map(|path| {
-            let meta = std::fs::metadata(&path).ok();
-            let modified = meta.as_ref().and_then(|m| m.modified().ok());
-            let len = meta.map_or(0, |m| m.len());
-            (path, (modified, len))
-        })
-        .collect()
+    let mut out = RouteFilesState::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            // A symlink's entry describes the link: its target is what the
+            // generator reads, and what an edit moves.
+            let meta = match e.file_type() {
+                Ok(kind) if kind.is_symlink() => std::fs::metadata(&path),
+                _ => e.metadata(),
+            };
+            let Ok(meta) = meta else {
+                continue;
+            };
+            if meta.is_dir() {
+                dirs.push(path);
+            } else {
+                out.insert(path, (meta.modified().ok(), meta.len()));
+            }
+        }
+    }
+    out
 }
 
 /// The generator ran and the app's routes could not make a tree: what it
@@ -3099,22 +3172,90 @@ struct DevRouteTree {
 
 #[derive(Default)]
 struct DevRouteTreeStatus {
-    /// The routes directory as it was when the last generation failed on
-    /// the app's routes (`None`: the tree on disk is theirs).
-    failed_on: Option<RouteFilesState>,
+    /// The routes directory as it was when the last generation started
+    /// (`None`: none has run), and whether that generation failed on the
+    /// app's routes. The one baseline every decision about the tree is
+    /// made against, as Start's generator decides against its last crawl.
+    generated_from: Option<(RouteFilesState, bool)>,
     /// A generation of this server has made a tree, and with it the client
     /// tree a later failed one leaves in place.
     generated: bool,
 }
 
+/// How the routes directory, as the rebundle worker lists it, stands to the
+/// tree's last generation.
+#[derive(Clone, Copy)]
+struct RouteTreeCheck {
+    /// The route files are not the ones the last generation started from.
+    routes_changed: bool,
+    /// The directory moved since the last generation in what calls for
+    /// another (see [`routes_moved_since`]): `routes_changed`, or anything
+    /// at all after a generation that failed on the app's routes.
+    stale: bool,
+}
+
 impl DevRouteTree {
-    fn failed_on(&self) -> Option<RouteFilesState> {
+    fn generated_from(&self) -> Option<(RouteFilesState, bool)> {
         self.status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .failed_on
+            .generated_from
             .clone()
     }
+
+    /// Holds `now` against the last generation. Before any, everything
+    /// changed. Compared in place, under the lock: this runs every batch.
+    fn check(&self, now: &RouteFilesState) -> RouteTreeCheck {
+        let status = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((then, failed)) = &status.generated_from else {
+            return RouteTreeCheck {
+                routes_changed: true,
+                stale: true,
+            };
+        };
+        // Both maps are ordered: the route files compare as two sequences.
+        let routes_changed = !then
+            .keys()
+            .filter(|p| is_route_file(p))
+            .eq(now.keys().filter(|p| is_route_file(p)));
+        RouteTreeCheck {
+            routes_changed,
+            stale: routes_changed || (*failed && then != now),
+        }
+    }
+}
+
+/// What moved under the routes directory between `then`, the state a
+/// generation started from, and `now`, that the rebundle worker is to see:
+/// the files created, removed or saved since. The route files alone after a
+/// generation that made a tree (one created or removed changes the tree, one
+/// saved changes it through its server-only shape, which the worker reads);
+/// every file after one that failed on the app's routes (`failed`), as the
+/// generator runs again for a change to any path under the directory (its
+/// `isFileRelevantForRouteTreeGeneration`) and the fix need change no route
+/// file's name.
+fn routes_moved_since(then: &RouteFilesState, failed: bool, now: &RouteFilesState) -> Vec<PathBuf> {
+    now.iter()
+        .filter(|(path, meta)| then.get(*path) != Some(*meta))
+        .map(|(path, _)| path.clone())
+        .chain(then.keys().filter(|p| !now.contains_key(*p)).cloned())
+        .filter(|p| failed || is_route_file(p))
+        .collect()
+}
+
+/// The route files `now` lists as the generation that started from `then`
+/// read them: the ones created or saved since are not among them.
+fn routes_as_generated(
+    then: &RouteFilesState,
+    now: &RouteFilesState,
+) -> std::collections::BTreeSet<PathBuf> {
+    now.iter()
+        .filter(|(path, meta)| is_route_file(path) && then.get(*path) == Some(*meta))
+        .map(|(path, _)| path.clone())
+        .collect()
 }
 
 /// [`generate_route_tree`] for the dev server. Until one generation has
@@ -3129,6 +3270,7 @@ fn generate_dev_route_tree(
     routes: &RoutePaths,
     cache: &Path,
     script_env: &[(String, String)],
+    engine: Option<&oj_js::JsEngine>,
 ) -> anyhow::Result<()> {
     // Taken first: an edit landing while the generator runs differs from it.
     let before = route_files_state(&routes.dir);
@@ -3137,7 +3279,7 @@ fn generate_dev_route_tree(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .generated;
-    let result = generate_route_tree(root, routes, cache, script_env, generated);
+    let result = generate_route_tree(root, routes, cache, script_env, generated, engine);
     let mut status = dev
         .status
         .lock()
@@ -3146,21 +3288,20 @@ fn generate_dev_route_tree(
         .refusal
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match &result {
-        Ok(()) => {
-            status.generated = true;
-            status.failed_on = None;
-            *refusal = None;
+    // The generator's own verdict on the routes; a script that could not
+    // run is retried, like a tree that was made, once the routes change.
+    let refused = result
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<RouteTreeError>());
+    status.generated_from = Some((before, refused.is_some()));
+    if result.is_ok() {
+        status.generated = true;
+        *refusal = None;
+    } else if let Some(RouteTreeError(said)) = refused {
+        if !status.generated {
+            *refusal = Some(said.clone());
         }
-        Err(e) => match e.downcast_ref::<RouteTreeError>() {
-            Some(RouteTreeError(said)) => {
-                status.failed_on = Some(before);
-                if !status.generated {
-                    *refusal = Some(said.clone());
-                }
-            }
-            None => status.failed_on = None,
-        },
     }
     result
 }
@@ -3168,12 +3309,16 @@ fn generate_dev_route_tree(
 /// Generates the route tree and the client's. `keep_client_tree`: a failed
 /// generation leaves the client tree as it is (the dev server's, once a
 /// generation of its own has written one).
+/// With `engine`, the generator runs there (the dev server's plugin host
+/// engine while it boots, see [`run_script_on_engine`]) instead of in a
+/// child process of its own.
 fn generate_route_tree(
     root: &Path,
     routes: &RoutePaths,
     cache: &Path,
     script_env: &[(String, String)],
     keep_client_tree: bool,
+    engine: Option<&oj_js::JsEngine>,
 ) -> anyhow::Result<()> {
     // The client's pruned tree (generate.mjs), beside the generated one.
     let client = cache.join(crate::start_bundle::CLIENT_ROUTE_TREE);
@@ -3253,12 +3398,24 @@ fn generate_route_tree(
     if !keep_client_tree {
         let _ = std::fs::remove_file(&client);
     }
-    if let Err(e) = run_script_process(
-        root,
-        &cache.join("generate.mjs"),
-        script_env,
-        "route tree generation",
-    ) {
+    let script = cache.join("generate.mjs");
+    let what = "route tree generation";
+    let ran = match engine {
+        Some(engine) => run_script_on_engine(engine, &script, script_env, what).or_else(|e| {
+            // The generator's verdict on the routes stands wherever it ran;
+            // anything else about the shared engine (closed under it, out
+            // of memory) gets the child the generation always had.
+            if error.exists() {
+                return Err(e);
+            }
+            eprintln!(
+                "  oj start: {what} on the host engine failed ({e:#}); running it in a child"
+            );
+            run_script_process(root, &script, script_env, what)
+        }),
+        None => run_script_process(root, &script, script_env, what),
+    };
+    if let Err(e) = ran {
         // The generator's own verdict on the routes, as opposed to a script
         // that could not start, was killed or failed anywhere else.
         let said = std::fs::read_to_string(&error);
@@ -3871,6 +4028,47 @@ fn run_script_process(
     Ok(())
 }
 
+/// `run(env, { shared: true })` of `script` on `engine`: the dev server's
+/// plugin host engine, before its host exists (a Start boot's route tree
+/// generation, which ran in a child node process for the memory of the
+/// client bundle's rolldown, which the generator never used). Calls
+/// multiplex on the isolate, so the run shares it with the vite import under
+/// way, and the plugins run there next: the script takes its values as an
+/// argument and leaves the isolate's process state as it found it. Blocking,
+/// on a runtime of this thread's own, as the extraction runs its engine jobs.
+fn run_script_on_engine(
+    engine: &oj_js::JsEngine,
+    script: &Path,
+    env: &[(String, String)],
+    what: &str,
+) -> anyhow::Result<()> {
+    oj_server::boot_phase(&format!("{what}: on the host engine"));
+    let env_obj: serde_json::Map<String, serde_json::Value> = env
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+        .collect();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| anyhow::anyhow!("{what}: runtime: {e}"))?;
+    let result = rt.block_on(engine.call(
+        script.to_string_lossy().into_owned(),
+        "run",
+        vec![
+            serde_json::Value::Object(env_obj),
+            serde_json::json!({ "shared": true }),
+        ],
+        None,
+    ));
+    oj_server::boot_phase(&format!(
+        "{what}: host engine {}",
+        if result.is_ok() { "done" } else { "failed" }
+    ));
+    result
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("{what} failed: {e}"))
+}
+
 /// An error frame marked as the client bundle's own failure (`build`), so
 /// the pages can tell its overlay from one a plugin's error raised when
 /// the bundle builds again.
@@ -3968,6 +4166,7 @@ fn keyed_bundle_store(
         .keyed_by_files(&bundler.cache_key_files())
         .keyed_by("defines", &bundler.cache_key_defines())
         .keyed_by("hot", if bundler.hot_bundle() { "1" } else { "0" })
+        .keyed_by("source-tags", &bundler.cache_key_source_tags())
 }
 
 /// Caches the bundle just written, unless a file it was built from was saved
@@ -8620,6 +8819,140 @@ mod tests {
         std::fs::remove_file(routes.join("index.tsx")).unwrap();
         assert_ne!(route_files_state(&routes), before, "index.tsx removed");
         assert!(route_files_state(&root.join("nowhere")).is_empty());
+    }
+
+    /// A dev tree whose last generation started from `routes` as it is now.
+    fn tree_generated_from(routes: &Path, failed: bool) -> DevRouteTree {
+        let dev = DevRouteTree::default();
+        dev.status.lock().unwrap().generated_from = Some((route_files_state(routes), failed));
+        dev
+    }
+
+    fn names(paths: &[PathBuf]) -> Vec<String> {
+        let mut names: Vec<String> = paths
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_route_tree_is_stale_once_a_route_file_is_created_or_removed_since_its_generation() {
+        let root = tmp("routes-stale");
+        let routes = root.join("src").join("routes");
+        std::fs::create_dir_all(&routes).unwrap();
+        std::fs::write(routes.join("__root.tsx"), "root").unwrap();
+        std::fs::write(routes.join("index.tsx"), "index").unwrap();
+        std::fs::write(routes.join("notes.md"), "notes").unwrap();
+        let dev = tree_generated_from(&routes, false);
+        let (then, _) = dev.generated_from().unwrap();
+
+        let now = route_files_state(&routes);
+        assert!(!dev.check(&now).stale, "nothing moved");
+        assert!(!dev.check(&now).routes_changed);
+        assert!(routes_moved_since(&then, false, &now).is_empty());
+
+        // A route created since, as one made while the server booted.
+        std::fs::write(routes.join("extra.tsx"), "extra").unwrap();
+        let now = route_files_state(&routes);
+        assert!(dev.check(&now).stale, "a route was created");
+        assert!(dev.check(&now).routes_changed);
+        assert_eq!(
+            names(&routes_moved_since(&then, false, &now)),
+            ["extra.tsx"]
+        );
+
+        std::fs::remove_file(routes.join("extra.tsx")).unwrap();
+
+        // An edit to a route is the shape's to decide, and a file that is no
+        // route changes no tree the generator made.
+        std::fs::write(routes.join("__root.tsx"), "root, longer").unwrap();
+        std::fs::write(routes.join("notes.md"), "notes, longer").unwrap();
+        std::fs::write(routes.join("styles.css"), "").unwrap();
+        let now = route_files_state(&routes);
+        assert!(!dev.check(&now).stale, "no route was created or removed");
+        assert!(!dev.check(&now).routes_changed);
+        // The saved route is the boot batch's, for its shape; the files that
+        // are no routes are nobody's.
+        assert_eq!(
+            names(&routes_moved_since(&then, false, &now)),
+            ["__root.tsx"]
+        );
+        // The shapes seeded at the worker's start are of the routes the
+        // generation read: the saved one is read again, at its first batch.
+        assert_eq!(
+            names(
+                &routes_as_generated(&then, &now)
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            ),
+            ["index.tsx"]
+        );
+
+        // A route removed since.
+        std::fs::remove_file(routes.join("index.tsx")).unwrap();
+        let now = route_files_state(&routes);
+        assert!(dev.check(&now).stale, "a route was removed");
+        assert_eq!(
+            names(&routes_moved_since(&then, false, &now)),
+            ["__root.tsx", "index.tsx"]
+        );
+
+        // Before any generation, the tree is stale whatever the directory holds.
+        let fresh = DevRouteTree::default();
+        assert!(fresh.check(&now).stale);
+        assert!(fresh.check(&now).routes_changed);
+    }
+
+    #[test]
+    fn a_route_tree_that_failed_is_stale_once_anything_under_the_routes_directory_moved() {
+        let root = tmp("routes-stale-failed");
+        let routes = root.join("src").join("routes");
+        std::fs::create_dir_all(&routes).unwrap();
+        std::fs::write(routes.join("__root.tsx"), "root").unwrap();
+        std::fs::write(routes.join("index.tsx"), "index").unwrap();
+        std::fs::write(routes.join("notes.md"), "notes").unwrap();
+        let dev = tree_generated_from(&routes, true);
+        let (then, _) = dev.generated_from().unwrap();
+
+        let now = route_files_state(&routes);
+        assert!(
+            !dev.check(&now).stale,
+            "nothing moved since the failed generation"
+        );
+
+        // The fix to a route that failed changes no route file's name.
+        std::fs::write(routes.join("index.tsx"), "index, fixed").unwrap();
+        let now = route_files_state(&routes);
+        assert!(dev.check(&now).stale, "a route was saved");
+        assert!(
+            !dev.check(&now).routes_changed,
+            "the route files are the same"
+        );
+        assert_eq!(names(&routes_moved_since(&then, true, &now)), ["index.tsx"]);
+
+        // The generator runs again for a change to any path under the
+        // directory (a save keeps counting: its time moved, whatever it wrote).
+        std::fs::write(routes.join("notes.md"), "notes, longer").unwrap();
+        let now = route_files_state(&routes);
+        assert!(
+            dev.check(&now).stale,
+            "a file under the directory was saved"
+        );
+        assert_eq!(
+            names(&routes_moved_since(&then, true, &now)),
+            ["index.tsx", "notes.md"]
+        );
+
+        // Created and removed files both count, as after a tree that was made.
+        std::fs::write(routes.join("extra.tsx"), "extra").unwrap();
+        std::fs::remove_file(routes.join("__root.tsx")).unwrap();
+        let now = route_files_state(&routes);
+        assert_eq!(
+            names(&routes_moved_since(&then, true, &now)),
+            ["__root.tsx", "extra.tsx", "index.tsx", "notes.md"]
+        );
     }
 
     #[test]

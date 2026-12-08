@@ -8,6 +8,21 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(entry.path()).unwrap(), &target).unwrap();
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
 fn app(config: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -316,7 +331,9 @@ fn a_ts_config_without_vite_loads_through_the_esbuild_fallback() {
     )
     .unwrap();
     std::fs::create_dir_all(root.join("node_modules")).unwrap();
-    std::os::unix::fs::symlink(&esbuild, root.join("node_modules/esbuild")).unwrap();
+    // Copied, not linked: resolvePkg looks for vite from a dependency's real
+    // directory, and the fixture's has one.
+    copy_dir(&esbuild, &root.join("node_modules/esbuild"));
     let scoped = repo.join("e2e/fixtures/start-app/node_modules/@esbuild");
     if scoped.exists() {
         std::os::unix::fs::symlink(&scoped, root.join("node_modules/@esbuild")).unwrap();
@@ -328,13 +345,23 @@ fn a_ts_config_without_vite_loads_through_the_esbuild_fallback() {
     .unwrap();
     std::fs::write(
         root.join("vite.config.ts"),
-        "import { port } from \"./shared\";\nexport default { base: \"/ts/\" as const, server: { port } };\n",
+        "import { port } from \"./shared\";\n\
+         const api: string = process.env.OJ_EXTRACT_TEST_FALLBACK ?? \"none\";\n\
+         export default { base: \"/ts/\" as const, server: { port }, define: { __API__: JSON.stringify(api) } };\n",
     )
     .unwrap();
     let v = extract_vite_values_with(root, None, "serve", "development", true)
         .expect("the TS config loads through the esbuild fallback");
     assert_eq!(v.base.as_deref(), Some("/ts/"));
     assert_eq!(v.port, Some(5321));
+    // The bundle runs from oj's own directory, whose frames the recorder
+    // skips, and esbuild is required through the engine's shim: the config's
+    // read is recorded, esbuild's own are not.
+    assert_eq!(
+        cached_output(root, "vite.config.ts")["__envReads"],
+        serde_json::json!(["OJ_EXTRACT_TEST_FALLBACK"]),
+        "the fallback bundle's reads are recorded"
+    );
     // The bundle's metafile names the config's imports as deps.
     let hit = extraction_store(root)
         .lookup(&root.join("vite.config.ts"), "serve", "development")
@@ -554,9 +581,15 @@ export default { define: { __API__: JSON.stringify(api), __FLAG__: String(flag) 
     let json = cached_output(root, "vite.config.mjs");
     assert_eq!(
         json["__envReads"],
-        serde_json::json!(["OJ_EXTRACT_TEST_API_URL", "OJ_EXTRACT_TEST_FLAG"]),
+        serde_json::json!(["OJ_EXTRACT_TEST_API_URL"]),
         "only the config's own reads"
     );
+    assert_eq!(
+        json["__envProbed"],
+        serde_json::json!(["OJ_EXTRACT_TEST_FLAG"]),
+        "a presence check is a probe, not a read"
+    );
+    assert_eq!(json["__envListed"], false);
     assert_eq!(json["__envEnumerated"], false);
     let config = "vite.config.mjs";
     assert!(serves(root, config, &env_with(&[])));
@@ -579,6 +612,58 @@ export default { define: { __API__: JSON.stringify(api), __FLAG__: String(flag) 
     ));
 }
 
+// A child the config spawns inherits the whole real environment, so its
+// output may depend on any var; a child given its env reads only what that
+// env was built from.
+#[test]
+fn a_config_that_spawns_a_child_without_an_env_lists_the_env() {
+    let _g = lock();
+    let inherits = app(r#"import { execFileSync } from "node:child_process";
+const out = execFileSync("/bin/sh", ["-c", "echo child"], { encoding: "utf8", cwd: "/" }).trim();
+export default { define: { __OUT__: JSON.stringify(out) } };"#);
+    extract_vite_values_with(inherits.path(), None, "serve", "development", true).unwrap();
+    let json = cached_output(inherits.path(), "vite.config.mjs");
+    assert_eq!(
+        json["__envEnumerated"], true,
+        "an inherited env is every var"
+    );
+
+    let given = app(r#"import { execFileSync } from "node:child_process";
+const env = { HOME: process.env.OJ_EXTRACT_TEST_HOME ?? "/" };
+const out = execFileSync("/bin/sh", ["-c", "echo child"], { encoding: "utf8", cwd: "/", env }).trim();
+export default { define: { __OUT__: JSON.stringify(out) } };"#);
+    extract_vite_values_with(given.path(), None, "serve", "development", true).unwrap();
+    let json = cached_output(given.path(), "vite.config.mjs");
+    assert_eq!(
+        json["__envEnumerated"], false,
+        "a given env is the reads that built it"
+    );
+    assert_eq!(
+        json["__envReads"],
+        serde_json::json!(["OJ_EXTRACT_TEST_HOME"])
+    );
+}
+
+// The engine's require shim is left out of a read's stack; the CommonJS
+// module it loaded is not, so an app's own helper's reads are the config's.
+#[test]
+fn a_cjs_helper_of_the_apps_own_keeps_its_reads() {
+    let _g = lock();
+    let dir = app(r#"import id from "./build-id.cjs";
+export default { define: { __ID__: JSON.stringify(id) } };"#);
+    std::fs::write(
+        dir.path().join("build-id.cjs"),
+        "module.exports = process.env.OJ_EXTRACT_TEST_CJS ?? \"none\";\n",
+    )
+    .unwrap();
+    extract_vite_values_with(dir.path(), None, "serve", "development", true).unwrap();
+    assert_eq!(
+        cached_output(dir.path(), "vite.config.mjs")["__envReads"],
+        serde_json::json!(["OJ_EXTRACT_TEST_CJS"]),
+        "the shim's frame is left out, the helper's own is not"
+    );
+}
+
 // A config that copies the env may put any var into its result.
 #[test]
 fn a_config_that_copies_the_env_keys_on_all_of_it() {
@@ -587,9 +672,15 @@ fn a_config_that_copies_the_env_keys_on_all_of_it() {
 export default { define: { __API__: JSON.stringify(all.OJ_EXTRACT_TEST_API_URL ?? "") } };"#);
     let root = dir.path();
     extract_vite_values_with(root, None, "serve", "development", true).unwrap();
-    assert_eq!(
-        cached_output(root, "vite.config.mjs")["__envEnumerated"],
-        true
+    let json = cached_output(root, "vite.config.mjs");
+    // A spread lists the names, then reads every value.
+    assert_eq!(json["__envListed"], true);
+    assert_eq!(json["__envEnumerated"], false);
+    assert!(
+        json["__envReads"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n == "PATH")),
+        "{json}"
     );
     let config = "vite.config.mjs";
     assert!(serves(root, config, &env_with(&[])));
@@ -598,5 +689,108 @@ export default { define: { __API__: JSON.stringify(all.OJ_EXTRACT_TEST_API_URL ?
         config,
         &env_with(&[("OJ_EXTRACT_TEST_ANY", "1")])
     ));
+    assert!(!serves(
+        root,
+        config,
+        &env_with(&[("PATH", "/elsewhere/bin")])
+    ));
     assert!(serves(root, config, &env_with(&[("OLDPWD", "/elsewhere")])));
+}
+
+// TanStack Devtools' source-tags plugin as native-plugins.mjs knows it, with
+// a stand-in transform: `tag` is the tagging; `extra` adds or replaces keys.
+const SOURCE_TAGS_PLUGIN: &str = r#"import { readFileSync } from "node:fs";
+const tagging = (tag, extra = {}) => ({
+  name: "@tanstack/devtools:inject-source",
+  enforce: "pre",
+  apply(config) { return config.mode === "development"; },
+  transform: { order: "pre", handler(code, id) { return tag(code, id); } },
+  ...extra,
+});
+const tagAll = (code) => code.includes("<") ? { code: code.replace(/<([a-z]+)/g, '<$1 data-tsd-source="x:1:1"') } : null;
+// As an editor's matcher: it reads the file at the id, not the code it is handed.
+const tagButReactThree = (code, id) => {
+  let text = "";
+  try { text = readFileSync(id.split("?")[0], "utf8"); } catch {}
+  return text.includes("@react-three/") ? null : tagAll(code);
+};
+"#;
+
+#[test]
+fn a_source_tags_plugin_is_asked_what_it_ignores_and_counts_as_native_in_a_development_serve() {
+    let _g = lock();
+    let dir = app(&format!(
+        "{SOURCE_TAGS_PLUGIN}export default {{ plugins: [tagging(tagButReactThree)] }};"
+    ));
+    let root = dir.path();
+    let v = extract_vite_values_with(root, None, "serve", "development", true).expect("extracts");
+    assert_eq!(
+        v.source_tags,
+        Some(oj_config::SourceTagsFact {
+            ignore_react_three: true
+        })
+    );
+    assert_eq!(v.active_plugins, Some(0), "nothing is left for a host");
+
+    // One that tags react-three files too.
+    let dir = app(&format!(
+        "{SOURCE_TAGS_PLUGIN}export default {{ plugins: [tagging(tagAll)] }};"
+    ));
+    let v =
+        extract_vite_values_with(dir.path(), None, "serve", "development", true).expect("extracts");
+    assert_eq!(
+        v.source_tags,
+        Some(oj_config::SourceTagsFact {
+            ignore_react_three: false
+        })
+    );
+
+    // A build hosts it as before (its `apply` then decides), and a serve in
+    // another mode has nothing to tag for.
+    let v = extract_vite_values_with(root, None, "build", "production", true).expect("extracts");
+    assert!(v.source_tags.is_none());
+    assert_eq!(v.active_plugins, Some(1));
+    let v = extract_vite_values_with(root, None, "serve", "production", true).expect("extracts");
+    assert!(v.source_tags.is_none());
+}
+
+#[test]
+fn a_source_tags_plugin_of_another_shape_stays_hosted() {
+    let _g = lock();
+    // An async transform: the probe cannot read its answer.
+    let dir = app(&format!(
+        "{SOURCE_TAGS_PLUGIN}export default {{ plugins: [tagging(async (code) => tagAll(code))] }};"
+    ));
+    let v =
+        extract_vite_values_with(dir.path(), None, "serve", "development", true).expect("extracts");
+    assert!(v.source_tags.is_none());
+    assert_eq!(v.active_plugins, Some(1));
+}
+
+// `Object.keys(process.env)` (what the `debug` package does as it loads)
+// shows the names: V8 asks each key's descriptor for its enumerable bit,
+// which is the listing's own step, not a read of the value.
+#[test]
+fn a_config_that_lists_the_env_keys_on_its_names() {
+    let _g = lock();
+    let dir = app(
+        r#"const mine = Object.keys(process.env).filter((k) => k.startsWith("OJ_EXTRACT_TEST_"));
+export default { define: { __N__: String(mine.length) } };"#,
+    );
+    let root = dir.path();
+    extract_vite_values_with(root, None, "serve", "development", true).unwrap();
+    let json = cached_output(root, "vite.config.mjs");
+    assert_eq!(json["__envListed"], true);
+    assert_eq!(json["__envEnumerated"], false);
+    assert_eq!(json["__envReads"], serde_json::json!([]), "{json}");
+    let config = "vite.config.mjs";
+    assert!(serves(root, config, &env_with(&[])));
+    assert!(
+        !serves(root, config, &env_with(&[("OJ_EXTRACT_TEST_ANY", "1")])),
+        "a name appeared"
+    );
+    assert!(
+        serves(root, config, &env_with(&[("PATH", "/elsewhere/bin")])),
+        "a value nothing read changed"
+    );
 }

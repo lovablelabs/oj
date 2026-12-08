@@ -344,6 +344,11 @@ pub struct DevServer {
     pub port: Option<u16>,
     pub host: Option<String>,
     pub config: Option<PathBuf>,
+    /// `--source-tags`: tag every JSX element of an app module with its
+    /// source in a development serve (oj_compiler's source_tags), as
+    /// TanStack Devtools' Vite plugin does; a config with that plugin gets
+    /// it without the flag.
+    pub source_tags: bool,
     /// Skip the eager graph crawl; compile modules on demand (Vite's default).
     pub lazy: bool,
     /// `--typecheck`: keep a TypeScript checker warm for `/@oj/typecheck`.
@@ -467,6 +472,9 @@ struct ServerState {
     /// The keys of `virtual_modules`, shared with per-request rewrite closures
     /// (the map is fixed at boot; cloning the keyset per compile was waste).
     virtual_ids: Arc<std::collections::BTreeSet<String>>,
+    /// The source tags a development serve writes (see
+    /// [`oj_compiler::source_tags`]).
+    source_tags: Option<Arc<oj_compiler::source_tags::SourceTags>>,
     /// Memo of is_cjs_dep_file's per-file verdict (a read + syntax probe):
     /// dep files do not change within a session, like `dir_cache`.
     cjs_dep_memo: Mutex<HashMap<PathBuf, bool>>,
@@ -923,6 +931,26 @@ impl BuiltApp {
         Ok((listener, port, interface))
     }
 
+    /// [`Self::bind_listener_unannounced`] taking a socket bound ahead of
+    /// the build ([`bind_dev_listener_early`]) when it was bound as this app
+    /// would bind now (same interface, preferred port and strictness; the
+    /// resolved config may have changed them), else binding afresh.
+    pub async fn bind_listener_unannounced_from(
+        &self,
+        early: Option<EarlyListener>,
+    ) -> anyhow::Result<(tokio::net::TcpListener, u16, String)> {
+        self.watcher_ready().await;
+        let early = early.filter(|e| {
+            e.host == self.host && e.preferred == self.port && e.strict == self.strict_port
+        });
+        let (listener, port, interface) = match early {
+            Some(e) => (e.listener, e.port, e.interface),
+            None => bind_dev_socket(self.host, self.port, self.strict_port).await?,
+        };
+        self.listener_bound(port);
+        Ok((listener, port, interface))
+    }
+
     fn listener_bound(&self, port: u16) {
         if let Some(typecheck) = &self.typecheck {
             typecheck.warm_after_first_serve();
@@ -974,6 +1002,46 @@ impl BuiltApp {
             let _ = done.recv_timeout(Duration::from_secs(10));
         }
     }
+}
+
+/// A dev socket bound before the app that serves it is built, so a host
+/// waiting for the port (a sandbox's readiness probe) connects at once and
+/// its request waits in the socket's queue, then in the app's hold, for the
+/// boot. Taken by [`BuiltApp::bind_listener_unannounced_from`], which checks
+/// it against what the built app resolved.
+pub struct EarlyListener {
+    listener: tokio::net::TcpListener,
+    port: u16,
+    interface: String,
+    host: std::net::IpAddr,
+    preferred: u16,
+    strict: bool,
+}
+
+impl EarlyListener {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+/// Binds the dev socket early (see [`EarlyListener`]): `host`, `preferred`
+/// and `strict` as the config resolves `server.host`, `server.port` and
+/// `server.strictPort` under the command line. Nothing is told of it: the
+/// plugin hosts hear "listening" once the app serves.
+pub async fn bind_dev_listener_early(
+    host: std::net::IpAddr,
+    preferred: u16,
+    strict: bool,
+) -> anyhow::Result<EarlyListener> {
+    let (listener, port, interface) = bind_dev_socket(host, preferred, strict).await?;
+    Ok(EarlyListener {
+        listener,
+        port,
+        interface,
+        host,
+        preferred,
+        strict,
+    })
 }
 
 pub async fn bind_dev_listener(
@@ -1179,22 +1247,26 @@ static EARLY_HOST: std::sync::Mutex<Option<EarlyHost>> = std::sync::Mutex::new(N
 /// Starts the dev server's plugin host engine now, offered to the config's
 /// first evaluation, for a caller that reads the config before the dev server
 /// builds (Start): that evaluation is the host's, as Vite resolves once.
+/// Returns the engine, when one started, for work the caller runs on it
+/// meanwhile (see [`plugins::HostPrewarm::engine`]).
 pub fn start_host_engine_early(
     root: &Path,
     config_file: Option<&Path>,
     mode: &str,
     port: Option<u16>,
     host: Option<&str>,
-) {
+) -> Option<std::sync::Arc<oj_js::JsEngine>> {
     prepare_engines(root);
     plugins::set_cli_inline(root, cli_inline(port, host));
     let registry = oj_js::EngineRegistry::new();
     let prewarm = host_prewarm(root, config_file, mode, &registry);
+    let engine = prewarm.as_ref().map(plugins::HostPrewarm::engine);
     *EARLY_HOST.lock().unwrap_or_else(|e| e.into_inner()) = Some(EarlyHost {
         root: root.to_path_buf(),
         registry,
         prewarm,
     });
+    engine
 }
 
 fn take_early_host(root: &Path) -> Option<EarlyHost> {
@@ -2486,6 +2558,22 @@ impl DevServer {
                 })
             })));
         }
+        // Source tags for an editor: asked for by `--source-tags` or by the
+        // config's TanStack Devtools plugin, in a development serve (the
+        // plugin's `apply`).
+        // The flag tags in any mode; the plugin only in development (its
+        // `apply`).
+        let source_tags = (self.source_tags
+            || (dev_mode == "development" && config.vite_source_tags.is_some()))
+        .then(|| {
+            let mut tags = oj_compiler::source_tags::SourceTags::new(root.clone());
+            tags.exclude = Some(oj_cache::cache_base(&root));
+            tags.ignore_react_three = config
+                .vite_source_tags
+                .as_ref()
+                .is_some_and(|fact| fact.ignore_react_three);
+            Arc::new(tags)
+        });
         let state = Arc::new(ServerState {
             engine_registry: engine_registry.clone(),
             root: root.clone(),
@@ -2571,6 +2659,7 @@ impl DevServer {
             ),
             canon_memo: Mutex::new(std::collections::HashMap::new()),
             virtual_modules: config.virtual_modules.clone().unwrap_or_default(),
+            source_tags: source_tags.clone(),
             jsx_overrides,
             jsx,
             stylex,
@@ -2960,6 +3049,7 @@ fn dev_compile_opts(state: &ServerState) -> oj_compiler::CompileOptions {
         move |importer, pattern| resolver.glob_mapped(importer, pattern),
     )));
     opts.stylex = state.stylex.clone();
+    opts.source_tags = state.source_tags.clone();
     opts
 }
 

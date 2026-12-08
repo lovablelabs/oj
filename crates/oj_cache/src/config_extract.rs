@@ -32,15 +32,24 @@ pub struct EnvReads {
     /// The resolved `envPrefix`: Vite's loadEnv takes every process var that
     /// starts with one into `config.env`.
     pub prefixes: Vec<String>,
-    /// The config or a plugin listed the env (`{ ...process.env }`,
-    /// `loadEnv(mode, dir, "")`): any var may have gone into the config.
+    /// The vars whose presence alone it asked (`"X" in process.env`).
+    #[serde(default)]
+    pub probed: Vec<String>,
+    /// It listed the env's names (`Object.keys(process.env)`): a name
+    /// coming or going is a change; a value counts once something reads it.
+    #[serde(default)]
+    pub listed: bool,
+    /// It took every value: a child inherited the env, or the whole env
+    /// went into the config.
     pub enumerated: bool,
 }
 
-/// Session bookkeeping a shell rewrites from one prompt to the next. A config
-/// that copies the whole env takes these too, and keying on them would miss
-/// the cache on every launch from another directory or shell.
-const SHELL_SESSION_VARS: [&str; 8] = [
+/// Session bookkeeping a shell, a terminal multiplexer, an editor or a login
+/// rewrites from one prompt, pane or window to the next. A config that
+/// copies the whole env, or spawns a child that inherits it, takes these
+/// too, and keying on them would miss the cache on every launch from another
+/// directory, shell, pane or editor window.
+const SHELL_SESSION_VARS: [&str; 22] = [
     "_",
     "OLDPWD",
     "PWD",
@@ -49,12 +58,33 @@ const SHELL_SESSION_VARS: [&str; 8] = [
     "ITERM_SESSION_ID",
     "WINDOWID",
     "SECURITYSESSIONID",
+    "TMUX",
+    "TMUX_PANE",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "SSH_CLIENT",
+    "SSH_CONNECTION",
+    "SSH_TTY",
+    "GPG_TTY",
+    "XPC_SERVICE_NAME",
+    "XPC_FLAGS",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_SESSION_ID",
+    "INVOCATION_ID",
+    "JOURNAL_STREAM",
 ];
+/// Families of the same kind, by prefix (an editor's per-window IPC handles).
+const SHELL_SESSION_PREFIXES: [&str; 1] = ["VSCODE_"];
+
+/// Whether `k` is a session var the digest leaves out of a listed env.
+fn session_var(k: &str) -> bool {
+    SHELL_SESSION_VARS.contains(&k) || SHELL_SESSION_PREFIXES.iter().any(|p| k.starts_with(p))
+}
 
 impl EnvReads {
     /// The values of what the evaluation read, in `env`.
     fn digest(&self, env: &oj_env::Env) -> String {
-        let session = |k: &str| SHELL_SESSION_VARS.contains(&k);
+        let session = session_var;
         let mut hasher = blake3::Hasher::new();
         // Copying the env reads every var by name too, its session ones included.
         for name in self
@@ -74,18 +104,28 @@ impl EnvReads {
                 }
             }
         }
-        let listed = |k: &str| {
+        for name in self.probed.iter().filter(|n| !session(n)) {
+            hasher.update(b"\0p");
+            hasher.update(name.as_bytes());
+            hasher.update(&[env.var(name).is_some() as u8]);
+        }
+        let valued = |k: &str| {
             self.enumerated
                 || self
                     .prefixes
                     .iter()
                     .any(|p| !p.is_empty() && k.starts_with(p))
         };
-        for (k, v) in env.vars().filter(|(k, _)| listed(k) && !session(k)) {
-            hasher.update(b"\0l");
-            hasher.update(k.as_bytes());
-            hasher.update(&[0]);
-            hasher.update(v.as_bytes());
+        for (k, v) in env.vars().filter(|(k, _)| !session(k)) {
+            if valued(k) {
+                hasher.update(b"\0l");
+                hasher.update(k.as_bytes());
+                hasher.update(&[0]);
+                hasher.update(v.as_bytes());
+            } else if self.listed {
+                hasher.update(b"\0k");
+                hasher.update(k.as_bytes());
+            }
         }
         hasher.finalize().to_hex().to_string()
     }
@@ -195,6 +235,8 @@ impl ConfigExtractStore {
         let mut reads = env_reads.clone();
         reads.names.sort();
         reads.names.dedup();
+        reads.probed.sort();
+        reads.probed.dedup();
         let entry = Entry {
             env_epoch: env_epoch(&self.root),
             env: EnvStamp {
@@ -277,13 +319,17 @@ fn env_epoch_in(env: &oj_env::Env, root: &Path) -> String {
             hasher.update(&bytes);
         }
     }
+    // Keyed whether or not the config read them: `VITE_*` and NODE_ENV,
+    // which Vite's own resolve reads (`VITE_USER_NODE_ENV`, the mode's
+    // NODE_ENV) outside the reads the extractor records (the entry path's
+    // salt keys them too, `extraction_env_hash`). Every other var is
+    // stamped by name and value when the evaluation read it (`EnvReads`):
+    // one it never read must not key the entry, or a host that sets a fresh
+    // value under some prefix on every start misses the cache on every start.
     // Env::vars() is sorted by name, as the old explicit sort was.
-    let env = env.vars().filter(|(k, _)| {
-        ["VITE_", "LOVABLE_", "LOVBOX_", "TSS_"]
-            .iter()
-            .any(|p| k.starts_with(p))
-            || matches!(*k, "NODE_ENV" | "CI" | "ANALYZE")
-    });
+    let env = env
+        .vars()
+        .filter(|(k, _)| k.starts_with("VITE_") || *k == "NODE_ENV");
     for (k, v) in env {
         hasher.update(b"\0e");
         hasher.update(k.as_bytes());
@@ -392,16 +438,12 @@ mod tests {
         };
         let base = of(&[]);
         assert_eq!(base, of(&[("UNRELATED", "1")]));
-        for var in [
-            "VITE_X",
-            "LOVABLE_X",
-            "LOVBOX_X",
-            "TSS_X",
-            "NODE_ENV",
-            "CI",
-            "ANALYZE",
-        ] {
+        for var in ["VITE_X", "NODE_ENV"] {
             assert_ne!(base, of(&[(var, "1")]), "{var} must be in the key");
+        }
+        // Stamped only when the config read them: a_var_the_config_read_keys_the_entry.
+        for var in ["LOVABLE_X", "LOVBOX_X", "TSS_X", "CI", "ANALYZE"] {
+            assert_eq!(base, of(&[(var, "1")]), "{var} must not be in the key");
         }
     }
 
@@ -614,8 +656,8 @@ mod tests {
             "a var the config read appeared"
         );
         assert!(
-            hit(&env_with(&[("OJ_TEST_EXTRACT_UNREAD", "1")])).is_some(),
-            "a var the config never read does not key the entry"
+            hit(&env_with(&[("LOVABLE_OJ_TEST_UNREAD", "1")])).is_some(),
+            "a var the config never read does not key the entry, whatever its prefix"
         );
     }
 
@@ -646,5 +688,61 @@ mod tests {
         assert!(hit(&env_with(&[])).is_some());
         assert!(hit(&env_with(&[("OJ_TEST_ANY", "1")])).is_none());
         assert!(hit(&env_with(&[("OLDPWD", "/elsewhere"), ("SHLVL", "9")])).is_some());
+        // A pane, an agent socket, an editor window: the same launch elsewhere.
+        assert!(hit(&env_with(&[
+            ("TMUX_PANE", "%7"),
+            ("SSH_AUTH_SOCK", "/tmp/ssh-x/agent.2"),
+            ("VSCODE_IPC_HOOK_CLI", "/tmp/vscode-ipc-b.sock"),
+            ("GPG_TTY", "/dev/ttys003"),
+        ]))
+        .is_some());
+    }
+
+    // `Object.keys(process.env)` shows the names: a name coming or going is a
+    // change, another value behind a name nothing read is not.
+    #[test]
+    fn a_listed_env_keys_on_its_names_not_their_values() {
+        let reads = EnvReads {
+            listed: true,
+            ..Default::default()
+        };
+        let (store, config) = stored_with("env-listed", reads);
+        let hit = |env: &oj_env::Env| store.lookup_in(env, &config, "serve", "development");
+        assert!(hit(&env_with(&[])).is_some());
+        assert!(
+            hit(&env_with(&[("OJ_TEST_ANY", "1")])).is_none(),
+            "a name appeared"
+        );
+        assert!(
+            hit(&env_with(&[("PATH", "/elsewhere/bin")])).is_some(),
+            "a value nothing read changed"
+        );
+        assert!(
+            hit(&env_with(&[("TMUX_PANE", "%7")])).is_some(),
+            "a session var"
+        );
+    }
+
+    // `"X" in process.env` asks whether it is there, not what it holds.
+    #[test]
+    fn a_var_the_config_probed_keys_on_its_presence() {
+        let reads = EnvReads {
+            probed: vec!["OJ_TEST_EXTRACT_FLAG".into()],
+            ..Default::default()
+        };
+        let (store, config) = stored_with("env-probed", reads.clone());
+        let hit = |env: &oj_env::Env| store.lookup_in(env, &config, "serve", "development");
+        assert!(hit(&env_with(&[])).is_some());
+        assert!(
+            hit(&env_with(&[("OJ_TEST_EXTRACT_FLAG", "")])).is_none(),
+            "it appeared"
+        );
+        // Present, its value is not in the key.
+        let one = reads.digest(&env_with(&[("OJ_TEST_EXTRACT_FLAG", "1")]));
+        assert_eq!(
+            one,
+            reads.digest(&env_with(&[("OJ_TEST_EXTRACT_FLAG", "2")]))
+        );
+        assert_ne!(one, reads.digest(&env_with(&[])), "it went away");
     }
 }

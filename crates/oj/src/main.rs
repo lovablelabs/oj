@@ -88,6 +88,13 @@ enum Command {
         /// code-split so the first route needs only a fraction of the graph.
         #[arg(long)]
         lazy: bool,
+        /// Tag every JSX element of an app module with its source
+        /// (`data-tsd-source="file:line:col"`, what TanStack Devtools' Vite
+        /// plugin writes), in any mode, for an editor that maps a rendered
+        /// element to its source. A development-mode config with that
+        /// plugin gets it without the flag.
+        #[arg(long)]
+        source_tags: bool,
         /// Keep a TypeScript checker warm beside the dev server, for
         /// `oj dev-typecheck` and `/@oj/typecheck`.
         #[arg(long)]
@@ -675,6 +682,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
             typecheck,
             viewer_bridge,
             forward_console_log,
+            source_tags,
         } => {
             let root = root.unwrap_or_else(default_root);
             let forward_console_log =
@@ -693,6 +701,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                     typecheck,
                     viewer_bridge,
                     forward_console_log,
+                    source_tags,
                     rolldown,
                 )
                 .await
@@ -709,6 +718,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                     typecheck,
                     viewer_bridge,
                     forward_console_log,
+                    source_tags,
                     rolldown,
                 )
                 .await
@@ -722,6 +732,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                     typecheck,
                     viewer_bridge,
                     forward_console_log,
+                    source_tags,
                     mode,
                     runtime_env,
                     rolldown,

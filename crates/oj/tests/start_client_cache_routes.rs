@@ -627,3 +627,153 @@ fn a_component_deleted_in_a_session_leaves_later_bundles_cached() {
         "{log}"
     );
 }
+
+/// Asserts that `/extra`, created while `dev` booted, renders on the server
+/// and is in the client bundle. The boot batch holds the documents until its
+/// run took the route up, as it holds them for the boot's rebuild, so the
+/// first page is the one to ask: nothing waits on a line of the log.
+fn assert_extra_served(dev: &Server) {
+    let (status, page) = dev.request("GET", "/extra", &[]);
+    assert!(
+        status == 200 && page.contains("extra page"),
+        "the server does not render the route created during the boot: {status}\n{}",
+        dev.output()
+    );
+    assert!(
+        client_bundle(dev).contains("\"/extra\""),
+        "the client bundle lacks the route created during the boot\n{}",
+        dev.output()
+    );
+}
+
+/// The route file is created once the watcher is armed and before the boot
+/// scan: it is in the scan and an event the watcher queued, one change.
+#[test]
+fn a_route_created_while_the_server_boots_is_in_the_client_bundle() {
+    let Some(app) = file_routed("client-route-created-at-boot") else {
+        return;
+    };
+    let root = &app.0;
+    let dev = Server::oj_dev_at(
+        root,
+        &[("DEBUG", "oj:boot"), ("OJ_BOOT_SCAN_DELAY_MS", "1500")],
+        "watcher ready, boot scan next",
+        || std::fs::write(root.join("src/routes/extra.tsx"), EXTRA).unwrap(),
+    );
+    assert_extra_served(&dev);
+}
+
+/// Holds the dev server's start in `configureServer`, and its watcher with
+/// it, until the file `OJ_TEST_HOLD_CONFIGURE_SERVER` names exists.
+const HOLD_PLUGIN: &str = r#"
+function holdServerPlugin() {
+  return {
+    name: "hold-configure-server",
+    async configureServer() {
+      const release = process.env.OJ_TEST_HOLD_CONFIGURE_SERVER;
+      if (!release) return;
+      const { existsSync } = await import("node:fs");
+      for (let i = 0; i < 1200 && !existsSync(release); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    },
+  };
+}
+"#;
+
+/// The route file is created after the tree is generated and before the
+/// watcher is armed, which no event reports: the boot scan takes it up, and
+/// the first page waits for it.
+#[test]
+fn a_route_created_before_the_watcher_is_in_the_client_bundle() {
+    let Some(app) = file_routed("client-route-created-before-watcher") else {
+        return;
+    };
+    let root = &app.0;
+    let config = root.join("vite.config.ts");
+    let source = std::fs::read_to_string(&config).unwrap();
+    let source = source.replacen(
+        "  plugins: [\n",
+        "  plugins: [\n    holdServerPlugin(),\n",
+        1,
+    );
+    std::fs::write(&config, format!("{source}{HOLD_PLUGIN}")).unwrap();
+    let release = root.join("release-configure-server");
+    let dev = Server::oj_dev_at(
+        root,
+        &[
+            ("DEBUG", "oj:boot"),
+            ("OJ_TEST_HOLD_CONFIGURE_SERVER", release.to_str().unwrap()),
+        ],
+        "route tree ready",
+        || {
+            std::fs::write(root.join("src/routes/extra.tsx"), EXTRA).unwrap();
+            std::fs::write(&release, "").unwrap();
+        },
+    );
+    assert_extra_served(&dev);
+}
+
+/// A route removed while the server boots leaves the tree and the client
+/// bundle the first page gets, the way one created does.
+#[test]
+fn a_route_removed_while_the_server_boots_leaves_the_client_bundle() {
+    let Some(app) = file_routed("client-route-removed-at-boot") else {
+        return;
+    };
+    let root = &app.0;
+    std::fs::write(root.join("src/routes/extra.tsx"), EXTRA).unwrap();
+    let dev = Server::oj_dev_at(
+        root,
+        &[("DEBUG", "oj:boot"), ("OJ_BOOT_SCAN_DELAY_MS", "1500")],
+        "watcher ready, boot scan next",
+        || std::fs::remove_file(root.join("src/routes/extra.tsx")).unwrap(),
+    );
+    let (status, _) = dev.request("GET", "/", &[]);
+    assert_eq!(status, 200, "the page\n{}", dev.output());
+    assert!(
+        !client_bundle(&dev).contains("\"/extra\""),
+        "the client bundle keeps the route removed during the boot\n{}",
+        dev.output()
+    );
+    let (status, _) = dev.request("GET", "/extra", &[]);
+    assert_eq!(
+        status,
+        404,
+        "the server renders the route removed during the boot\n{}",
+        dev.output()
+    );
+}
+
+/// `/extra` as a server route: `server` its only option, so Start's client
+/// tree leaves it out.
+const EXTRA_SERVER_ONLY: &str = r#"import { createFileRoute } from "@tanstack/react-router";
+
+export const Route = createFileRoute("/extra")({
+  server: {
+    handlers: {
+      GET: async () => new Response("extra handler"),
+    },
+  },
+});
+"#;
+
+/// A route whose server-only shape flips while the server boots (the same
+/// file, saved) moves into the client's tree: the boot batch names it, and
+/// the worker reads its shape anew rather than trusting one read after the
+/// save.
+#[test]
+fn a_route_whose_shape_flips_while_the_server_boots_is_in_the_client_bundle() {
+    let Some(app) = file_routed("client-route-shape-flipped-at-boot") else {
+        return;
+    };
+    let root = &app.0;
+    std::fs::write(root.join("src/routes/extra.tsx"), EXTRA_SERVER_ONLY).unwrap();
+    let dev = Server::oj_dev_at(
+        root,
+        &[("DEBUG", "oj:boot"), ("OJ_BOOT_SCAN_DELAY_MS", "1500")],
+        "watcher ready, boot scan next",
+        || std::fs::write(root.join("src/routes/extra.tsx"), EXTRA).unwrap(),
+    );
+    assert_extra_served(&dev);
+}

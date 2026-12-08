@@ -18,6 +18,11 @@ import {
   OJ_UNSUPPORTED_PLUGIN_NAMES,
   flattenPlugins,
   isReimplemented,
+  isSourceTagsPlugin,
+  nativeByName,
+  settled,
+  sourceTagsHandler,
+  transformedCode,
 } from "./native-plugins.mjs";
 
 // The slice of Vite's mergeConfigRecursively these assets need (twin copies:
@@ -173,6 +178,27 @@ function isolateProcessForExtraction() {
   try {
     process.cwd = () => appRoot;
   } catch {}
+  recordChildEnvInheritance();
+}
+
+// A child the config spawns without an `env` of its own inherits the real
+// environment, which the engine's child_process takes from Deno.env.toObject()
+// and not from the shadow above: a read of every var, as the config listing
+// the env is. A spawn that names its env reads the shadow to build it. A read
+// through Deno.env.get, or a worker thread's own process.env, is still unseen.
+let childEnvHooked = false;
+function recordChildEnvInheritance() {
+  if (childEnvHooked) return;
+  const env = globalThis.Deno?.env;
+  if (!env || typeof env.toObject !== "function") return;
+  const toObject = env.toObject;
+  try {
+    env.toObject = function (...args) {
+      if (capturing && !observedEnvEnumerated && readByConfigCode()) observedEnvEnumerated = true;
+      return toObject.apply(this, args);
+    };
+    childEnvHooked = true;
+  } catch {}
 }
 
 // The env vars the config evaluation read. Vite evaluates the config on
@@ -186,7 +212,19 @@ function isolateProcessForExtraction() {
 // stack belongs to other code (the config, a plugin), so `loadEnv` called by
 // the config counts and `loadEnv` called by resolveConfig does not.
 const observedEnvReads = new Set();
+// The vars whose presence alone the evaluation asked (`"X" in process.env`).
+const observedEnvProbed = new Set();
+// The evaluation listed the env's names (`Object.keys(process.env)`): a name
+// coming or going is a change, a value is not until something reads it.
+let observedEnvListed = false;
+// The evaluation took every value (a child inherited the env).
 let observedEnvEnumerated = false;
+// The keys the last listing returned: V8 asks the descriptor of each, in this
+// order, for its enumerable bit (Object.keys, for-in, a spread), which is the
+// listing's own step, not a read of the value; a descriptor asked out of that
+// order is code reading it.
+let listedKeys = null;
+let listedAt = 0;
 const OJ_SCRIPT_DIR = (() => {
   try {
     return dirname(fileURLToPath(import.meta.url));
@@ -196,6 +234,12 @@ const OJ_SCRIPT_DIR = (() => {
 })();
 const TOOLCHAIN_FILE =
   /[\\/]node_modules[\\/](?:vite|rolldown|esbuild|@rolldown[\\/][^\\/]+|@esbuild[\\/][^\\/]+)[\\/]/;
+// The engine's shim that imports a CommonJS module: written in the app root,
+// on the stack of every module-scope read a required dependency makes.
+const REQUIRE_SHIM = /[\\/]__oj_node_require_esm__\.mjs$/;
+// The bundles the no-vite fallback writes beside this script (loadConfig):
+// the config's own code, in oj's directory.
+const configBundles = new Set();
 
 /** The file of every frame on the caller's stack, or null when V8 will not say. */
 function stackFiles() {
@@ -227,8 +271,9 @@ function readByConfigCode() {
         path = fileURLToPath(path);
       } catch {}
     }
+    if (configBundles.has(path)) return true;
     if (OJ_SCRIPT_DIR && dirname(path) === OJ_SCRIPT_DIR) return false;
-    return !TOOLCHAIN_FILE.test(path);
+    return !TOOLCHAIN_FILE.test(path) && !REQUIRE_SHIM.test(path);
   });
 }
 
@@ -237,22 +282,34 @@ function recordingEnv(env) {
     if (!capturing || typeof key !== "string" || observedEnvReads.has(key)) return;
     if (readByConfigCode()) observedEnvReads.add(key);
   };
+  const probe = (key) => {
+    if (!capturing || typeof key !== "string" || observedEnvReads.has(key) || observedEnvProbed.has(key)) return;
+    if (readByConfigCode()) observedEnvProbed.add(key);
+  };
   return new Proxy(env, {
     get(target, key, receiver) {
       note(key);
       return Reflect.get(target, key, receiver);
     },
     has(target, key) {
-      note(key);
+      probe(key);
       return Reflect.has(target, key);
     },
     getOwnPropertyDescriptor(target, key) {
-      note(key);
+      if (listedKeys && listedKeys[listedAt] === key) {
+        if (++listedAt === listedKeys.length) listedKeys = null;
+      } else {
+        listedKeys = null;
+        note(key);
+      }
       return Reflect.getOwnPropertyDescriptor(target, key);
     },
     ownKeys(target) {
-      if (capturing && !observedEnvEnumerated && readByConfigCode()) observedEnvEnumerated = true;
-      return Reflect.ownKeys(target);
+      const keys = Reflect.ownKeys(target);
+      listedKeys = keys.length ? keys : null;
+      listedAt = 0;
+      if (capturing && !observedEnvListed && readByConfigCode()) observedEnvListed = true;
+      return keys;
     },
   });
 }
@@ -1240,6 +1297,7 @@ async function loadConfig() {
       `oj-vite-config-${process.pid}-${Math.random().toString(36).slice(2)}.tmp.mjs`,
     );
     writeFileSync(out, bundled.code);
+    configBundles.add(out);
     let m;
     try {
       m = await import(pathToFileURL(out).href);
@@ -2106,7 +2164,7 @@ async function activePluginCount(raw) {
   if (!raw) return null;
   try {
     return (await flattenPlugins(raw.plugins)).filter(
-      (p) => !OJ_NATIVE_PLUGIN_NAMES.has(p.name) && !OJ_UNSUPPORTED_PLUGIN_NAMES.has(p.name),
+      (p) => !nativeByName(p, command) && !OJ_UNSUPPORTED_PLUGIN_NAMES.has(p.name),
     ).length;
   } catch {
     return null;
@@ -2122,6 +2180,54 @@ async function hasEditorHmrGate(raw) {
   } catch {
     return false;
   }
+}
+
+// What the config's source-tags plugin (native-plugins.mjs) ignores, in a
+// development serve (its `apply`): whether a file that uses react-three-fiber
+// is left alone, asked by running its transform on such a file (an editor's
+// config lists those files in `ignore.files` with a matcher of its own, which
+// no option names). null: no such plugin, or not a development serve.
+async function sourceTagsOf(raw) {
+  if (command !== "serve" || !raw) return null;
+  let plugin;
+  try {
+    plugin = (await flattenPlugins(raw.plugins)).find(isSourceTagsPlugin);
+  } catch {
+    return null;
+  }
+  if (!plugin) return null;
+  try {
+    const apply = plugin.apply;
+    if (apply === "build") return null;
+    if (typeof apply === "function" && !(await apply.call(plugin, { ...raw, mode }, { command, mode }))) return null;
+  } catch {
+    return null;
+  }
+  // The probe is a real file beside this script: an editor's matcher reads
+  // the file at the id (not the code it is handed) to see what it imports.
+  const probePath = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    `oj-source-tags-probe-${process.pid}-${Math.random().toString(36).slice(2)}.tsx`,
+  );
+  let ignoreReactThree = false;
+  try {
+    writeFileSync(probePath, 'import { Canvas } from "@react-three/fiber";\nexport const Probe = () => <div />;\n');
+    const answer = sourceTagsHandler(plugin).call({}, readFileSync(probePath, "utf8"), probePath);
+    const code = transformedCode(settled(answer));
+    ignoreReactThree = !(typeof code === "string" && code.includes('data-tsd-source="'));
+  } catch (error) {
+    // A transform that throws on the probe tags nothing: left alone too,
+    // and said, as the files it would tag are left alone with it.
+    ignoreReactThree = true;
+    console.error(
+      `oj: source tags: the plugin could not be asked about react-three-fiber (${error && error.message ? error.message : error}); files that use it are left untagged`,
+    );
+  } finally {
+    try {
+      unlinkSync(probePath);
+    } catch {}
+  }
+  return { ignoreReactThree };
 }
 
 // The option values that cross to Rust: functions (`cssInjectionTarget`, which
@@ -2200,7 +2306,11 @@ async function extractValues(input) {
   const chunks = [];
   installOutputCapture(chunks);
   observedEnvReads.clear();
+  observedEnvProbed.clear();
+  configBundles.clear();
+  observedEnvListed = false;
   observedEnvEnumerated = false;
+  listedKeys = null;
   isolateProcessForExtraction();
   defaultNodeEnv = command === "build" ? "production" : "development";
   nodeEnvWasSet = !!process.env.NODE_ENV;
@@ -2322,6 +2432,8 @@ async function extractValues(input) {
         // The env the evaluation read (see recordingEnv): the Rust cache stamps
         // these values, so another value is a miss as Vite re-reads them.
         __envReads: [...observedEnvReads].sort(),
+        __envProbed: [...observedEnvProbed].sort(),
+        __envListed: observedEnvListed,
         __envEnumerated: observedEnvEnumerated,
         __envPrefixes: (Array.isArray(c.envPrefix) ? c.envPrefix : [c.envPrefix ?? "VITE_"]).filter(
           (p) => typeof p === "string",
@@ -2409,6 +2521,7 @@ async function extractValues(input) {
         resolveError: resolveFailure ? String((resolveFailure && resolveFailure.message) || resolveFailure) : null,
         stylex: await stylexPlugin(raw),
         editorHmrGate: await hasEditorHmrGate(raw),
+        sourceTags: await sourceTagsOf(raw),
       };
     };
     const out = await valuesOf(c);

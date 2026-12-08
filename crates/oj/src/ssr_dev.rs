@@ -31,6 +31,7 @@ pub async fn ssr_dev(
     typecheck: bool,
     viewer_bridge: bool,
     forward_console_log: Option<PathBuf>,
+    source_tags: bool,
     rolldown: tokio::runtime::Handle,
 ) -> anyhow::Result<()> {
     // Before boot: a signal while plugins are still spawning must still sweep.
@@ -45,6 +46,7 @@ pub async fn ssr_dev(
         typecheck,
         viewer_bridge,
         forward_console_log,
+        source_tags,
         mode: None,
         runtime_env: None,
         rolldown,

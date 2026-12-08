@@ -95,6 +95,9 @@ pub struct CompileOptions {
     /// The config's `@stylexjs/unplugin`, run on the parsed source before any
     /// other transform (the plugin is `enforce: 'pre'`).
     pub stylex: Option<Arc<oj_stylex::plugin::StylexPlugin>>,
+    /// Tag every JSX element with its source (a development serve for an
+    /// editor; see [`crate::source_tags`]).
+    pub source_tags: Option<Arc<crate::source_tags::SourceTags>>,
 }
 
 /// A glob pattern's mapping from its importing file (see
@@ -126,6 +129,7 @@ impl CompileOptions {
             alias: Arc::from([]),
             glob_paths: None,
             stylex: None,
+            source_tags: None,
         }
     }
 
@@ -143,6 +147,7 @@ impl CompileOptions {
             alias: Arc::from([]),
             glob_paths: None,
             stylex: None,
+            source_tags: None,
         }
     }
 }
@@ -240,6 +245,9 @@ pub fn compile_module_with_maps(
     let allocator = Allocator::default();
 
     let mut program = parse(&allocator, path, source_text, source_type)?;
+    if let Some(tags) = &opts.source_tags {
+        crate::source_tags::apply(&allocator, &mut program, source_text, path, tags);
+    }
     let stylex_rules = match &opts.stylex {
         Some(stylex) if stylex.handles(&path.to_string_lossy(), source_text) => stylex
             .transform_program(&allocator, &mut program, path, source_text)
@@ -1161,6 +1169,7 @@ import React from "react";
                 alias: Arc::from([]),
                 glob_paths: None,
                 stylex: None,
+                source_tags: None,
             },
             None,
         )
@@ -1254,6 +1263,7 @@ import React from "react";
                 alias: Arc::from([]),
                 glob_paths: None,
                 stylex: None,
+                source_tags: None,
             },
             None,
         )
