@@ -8,12 +8,12 @@
 // another shape stays hosted.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { pathToFileURL } from "node:url";
+import { existsSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { asset } from "./harness.mjs";
 
-const { SOURCE_TAGS_PLUGIN, isSourceTagsPlugin, nativeByName, settled, transformedCode } = await import(
-  pathToFileURL(asset("native-plugins.mjs")).href
-);
+const { SOURCE_TAGS_PLUGIN, isSourceTagsPlugin, nativeByName, settled, sourceTagsHandler, transformedCode } =
+  await import(pathToFileURL(asset("native-plugins.mjs")).href);
 
 const tagging = (code) => code.replace(/<([a-z][\w.]*)/g, '<$1 data-tsd-source="x"');
 
@@ -76,4 +76,34 @@ test("a promise answer is nobody's, its rejection included", async () => {
   assert.equal(transformedCode({ code: "c" }), "c");
   assert.equal(transformedCode({ map: null }), null);
   assert.equal(transformedCode(null), null);
+});
+
+// The real plugin, from the start-config-package fixture when it is installed
+// (`npm ci --prefix e2e/fixtures/start-config-package`, as CI does): the
+// design rests on its transform answering the probe synchronously with the
+// attribute, and on it being the one entry of `devtools()` that is native.
+const devtoolsVite = fileURLToPath(
+  new URL("../fixtures/start-config-package/node_modules/@tanstack/devtools-vite/dist/esm/plugin.js", import.meta.url),
+);
+const realPlugin = existsSync(devtoolsVite) ? test : (name, fn) => test(name, { skip: "fixture not installed" }, fn);
+
+realPlugin("the devtools package's own inject-source plugin is the native one, and only it", async () => {
+  const { devtools } = await import(pathToFileURL(devtoolsVite).href);
+  const plugins = devtools({
+    logging: false,
+    eventBusConfig: { enabled: false },
+    enhancedLogs: { enabled: false },
+    consolePiping: { enabled: false },
+    removeDevtoolsOnBuild: false,
+    injectSource: { enabled: true },
+  });
+  const native = plugins.filter((plugin) => nativeByName(plugin, "serve")).map((plugin) => plugin.name);
+  assert.deepEqual(native, [SOURCE_TAGS_PLUGIN]);
+  const plugin = plugins.find((candidate) => candidate.name === SOURCE_TAGS_PLUGIN);
+  assert.equal(isSourceTagsPlugin(plugin), true);
+  assert.equal(nativeByName(plugin, "build"), false);
+  // What extraction's probe relies on: a synchronous answer, tagged.
+  const answer = sourceTagsHandler(plugin).call({}, "export const Probe = () => <div />;\n", "/an-app/src/Probe.tsx");
+  assert.equal(typeof answer?.then, "undefined", "the transform answers synchronously");
+  assert.match(transformedCode(settled(answer)), /<div\s+data-tsd-source="[^"]*Probe\.tsx:1:28"/);
 });

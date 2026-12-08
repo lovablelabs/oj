@@ -55,11 +55,12 @@ const TAILWIND_VITE: &str = "4.3.5";
 const TSCONFIG_PATHS: &str = "6.1.1";
 
 /// The plugins the config lists that oj runs on a host (vite-extract.mjs
-/// `activePluginCount`: the flattened list less oj's native stand-ins),
-/// outside a sandbox, and the two the sandbox adds (its linked-dependencies
-/// and dev-server-bridge plugins; its HMR gate is oj's native one). The
-/// sandbox's Supabase env plugin is one more.
-const ACTIVE_PLUGINS: u64 = 43;
+/// `activePluginCount`: the flattened list less oj's native stand-ins, the
+/// devtools source-tags plugin among them), outside a sandbox, and the two
+/// the sandbox adds (its linked-dependencies and dev-server-bridge plugins;
+/// its HMR gate is oj's native one). The sandbox's Supabase env plugin is
+/// one more.
+const ACTIVE_PLUGINS: u64 = 42;
 const SANDBOX_PLUGINS: u64 = 2;
 
 /// react-start's `configEnvironment` exclusions, after the crawl's.
@@ -279,6 +280,12 @@ pub(crate) fn read_static(
         plugins += 1;
     }
     fields.insert("activePlugins".into(), Value::from(plugins));
+    // The package's `/devtools-vite` injectSource is oj's own tagging
+    // (vite-extract.mjs `sourceTagsOf`); its ignore reads each file for react-three.
+    fields.insert(
+        "sourceTags".into(),
+        serde_json::json!({ "ignoreReactThree": true }),
+    );
     fields.insert("editorHmrGate".into(), Value::Bool(sandbox));
     let ignored = || strings(SANDBOX_WATCH_IGNORED);
     fields.insert(

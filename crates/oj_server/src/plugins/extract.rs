@@ -1191,15 +1191,18 @@ pub(crate) fn unseen_extraction_lines(stderr: &str) -> String {
     out
 }
 
-/// Extraction cache key: oj version, engine marker ("deno"), script hash and
-/// observable env; entries from another engine era must never serve.
+/// Extraction cache key: oj version, engine marker ("deno"), the hashes of the
+/// extract script and of native-plugins.mjs (which decides what counts as
+/// hosted and what a source-tags plugin is), and the observable env; entries
+/// from another engine era must never serve.
 pub(crate) fn extraction_store(root: &Path) -> oj_cache::config_extract::ConfigExtractStore {
     oj_cache::config_extract::ConfigExtractStore::new(
         root,
         &format!(
-            "{}:deno:{}:{}",
+            "{}:deno:{}:{}:{}",
             env!("CARGO_PKG_VERSION"),
             blake3::hash(VITE_EXTRACT_JS.as_bytes()).to_hex(),
+            blake3::hash(super::NATIVE_PLUGINS_JS.as_bytes()).to_hex(),
             extraction_env_hash(
                 oj_env::get()
                     .vars()
