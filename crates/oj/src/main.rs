@@ -99,6 +99,19 @@ enum Command {
         /// `oj dev-typecheck` and `/@oj/typecheck`.
         #[arg(long)]
         typecheck: bool,
+        /// Serve `POST /__oj/execute` to a tool on this machine: a snippet run
+        /// in every page running the dev client, with their count on
+        /// `/__hmr_gate`. Never for a browser or through a proxy.
+        #[arg(long)]
+        viewer_bridge: bool,
+        /// Append every `server.forwardConsole` event the pages send (errors,
+        /// rejections, console lines) to a file as JSON lines, created empty
+        /// at boot: `--forward-console-log=<path>`, or bare with the file
+        /// named by `OJ_FORWARD_CONSOLE_FILE` (which alone turns nothing on).
+        /// Turns forwarding on, over the config, keeping the levels it names
+        /// (`error` and `warn` when it names none: no `console.log` unsaid).
+        #[arg(long, value_name = "PATH", num_args = 0..=1, require_equals = true)]
+        forward_console_log: Option<Option<PathBuf>>,
     },
     Compile {
         file: PathBuf,
@@ -668,16 +681,31 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
             mode,
             lazy,
             typecheck,
+            viewer_bridge,
+            forward_console_log,
             source_tags,
         } => {
             let root = root.unwrap_or_else(default_root);
+            let forward_console_log =
+                oj_server::forward_console_log_path(forward_console_log, &oj_env::get().knobs)?;
             let runtime_env = oj_server::RuntimeEnvConfig::from_knobs(&oj_env::get().knobs)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             if let Some(entry) = ssr {
                 if runtime_env.is_some() {
                     eprintln!("oj: OJ_RUNTIME_ENV_KEYS is not applied by `oj dev --ssr` yet; the keys keep their literals");
                 }
-                ssr_dev::ssr_dev(root, entry, port, host, typecheck, source_tags, rolldown).await
+                ssr_dev::ssr_dev(
+                    root,
+                    entry,
+                    port,
+                    host,
+                    typecheck,
+                    viewer_bridge,
+                    forward_console_log,
+                    source_tags,
+                    rolldown,
+                )
+                .await
             } else if oj_server::is_tanstack_start_app(&root) {
                 if runtime_env.is_some() {
                     eprintln!("oj: OJ_RUNTIME_ENV_KEYS is not applied to a TanStack Start app yet; the keys keep their literals");
@@ -689,6 +717,8 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                     config,
                     mode,
                     typecheck,
+                    viewer_bridge,
+                    forward_console_log,
                     source_tags,
                     rolldown,
                 )
@@ -701,6 +731,8 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                     config,
                     lazy,
                     typecheck,
+                    viewer_bridge,
+                    forward_console_log,
                     source_tags,
                     mode,
                     runtime_env,

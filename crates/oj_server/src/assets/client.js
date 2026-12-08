@@ -15,9 +15,18 @@ const wsToken = __WS_TOKEN__;
 const forwardConsole = __FORWARD_CONSOLE__;
 
 const customListeners = new Map();
+// Each listener on its own, as Vite's notifyListeners settles them apart: one
+// that throws costs the next one nothing.
 function emit(event, data) {
   const set = customListeners.get(event);
-  if (set) for (const cb of [...set]) cb(data);
+  if (!set) return;
+  for (const cb of [...set]) {
+    try {
+      cb(data);
+    } catch (err) {
+      console.error(`[oj] hot.on("${event}") listener:`, err);
+    }
+  }
 }
 
 export function createHotContext(ownerId) {
@@ -71,12 +80,9 @@ export function createHotContext(ownerId) {
       const data = { path: id, message, firstInvalidatedBy };
       emit("vite:invalidate", data);
       console.warn(`[oj] ${id} invalidated${message ? ": " + message : ""}`);
-      const live = liveSocket();
-      if (live) {
-        live.send(JSON.stringify({ type: "custom", event: "vite:invalidate", data }));
-      } else {
-        location.reload();
-      }
+      // On a Start page the frame takes Start's socket (sendCustom); with no
+      // socket at all the page reloads itself, as Vite's does when disconnected.
+      if (!sendCustom("vite:invalidate", data)) location.reload();
     },
     on(event, cb) {
       if (!customListeners.has(event)) customListeners.set(event, new Set());
@@ -87,7 +93,11 @@ export function createHotContext(ownerId) {
       customListeners.get(event)?.delete(cb);
     },
     send(event, payload) {
-      liveSocket()?.send(JSON.stringify({ type: "custom", event, data: payload }));
+      // On a Start page, through Start's socket, as `on` hears through it; on a
+      // plain page before its socket opened, kept for the open (Vite awaits it).
+      if (!sendCustom(event, payload) && customQueue.length < 100) {
+        customQueue.push(JSON.stringify({ type: "custom", event, data: payload }));
+      }
     },
   };
 }
@@ -346,6 +356,8 @@ function liveSocket() {
 // opens — a page-boot error predates it — and are budgeted so a render loop
 // cannot flood the socket.
 const forwardQueue = [];
+// `hot.send` frames from before the socket opened, sent at the open.
+const customQueue = [];
 let forwardSpent = 0;
 let forwardWindow = Date.now();
 function forwardSend(data) {
@@ -356,10 +368,34 @@ function forwardSend(data) {
   }
   if (forwardSpent >= 100) return;
   forwardSpent++;
+  if (sendCustom("vite:forward-console", data)) return;
   const frame = JSON.stringify({ type: "custom", event: "vite:forward-console", data });
+  if (forwardQueue.length < 50) forwardQueue.push(frame);
+}
+
+// Whether this client opened the page's socket itself: on a Start document
+// it does not (Start's client holds it), unless the document is a worker's
+// (`decide`), when the mark stays but the frames are this socket's.
+let holdsSocket = false;
+
+// A custom frame to the server: on this client's socket, or, on a TanStack
+// Start document, where Start's client holds the page's socket, through
+// that client (live-reload.js, `bus.post`). False when neither can take it.
+function sendCustom(event, data) {
   const live = liveSocket();
-  if (live) live.send(frame);
-  else if (forwardQueue.length < 50) forwardQueue.push(frame);
+  if (live) {
+    live.send(JSON.stringify({ type: "custom", event, data }));
+    return true;
+  }
+  if (globalThis.__ojPageClient && !holdsSocket) {
+    // Start's client may not have run yet (this module evaluated through an
+    // app's import first): its outbox goes out when its socket opens.
+    const bus = (globalThis.__ojStartHmr ??= {});
+    if (typeof bus.post === "function") bus.post({ type: "custom", event, data });
+    else if ((bus.outbox ??= []).length < 100) bus.outbox.push({ type: "custom", event, data });
+    return true;
+  }
+  return false;
 }
 
 function forwardError(type, error) {
@@ -373,15 +409,57 @@ function forwardError(type, error) {
   });
 }
 
+// JSON-shaped (as this client always printed), with Vite's prettyFormat's
+// markers where JSON has none: a reference seen again as "[Circular]", a
+// function as "[Function: name]", a BigInt with its "n", and nothing below a
+// depth of 3 ("[Object]", "[Array]"), so a cyclic React element or a store
+// prints as a line rather than as "[object Object]" or the whole graph.
+function consoleSafe(value, seen, depth) {
+  if (typeof value === "bigint") return value + "n";
+  if (typeof value === "function") return `[Function: ${value.name || "anonymous"}]`;
+  if (typeof value === "symbol") return String(value);
+  if (typeof value === "undefined") return "undefined";
+  if (value === null || typeof value !== "object") return value;
+  if (value instanceof Error) return value.stack || String(value);
+  if (seen.has(value)) return "[Circular]";
+  if (depth >= 3) return Array.isArray(value) ? "[Array]" : "[Object]";
+  if (typeof value.toJSON === "function") return consoleSafe(value.toJSON(), seen, depth);
+  seen.add(value);
+  let out;
+  if (Array.isArray(value)) {
+    out = value.map((item) => consoleSafe(item, seen, depth + 1));
+  } else {
+    out = {};
+    for (const key of Object.keys(value)) {
+      try {
+        out[key] = consoleSafe(value[key], seen, depth + 1);
+      } catch {
+        out[key] = "[Throws]";
+      }
+    }
+  }
+  seen.delete(value);
+  return out;
+}
 function stringifyConsoleArg(arg) {
   if (typeof arg === "string") return arg;
   if (typeof arg === "bigint") return arg + "n";
   if (arg instanceof Error) return arg.stack || String(arg);
   try {
-    return JSON.stringify(arg) ?? String(arg);
+    return JSON.stringify(consoleSafe(arg, new Set(), 0)) ?? String(arg);
   } catch {
     return String(arg);
   }
+}
+
+// At most `max` UTF-16 units, never cut inside a surrogate pair: a lone half
+// is no JSON string the server reads, and the whole event would be lost.
+function clipMessage(text, max) {
+  if (text.length <= max) return text;
+  let end = max;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return text.slice(0, end) + "…";
 }
 
 // A compact take on Vite's formatConsoleArgs: the leading format string's
@@ -396,6 +474,7 @@ function formatConsoleArgs(args) {
     const arg = args[i++];
     switch (spec) {
       case "%s":
+        if (typeof arg === "bigint") return arg + "n";
         return typeof arg === "object" && arg != null ? stringifyConsoleArg(arg) : String(arg);
       case "%d":
         if (typeof arg === "bigint") return arg + "n";
@@ -428,7 +507,7 @@ if (forwardConsole && forwardConsole.enabled) {
       // throwing toString): a wrapped console must never throw where the
       // stock one did not (Vite contains the same throws in sendLog's try).
       try {
-        forwardSend({ type: "log", data: { level, message: formatConsoleArgs(args).slice(0, 4096) } });
+        forwardSend({ type: "log", data: { level, message: clipMessage(formatConsoleArgs(args), 4096) } });
       } catch {}
     };
   }
@@ -446,6 +525,151 @@ if (forwardConsole && forwardConsole.enabled) {
   }
 }
 
+// `oj dev --viewer-bridge`: a tool beside the server runs a snippet in this
+// page (`POST /__oj/execute`) as an async function body, and reads what it
+// returned or threw. A request is run once however many times its frame
+// arrives; the answer rides the socket under the request's id.
+const executeHandled = new Set();
+// The most a page answers with, as JSON characters: the server caps a value
+// at 1 MiB, and a frame several times that would close the socket instead.
+const EXECUTE_FRAME_MAX = 4 * 1024 * 1024;
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+// What the answer can carry is JSON: a BigInt as its digits, an Error (at
+// any depth) as its name, message and stack, a DOM node as its tag, a cycle
+// or a reference already written as "[Circular]" (a React tree reaches every
+// other node from any one: copying shared references again would double the
+// output per level), else its string. The walk stops at a depth and at a
+// budget of output characters ("[Truncated]"), so a snippet that returns a
+// large graph answers in bounded time and size.
+const EXECUTE_DEPTH_MAX = 20;
+const EXECUTE_OUTPUT_MAX = 256 * 1024;
+function nodeTag(node) {
+  const name = String(node.nodeName || "node").toLowerCase();
+  const id = node.id ? "#" + node.id : "";
+  return "<" + name + id + ">";
+}
+function jsonSafe(value, seen, depth, budget) {
+  if (typeof value === "bigint") return value.toString();
+  if (value === null || typeof value !== "object") {
+    return typeof value === "function" || typeof value === "symbol" ? undefined : value;
+  }
+  if (value instanceof Error) return { name: value.name, message: value.message, stack: value.stack };
+  if (typeof Node !== "undefined" && value instanceof Node) return nodeTag(value);
+  if (seen.has(value)) return "[Circular]";
+  if (depth >= EXECUTE_DEPTH_MAX || budget.used > EXECUTE_OUTPUT_MAX) return "[Truncated]";
+  if (typeof value.toJSON === "function") return jsonSafe(value.toJSON(), seen, depth, budget);
+  seen.add(value);
+  let out;
+  if (Array.isArray(value)) {
+    out = [];
+    for (const item of value) {
+      if (budget.used > EXECUTE_OUTPUT_MAX) {
+        out.push("[Truncated]");
+        break;
+      }
+      budget.used += 1;
+      out.push(jsonSafe(item, seen, depth + 1, budget) ?? null);
+    }
+  } else {
+    out = {};
+    for (const key of Object.keys(value)) {
+      if (budget.used > EXECUTE_OUTPUT_MAX) {
+        out["[Truncated]"] = true;
+        break;
+      }
+      budget.used += key.length + 1;
+      let item;
+      try {
+        item = jsonSafe(value[key], seen, depth + 1, budget);
+      } catch {
+        // A getter that throws: its key is left out.
+        continue;
+      }
+      if (item !== undefined) {
+        if (typeof item === "string") budget.used += item.length;
+        out[key] = item;
+      }
+    }
+  }
+  return out;
+}
+function serializeExecuteValue(value) {
+  if (value === undefined) return { type: "undefined" };
+  try {
+    const safe = jsonSafe(value, new Set(), 0, { used: 0 });
+    return safe === undefined ? String(value) : safe;
+  } catch {
+    try {
+      return String(value);
+    } catch {
+      return "[Unserializable]";
+    }
+  }
+}
+async function runExecute(payload) {
+  const started = performance.now();
+  const requestId = payload && typeof payload.request_id === "string" ? payload.request_id : "";
+  const code = payload && typeof payload.code === "string" ? payload.code : "";
+  if (!requestId || !code || executeHandled.has(requestId)) return;
+  // Ids are never reused: clearing at the cap only bounds the set.
+  if (executeHandled.size >= 10000) executeHandled.clear();
+  executeHandled.add(requestId);
+  let data;
+  try {
+    const value = await new AsyncFunction(code)();
+    data = { request_id: requestId, ok: true, value: serializeExecuteValue(value) };
+  } catch (err) {
+    data = {
+      request_id: requestId,
+      ok: false,
+      error: {
+        name: err && typeof err === "object" && "name" in err ? String(err.name) : undefined,
+        message: err instanceof Error ? err.message : String(err),
+        stack: err instanceof Error ? err.stack : undefined,
+      },
+    };
+  }
+  data.duration_ms = Math.round(performance.now() - started);
+  // A value past the server's cap (512 KiB as JSON) is refused there; one the
+  // socket would not carry at all is answered as a failure here, since
+  // `send` does not throw on size.
+  let frame;
+  try {
+    frame = JSON.stringify(data);
+  } catch (err) {
+    frame = null;
+    data = {
+      request_id: requestId,
+      ok: false,
+      error: { name: "SerializationError", message: err instanceof Error ? err.message : String(err) },
+      duration_ms: data.duration_ms,
+    };
+  }
+  if (frame && frame.length > EXECUTE_FRAME_MAX) {
+    data = {
+      request_id: requestId,
+      ok: false,
+      error: { name: "TooLarge", message: "the value is over " + EXECUTE_FRAME_MAX + " characters as JSON" },
+      duration_ms: data.duration_ms,
+    };
+  }
+  sendCustom("oj:execute-result", data);
+}
+// A page runs snippets; a worker running this client (it dials with
+// `scope=worker`, and is not counted) has no document to ask about.
+if (typeof document !== "undefined") {
+  if (!customListeners.has("oj:execute")) customListeners.set("oj:execute", new Set());
+  customListeners.get("oj:execute").add(runExecute);
+}
+// On a Start document ("start", or "pending" while it still parsed: either
+// means Start's client holds the socket) the custom frames arrive on that
+// socket: its client hands them here (live-reload.js, `bus.onCustom`).
+if (globalThis.__ojPageClient) {
+  const bus = (globalThis.__ojStartHmr ??= {});
+  bus.onCustom = emit;
+  for (const [event, data] of bus.customBacklog?.splice(0) ?? []) emit(event, data);
+}
+
 // Tell the server an HMR update failed to apply in this page (Vite has no
 // equivalent signal): the server records it as an hmr_apply_failed diagnostic
 // instead of the failure living and dying in this console.
@@ -456,7 +680,7 @@ function reportHmrFailure(path, error) {
       JSON.stringify({
         type: "custom",
         event: "oj:hmr-result",
-        data: { ok: false, path, error: String(error).slice(0, 4096) },
+        data: { ok: false, path, error: clipMessage(String(error), 4096) },
       }),
     );
   }
@@ -473,10 +697,13 @@ function socketUrl() {
   const hostname = hmrHostname || location.hostname;
   const port = hmrPort || location.port;
   const host = port ? `${hostname}:${port}` : hostname;
-  return `${proto}://${host}${hmrPath}?token=${wsToken}`;
+  // A worker says so: it is no viewer of the page (viewer bridge).
+  const scope = typeof document === "undefined" ? "&scope=worker" : "";
+  return `${proto}://${host}${hmrPath}?token=${wsToken}${scope}`;
 }
 
 function connect() {
+  holdsSocket = true;
   const ws = new WebSocket(socketUrl());
   socket = ws;
   watchdog.heard();
@@ -544,6 +771,7 @@ function connect() {
     hadConnection = true;
     emit("vite:ws:connect", { webSocket: ws });
     for (const frame of forwardQueue.splice(0)) ws.send(frame);
+    for (const frame of customQueue.splice(0)) ws.send(frame);
     console.log("[oj] dev server connected");
   });
   ws.addEventListener("close", () => {
@@ -574,7 +802,16 @@ async function lost(ws) {
 // "pending": the document was still parsing, so its tag may yet come.
 if (globalThis.__ojPageClient === "pending") {
   const decide = () => {
-    if (!document.querySelector('script[src*="/@oj-start/live-reload.js"]')) connect();
+    if (!document.querySelector('script[src*="/@oj-start/live-reload.js"]:not([data-oj-hmr="page"])')) {
+      // This client holds the socket after all: its frames go on it, never
+      // through Start's bus, and Start's client hands it no frames (the mark
+      // stays: it says the client ran while the document parsed).
+      holdsSocket = true;
+      const bus = (globalThis.__ojStartHmr ??= {});
+      bus.onCustom = () => {};
+      bus.customBacklog = [];
+      connect();
+    }
   };
   // The mark outlives the parse it was made in: a copy of this client that
   // evaluates after it has no DOMContentLoaded left to wait for.

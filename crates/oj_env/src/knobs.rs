@@ -3,6 +3,28 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
+/// The variables an AI agent sets in its environment, per Vite's
+/// `determineAgent` (`CURSOR_EXTENSION_HOST_ROLE=agent-exec` counts too):
+/// any one non-empty makes `agent_env`. Public so a test can clear them.
+pub const AGENT_ENV_VARS: &[&str] = &[
+    "AI_AGENT",
+    "CURSOR_TRACE_ID",
+    "CURSOR_AGENT",
+    "GEMINI_CLI",
+    "CODEX_SANDBOX",
+    "CODEX_CI",
+    "CODEX_THREAD_ID",
+    "ANTIGRAVITY_AGENT",
+    "AUGMENT_AGENT",
+    "OPENCODE_CLIENT",
+    "CLAUDECODE",
+    "CLAUDE_CODE",
+    "REPL_ID",
+    "COPILOT_MODEL",
+    "COPILOT_ALLOW_ALL",
+    "COPILOT_GITHUB_TOKEN",
+];
+
 /// Every `OJ_*` (and related) variable oj reads, parsed with the rules its
 /// consumer used before. Raw strings are kept where the consumer parses them
 /// itself (the `*_from` timeout helpers).
@@ -49,6 +71,10 @@ pub struct Knobs {
     /// `OJ_FORWARD_CONSOLE` as an override for `server.forwardConsole`:
     /// `1`/`true` on, `0`/`false` off, anything else unset.
     pub forward_console: Option<bool>,
+    /// `OJ_FORWARD_CONSOLE_FILE`, when non-empty: where `oj dev
+    /// --forward-console-log` writes when the flag names no file. On its own
+    /// it turns nothing on.
+    pub forward_console_file: Option<PathBuf>,
     /// An AI-agent environment, per the env variables Vite's `determineAgent`
     /// checks (`server.forwardConsole` defaults on under one).
     pub agent_env: bool,
@@ -118,26 +144,13 @@ impl Knobs {
                 Some("0") | Some("false") => Some(false),
                 _ => None,
             },
-            agent_env: [
-                "AI_AGENT",
-                "CURSOR_TRACE_ID",
-                "CURSOR_AGENT",
-                "GEMINI_CLI",
-                "CODEX_SANDBOX",
-                "CODEX_CI",
-                "CODEX_THREAD_ID",
-                "ANTIGRAVITY_AGENT",
-                "AUGMENT_AGENT",
-                "OPENCODE_CLIENT",
-                "CLAUDECODE",
-                "CLAUDE_CODE",
-                "REPL_ID",
-                "COPILOT_MODEL",
-                "COPILOT_ALLOW_ALL",
-                "COPILOT_GITHUB_TOKEN",
-            ]
-            .iter()
-            .any(|key| var(key).is_some_and(|v| !v.trim().is_empty()))
+            forward_console_file: var("OJ_FORWARD_CONSOLE_FILE")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            agent_env: AGENT_ENV_VARS
+                .iter()
+                .any(|key| var(key).is_some_and(|v| !v.trim().is_empty()))
                 || var("CURSOR_EXTENSION_HOST_ROLE").as_deref() == Some("agent-exec"),
             debug_mem: debug_enabled(&debug, "oj:mem"),
             debug_hook_gate: debug_enabled(&debug, "oj:hook-gate"),
@@ -211,6 +224,15 @@ mod tests {
         assert!(!knobs(&[("OJ_LOG_JSON", "0")]).log_json);
         assert!(!knobs(&[]).log_json);
         assert_eq!(knobs(&[]).forward_console, None);
+        assert_eq!(knobs(&[]).forward_console_file, None);
+        assert_eq!(
+            knobs(&[("OJ_FORWARD_CONSOLE_FILE", " /tmp/browser.jsonl ")]).forward_console_file,
+            Some(std::path::PathBuf::from("/tmp/browser.jsonl"))
+        );
+        assert_eq!(
+            knobs(&[("OJ_FORWARD_CONSOLE_FILE", "  ")]).forward_console_file,
+            None
+        );
         assert_eq!(
             knobs(&[("OJ_FORWARD_CONSOLE", "true")]).forward_console,
             Some(true)

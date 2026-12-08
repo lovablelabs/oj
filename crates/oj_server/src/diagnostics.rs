@@ -68,7 +68,14 @@ fn client_text(s: &str, cap: usize) -> String {
 /// lines. Printed to stderr like Vite's server does, with stack frames
 /// remapped through the served modules' source maps, and recorded as
 /// client-sourced diagnostics.
-pub(crate) fn ingest_forward_console(state: &Arc<ServerState>, data: &serde_json::Value) {
+pub(crate) fn ingest_forward_console(
+    state: &Arc<ServerState>,
+    data: &serde_json::Value,
+    viewer: Option<&crate::viewer_bridge::Viewer>,
+) {
+    if let Some(log) = &state.forward_console_log {
+        log.append(data, viewer.map(|v| v.id()));
+    }
     match data["type"].as_str() {
         Some(kind @ ("error" | "unhandled-rejection")) => {
             let err = &data["data"];
@@ -211,9 +218,131 @@ fn remap_stack(stack: &str, map_for: impl Fn(&str) -> Option<String>) -> (String
     (out.into_owned(), module)
 }
 
+/// `--forward-console-log=<path>`: every forwarded console event, one JSON
+/// line each (`{"type", "data", "receivedAt"}`, the payload as the page sent
+/// it plus the epoch milliseconds it arrived), for a supervisor that reads
+/// the browser's errors back after the fact. Created empty at boot, so the
+/// file is this server's; a line a page could not fit (past 256 KiB) is
+/// replaced by one that says so.
+pub struct ForwardConsoleLog {
+    path: PathBuf,
+    file: Mutex<std::fs::File>,
+    /// A failed write is said once, not once per event.
+    failed: std::sync::atomic::AtomicBool,
+}
+
+/// Where `--forward-console-log` writes: the path the flag names, else
+/// `OJ_FORWARD_CONSOLE_FILE` when the flag is bare. The variable alone
+/// (no flag) turns nothing on; the bare flag with no variable is an error.
+pub fn forward_console_log_path(
+    flag: Option<Option<PathBuf>>,
+    knobs: &oj_env::Knobs,
+) -> anyhow::Result<Option<PathBuf>> {
+    match flag {
+        None => Ok(None),
+        Some(Some(path)) => Ok(Some(path)),
+        Some(None) => knobs.forward_console_file.clone().map(Some).ok_or_else(|| {
+            anyhow::anyhow!(
+                "--forward-console-log names no file: give it one (--forward-console-log=<path>; a path after a space is read as the root) or set OJ_FORWARD_CONSOLE_FILE"
+            )
+        }),
+    }
+}
+
+const FORWARD_CONSOLE_LINE_CAP: usize = 256 * 1024;
+
+impl ForwardConsoleLog {
+    pub fn open(path: &Path) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        // The file holds whatever the pages log: the owner's to read, no one else's.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            file: Mutex::new(file),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// `viewer_id`: the page's connection, as the bridge numbers it, so two
+    /// tabs (or a preview frame) tell apart in the file; absent for a worker.
+    pub fn append(&self, data: &serde_json::Value, viewer_id: Option<u64>) {
+        use std::io::Write;
+        let received_at = now_millis() as u64;
+        let line_of = |data: serde_json::Value| {
+            let mut line = serde_json::json!({
+                "type": data["type"],
+                "data": data["data"],
+                "receivedAt": received_at,
+            });
+            if let Some(id) = viewer_id {
+                line["viewerId"] = serde_json::Value::String(id.to_string());
+            }
+            line.to_string()
+        };
+        let mut line = line_of(data.clone());
+        if line.len() > FORWARD_CONSOLE_LINE_CAP {
+            line = line_of(serde_json::json!({
+                "type": data["type"],
+                "data": { "dropped": format!("a line of {} bytes", line.len()) },
+            }));
+        }
+        line.push('\n');
+        let written = self.file.lock().unwrap().write_all(line.as_bytes());
+        if let Err(e) = written {
+            if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                eprintln!(
+                    "oj: forward-console log {} cannot be written: {e}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{client_text, remap_stack, truncated};
+    use super::{client_text, remap_stack, truncated, ForwardConsoleLog};
+
+    /// A line names the page it came from, when the socket knew one, and the
+    /// file is the owner's alone: it holds whatever the pages log.
+    #[test]
+    fn a_log_line_names_its_viewer_and_the_file_is_the_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs/forward-console.jsonl");
+        let log = ForwardConsoleLog::open(&path).unwrap();
+        let event =
+            serde_json::json!({ "type": "log", "data": { "level": "warn", "message": "careful" } });
+        log.append(&event, Some(7));
+        log.append(&event, None);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert_eq!(lines[0]["viewerId"], "7", "{text}");
+        assert!(
+            lines[1].get("viewerId").is_none(),
+            "a worker's event names no page: {text}"
+        );
+        assert_eq!(lines[1]["data"]["message"], "careful");
+        assert!(lines[0]["receivedAt"].is_u64());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
+    }
 
     /// A compile of a known source yields a map whose tokens remap a stack
     /// frame in the served output back to the original file and position.

@@ -1200,3 +1200,104 @@ test("a new link the page took out and put back does not stay beside the one tha
   page.settleSheets("load");
   assert.deepEqual(hrefs(page.links), ["http://localhost/app.css?t=2000"]);
 });
+
+// The dev client beside this one (client.js): custom frames reach its
+// listeners through `bus.onCustom`, are kept for it while it loads, and are
+// let go when it cannot load.
+test("a custom frame reaches the dev client's onCustom and the page's hot.on listeners", async () => {
+  const { bus, log, open, receive } = loadPage();
+  open();
+  log.length = 0;
+  bus.onCustom = (event, data) => log.push(["custom", event, data && { ...data }]);
+  await receive({ type: "custom", event: "oj:execute", data: { request_id: "r1", code: "return 1" } });
+  assert.deepEqual(JSON.parse(JSON.stringify(log)), [
+    ["custom", "oj:execute", { request_id: "r1", code: "return 1" }],
+    ["notify", "oj:execute", { request_id: "r1", code: "return 1" }],
+  ]);
+});
+
+test("a dev client listener that throws does not cost the page's own listeners the frame", async () => {
+  const { bus, log, open, receive } = loadPage();
+  open();
+  log.length = 0;
+  bus.onCustom = () => {
+    throw new Error("listener broke");
+  };
+  await receive({ type: "custom", event: "app:pong", data: { n: 3 } });
+  assert.deepEqual(JSON.parse(JSON.stringify(log)), [["notify", "app:pong", { n: 3 }]]);
+});
+
+test("custom frames wait for the dev client in a backlog of at most 100", async () => {
+  const { bus, open, receive } = loadPage();
+  open();
+  // The harness has no module loader, so the import has failed by now; put the
+  // page back to "still loading it".
+  await new Promise((r) => setImmediate(r));
+  bus.onCustom = undefined;
+  bus.customBacklog = undefined;
+  for (let i = 0; i < 101; i++) await receive({ type: "custom", event: "app:n", data: i });
+  assert.equal(bus.customBacklog.length, 100);
+  // Arrays of the page's realm: compared by their JSON, as the rest of this file does.
+  assert.deepEqual(JSON.parse(JSON.stringify(bus.customBacklog[0])), ["app:n", 0]);
+  assert.deepEqual(JSON.parse(JSON.stringify(bus.customBacklog[99])), ["app:n", 99]);
+  // The dev client arrives and takes the backlog (client.js drains it).
+  const taken = bus.customBacklog.splice(0);
+  bus.onCustom = () => {};
+  assert.equal(taken.length, 100);
+  await receive({ type: "custom", event: "app:n", data: 101 });
+  assert.equal(bus.customBacklog.length, 0);
+});
+
+test("a dev client that cannot load leaves no backlog and takes no frames", async () => {
+  // In this harness the dynamic import rejects (no module loader): the
+  // failure path runs, as it does for a page the dev client never reaches.
+  const { bus, log, open, receive } = loadPage();
+  open();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(typeof bus.onCustom, "function");
+  assert.equal(bus.customBacklog.length, 0);
+  log.length = 0;
+  await receive({ type: "custom", event: "app:pong", data: { n: 4 } });
+  assert.equal(bus.customBacklog.length, 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(log)), [["notify", "app:pong", { n: 4 }]]);
+});
+
+test("a worker-rendered document leaves the socket to the dev client: nothing imported, frames to no one, at once", () => {
+  // The tag's mark (`data-oj-hmr="page"`) says the page runs the client
+  // module graph on the dev client's own socket. The decision is made as
+  // this script runs, with no import to wait for: `onCustom` is the no-op
+  // before any microtask, where a failed import would set it only later.
+  const { bus } = loadPage({
+    elements: { 'script[src*="/@oj-start/live-reload.js"]': { attrs: { "data-oj-hmr": "page" } } },
+  });
+  assert.equal(typeof bus.onCustom, "function");
+  assert.deepEqual(JSON.parse(JSON.stringify(bus.customBacklog)), []);
+});
+
+test("a marked tag's socket dials with hmr=page, an unmarked one's does not", () => {
+  // The server reads `hmr=page` off the dial and counts no viewer for it:
+  // the dev client's own socket is that page's.
+  const marked = loadPage({
+    elements: { 'script[src*="/@oj-start/live-reload.js"]': { attrs: { "data-oj-hmr": "page" } } },
+  });
+  assert.match(marked.url, /\/@oj-start\/hmr\?.*\bhmr=page\b/);
+  const plain = loadPage({
+    elements: { 'script[src*="/@oj-start/live-reload.js"]': { attrs: {} } },
+  });
+  assert.doesNotMatch(plain.url, /hmr=page/);
+});
+
+test("a frame the dev client left in the outbox before this script ran goes out once the socket opens, after oj:client", () => {
+  const frame = {
+    type: "custom",
+    event: "vite:forward-console",
+    data: { type: "log", data: { level: "error", message: "early" } },
+  };
+  const { log, open } = loadPage({ bus: { outbox: [frame] } });
+  assert.deepEqual(log, []);
+  open();
+  assert.deepEqual(JSON.parse(JSON.stringify(log)), [
+    ["send", { type: "oj:client", id: "c1" }],
+    ["send", frame],
+  ]);
+});

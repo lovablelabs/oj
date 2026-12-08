@@ -93,6 +93,9 @@ struct StartState {
     /// A page's `import.meta.hot.send` (event, JSON data), to the plugins'
     /// `server.ws.on(event)` listeners.
     to_plugins: ToPlugins,
+    /// The inner server's handling of a page's custom frames and its count
+    /// of pages for `--viewer-bridge`.
+    client_events: oj_server::ClientEvents,
     css_host: Option<Arc<oj_server::css_engine::CssEngine>>,
     /// The files the sheets the pages link read as they were compiled (a
     /// partial a sheet `@import`s): an edit to one changes a sheet a page
@@ -336,6 +339,8 @@ pub async fn start_dev(
     config: Option<PathBuf>,
     mode: Option<String>,
     typecheck: bool,
+    viewer_bridge: bool,
+    forward_console_log: Option<PathBuf>,
     source_tags: bool,
     rolldown: tokio::runtime::Handle,
 ) -> anyhow::Result<()> {
@@ -383,6 +388,8 @@ pub async fn start_dev(
             config: config_file.clone(),
             lazy: false,
             typecheck,
+            viewer_bridge,
+            forward_console_log,
             source_tags,
             mode: Some(mode.clone()),
             runtime_env: None,
@@ -824,6 +831,7 @@ pub async fn start_dev(
         build_error: std::sync::RwLock::new(boot_error.clone()),
         error_tx: broadcast::channel(16).0,
         ws_tx: built.reload_tx.clone(),
+        client_events: built.client_events.clone(),
         to_plugins: {
             let host = built.plugin_host.clone();
             Arc::new(move |event: &str, data: &str| {
@@ -1315,12 +1323,20 @@ fn hot_has_now(state: &StartState) -> Option<u64> {
 /// document's stamp (see start_reloads) and the document's CSP nonce when it
 /// has one (see [`inject_reload_client`]), written as Vite's
 /// `injectNonceAttributeTagHook` writes it on the tags it injects.
-fn reload_client(url_base: &str, stamp: &str, nonce: Option<&str>) -> String {
+fn reload_client(url_base: &str, stamp: &str, nonce: Option<&str>, page_hmr: bool) -> String {
     // The stamp's query (`g`, then `&h=`) sits in an attribute: `&` escaped.
     let stamp = stamp.replace('&', "&amp;");
     let nonce = nonce.map_or(String::new(), |n| format!(" nonce=\"{n}\""));
+    // A document a worker environment rendered runs the client module graph:
+    // the dev client holds the page's socket and its HMR (page-client.js and
+    // this client both read the mark, and leave the socket to it).
+    let hmr = if page_hmr {
+        " data-oj-hmr=\"page\""
+    } else {
+        ""
+    };
     format!(
-        "<script type=\"module\" src=\"{url_base}/@oj-start/live-reload.js?g={stamp}\"{nonce}></script>"
+        "<script type=\"module\" src=\"{url_base}/@oj-start/live-reload.js?g={stamp}\"{nonce}{hmr}></script>"
     )
 }
 
@@ -4428,7 +4444,7 @@ fn page_client_js(base: &str, path: &str) -> Option<String> {
             "import \"{base}/@vite/env\";\nimport \"{base}/@oj-start/page-client.js\";\nexport * from \"{base}/@oj/client.js\";\n"
         )),
         "/@oj-start/page-client.js" => Some(
-            "if (document.querySelector('script[src*=\"/@oj-start/live-reload.js\"]')) globalThis.__ojPageClient = \"start\";\n\
+            "if (document.querySelector('script[src*=\"/@oj-start/live-reload.js\"]:not([data-oj-hmr=\"page\"])')) globalThis.__ojPageClient = \"start\";\n\
              else if (document.readyState === \"loading\") globalThis.__ojPageClient = \"pending\";\n"
                 .to_string(),
         ),
@@ -4602,9 +4618,29 @@ async fn start_route(State(state): State<Arc<StartState>>, req: Request, next: N
                 // positive identity signal for readiness probes, exactly as
                 // Vite's `vite-hmr` echo is theirs. oj's own client offers no
                 // subprotocol and is untouched (no match, no header).
+                // A viewer is a page: a client that offers the subprotocol (a
+                // readiness probe, a tool) never answers a snippet.
+                let offers_protocol = parts
+                    .headers
+                    .get(header::SEC_WEBSOCKET_PROTOCOL)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.split(',').any(|p| p.trim() == "oj-hmr"));
+                // Nor is the Start client of a document a worker environment
+                // rendered (`hmr=page` on its dial): the dev client's own socket
+                // is that page's viewer, counted by the inner server.
+                let page_hmr = parts
+                    .uri
+                    .query()
+                    .is_some_and(|q| q.split('&').any(|kv| kv == "hmr=page"));
                 let events = PageEvents {
                     frames: state.ws_tx.subscribe(),
                     to_plugins: Arc::clone(&state.to_plugins),
+                    viewer: if offers_protocol || page_hmr {
+                        None
+                    } else {
+                        state.client_events.viewer()
+                    },
+                    client: Some(state.client_events.clone()),
                 };
                 let ping = state.hmr_ping;
                 ws.protocols(["oj-hmr"]).on_upgrade(move |socket| {
@@ -4711,6 +4747,11 @@ type ToPlugins = Arc<dyn Fn(&str, &str) + Send + Sync>;
 struct PageEvents {
     frames: broadcast::Receiver<String>,
     to_plugins: ToPlugins,
+    /// The inner server's take on the page's custom frames (forwarded
+    /// console, the viewer bridge's answers); None in the harness.
+    client: Option<oj_server::ClientEvents>,
+    /// `--viewer-bridge`: this page, counted while the socket lives.
+    viewer: Option<oj_server::Viewer>,
 }
 
 /// A plugin's frame on the editor channel the page should see: only custom
@@ -4766,6 +4807,17 @@ async fn start_hmr_socket(
     // A change went out while the page loaded, before this socket could
     // take it. Its own frame, so the client can tell a document that keeps
     // coming back behind (served from a cache) from a new change.
+    // A page told to reload (here, or by a frame below): the viewer bridge
+    // waits for it to be back before it runs anything in the pages.
+    let viewer = events.as_mut().and_then(|e| e.viewer.take());
+    let reloading = || {
+        if let Some(viewer) = &viewer {
+            viewer.reloading();
+        }
+    };
+    // Not marked: a document served from a cache with the stamp it already
+    // reloaded for stays (live-reload.js reloads once per stamp), and a mark
+    // nothing replaces would hold the bridge for its whole window.
     if epoch.behind()
         && socket
             .send(Message::Text(BEHIND_FRAME.into()))
@@ -4853,6 +4905,7 @@ async fn start_hmr_socket(
                 // A count, not a queue: however many changes went out, the
                 // page reloads once onto the newest.
                 Some(()) => {
+                    reloading();
                     if !send_within(&mut socket, Message::Text("reload".into()), deadline).await {
                         break;
                     }
@@ -4866,6 +4919,9 @@ async fn start_hmr_socket(
                     Err(broadcast::error::RecvError::Lagged(_)) => "reload".into(),
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
+                if text == "reload" {
+                    reloading();
+                }
                 if !send_within(&mut socket, Message::Text(text), deadline).await {
                     break;
                 }
@@ -4886,6 +4942,14 @@ async fn start_hmr_socket(
                     Some(Ok(Message::Text(text))) => {
                         let message = crate::start_hot::page_message(&text);
                         if let (Some(PageMessage::Custom { event, data }), Some(e)) = (&message, &events) {
+                            if let Some(client) = &e.client {
+                                let value = serde_json::from_str(data).unwrap_or(serde_json::Value::Null);
+                                client.custom(event, &value, viewer.as_ref());
+                                // A page's answer to the bridge is nobody else's.
+                                if event == oj_server::EXECUTE_RESULT_EVENT {
+                                    continue;
+                                }
+                            }
                             (e.to_plugins)(event, data);
                             continue;
                         }
@@ -4973,7 +5037,14 @@ async fn forward_document(
                 }
                 // A worker-served document needs the live-reload client like the
                 // runner-served ones, or edits never reload the page.
-                return inject_reload_client(resp, &state.base, &stamp, state.csp_nonce.as_deref());
+                // The worker environment rendered it: the page's own HMR.
+                return inject_reload_client(
+                    resp,
+                    &state.base,
+                    &stamp,
+                    state.csp_nonce.as_deref(),
+                    true,
+                );
             }
             // A middleware rewrote `req.url` and passed the request on: the
             // document it named is the one to render, as Vite's own
@@ -5110,7 +5181,15 @@ async fn forward_with_body(state: &Arc<StartState>, req: Request) -> Response {
             "oj start: request fell through the plugin middleware without reaching the app",
         )
             .into_response(),
-        Ok(resp) => inject_reload_client(resp, &state.base, &stamp, state.csp_nonce.as_deref()),
+        // Answered by the middleware: a worker environment's document when
+        // one serves them (page HMR), else the runner's through the shim.
+        Ok(resp) => inject_reload_client(
+            resp,
+            &state.base,
+            &stamp,
+            state.csp_nonce.as_deref(),
+            state.lazy_runner(),
+        ),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("oj start: {e}")).into_response(),
     }
 }
@@ -6090,6 +6169,7 @@ async fn forward(
             &state.base,
             stamp,
             state.csp_nonce.as_deref(),
+            false,
         ),
         Err(e) => {
             // The runner's 500 page shape (Vite's errorMiddleware): message +
@@ -6167,6 +6247,7 @@ fn inject_reload_client(
     url_base: &str,
     stamp: &str,
     config_nonce: Option<&str>,
+    page_hmr: bool,
 ) -> Response {
     use tokio_stream::StreamExt;
     let is_html = resp
@@ -6193,6 +6274,7 @@ fn inject_reload_client(
                 &url_base,
                 &stamp,
                 document_nonce.or(config_nonce.as_deref()),
+                page_hmr,
             )
         }
     };
@@ -6737,6 +6819,8 @@ mod tests {
                             let events = PageEvents {
                                 frames: ws_tx.subscribe(),
                                 to_plugins: sink,
+                                client: None,
+                                viewer: None,
                             };
                             let hot = bundler.as_ref().map(|bundler| HotPage {
                                 bundler: Arc::clone(bundler),
@@ -7930,19 +8014,27 @@ mod tests {
             b.body(axum::body::Body::from("<html></html>")).unwrap()
         };
         // Under the dev `base`, as Vite's urls are.
-        let tag = reload_client("/app", "1f-3", None);
+        let tag = reload_client("/app", "1f-3", None, false);
         assert!(
             tag.contains("src=\"/app/@oj-start/live-reload.js?g=1f-3\""),
             "{tag}"
         );
         assert!(!tag.contains("nonce"), "{tag}");
         // With the hot changes it has: the query's `&` escaped in the attribute.
-        let hot = reload_client("/app", "1f-3&h=7", None);
+        let hot = reload_client("/app", "1f-3&h=7", None, false);
         assert!(
             hot.contains("src=\"/app/@oj-start/live-reload.js?g=1f-3&amp;h=7\""),
             "{hot}"
         );
-        let inject = |r| body_of(inject_reload_client(r, "/app", "1f-3", None));
+        // A worker-rendered document: marked, so the page's own dev client
+        // keeps its socket (page-client.js, client.js and live-reload.js read it).
+        let page = reload_client("/app", "1f-3", None, true);
+        assert!(
+            page.contains("live-reload.js?g=1f-3\" data-oj-hmr=\"page\"></script>"),
+            "{page}"
+        );
+        assert!(!tag.contains("data-oj-hmr"), "{tag}");
+        let inject = |r| body_of(inject_reload_client(r, "/app", "1f-3", None, false));
         assert!(inject(resp("text/html", None)).contains(&tag));
         assert!(!inject(resp("text/html", Some("gzip"))).contains(&tag));
         assert!(inject(resp("text/html", Some("identity"))).contains(&tag));
@@ -7984,6 +8076,7 @@ mod tests {
                 "",
                 "1f-3",
                 config,
+                false,
             )))
         };
         // Start's `<Scripts>` writes the router's nonce double-quoted; its

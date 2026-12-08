@@ -224,7 +224,29 @@
   bus.send = send;
   // `import.meta.hot.send`: one sent before the socket opens waits for it.
   const outbox = (bus.outbox ??= []);
-  bus.post = (msg) => send(msg) || outbox.push(msg);
+  bus.post = (msg) => send(msg) || (outbox.length < 100 && outbox.push(msg));
+  // oj's dev client beside this one: its forwardConsole and the viewer
+  // bridge's runner, their frames carried by this socket (page-client.js
+  // marks the document as Start's first, so it opens no socket of its own).
+  const withoutDevClient = () => {
+    // Nothing will take them: hand the frames to no one, keep none.
+    bus.onCustom = () => {};
+    bus.customBacklog = [];
+  };
+  // A document a worker environment rendered (`data-oj-hmr="page"` on this
+  // client's tag): the page runs the client module graph, and the dev client
+  // holds its own socket, frames and all; nothing to import, nothing to hand on.
+  const ownTag = document.querySelector('script[src*="/@oj-start/live-reload.js"]');
+  const pageHmr = !!ownTag && ownTag.getAttribute("data-oj-hmr") === "page";
+  if (pageHmr) {
+    withoutDevClient();
+  } else {
+    try {
+      import(base + "/@oj-start/page-client.js").then(() => import(base + "/@oj/client.js")).catch(withoutDevClient);
+    } catch {
+      withoutDevClient();
+    }
+  }
   bus.onRuntime = (runtime) => send({ type: "oj:client", id: runtime.clientId });
   const notify = (event, data) => bus.runtime?.hmr?.notify(event, data);
 
@@ -485,6 +507,8 @@
     const query = [];
     if (stamp != null) query.push("g=" + encodeURIComponent(stamp));
     if (hotHas != null) query.push("h=" + hotHas);
+    // The dev client's socket is this page's viewer: this one is not counted.
+    if (pageHmr) query.push("hmr=page");
     ws = new WebSocket(
       (location.protocol === "https:" ? "wss" : "ws") +
         "://" +
@@ -562,7 +586,17 @@
       }
       // A plugin's `server.ws.send`: to the page's `import.meta.hot.on`.
       if (msg && msg.type === "custom") {
-        if (typeof msg.event === "string") await notify(msg.event, msg.data);
+        if (typeof msg.event === "string") {
+          // The dev client's own listeners too (client.js, `oj:execute`); kept
+          // for it while it is still loading.
+          if (typeof bus.onCustom === "function") {
+            // A listener of the dev client's that throws is its own affair.
+            try {
+              bus.onCustom(msg.event, msg.data);
+            } catch {}
+          } else if ((bus.customBacklog ??= []).length < 100) bus.customBacklog.push([msg.event, msg.data]);
+          await notify(msg.event, msg.data);
+        }
         return;
       }
       if (msg && msg.type === "oj:hmr" && bus.runtime && bus.runtime.ojApply) {

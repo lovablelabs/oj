@@ -58,9 +58,12 @@ use crawl::*;
 mod debug;
 use debug::*;
 mod diagnostics;
+mod viewer_bridge;
+pub use viewer_bridge::{ExecuteRequest, Viewer, ViewerBridge, EXECUTE_PATH, EXECUTE_RESULT_EVENT};
 mod typecheck;
 pub use typecheck::{check_via_server as typecheck_via_server, serve_worker as typecheck_worker};
 pub mod otel;
+pub use diagnostics::forward_console_log_path;
 use diagnostics::*;
 mod css_serve;
 pub use css_serve::*;
@@ -102,8 +105,10 @@ const DEV_SERVER_AT_PATHS: &[&str] = &[
 /// The paths the dev server tries first: its `/__` endpoints and its `/@`
 /// urls. Everything else, and a miss among these, is the app's.
 pub fn is_dev_server_path(path: &str) -> bool {
-    matches!(path, HMR_WS_PATH | HMR_FLUSH_PATH | HMR_GATE_PATH)
-        || DEV_SERVER_AT_PATHS.contains(&path)
+    matches!(
+        path,
+        HMR_WS_PATH | HMR_FLUSH_PATH | HMR_GATE_PATH | EXECUTE_PATH
+    ) || DEV_SERVER_AT_PATHS.contains(&path)
         || DEV_SERVER_AT_PREFIXES.iter().any(|p| path.starts_with(p))
         || fs_url_path(path).is_some()
 }
@@ -348,6 +353,14 @@ pub struct DevServer {
     pub lazy: bool,
     /// `--typecheck`: keep a TypeScript checker warm for `/@oj/typecheck`.
     pub typecheck: bool,
+    /// `--viewer-bridge`: serve `/__oj/execute` to a tool on this machine, and
+    /// the page count on `/__hmr_gate` ([`viewer_bridge`]).
+    pub viewer_bridge: bool,
+    /// `--forward-console-log=<path>`: append every `server.forwardConsole`
+    /// event the pages send as a JSON line to this file, created empty at
+    /// boot; the flag also turns forwarding on, over the config, keeping the
+    /// console levels it names.
+    pub forward_console_log: Option<PathBuf>,
     /// Vite's `--mode` for `serve` (default `development`): selects `.env.<mode>`,
     /// `import.meta.env.MODE`, and the mode plugin `config` hooks see.
     pub mode: Option<String>,
@@ -481,6 +494,12 @@ struct ServerState {
     /// values in force; `None` bakes every key as Vite does.
     runtime_env: Option<Arc<runtime_env::RuntimeEnv>>,
     host_policy: HostPolicy,
+    /// `--viewer-bridge`: what a tool beside the server asks about the pages
+    /// ([`viewer_bridge`]).
+    viewer_bridge: Option<Arc<ViewerBridge>>,
+    /// `--forward-console-log`: the file every forwarded console event is
+    /// appended to, as a JSON line.
+    forward_console_log: Option<Arc<ForwardConsoleLog>>,
     hmr_gate: Option<Arc<HmrGate>>,
     /// Fires when the HMR gate flushes, so the Start server releases the page
     /// reload it held (the plain path's held changes go through `decide` instead).
@@ -856,6 +875,11 @@ pub struct BuiltApp {
     /// The HMR gate (the editor-driven hold), when enabled: the Start
     /// server holds its page reload behind it like the plain path holds updates.
     pub hmr_gate: Option<HmrGateHandle>,
+    /// `--viewer-bridge`: the bridge a Start page socket counts itself in.
+    pub viewer_bridge: Option<Arc<ViewerBridge>>,
+    /// The dev client's custom events, for a socket the inner server does
+    /// not own (Start's page socket).
+    pub client_events: ClientEvents,
     /// The dev server's content index, shared with Start.
     pub content: Arc<ContentIndex>,
     hmr_ping_ms: Arc<std::sync::atomic::AtomicU64>,
@@ -1495,6 +1519,7 @@ fn hmr_setup(
     config: &oj_config::OjConfig,
     server_cfg: &oj_config::ServerConfig,
     gated: bool,
+    log_requested: bool,
 ) -> HmrSetup {
     let enabled = server_cfg
         .hmr
@@ -1526,8 +1551,11 @@ fn hmr_setup(
             .as_ref()
             .and_then(|l| l.skip_web_socket_token_check)
             != Some(true);
-    let forward_console =
-        resolve_forward_console(server_cfg.forward_console.as_ref(), &oj_env::get().knobs);
+    let forward_console = resolve_forward_console(
+        server_cfg.forward_console.as_ref(),
+        &oj_env::get().knobs,
+        log_requested,
+    );
     let client_js = render_client_js(
         CLIENT_JS,
         options.as_ref(),
@@ -1952,6 +1980,14 @@ fn build_router(
             .route(HMR_WS_PATH, get(ws_upgrade))
             .route(HMR_FLUSH_PATH, post(hmr_flush))
             .route(HMR_GATE_PATH, get(hmr_gate_status))
+            // The body is bounded before it is read, not after (the caller check
+            // runs on the headers; a refused caller costs no buffering).
+            .route(
+                EXECUTE_PATH,
+                post(viewer_bridge::serve_execute).layer(axum::extract::DefaultBodyLimit::max(
+                    viewer_bridge::MAX_BODY_BYTES,
+                )),
+            )
             .route_layer(axum::middleware::from_fn_with_state(
                 Arc::clone(&state),
                 page_navigation_middleware,
@@ -2443,7 +2479,23 @@ impl DevServer {
         };
 
         let hmr_gate = hmr_gate_of(&server_cfg);
-        let hmr = hmr_setup(&config, &server_cfg, hmr_gate.is_some());
+        let hmr = hmr_setup(
+            &config,
+            &server_cfg,
+            hmr_gate.is_some(),
+            self.forward_console_log.is_some(),
+        );
+        let forward_console_log = match &self.forward_console_log {
+            Some(path) => Some(Arc::new(ForwardConsoleLog::open(path).with_context(
+                || {
+                    format!(
+                        "--forward-console-log {}: cannot create the file",
+                        path.display()
+                    )
+                },
+            )?)),
+            None => None,
+        };
         let app_type = config.app_type.clone().unwrap_or_else(|| "spa".to_string());
         if app_type != "spa" {
             println!("  appType: {app_type}");
@@ -2622,6 +2674,8 @@ impl DevServer {
             import_meta_env,
             runtime_env,
             host_policy: HostPolicy::from_config(&server_cfg, self.host.as_deref()),
+            viewer_bridge: self.viewer_bridge.then(Default::default),
+            forward_console_log,
             hmr_gate,
             gate_flush_tx: broadcast::channel::<()>(16).0,
             started_at_ms: std::time::SystemTime::now()
@@ -2776,6 +2830,10 @@ impl DevServer {
         let hmr_gate = state.hmr_gate.as_ref().map(|_| HmrGateHandle {
             state: Arc::clone(&state),
         });
+        let viewer_bridge = state.viewer_bridge.clone();
+        let client_events = ClientEvents {
+            state: Arc::clone(&state),
+        };
         let ssr = SsrBridge {
             state: Arc::clone(&state),
         };
@@ -2801,6 +2859,8 @@ impl DevServer {
             https: server_cfg.https.clone(),
             base,
             hmr_gate,
+            viewer_bridge,
+            client_events,
             content,
             hmr_ping_ms,
             ssr,
