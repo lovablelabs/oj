@@ -184,19 +184,26 @@ pub(crate) async fn ensure_module_as(
         return Ok((key, module));
     }
 
+    // Whether the compile job can take StyleX itself (`stylex_runs_in_compile`),
+    // in which case source tags stay on the compile's AST too instead of
+    // running a text pre-pass ahead of StyleX.
+    let can_run_stylex_in_compile =
+        !is_dep && !is_preprocessor(url) && stylex_runs_in_compile(state, file, transform_id);
     // Source tags ahead of StyleX and the plugins, as their plugin runs ahead
     // of both: StyleX reprints the module, and a later plugin that claims it
     // has the host strip its JSX, after which the compile's own pass would
-    // tag reprinted code, or nothing. A module neither touches keeps the
-    // compile's pass, on the AST it parses anyway.
+    // tag reprinted code, or nothing. A module neither touches — or one whose
+    // StyleX compile runs inside oj's own compile — keeps the compile's pass,
+    // on the AST it parses anyway.
     let text_tags = match &state.source_tags {
         Some(tags)
             if !is_dep
                 && !is_stylesheet
-                && (state
-                    .stylex
-                    .as_ref()
-                    .is_some_and(|plugin| plugin.handles(transform_id, &source))
+                && ((!can_run_stylex_in_compile
+                    && state
+                        .stylex
+                        .as_ref()
+                        .is_some_and(|plugin| plugin.handles(transform_id, &source)))
                     || state.plugins.as_ref().is_some_and(|host| {
                         state.plugins_have_transform
                             && host.hook_wants_transform(transform_id, &source)
@@ -243,12 +250,7 @@ pub(crate) async fn ensure_module_as(
         .stylex
         .as_ref()
         .filter(|plugin| plugin.handles(transform_id, &source));
-    let stylex_in_compile = stylex.filter(|_| {
-        !is_dep
-            && !is_preprocessor(url)
-            && !text_tagged
-            && stylex_runs_in_compile(state, file, transform_id)
-    });
+    let stylex_in_compile = stylex.filter(|_| can_run_stylex_in_compile && !text_tagged);
     let (source, stylex_map, stylex_rules) = match stylex {
         // Off the async workers: a large module's compile is real work.
         Some(_) if stylex_in_compile.is_none() => {
