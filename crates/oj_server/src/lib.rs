@@ -2170,8 +2170,9 @@ impl DevServer {
         let config = config?;
         // A `server.proxy` entry with an option only the host can apply (a
         // function `rewrite`, `bypass` or `configure`, a target that is not a
-        // string), or a `^` context oj's regex engine cannot compile, runs on
-        // the plugin host; every other entry the built-in proxy serves.
+        // string, an option the entry does not carry), or a regex oj's engine
+        // cannot compile (a `^` context, a rewrite's `from`), runs on the
+        // plugin host; every other entry the built-in proxy serves.
         let proxy_needs_host = config
             .server
             .as_ref()
@@ -2180,6 +2181,9 @@ impl DevServer {
                 p.iter().any(|(ctx, entry)| {
                     entry.needs_plugin_host()
                         || (ctx.starts_with('^') && regex::Regex::new(ctx).is_err())
+                        || entry
+                            .rewrite()
+                            .is_some_and(|(from, _)| regex::Regex::new(from).is_err())
                 })
             });
         // A function `build.assetsInlineLimit` (top-level or an environment's)
@@ -2231,16 +2235,7 @@ impl DevServer {
         let port = self.port.or(server_cfg.port).unwrap_or(5199);
         let strict_port = oj_config::server_strict_port(&config);
         let host = resolve_host(self.host.as_deref().or(server_cfg.host.as_deref()));
-        let proxy: Vec<(String, oj_config::ProxyEntry)> = server_cfg
-            .proxy
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        let proxy_regex: Vec<Option<regex::Regex>> = proxy
-            .iter()
-            .map(|(ctx, _)| proxy_context_regex(ctx))
-            .collect();
+        let (proxy, proxy_regex) = proxy_table(&server_cfg);
 
         // TanStack Start owns its module graph and SSR; oj runs the plugin host only
         // for configureServer middleware, in start mode so lifecycle hooks are tolerated.
@@ -2353,16 +2348,7 @@ impl DevServer {
         };
         let server_cfg = config.server.clone().unwrap_or_default();
         let (port, strict_port, host, proxy, proxy_regex) = if reread {
-            let proxy: Vec<(String, oj_config::ProxyEntry)> = server_cfg
-                .proxy
-                .clone()
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            let proxy_regex: Vec<Option<regex::Regex>> = proxy
-                .iter()
-                .map(|(ctx, _)| proxy_context_regex(ctx))
-                .collect();
+            let (proxy, proxy_regex) = proxy_table(&server_cfg);
             // These values were resolved under the command line's (Vite's
             // inline config): a hook that set the port or host afterwards
             // wins, as in Vite.
@@ -2993,6 +2979,29 @@ async fn close_environment(env: &str, container: Option<&PluginHost>) {
             eprintln!("oj: plugin close ({env}) failed: {e}");
         }
     }
+}
+
+/// The built-in proxy's table, in the config's order, with each `^` context
+/// compiled. An entry whose target the config could not name (a socket path)
+/// is the plugin host's alone, which the server keeps for it.
+fn proxy_table(
+    server_cfg: &oj_config::ServerConfig,
+) -> (
+    Vec<(String, oj_config::ProxyEntry)>,
+    Vec<Option<regex::Regex>>,
+) {
+    let proxy: Vec<(String, oj_config::ProxyEntry)> = server_cfg
+        .proxy
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, entry)| !entry.target().is_empty())
+        .collect();
+    let proxy_regex = proxy
+        .iter()
+        .map(|(ctx, _)| proxy_context_regex(ctx))
+        .collect();
+    (proxy, proxy_regex)
 }
 
 pub fn resolve_host(host: Option<&str>) -> std::net::IpAddr {

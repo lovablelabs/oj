@@ -42,28 +42,60 @@ fn bad_gateway(msg: String) -> Response {
     (StatusCode::BAD_GATEWAY, msg).into_response()
 }
 
+/// The url the target gets: the request's path and query, through the
+/// entry's `{from, to}` rewrite. `from` is a regex over path plus query and
+/// `to` its JS replacement (`$1`, `$&`), as the plugin host applies it,
+/// Vite's rewrite seeing `req.url`; a `from` oj's engine cannot compile is
+/// taken literally (the host is kept for such an entry).
 pub(crate) fn proxy_target(
     entry: &oj_config::ProxyEntry,
     path: &str,
     query: Option<&str>,
 ) -> String {
-    let mut fwd_path = path.to_string();
+    let mut url = match query {
+        Some(q) => format!("{path}?{q}"),
+        None => path.to_string(),
+    };
     if let Some((from, to)) = entry.rewrite() {
-        if let Some(stripped) = from.strip_prefix('^') {
-            if let Some(rest) = fwd_path.strip_prefix(stripped) {
-                fwd_path = format!("{to}{rest}");
+        url = match regex::Regex::new(from) {
+            Ok(re) => re.replacen(&url, 1, js_replacement(to)).into_owned(),
+            Err(_) => url.replacen(from, to, 1),
+        };
+    }
+    format!("{}{}", entry.target().trim_end_matches('/'), url)
+}
+
+/// A JS `String.replace` replacement as the regex crate reads it: `$&` is
+/// `$0`, and a numbered group is braced so a letter after it is text.
+fn js_replacement(to: &str) -> String {
+    let mut out = String::with_capacity(to.len() + 4);
+    let mut chars = to.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('&') => {
+                chars.next();
+                out.push_str("${0}");
             }
-        } else {
-            fwd_path = fwd_path.replacen(from, to, 1);
+            Some('$') => {
+                chars.next();
+                out.push_str("$$");
+            }
+            Some(d) if d.is_ascii_digit() => {
+                let mut digits = String::new();
+                while let Some(d) = chars.peek().filter(|d| d.is_ascii_digit()) {
+                    digits.push(*d);
+                    chars.next();
+                }
+                out.push_str(&format!("${{{digits}}}"));
+            }
+            _ => out.push('$'),
         }
     }
-    let query = query.map(|q| format!("?{q}")).unwrap_or_default();
-    format!(
-        "{}{}{}",
-        entry.target().trim_end_matches('/'),
-        fwd_path,
-        query
-    )
+    out
 }
 
 /// http-proxy's `headers`: each set on the outgoing request, over a
@@ -98,7 +130,8 @@ pub(crate) async fn proxy_middleware(
     let matched = select_proxy(&state.proxy, &state.proxy_regex, &url);
     let Some((prefix, entry)) = matched else {
         // A `^` context oj's regex engine cannot compile never matches here
-        // (warned once at startup); the worker path still proxies it.
+        // (noted once at startup): the plugin host, kept for it, proxies the
+        // request when no route claims it.
         return next.run(req).await;
     };
     let prefix = prefix.to_string();
@@ -495,7 +528,8 @@ fn cookie_property_regex(property: &str) -> regex::Regex {
 }
 
 /// Compiled `^` proxy context (Vite: `new RegExp(context)`); `None` for prefixes.
-/// An uncompilable pattern warns once and then never matches.
+/// An uncompilable pattern is noted once and then never matches here: the
+/// plugin host, which the dev server keeps for it, runs it as JS does.
 pub(crate) fn proxy_context_regex(context: &str) -> Option<regex::Regex> {
     if !context.starts_with('^') {
         return None;
@@ -504,10 +538,8 @@ pub(crate) fn proxy_context_regex(context: &str) -> Option<regex::Regex> {
         Ok(re) => Some(re),
         Err(err) => {
             eprintln!(
-                "oj: warning: server.proxy context {context:?} uses a regex oj cannot compile \
-                 ({err}) — likely a JS RegExp lookahead/backreference/alternation. Browser \
-                 requests to it are matched by literal prefix and may not proxy (the worker path \
-                 still proxies it); please file an issue if you need full JS-regex proxy contexts."
+                "oj: server.proxy context {context:?} is a regex oj's engine cannot compile \
+                 ({err}), a JS lookahead or backreference, say: the plugin host runs it."
             );
             None
         }
@@ -792,14 +824,20 @@ fn upstream_ws_request(
     let mut req = builder
         .body(())
         .map_err(|e| format!("oj proxy: ws request: {e}"))?;
-    // http-proxy sets an entry's `headers` on the upgrade too, and
-    // `changeOrigin` the target's Host over them.
+    // http-proxy sets an entry's `headers` on the upgrade too, then
+    // `changeOrigin` the target's Host and `rewriteWsOrigin` (Vite, in
+    // proxyReqWs) the target's Origin over them.
     let opts = entry.and_then(|e| e.options());
     if opts.is_some_and(|o| o.headers.is_some()) {
         set_entry_headers(req.headers_mut(), opts);
         if change_origin {
             if let Ok(value) = header::HeaderValue::from_str(&host) {
                 req.headers_mut().insert(header::HOST, value);
+            }
+        }
+        if rewrite_origin {
+            if let Ok(value) = header::HeaderValue::from_str(&ws_target_origin(url)) {
+                req.headers_mut().insert(header::ORIGIN, value);
             }
         }
     }

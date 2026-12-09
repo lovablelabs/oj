@@ -1357,6 +1357,40 @@ fn proxy_regex_contexts_match_path_and_query_like_vite() {
     assert!(proxy_context_matches("/api", "/api/x?y=1"));
 }
 
+// The order is the config's, whatever the kind of context: a regex written
+// first takes a url a later prefix matches too, and a prefix written first
+// takes one a later regex matches; a regex that did not compile is passed
+// over, not matched as a prefix.
+#[test]
+fn proxy_contexts_are_tried_in_the_order_written() {
+    let pick = |ctxs: &[&str], url: &str| {
+        let entries: Vec<(String, oj_config::ProxyEntry)> = ctxs
+            .iter()
+            .map(|c| {
+                (
+                    c.to_string(),
+                    oj_config::ProxyEntry::Target(format!("http://{c}")),
+                )
+            })
+            .collect();
+        let regexes: Vec<Option<regex::Regex>> = entries
+            .iter()
+            .map(|(c, _)| proxy_context_regex(c))
+            .collect();
+        select_proxy(&entries, &regexes, url).map(|(ctx, _)| ctx.to_string())
+    };
+    let rx = r"^/api/[^/?]+\.json(\?|$)";
+    assert_eq!(pick(&[rx, "/api"], "/api/x.json"), Some(rx.to_string()));
+    assert_eq!(pick(&["/api", rx], "/api/x.json"), Some("/api".to_string()));
+    assert_eq!(pick(&[rx, "/api"], "/api/x.txt"), Some("/api".to_string()));
+    assert_eq!(pick(&["^(", "/"], "/x"), Some("/".to_string()));
+    assert_eq!(pick(&["^(", "/api"], "/x"), None);
+    assert_eq!(
+        pick(&["/api/v2", "/api"], "/api/v2/x"),
+        Some("/api/v2".to_string())
+    );
+}
+
 #[test]
 fn unresolved_import_error_points_at_the_specifier() {
     let root = Path::new("/app");

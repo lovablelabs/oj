@@ -1870,6 +1870,25 @@ fn merge_adopts_proxy() {
     assert!(proxy.get("/ws").unwrap().change_origin());
 }
 
+// The entries keep the order the extractor read them in; Vite takes the
+// first matching context.
+#[test]
+fn merge_keeps_the_proxy_order_written() {
+    let mut config = oj_config::OjConfig::default();
+    let v = ViteValues {
+        proxy: Some(serde_json::json!({
+            "/z": "http://localhost:1",
+            "/api/v2": "http://localhost:2",
+            "/api": { "target": "http://localhost:3", "hosted": ["auth"] }
+        })),
+        ..Default::default()
+    };
+    merge_vite_values(&mut config, v);
+    let proxy = config.server.unwrap().proxy.unwrap();
+    assert_eq!(proxy.keys().collect::<Vec<_>>(), ["/z", "/api/v2", "/api"]);
+    assert!(proxy["/api"].needs_plugin_host() && !proxy["/z"].needs_plugin_host());
+}
+
 #[test]
 fn merge_adopts_rollup_options() {
     let mut config = oj_config::OjConfig::default();

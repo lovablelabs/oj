@@ -1424,15 +1424,19 @@ function proxyTargetString(t) {
   return null;
 }
 
-// http-proxy's `headers`: a number or boolean goes as Node sends it, its string.
+// http-proxy's `headers`: a number or boolean goes as Node sends it, its
+// string; an array of those as one header, comma-joined, which http reads
+// as the lines Node would send. Null when any value is some other shape.
 function headerMap(obj) {
   if (!obj || typeof obj !== "object") return null;
+  const scalar = (v) => (typeof v === "string" ? v : typeof v === "number" || typeof v === "boolean" ? String(v) : null);
   const out = {};
   for (const [k, v] of Object.entries(obj)) {
-    if (typeof v === "string") out[k] = v;
-    else if (typeof v === "number" || typeof v === "boolean") out[k] = String(v);
+    const value = Array.isArray(v) ? (v.every((x) => scalar(x) !== null) ? v.map(scalar).join(", ") : null) : scalar(v);
+    if (value === null) return null;
+    out[k] = value;
   }
-  return Object.keys(out).length ? out : null;
+  return out;
 }
 
 // The entry options the extracted config carries (or names under `hosted`
@@ -1488,13 +1492,23 @@ function extractProxy(proxy) {
       }
       const headers = headerMap(v.headers);
       if (headers) entry.headers = headers;
-      // The options only the plugin host can apply (a function, a target that
-      // is not a string, an option the entry does not carry): oj keeps the
-      // host for an entry that has one.
-      const hosted = ["rewrite", "bypass", "configure"].filter((key) => typeof v[key] === "function");
-      if (typeof v.target !== "string") hosted.unshift("target");
-      for (const key of Object.keys(v)) {
-        if (!PROXY_OPTIONS_CARRIED.has(key) && v[key] !== undefined) hosted.push(key);
+      // A `{from, to}` rewrite (the built-in proxy's own form) crosses as is.
+      if (v.rewrite && typeof v.rewrite === "object") {
+        const { from, to } = v.rewrite;
+        if (typeof from === "string" && typeof to === "string") entry.rewrite = { from, to };
+      }
+      // The options only the plugin host can apply: a target that is not a
+      // string, a function (or any form the entry did not carry: `secure: 0`
+      // is http-proxy's false, not the entry's), an option the entry does not
+      // carry at all. oj keeps the host for an entry that has one; the host
+      // runs it from the app's own config. Inherited options count, as
+      // http-proxy reads them.
+      const hosted = [];
+      if (typeof v.target !== "string") hosted.push("target");
+      for (const key in v) {
+        if (key === "target" || v[key] === undefined) continue;
+        if (!PROXY_OPTIONS_CARRIED.has(key)) hosted.push(key);
+        else if (!(key in entry) && !(["rewrite", "bypass", "configure"].includes(key) && !v[key])) hosted.push(key);
       }
       if (hosted.length) entry.hosted = hosted;
       // A FUNCTION `rewrite` cannot cross this JSON config bridge, but it is no

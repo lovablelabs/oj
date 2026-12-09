@@ -794,6 +794,55 @@ pub struct LibConfig {
 }
 
 #[cfg(test)]
+mod proxy_entry_tests {
+    use super::*;
+
+    /// `hosted` names the options only the plugin host applies; an empty list,
+    /// none, or a string entry needs no host. `headers` and `hosted` round-trip.
+    #[test]
+    fn hosted_options_need_the_plugin_host() {
+        let entry = |json: &str| serde_json::from_str::<ProxyEntry>(json).unwrap();
+        assert!(!entry(r#""http://a.test""#).needs_plugin_host());
+        assert!(!entry(r#"{"target":"http://a.test","changeOrigin":true}"#).needs_plugin_host());
+        assert!(!entry(r#"{"target":"http://a.test","hosted":[]}"#).needs_plugin_host());
+        let hosted = entry(r#"{"target":"","hosted":["target"],"headers":{"x-k":"1"}}"#);
+        assert!(hosted.needs_plugin_host());
+        let json = serde_json::to_value(&hosted).unwrap();
+        assert_eq!(json["hosted"], serde_json::json!(["target"]));
+        assert_eq!(json["headers"]["x-k"], "1");
+        assert!(
+            json.get("rewrite").is_none(),
+            "unset options are left out: {json}"
+        );
+    }
+
+    /// The map keeps the order written: the first matching context wins.
+    #[test]
+    fn proxy_keeps_the_order_written() {
+        let cfg: OjConfig = serde_json::from_str(
+            r#"{"server":{"proxy":{"/z":"http://z.test","/api/v2":"http://v2.test","/api":"http://a.test"}}}"#,
+        )
+        .unwrap();
+        let proxy = cfg.server.unwrap().proxy.unwrap();
+        assert_eq!(proxy.keys().collect::<Vec<_>>(), ["/z", "/api/v2", "/api"]);
+        let again: OjConfig = serde_json::from_str(
+            &serde_json::to_string(&serde_json::json!({"server": {"proxy": proxy}})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            again
+                .server
+                .unwrap()
+                .proxy
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["/z", "/api/v2", "/api"]
+        );
+    }
+}
+
+#[cfg(test)]
 mod worker_options_tests {
     use super::*;
 

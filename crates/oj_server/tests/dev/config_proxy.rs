@@ -3,18 +3,23 @@
 
 use crate::App;
 
-/// An upstream that echoes the request path, and an `x-dev-key` header when
-/// one came.
+/// An upstream that echoes the request path, an `x-dev-key` header when
+/// one came, and the Host it was sent when asked (`x-echo-host`).
 async fn backend() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let app = axum::Router::new().fallback(
         |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
             let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-            match headers.get("x-dev-key").and_then(|v| v.to_str().ok()) {
-                Some(key) => format!("BACKEND:{path};key={key}"),
-                None => format!("BACKEND:{path}"),
+            let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+            let mut out = format!("BACKEND:{path}");
+            if let Some(key) = text("x-dev-key") {
+                out.push_str(&format!(";key={key}"));
             }
+            if text("x-echo-host").is_some() {
+                out.push_str(&format!(";host={}", text("host").unwrap_or("")));
+            }
+            out
         },
     );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -231,7 +236,8 @@ async fn a_regex_context_the_engine_compiles_keeps_no_plugin_host() {
 }
 
 // A `^` context the engine cannot compile (a lookahead) keeps the host,
-// whose JS regex matches it.
+// whose JS regex matches it: the built-in proxy passes the request on, no
+// route claims it, and the host's middleware gets it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_regex_context_the_engine_cannot_compile_keeps_the_plugin_host() {
     let port = backend().await;
@@ -311,4 +317,199 @@ async fn an_entry_s_headers_are_sent_on_a_websocket_upgrade() {
     let (mut ws, _) = crate::listen::ws(listening.addr, "/socket/x", None).await;
     let frame = crate::listen::next_text_within(&mut ws, std::time::Duration::from_secs(5)).await;
     assert_eq!(frame.as_deref(), Some("k3"));
+}
+
+// `changeOrigin` sets the target's Host over an entry header of that name,
+// as http-proxy orders it; without it the entry's Host is sent. A header
+// name http cannot carry is skipped, the rest still set.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_s_host_header_yields_to_change_origin() {
+    let port = backend().await;
+    for (name, change_origin, host) in [
+        (
+            "entry-host-change-origin",
+            true,
+            format!("127.0.0.1:{port}"),
+        ),
+        ("entry-host-kept", false, "named.test".to_string()),
+    ] {
+        let config = format!(
+            "export default {{ plugins: [], server: {{ proxy: {{ \"/api\": {{ target: \"http://127.0.0.1:{port}\", \
+             changeOrigin: {change_origin}, headers: {{ host: \"named.test\", \"x-echo-host\": \"1\", \
+             \"bad name\": \"x\", \"x-dev-key\": \"ok\" }} }} }} }} }};\n"
+        );
+        let server = proxy_app(name, &config).serve().await;
+        assert!(server.built.plugin_host.is_none(), "{name}");
+        assert_eq!(
+            server.text("/api/x").await,
+            format!("BACKEND:/api/x;key=ok;host={host}"),
+            "{name}"
+        );
+    }
+}
+
+// A host kept for a sibling entry proxies the plain entries too, their
+// `headers` included: an entry behaves the same either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_sibling_of_a_hosted_entry_keeps_its_headers_on_the_host() {
+    let port = backend().await;
+    let config = format!(
+        "export default {{ plugins: [], server: {{ proxy: {{ \
+         \"/api\": {{ target: \"http://127.0.0.1:{port}\", headers: {{ \"x-dev-key\": \"plain\" }} }}, \
+         \"/other\": {{ target: \"http://127.0.0.1:{port}\", rewrite: (p) => p.replace(/^\\/other/, \"/o\") }} }} }} }};\n"
+    );
+    let server = proxy_app("hosted-sibling-app", &config).serve().await;
+    assert!(
+        server.built.plugin_host.is_some(),
+        "the sibling's rewrite needs the host"
+    );
+    crate::plugin_middleware::middleware_ready(&server).await;
+    assert_eq!(server.text("/api/x").await, "BACKEND:/api/x;key=plain");
+    assert_eq!(server.text("/other/x").await, "BACKEND:/o/x");
+}
+
+// A `^` context written before a prefix takes a url both match, and the
+// prefix takes the rest, with no host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_regex_context_written_first_wins_over_a_later_prefix() {
+    let port = backend().await;
+    let config = format!(
+        "export default {{ plugins: [], server: {{ proxy: {{ \
+         \"^/api/[^/?]+\\\\.json(\\\\?|$)\": {{ target: \"http://127.0.0.1:{port}\", headers: {{ \"x-dev-key\": \"rx\" }} }}, \
+         \"/api\": {{ target: \"http://127.0.0.1:{port}\", headers: {{ \"x-dev-key\": \"prefix\" }} }} }} }} }};\n"
+    );
+    let server = proxy_app("regex-first-app", &config).serve().await;
+    assert!(server.built.plugin_host.is_none());
+    assert_eq!(
+        server.text("/api/x.json?v=1").await,
+        "BACKEND:/api/x.json?v=1;key=rx"
+    );
+    assert_eq!(
+        server.text("/api/x.txt").await,
+        "BACKEND:/api/x.txt;key=prefix"
+    );
+}
+
+// A `{from, to}` rewrite is the built-in proxy's own form: no host.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_rewrite_keeps_no_plugin_host() {
+    let port = backend().await;
+    let config = format!(
+        "export default {{ plugins: [], server: {{ proxy: {{ \"/api\": {{ target: \"http://127.0.0.1:{port}\", \
+         rewrite: {{ from: \"^/api\", to: \"\" }} }} }} }} }};\n"
+    );
+    let server = proxy_app("object-rewrite-app", &config).serve().await;
+    assert!(
+        server.built.plugin_host.is_none(),
+        "a {{from, to}} rewrite kept the host"
+    );
+    assert_eq!(server.text("/api/hello").await, "BACKEND:/hello");
+}
+
+// An oj config's `server.proxy` keeps its order too (the same map).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oj_config_s_proxy_keeps_the_order_written() {
+    let port = backend().await;
+    let config = format!(
+        "export default {{ server: {{ proxy: {{ \"/api\": {{ target: \"http://127.0.0.1:{port}\", headers: {{ \"x-dev-key\": \"short\" }} }}, \
+         \"/api/v2\": {{ target: \"http://127.0.0.1:{port}\", headers: {{ \"x-dev-key\": \"long\" }} }} }} }} }};\n"
+    );
+    let app = crate::App::new(&[
+        (
+            "package.json",
+            r#"{"name":"oj-config-order","version":"1.0.0"}"#,
+        ),
+        ("oj.config.mjs", &config),
+        (
+            "index.html",
+            "<!doctype html><html><head><title>t</title></head><body>hi</body></html>",
+        ),
+    ]);
+    let server = app.serve().await;
+    assert_eq!(
+        server.built.proxy_prefixes,
+        vec!["/api".to_string(), "/api/v2".to_string()]
+    );
+    assert_eq!(
+        server.text("/api/v2/x").await,
+        "BACKEND:/api/v2/x;key=short"
+    );
+}
+
+// A url an uncompilable regex written first would take is the host's to
+// route, not a later prefix's: with a host, every matched request is
+// delegated and matched again there, in JS.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uncompilable_regex_written_first_still_takes_its_urls_on_the_host() {
+    let port = backend().await;
+    let config = format!(
+        "export default {{ plugins: [], server: {{ proxy: {{ \
+         \"^/api(?=/)\": {{ target: \"http://127.0.0.1:{port}\", headers: {{ \"x-dev-key\": \"rx\" }} }}, \
+         \"/api\": {{ target: \"http://127.0.0.1:{port}\", headers: {{ \"x-dev-key\": \"prefix\" }} }} }} }} }};\n"
+    );
+    let server = proxy_app("lookahead-first-app", &config).serve().await;
+    assert!(server.built.plugin_host.is_some());
+    crate::plugin_middleware::middleware_ready(&server).await;
+    assert_eq!(server.text("/api/x").await, "BACKEND:/api/x;key=rx");
+    assert_eq!(server.text("/api").await, "BACKEND:/api;key=prefix");
+}
+
+// A `{from, to}` rewrite runs as the host runs it, `from` a regex over
+// path and query and `to` a JS replacement; one the engine cannot compile
+// keeps the host, which applies it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_rewrite_is_a_regex_with_a_js_replacement() {
+    let port = backend().await;
+    let config = format!(
+        "export default {{ plugins: [], server: {{ proxy: {{ \"/api\": {{ target: \"http://127.0.0.1:{port}\", \
+         rewrite: {{ from: \"^/api/(v[0-9]+)/\", to: \"/$1-\" }} }} }} }} }};\n"
+    );
+    let server = proxy_app("regex-rewrite-app", &config).serve().await;
+    assert!(server.built.plugin_host.is_none());
+    assert_eq!(server.text("/api/v2/x?q=1").await, "BACKEND:/v2-x?q=1");
+
+    let config = format!(
+        "export default {{ plugins: [], server: {{ proxy: {{ \"/api\": {{ target: \"http://127.0.0.1:{port}\", \
+         rewrite: {{ from: \"^/api(?=/)\", to: \"\" }} }} }} }} }};\n"
+    );
+    let server = proxy_app("lookahead-rewrite-app", &config).serve().await;
+    assert!(
+        server.built.plugin_host.is_some(),
+        "a rewrite the engine cannot compile needs the host"
+    );
+    crate::plugin_middleware::middleware_ready(&server).await;
+    assert_eq!(server.text("/api/hello").await, "BACKEND:/hello");
+}
+
+// A target with a path has it prepended (http-proxy's `prependPath`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_s_path_is_prepended() {
+    let port = backend().await;
+    let config = format!(
+        "export default {{ plugins: [], server: {{ proxy: {{ \"/api\": \"http://127.0.0.1:{port}/base/\" }} }} }};\n"
+    );
+    let server = proxy_app("base-path-app", &config).serve().await;
+    assert!(server.built.plugin_host.is_none());
+    assert_eq!(server.text("/api/x?y=1").await, "BACKEND:/base/api/x?y=1");
+}
+
+// An entry whose target the config cannot name (a socket path) is the
+// host's alone: it is off the built-in table, and its plain sibling is
+// served through the host as any sibling is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_path_target_is_left_to_the_host() {
+    let port = backend().await;
+    let config = format!(
+        "export default {{ plugins: [], server: {{ proxy: {{ \
+         \"/sock\": {{ target: {{ socketPath: \"/nonexistent/x.sock\" }}, ws: true }}, \
+         \"/api\": \"http://127.0.0.1:{port}\" }} }} }};\n"
+    );
+    let server = proxy_app("socket-path-app", &config).serve().await;
+    assert!(
+        server.built.plugin_host.is_some(),
+        "a socket path target needs the host"
+    );
+    assert_eq!(server.built.proxy_prefixes, vec!["/api".to_string()]);
+    crate::plugin_middleware::middleware_ready(&server).await;
+    assert_eq!(server.text("/api/x").await, "BACKEND:/api/x");
 }

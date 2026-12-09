@@ -191,8 +191,20 @@ test("proxy entries keep the config's order, carry headers as strings, and name 
     "/auth": { target: "http://localhost:3000", auth: "u:p" },
     "/named": { target: { hostname: "127.0.0.1", port: 4000 } },
     "/sock": { target: { socketPath: "/tmp/x.sock" } },
+    "/strip": { target: "http://localhost:3000", rewrite: { from: "^/strip", to: "" }, bypass: null, headers: { "x-multi": ["a", 2] } },
+    "/odd": { target: "http://localhost:3000", rewrite: { from: 1 }, headers: { "x-obj": {} } },
+    "/loose": { target: "http://localhost:3000", secure: 0, changeOrigin: 1, ws: false },
+    "/inherited": Object.create({ auth: "u:p" }, { target: { value: "http://localhost:3000", enumerable: true } }),
   });
-  assert.deepEqual(Object.keys(out), ["/api/v2", "/api", "/auth", "/named", "/sock"]);
+  assert.deepEqual(Object.keys(out), ["/api/v2", "/api", "/auth", "/named", "/sock", "/strip", "/odd", "/loose", "/inherited"]);
+  // A {from, to} rewrite crosses as is; an array header is one comma-joined
+  // header; a null `bypass` is nothing, as in Vite.
+  assert.deepEqual(out["/strip"], { target: "http://localhost:3000", rewrite: { from: "^/strip", to: "" }, headers: { "x-multi": "a, 2" } });
+  // A form the entry cannot carry keeps the host, headers included.
+  assert.deepEqual(out["/odd"], { target: "http://localhost:3000", hosted: ["rewrite", "headers"] });
+  // http-proxy reads `secure: 0` as false; the entry carries booleans alone.
+  assert.deepEqual(out["/loose"], { target: "http://localhost:3000", ws: false, hosted: ["secure", "changeOrigin"] });
+  assert.deepEqual(out["/inherited"], { target: "http://localhost:3000", hosted: ["auth"] });
   assert.deepEqual(out["/api"], { target: "http://localhost:3000", headers: { "x-retries": "3", "x-dev": "k" } });
   assert.deepEqual(out["/auth"], { target: "http://localhost:3000", hosted: ["auth"] });
   assert.deepEqual(out["/named"], { target: "http://127.0.0.1:4000", hosted: ["target"] });
@@ -212,7 +224,7 @@ test("function-valued proxy options: the extracted entry drops them, but rewrite
     });
   });
   // The entry names them under `hosted`: oj keeps the plugin host for it.
-  assert.deepEqual(out, { "/api": { target: "http://localhost:3000", hosted: ["rewrite", "bypass", "configure"] } });
+  assert.deepEqual(out, { "/api": { target: "http://localhost:3000", hosted: ["rewrite", "configure", "bypass"] } });
   // A function rewrite is honored by the plugin host's single proxy, so the
   // extractor no longer warns that it is dropped.
   assert.doesNotMatch(err, /rewrite is a function/);
