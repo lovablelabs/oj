@@ -814,10 +814,58 @@ fn entry_name(name: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        applies, escape_glob_path, is_sandbox, plugin_count, read_config, LeavesOut,
-        CONFIG_PACKAGE_VERSIONS,
+        applies, escape_glob_path, is_sandbox, plugin_count, read_config, LeavesOut, Packages,
+        CONFIG_PACKAGE, CONFIG_PACKAGE_VERSIONS, DEVTOOLS_VITE, PLUGIN_REACT, REACT_START,
+        ROUTER_GENERATOR, ROUTER_PLUGIN, START_PLUGIN_CORE, TAILWIND_VITE, TSCONFIG_PATHS, VITE,
     };
     use std::path::Path;
+
+    /// A `node_modules` under `root` holding each pinned package's
+    /// package.json at the template's version, but for `overrides`; a
+    /// package overridden to an empty string gets no version field.
+    fn install(root: &Path, overrides: &[(&str, &str)]) {
+        let pins = [
+            ("vite", VITE),
+            (CONFIG_PACKAGE, "2.28.0"),
+            ("@tanstack/react-start", REACT_START),
+            ("@tanstack/start-plugin-core", START_PLUGIN_CORE),
+            ("@tanstack/router-plugin", ROUTER_PLUGIN),
+            ("@tanstack/router-generator", ROUTER_GENERATOR),
+            ("@vitejs/plugin-react", PLUGIN_REACT),
+            ("@tanstack/devtools-vite", DEVTOOLS_VITE),
+            ("@tailwindcss/vite", TAILWIND_VITE),
+            ("vite-tsconfig-paths", TSCONFIG_PATHS),
+        ];
+        for (name, version) in pins {
+            let version = overrides
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map_or(version, |(_, v)| *v);
+            let dir = root.join("node_modules").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let json = if version.is_empty() {
+                format!("{{ \"name\": \"{name}\" }}\n")
+            } else {
+                format!("{{ \"name\": \"{name}\", \"version\": \"{version}\" }}\n")
+            };
+            std::fs::write(dir.join("package.json"), json).unwrap();
+        }
+    }
+
+    /// `check_pins` over an install with these overrides.
+    fn pins(overrides: &[(&str, &str)]) -> Result<LeavesOut, String> {
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path(), overrides);
+        Packages::locate(dir.path()).unwrap().check_pins()
+    }
+
+    fn leaves_out(version: &str) -> LeavesOut {
+        CONFIG_PACKAGE_VERSIONS
+            .iter()
+            .find(|(v, _)| *v == version)
+            .map(|(_, leaves_out)| *leaves_out)
+            .unwrap_or_else(|| panic!("{version} is not in the table"))
+    }
 
     fn read(config: &str) -> Option<Option<String>> {
         read_config(config, Path::new("/app/vite.config.ts")).map(|c| c.server_entry)
@@ -948,13 +996,7 @@ mod tests {
         let vars = |set: &'static [(&'static str, &'static str)]| {
             move |key: &str| set.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
         };
-        let version = |v: &str| {
-            CONFIG_PACKAGE_VERSIONS
-                .iter()
-                .find(|(version, _)| *version == v)
-                .map(|(_, leaves_out)| *leaves_out)
-                .unwrap()
-        };
+        let version = leaves_out;
         let (none, both) = (version("2.28.0"), version("2.30.0"));
         assert_eq!(version("2.28.1"), none);
         assert_eq!(
@@ -1005,6 +1047,122 @@ mod tests {
                 vars(&[("LOVABLE_DEV_SERVER_BRIDGE", "1")])
             ),
             44
+        );
+    }
+
+    #[test]
+    fn the_version_table_is_ordered_and_leaves_out_more_as_it_goes() {
+        let parsed: Vec<Vec<u64>> = CONFIG_PACKAGE_VERSIONS
+            .iter()
+            .map(|(version, _)| version.split('.').map(|n| n.parse().unwrap()).collect())
+            .collect();
+        assert!(
+            parsed.windows(2).all(|pair| pair[0] < pair[1]),
+            "ascending and distinct, so the declined reason's range reads right"
+        );
+        assert!(parsed.iter().all(|v| v.len() == 3), "plain semver triples");
+        let out: Vec<(bool, bool)> = CONFIG_PACKAGE_VERSIONS
+            .iter()
+            .map(|(_, l)| (l.bridge, l.assets_proxy))
+            .collect();
+        assert!(
+            out.windows(2)
+                .all(|pair| pair[0].0 <= pair[1].0 && pair[0].1 <= pair[1].1),
+            "a plugin a version leaves out stays out in the next: {out:?}"
+        );
+        assert!(
+            out.iter().all(|(bridge, assets)| bridge >= assets),
+            "the bridge went first (2.29.0), the assets proxy after (2.30.0): {out:?}"
+        );
+    }
+
+    #[test]
+    fn each_accepted_config_package_version_says_what_it_leaves_out() {
+        for (version, expected) in CONFIG_PACKAGE_VERSIONS {
+            assert_eq!(
+                pins(&[(CONFIG_PACKAGE, version)]),
+                Ok(expected),
+                "config package {version}"
+            );
+        }
+        assert_eq!(
+            pins(&[]).unwrap(),
+            LeavesOut {
+                bridge: false,
+                assets_proxy: false
+            },
+            "the template's own install"
+        );
+    }
+
+    #[test]
+    fn a_config_package_version_outside_the_table_is_declined_with_the_range() {
+        for version in [
+            "2.27.3",
+            "2.31.0",
+            "3.0.0",
+            "2.30.0-rc.1",
+            "2.30",
+            "v2.30.0",
+        ] {
+            let reason = pins(&[(CONFIG_PACKAGE, version)]).unwrap_err();
+            assert!(
+                reason.contains(&format!("{CONFIG_PACKAGE} {version} installed")),
+                "{version}: the reason names the package and its version: {reason}"
+            );
+            assert!(
+                reason.contains("the template is for 2.28.0 to 2.30.0"),
+                "{version}: the reason names the accepted range: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_package_without_a_version_is_declined() {
+        let reason = pins(&[(CONFIG_PACKAGE, "")]).unwrap_err();
+        assert_eq!(
+            reason,
+            format!("{CONFIG_PACKAGE}'s package.json has no readable version")
+        );
+    }
+
+    #[test]
+    fn the_other_pins_still_hold_under_an_accepted_config_package_version() {
+        for version in ["2.28.0", "2.30.0"] {
+            let reason = pins(&[(CONFIG_PACKAGE, version), ("vite", "8.0.0")]).unwrap_err();
+            assert_eq!(
+                reason, "vite 8.0.0 installed, the template is for 8.1.7",
+                "config package {version}"
+            );
+            let reason = pins(&[
+                (CONFIG_PACKAGE, version),
+                ("@tanstack/devtools-vite", "0.8.4"),
+            ])
+            .unwrap_err();
+            assert_eq!(
+                reason, "@tanstack/devtools-vite 0.8.4 installed, the template is for 0.8.3",
+                "config package {version}"
+            );
+            let reason =
+                pins(&[(CONFIG_PACKAGE, version), ("@tanstack/router-plugin", "")]).unwrap_err();
+            assert_eq!(
+                reason, "@tanstack/router-plugin's package.json has no readable version",
+                "config package {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_pinned_package_is_declined_before_the_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path(), &[(CONFIG_PACKAGE, "2.30.0")]);
+        std::fs::remove_dir_all(dir.path().join("node_modules/@tailwindcss/vite")).unwrap();
+        let missing = |root: &Path| Packages::locate(root).map(|_| ()).unwrap_err();
+        assert_eq!(missing(dir.path()), "@tailwindcss/vite not installed");
+        std::fs::remove_dir_all(dir.path().join("node_modules").join(CONFIG_PACKAGE)).unwrap();
+        assert_eq!(
+            missing(dir.path()),
+            format!("{CONFIG_PACKAGE} not installed")
         );
     }
 }
