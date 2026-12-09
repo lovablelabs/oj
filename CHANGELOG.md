@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.9] - 2026-12-09
+
 ### Added
 
 - `server.proxy`: an entry's `headers` (http-proxy's, a map of header to value; a number or an array goes as Node sends it) is set on every request and WebSocket upgrade the proxy sends to the target, over a browser header of the same name (`changeOrigin` still sets the Host). The plugin host's proxy sets them too.
