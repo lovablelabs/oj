@@ -12,7 +12,8 @@
 //! evaluated on an engine as before.
 //!
 //! The output is what `vite-extract.mjs` emits for that config under the
-//! exact package versions pinned below (`vite8-start-serve.json`), with what
+//! exact package versions pinned below (the config package at any of
+//! `CONFIG_PACKAGE_VERSIONS`; `vite8-start-serve.json`), with what
 //! varies per app filled in the way the packages compute it: the root's
 //! paths, the `VITE_` env (Vite's `loadEnv`), the entry files under `src`
 //! (exsolve's resolution, start-plugin-core's defaults), the framework
@@ -42,9 +43,9 @@ pub(crate) const CONFIG_PACKAGE: &str = "@lovable.dev/vite-tanstack-config";
 /// The installs the template was taken from (and the parity test runs
 /// against). Each decides part of the output: the plugin count, the defines,
 /// the entry aliases, the dedupe and optimizeDeps lists, the router options,
-/// the server defaults. Any other version goes to the engine.
+/// the server defaults. Any other version goes to the engine. The config
+/// package itself is pinned to the versions of [`CONFIG_PACKAGE_VERSIONS`].
 const VITE: &str = "8.1.7";
-const CONFIG_PACKAGE_VERSION: &str = "2.28.0";
 const REACT_START: &str = "1.168.61";
 const START_PLUGIN_CORE: &str = "1.171.50";
 const ROUTER_PLUGIN: &str = "1.168.43";
@@ -54,12 +55,61 @@ const DEVTOOLS_VITE: &str = "0.8.3";
 const TAILWIND_VITE: &str = "4.3.5";
 const TSCONFIG_PATHS: &str = "6.1.1";
 
+/// The config package versions whose `defineConfig` resolves this config,
+/// each with the plugins it leaves out when the dev server carries their
+/// work (the env says so: `LOVABLE_DEV_SERVER_BRIDGE=native`,
+/// `LOVABLE_ASSETS_PROXY=native`). 2.28.0 is the install the template was
+/// taken from; 2.28.1 reads the assets proxy's env when the server starts;
+/// 2.29.0 leaves the dev-server bridge out; 2.30.0 (the parity test's
+/// install) the assets proxy too. The config is otherwise the same. Any
+/// other version goes to the engine.
+const CONFIG_PACKAGE_VERSIONS: [(&str, LeavesOut); 4] = [
+    (
+        "2.28.0",
+        LeavesOut {
+            bridge: false,
+            assets_proxy: false,
+        },
+    ),
+    (
+        "2.28.1",
+        LeavesOut {
+            bridge: false,
+            assets_proxy: false,
+        },
+    ),
+    (
+        "2.29.0",
+        LeavesOut {
+            bridge: true,
+            assets_proxy: false,
+        },
+    ),
+    (
+        "2.30.0",
+        LeavesOut {
+            bridge: true,
+            assets_proxy: true,
+        },
+    ),
+];
+
+/// Which of its plugins a config package version leaves out when the dev
+/// server carries the work.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LeavesOut {
+    bridge: bool,
+    assets_proxy: bool,
+}
+
 /// The plugins the config lists that oj runs on a host (vite-extract.mjs
 /// `activePluginCount`: the flattened list less oj's native stand-ins, the
-/// devtools source-tags plugin among them), outside a sandbox, and the two
-/// the sandbox adds (its linked-dependencies and dev-server-bridge plugins;
-/// its HMR gate is oj's native one). The sandbox's Supabase env plugin is
-/// one more.
+/// devtools source-tags plugin among them), outside a sandbox, the assets
+/// proxy among them, and the two the sandbox adds (its linked-dependencies
+/// and dev-server-bridge plugins; its HMR gate is oj's native one). The
+/// sandbox's Supabase env plugin is one more; the assets proxy and the
+/// bridge are each one fewer when the package leaves it out
+/// ([`plugin_count`]).
 const ACTIVE_PLUGINS: u64 = 42;
 const SANDBOX_PLUGINS: u64 = 2;
 
@@ -125,7 +175,7 @@ pub(crate) fn read_static(
     }
 
     let packages = Packages::locate(root)?;
-    packages.check_pins()?;
+    let leaves_out = packages.check_pins()?;
 
     let unreadable = |e: std::io::Error| format!("{} unreadable: {e}", vite.display());
     let source = std::fs::read_to_string(vite).map_err(unreadable)?;
@@ -272,14 +322,12 @@ pub(crate) fn read_static(
         ]
         .into_iter()
         .any(|key| env.var(key).is_some_and(|v| !v.is_empty()));
-    let mut plugins = ACTIVE_PLUGINS;
-    if sandbox {
-        plugins += SANDBOX_PLUGINS;
-    }
-    if supabase {
-        plugins += 1;
-    }
-    fields.insert("activePlugins".into(), Value::from(plugins));
+    fields.insert(
+        "activePlugins".into(),
+        Value::from(plugin_count(sandbox, supabase, leaves_out, |key| {
+            env.var(key)
+        })),
+    );
     // The package's `/devtools-vite` injectSource is oj's own tagging
     // (vite-extract.mjs `sourceTagsOf`); its ignore reads each file for react-three.
     fields.insert(
@@ -344,6 +392,33 @@ fn linked_dependencies(root: &Path, allow: &mut Value) -> Result<(), String> {
 fn is_sandbox<'a>(var: impl Fn(&str) -> Option<&'a str>) -> bool {
     var("LOVABLE_SANDBOX") == Some("1")
         || var("DEV_SERVER__PROJECT_PATH").is_some_and(|v| !v.is_empty())
+}
+
+/// How many of the config's plugins the host runs: the list's, less the
+/// assets proxy and (in a sandbox) the dev-server bridge when the package
+/// leaves each out for a dev server that carries it, plus the sandbox's two
+/// and its Supabase plugin.
+fn plugin_count<'a>(
+    sandbox: bool,
+    supabase: bool,
+    leaves_out: LeavesOut,
+    var: impl Fn(&str) -> Option<&'a str>,
+) -> u64 {
+    let carried = |key| var(key) == Some("native");
+    let mut plugins = ACTIVE_PLUGINS;
+    if leaves_out.assets_proxy && carried("LOVABLE_ASSETS_PROXY") {
+        plugins -= 1;
+    }
+    if sandbox {
+        plugins += SANDBOX_PLUGINS;
+        if leaves_out.bridge && carried("LOVABLE_DEV_SERVER_BRIDGE") {
+            plugins -= 1;
+        }
+    }
+    if supabase {
+        plugins += 1;
+    }
+    plugins
 }
 
 /// `JSON.stringify` of a string, as the config writes each define.
@@ -426,12 +501,25 @@ impl Packages {
         })
     }
 
-    /// Why the installed toolchain is not the one the template was taken
-    /// from: the first package whose version differs, or Ok.
-    fn check_pins(&self) -> Result<(), String> {
+    /// Why the installed toolchain is not one the template was taken from:
+    /// the config package's version when the table has no row for it, else
+    /// the first of the other packages whose version differs. Else what the
+    /// config package's version leaves out.
+    fn check_pins(&self) -> Result<LeavesOut, String> {
+        let config = package_version(&self.config)
+            .ok_or_else(|| format!("{CONFIG_PACKAGE}'s package.json has no readable version"))?;
+        let leaves_out = CONFIG_PACKAGE_VERSIONS
+            .iter()
+            .find(|(version, _)| *version == config)
+            .map(|(_, leaves_out)| *leaves_out)
+            .ok_or_else(|| {
+                let versions: Vec<&str> = CONFIG_PACKAGE_VERSIONS.iter().map(|(v, _)| *v).collect();
+                let (last, rest) = versions.split_last().expect("the table is not empty");
+                let accepted = format!("{} or {last}", rest.join(", "));
+                format!("{CONFIG_PACKAGE} {config} installed, the template is for {accepted}")
+            })?;
         let pins = [
             ("vite", &self.vite, VITE),
-            (CONFIG_PACKAGE, &self.config, CONFIG_PACKAGE_VERSION),
             ("@tanstack/react-start", &self.react_start, REACT_START),
             (
                 "@tanstack/start-plugin-core",
@@ -468,7 +556,7 @@ impl Packages {
                 None => return Err(format!("{name}'s package.json has no readable version")),
             }
         }
-        Ok(())
+        Ok(leaves_out)
     }
 }
 
@@ -728,8 +816,59 @@ fn entry_name(name: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{applies, escape_glob_path, is_sandbox, read_config};
+    use super::{
+        applies, escape_glob_path, is_sandbox, plugin_count, read_config, LeavesOut, Packages,
+        CONFIG_PACKAGE, CONFIG_PACKAGE_VERSIONS, DEVTOOLS_VITE, PLUGIN_REACT, REACT_START,
+        ROUTER_GENERATOR, ROUTER_PLUGIN, START_PLUGIN_CORE, TAILWIND_VITE, TSCONFIG_PATHS, VITE,
+    };
     use std::path::Path;
+
+    /// A `node_modules` under `root` holding each pinned package's
+    /// package.json at the template's version, but for `overrides`; a
+    /// package overridden to an empty string gets no version field.
+    fn install(root: &Path, overrides: &[(&str, &str)]) {
+        let pins = [
+            ("vite", VITE),
+            (CONFIG_PACKAGE, "2.28.0"),
+            ("@tanstack/react-start", REACT_START),
+            ("@tanstack/start-plugin-core", START_PLUGIN_CORE),
+            ("@tanstack/router-plugin", ROUTER_PLUGIN),
+            ("@tanstack/router-generator", ROUTER_GENERATOR),
+            ("@vitejs/plugin-react", PLUGIN_REACT),
+            ("@tanstack/devtools-vite", DEVTOOLS_VITE),
+            ("@tailwindcss/vite", TAILWIND_VITE),
+            ("vite-tsconfig-paths", TSCONFIG_PATHS),
+        ];
+        for (name, version) in pins {
+            let version = overrides
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map_or(version, |(_, v)| *v);
+            let dir = root.join("node_modules").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let json = if version.is_empty() {
+                format!("{{ \"name\": \"{name}\" }}\n")
+            } else {
+                format!("{{ \"name\": \"{name}\", \"version\": \"{version}\" }}\n")
+            };
+            std::fs::write(dir.join("package.json"), json).unwrap();
+        }
+    }
+
+    /// `check_pins` over an install with these overrides.
+    fn pins(overrides: &[(&str, &str)]) -> Result<LeavesOut, String> {
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path(), overrides);
+        Packages::locate(dir.path()).unwrap().check_pins()
+    }
+
+    fn leaves_out(version: &str) -> LeavesOut {
+        CONFIG_PACKAGE_VERSIONS
+            .iter()
+            .find(|(v, _)| *v == version)
+            .map(|(_, leaves_out)| *leaves_out)
+            .unwrap_or_else(|| panic!("{version} is not in the table"))
+    }
 
     fn read(config: &str) -> Option<Option<String>> {
         read_config(config, Path::new("/app/vite.config.ts")).map(|c| c.server_entry)
@@ -853,5 +992,205 @@ mod tests {
         assert!(is_sandbox(vars(&[("DEV_SERVER__PROJECT_PATH", "/p")])));
         assert!(!is_sandbox(vars(&[("DEV_SERVER__PROJECT_PATH", "")])));
         assert!(!is_sandbox(vars(&[])));
+    }
+
+    #[test]
+    fn the_plugin_count_follows_what_the_package_leaves_out() {
+        let vars = |set: &'static [(&'static str, &'static str)]| {
+            move |key: &str| set.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+        };
+        let version = leaves_out;
+        let (none, both) = (version("2.28.0"), version("2.30.0"));
+        assert_eq!(version("2.28.1"), none);
+        assert_eq!(
+            version("2.29.0"),
+            LeavesOut {
+                bridge: true,
+                assets_proxy: false
+            }
+        );
+        let native = &[
+            ("LOVABLE_DEV_SERVER_BRIDGE", "native"),
+            ("LOVABLE_ASSETS_PROXY", "native"),
+        ];
+
+        // Without the markers every version lists the same plugins.
+        assert_eq!(plugin_count(false, false, none, vars(&[])), 42);
+        assert_eq!(plugin_count(false, false, both, vars(&[])), 42);
+        assert_eq!(plugin_count(true, false, both, vars(&[])), 44);
+        assert_eq!(plugin_count(true, true, both, vars(&[])), 45);
+
+        // A version before the markers lists the plugins whatever they say.
+        assert_eq!(plugin_count(true, false, none, vars(native)), 44);
+        // 2.29.0 leaves the bridge out, the assets proxy stays.
+        assert_eq!(
+            plugin_count(true, false, version("2.29.0"), vars(native)),
+            43
+        );
+        // 2.30.0 leaves both out; the bridge is a sandbox plugin, the assets
+        // proxy is listed in every serve.
+        assert_eq!(plugin_count(true, false, both, vars(native)), 42);
+        assert_eq!(plugin_count(true, true, both, vars(native)), 43);
+        assert_eq!(plugin_count(false, false, both, vars(native)), 41);
+        // The assets proxy alone, inside a sandbox: the bridge stays.
+        assert_eq!(
+            plugin_count(
+                true,
+                false,
+                both,
+                vars(&[("LOVABLE_ASSETS_PROXY", "native")])
+            ),
+            43
+        );
+        // 2.29.0 outside a sandbox: no bridge to leave out, the assets
+        // proxy not yet.
+        assert_eq!(
+            plugin_count(false, false, version("2.29.0"), vars(native)),
+            42
+        );
+        assert_eq!(
+            plugin_count(
+                true,
+                false,
+                both,
+                vars(&[("LOVABLE_DEV_SERVER_BRIDGE", "native")])
+            ),
+            43
+        );
+        // Only the value `native` says the dev server carries the work.
+        assert_eq!(
+            plugin_count(
+                true,
+                false,
+                both,
+                vars(&[("LOVABLE_DEV_SERVER_BRIDGE", "1")])
+            ),
+            44
+        );
+    }
+
+    #[test]
+    fn the_version_table_is_ordered_and_leaves_out_more_as_it_goes() {
+        let parsed: Vec<Vec<u64>> = CONFIG_PACKAGE_VERSIONS
+            .iter()
+            .map(|(version, _)| version.split('.').map(|n| n.parse().unwrap()).collect())
+            .collect();
+        assert!(
+            parsed.windows(2).all(|pair| pair[0] < pair[1]),
+            "ascending and distinct, so the declined reason lists them in order"
+        );
+        assert!(parsed.iter().all(|v| v.len() == 3), "plain semver triples");
+        // The package's history to date, not a rule: a version that took a
+        // check back, or left the assets proxy out alone, would be a new
+        // row and a new case here.
+        let out: Vec<(bool, bool)> = CONFIG_PACKAGE_VERSIONS
+            .iter()
+            .map(|(_, l)| (l.bridge, l.assets_proxy))
+            .collect();
+        assert!(
+            out.windows(2)
+                .all(|pair| pair[0].0 <= pair[1].0 && pair[0].1 <= pair[1].1),
+            "so far a plugin a version leaves out stays out in the next: {out:?}"
+        );
+        assert!(
+            out.iter().all(|(bridge, assets)| bridge >= assets),
+            "so far the bridge went first (2.29.0), the assets proxy after (2.30.0): {out:?}"
+        );
+    }
+
+    #[test]
+    fn each_accepted_config_package_version_says_what_it_leaves_out() {
+        for (version, expected) in CONFIG_PACKAGE_VERSIONS {
+            assert_eq!(
+                pins(&[(CONFIG_PACKAGE, version)]),
+                Ok(expected),
+                "config package {version}"
+            );
+        }
+        assert_eq!(
+            pins(&[]).unwrap(),
+            LeavesOut {
+                bridge: false,
+                assets_proxy: false
+            },
+            "the template's own install"
+        );
+    }
+
+    #[test]
+    fn a_config_package_version_outside_the_table_is_declined_with_the_accepted_ones() {
+        // Before the first, after the last, between two (a patch the table
+        // does not know), a prerelease, a short and a prefixed form.
+        for version in [
+            "2.27.3",
+            "2.31.0",
+            "3.0.0",
+            "2.28.2",
+            "2.29.1",
+            "2.30.0-rc.1",
+            "2.30",
+            "v2.30.0",
+        ] {
+            let reason = pins(&[(CONFIG_PACKAGE, version)]).unwrap_err();
+            assert_eq!(
+                reason,
+                format!(
+                    "{CONFIG_PACKAGE} {version} installed, \
+                     the template is for 2.28.0, 2.28.1, 2.29.0 or 2.30.0"
+                ),
+                "{version}: the reason names the package, its version and the accepted ones"
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_package_without_a_version_is_declined() {
+        let reason = pins(&[(CONFIG_PACKAGE, "")]).unwrap_err();
+        assert_eq!(
+            reason,
+            format!("{CONFIG_PACKAGE}'s package.json has no readable version")
+        );
+    }
+
+    #[test]
+    fn the_other_pins_still_hold_under_an_accepted_config_package_version() {
+        for version in ["2.28.0", "2.30.0"] {
+            let reason = pins(&[(CONFIG_PACKAGE, version), ("vite", "8.0.0")]).unwrap_err();
+            assert_eq!(
+                reason, "vite 8.0.0 installed, the template is for 8.1.7",
+                "config package {version}"
+            );
+            let reason = pins(&[
+                (CONFIG_PACKAGE, version),
+                ("@tanstack/devtools-vite", "0.8.4"),
+            ])
+            .unwrap_err();
+            assert_eq!(
+                reason, "@tanstack/devtools-vite 0.8.4 installed, the template is for 0.8.3",
+                "config package {version}"
+            );
+            let reason =
+                pins(&[(CONFIG_PACKAGE, version), ("@tanstack/router-plugin", "")]).unwrap_err();
+            assert_eq!(
+                reason, "@tanstack/router-plugin's package.json has no readable version",
+                "config package {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_pinned_package_is_not_located() {
+        // `read_static` locates before it checks versions, so a missing
+        // package is the reason whatever the versions of the rest.
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path(), &[(CONFIG_PACKAGE, "2.30.0"), ("vite", "8.0.0")]);
+        std::fs::remove_dir_all(dir.path().join("node_modules/@tailwindcss/vite")).unwrap();
+        let missing = |root: &Path| Packages::locate(root).map(|_| ()).unwrap_err();
+        assert_eq!(missing(dir.path()), "@tailwindcss/vite not installed");
+        std::fs::remove_dir_all(dir.path().join("node_modules").join(CONFIG_PACKAGE)).unwrap();
+        assert_eq!(
+            missing(dir.path()),
+            format!("{CONFIG_PACKAGE} not installed")
+        );
     }
 }
