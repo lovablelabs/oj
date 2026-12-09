@@ -1429,7 +1429,8 @@ function proxyTargetString(t) {
 // as the lines Node would send. Null when any value is some other shape.
 function headerMap(obj) {
   if (!obj || typeof obj !== "object") return null;
-  const scalar = (v) => (typeof v === "string" ? v : typeof v === "number" || typeof v === "boolean" ? String(v) : null);
+  const scalar = (v) =>
+    typeof v === "string" ? v : typeof v === "number" || typeof v === "boolean" ? String(v) : null;
   const out = {};
   for (const [k, v] of Object.entries(obj)) {
     const value = Array.isArray(v) ? (v.every((x) => scalar(x) !== null) ? v.map(scalar).join(", ") : null) : scalar(v);
