@@ -6428,6 +6428,7 @@ dependencies = [
 name = "oj_config"
 version = "0.5.8"
 dependencies = [
+ "indexmap",
  "oj_env",
  "oxc_allocator",
  "oxc_codegen",

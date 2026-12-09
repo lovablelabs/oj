@@ -9,11 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `server.proxy`: an entry's `headers` (http-proxy's, a map of header to value) is set on every request the built-in proxy sends to the target, after the browser's headers, so the entry's value wins.
+- `server.proxy`: an entry's `headers` (http-proxy's, a map of header to value) is set on every request and WebSocket upgrade the proxy sends to the target, over a browser header of the same name (`changeOrigin` still sets the Host). The plugin host's proxy sets them too.
 
 ### Changed
 
-- A `server.proxy` entry no longer keeps the plugin host by itself: an app whose plugins oj runs natively and whose proxy entries are plain (a target string, or options the config can carry: `changeOrigin`, `ws`, `secure`, `rewrite` as `{from, to}`, `headers`, the redirect and cookie rewrites) boots with no JS engine, the built-in proxy serving the entries as it did while the host booted. An entry whose `rewrite`, `bypass` or `configure` is a function, whose `target` is a URL or an object, or whose `^` context oj's regex engine cannot compile, keeps the host, which runs the proxy as before.
+- A `server.proxy` entry no longer keeps the plugin host by itself. An app whose plugins oj runs natively and whose proxy entries are plain boots with no JS engine, the built-in proxy serving the entries as it did while the host booted. Plain is a target string, or options the config carries: `changeOrigin`, `ws`, `secure`, `rewrite` as `{from, to}`, `headers`, the redirect and cookie rewrites. An entry keeps the host when its `rewrite`, `bypass` or `configure` is a function, its `target` is a URL or an object, it has any other http-proxy option (`auth`, `agent`, `timeout`...), or its `^` context oj's regex engine cannot compile; the host runs the proxy as before.
+- `server.proxy` contexts are tried in the order the config writes them, the first match winning, as in Vite. The built-in proxy took the longest matching prefix, so `"/api"` listed before `"/api/v2"` now takes `/api/v2/x`, as Vite does.
 
 ## [0.5.8] - 2026-12-09
 

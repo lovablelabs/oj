@@ -1338,8 +1338,8 @@ fn proxy_regex_contexts_match_path_and_query_like_vite() {
     assert_eq!(pick("/api/x"), Some("http://a".into()));
     assert_eq!(
         pick("/api/v2/x"),
-        Some("http://a2".into()),
-        "longest prefix wins"
+        Some("http://a".into()),
+        "the first matching context wins, as in Vite; the order is the config's"
     );
     assert_eq!(pick("/re/anything?x=1"), Some("http://re".into()));
     assert_eq!(

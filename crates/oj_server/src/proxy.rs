@@ -66,6 +66,23 @@ pub(crate) fn proxy_target(
     )
 }
 
+/// http-proxy's `headers`: each set on the outgoing request, over a
+/// browser header of the same name. A name or value http cannot carry is
+/// skipped.
+fn set_entry_headers(outgoing: &mut HeaderMap, opts: Option<&oj_config::ProxyOptions>) {
+    let Some(headers) = opts.and_then(|o| o.headers.as_ref()) else {
+        return;
+    };
+    for (name, value) in headers {
+        if let (Ok(name), Ok(value)) = (
+            header::HeaderName::from_bytes(name.as_bytes()),
+            header::HeaderValue::from_str(value),
+        ) {
+            outgoing.insert(name, value);
+        }
+    }
+}
+
 pub(crate) async fn proxy_middleware(
     State(state): State<Arc<ServerState>>,
     req: axum::extract::Request,
@@ -140,21 +157,13 @@ async fn forward_direct(
     };
     let mut outgoing = HeaderMap::new();
     for (name, value) in req_headers.iter() {
-        if entry.change_origin() && name == header::HOST {
-            continue;
-        }
         outgoing.append(name, value.clone());
     }
-    // http-proxy's `headers`: set after the browser's, so an entry's value wins.
-    if let Some(headers) = opts.and_then(|o| o.headers.as_ref()) {
-        for (name, value) in headers {
-            if let (Ok(name), Ok(value)) = (
-                header::HeaderName::from_bytes(name.as_bytes()),
-                header::HeaderValue::from_str(value),
-            ) {
-                outgoing.insert(name, value);
-            }
-        }
+    // http-proxy's `headers`: set after the browser's, so an entry's value
+    // wins; `changeOrigin` then drops the Host, so the target's wins over both.
+    set_entry_headers(&mut outgoing, opts);
+    if entry.change_origin() {
+        outgoing.remove(header::HOST);
     }
     let host = req_headers
         .get(header::HOST)
@@ -514,26 +523,22 @@ pub fn proxy_context_matches(context: &str, url: &str) -> bool {
     url.starts_with(context)
 }
 
-/// The proxy entry for a url: longest matching plain prefix wins, a regex
-/// context applies when no prefix matches (oj's config is a sorted map).
+/// The proxy entry for a url: the first matching context in the order the
+/// config writes them, as Vite's proxy middleware takes it (a `^` context
+/// that did not compile never matches).
 pub(crate) fn select_proxy<'a>(
     entries: &'a [(String, oj_config::ProxyEntry)],
     regexes: &[Option<regex::Regex>],
     url: &str,
 ) -> Option<(&'a str, &'a oj_config::ProxyEntry)> {
-    let prefix = entries
+    entries
         .iter()
         .zip(regexes)
-        .filter(|((ctx, _), re)| re.is_none() && url.starts_with(ctx.as_str()))
-        .max_by_key(|((ctx, _), _)| ctx.len())
-        .map(|((ctx, entry), _)| (ctx.as_str(), entry));
-    prefix.or_else(|| {
-        entries
-            .iter()
-            .zip(regexes)
-            .find(|(_, re)| re.as_ref().is_some_and(|re| re.is_match(url)))
-            .map(|((ctx, entry), _)| (ctx.as_str(), entry))
-    })
+        .find(|((ctx, _), re)| match re {
+            Some(re) => re.is_match(url),
+            None => !ctx.starts_with('^') && url.starts_with(ctx.as_str()),
+        })
+        .map(|((ctx, entry), _)| (ctx.as_str(), entry))
 }
 
 pub fn is_websocket_upgrade(h: &HeaderMap) -> bool {
@@ -746,7 +751,8 @@ fn upstream_ws_request(
     };
     // http-proxy keeps the browser's Host unless `changeOrigin` asks for the
     // target's; `rewriteWsOrigin` (Vite) swaps the Origin for the target's origin.
-    let host = if entry.is_some_and(|e| e.change_origin()) {
+    let change_origin = entry.is_some_and(|e| e.change_origin());
+    let host = if change_origin {
         target_host
     } else {
         headers
@@ -757,7 +763,7 @@ fn upstream_ws_request(
     };
     let mut builder = axum::http::Request::builder()
         .uri(url)
-        .header(header::HOST, host)
+        .header(header::HOST, host.as_str())
         .header(header::CONNECTION, "Upgrade")
         .header(header::UPGRADE, "websocket")
         .header(header::SEC_WEBSOCKET_VERSION, "13")
@@ -783,9 +789,21 @@ fn upstream_ws_request(
         }
         builder = builder.header(name, value);
     }
-    builder
+    let mut req = builder
         .body(())
-        .map_err(|e| format!("oj proxy: ws request: {e}"))
+        .map_err(|e| format!("oj proxy: ws request: {e}"))?;
+    // http-proxy sets an entry's `headers` on the upgrade too, and
+    // `changeOrigin` the target's Host over them.
+    let opts = entry.and_then(|e| e.options());
+    if opts.is_some_and(|o| o.headers.is_some()) {
+        set_entry_headers(req.headers_mut(), opts);
+        if change_origin {
+            if let Ok(value) = header::HeaderValue::from_str(&host) {
+                req.headers_mut().insert(header::HOST, value);
+            }
+        }
+    }
+    Ok(req)
 }
 
 /// Pump messages both ways until either side ends, then close the other.

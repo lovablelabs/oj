@@ -184,6 +184,21 @@ test("proxy contexts pass through verbatim, regex (^) contexts included", () => 
   });
 });
 
+test("proxy entries keep the config's order, carry headers as strings, and name the host-only forms under hosted", () => {
+  const out = extractProxy({
+    "/api/v2": { target: "http://localhost:3001" },
+    "/api": { target: "http://localhost:3000", headers: { "x-retries": 3, "x-dev": "k" } },
+    "/auth": { target: "http://localhost:3000", auth: "u:p" },
+    "/named": { target: { hostname: "127.0.0.1", port: 4000 } },
+    "/sock": { target: { socketPath: "/tmp/x.sock" } },
+  });
+  assert.deepEqual(Object.keys(out), ["/api/v2", "/api", "/auth", "/named", "/sock"]);
+  assert.deepEqual(out["/api"], { target: "http://localhost:3000", headers: { "x-retries": "3", "x-dev": "k" } });
+  assert.deepEqual(out["/auth"], { target: "http://localhost:3000", hosted: ["auth"] });
+  assert.deepEqual(out["/named"], { target: "http://127.0.0.1:4000", hosted: ["target"] });
+  assert.deepEqual(out["/sock"], { target: "", hosted: ["target"] });
+});
+
 test("function-valued proxy options: the extracted entry drops them, but rewrite no longer warns (the plugin host applies it)", () => {
   let out;
   const err = captureStderr(() => {
@@ -196,7 +211,8 @@ test("function-valued proxy options: the extracted entry drops them, but rewrite
       },
     });
   });
-  assert.deepEqual(out, { "/api": { target: "http://localhost:3000" } });
+  // The entry names them under `hosted`: oj keeps the plugin host for it.
+  assert.deepEqual(out, { "/api": { target: "http://localhost:3000", hosted: ["rewrite", "bypass", "configure"] } });
   // A function rewrite is honored by the plugin host's single proxy, so the
   // extractor no longer warns that it is dropped.
   assert.doesNotMatch(err, /rewrite is a function/);

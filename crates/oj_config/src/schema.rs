@@ -349,7 +349,7 @@ pub struct ServerConfig {
     pub hmr_gate: Option<bool>,
     pub allowed_hosts: Option<AllowedHosts>,
     pub headers: Option<BTreeMap<String, String>>,
-    pub proxy: Option<BTreeMap<String, ProxyEntry>>,
+    pub proxy: Option<ProxyMap>,
     pub fs: Option<FsConfig>,
     pub warmup: Option<WarmupConfig>,
     pub watch: Option<WatchConfig>,
@@ -469,6 +469,9 @@ pub struct FsConfig {
     pub strict: Option<bool>,
     pub deny: Option<Vec<String>>,
 }
+
+/// `server.proxy` in the order written: Vite takes the first matching context.
+pub type ProxyMap = indexmap::IndexMap<String, ProxyEntry>;
 
 // Serialize too: `server.proxy` from an oj config is forwarded to the plugin
 // host, which runs the proxy. A function rewrite cannot cross; `{from,to}` can.

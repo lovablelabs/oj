@@ -5275,6 +5275,13 @@ async function createProxyMiddleware(proxyConfig, appRoot) {
       }
       headers["x-forwarded-host"] = headers["x-forwarded-host"] || headers[":authority"] || headers.host || "";
     }
+    // http-proxy's `headers`, over the browser's of the same name (Node sends
+    // a header once per key, so the keys are lowered to the incoming form).
+    if (opts.headers && typeof opts.headers === "object") {
+      for (const [name, value] of Object.entries(opts.headers)) {
+        if (value != null) headers[name.toLowerCase()] = String(value);
+      }
+    }
     // http-proxy's changeOrigin: send the target's host, not the dev server's
     // (otherwise the browser's Host is forwarded unchanged, as http-proxy does).
     if (opts.changeOrigin) headers.host = target.host;
