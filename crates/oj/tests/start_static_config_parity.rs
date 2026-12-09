@@ -64,12 +64,12 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// The app's `node_modules` with `name` shadowed by a directory holding this
-/// package.json alone: the symlink to the fixture's gives way to a
-/// directory of symlinks to each of its entries but that package (a scoped
-/// package's scope gets the same treatment one level down), so the app's
-/// own copy is found from the root before the fixture's.
-fn shadow_package(root: &Path, fixture: &Path, name: &str, package_json: &str) {
+/// The app's `node_modules` made ready to shadow `name`: the symlink to the
+/// fixture's gives way to a directory of symlinks to each of its entries but
+/// that package (a scoped package's scope gets the same treatment one level
+/// down), so what the caller puts at the returned path is found from the
+/// root before the fixture's copy.
+fn shadow_path(root: &Path, fixture: &Path, name: &str) -> PathBuf {
     let modules = root.join("node_modules");
     std::fs::remove_file(&modules).unwrap();
     std::fs::create_dir(&modules).unwrap();
@@ -96,25 +96,60 @@ fn shadow_package(root: &Path, fixture: &Path, name: &str, package_json: &str) {
             modules.join(name)
         }
     };
+    shadow
+}
+
+/// `name` shadowed by a directory holding this package.json alone.
+fn shadow_package(root: &Path, fixture: &Path, name: &str, package_json: &str) {
+    let shadow = shadow_path(root, fixture, name);
     std::fs::create_dir_all(&shadow).unwrap();
     std::fs::write(shadow.join("package.json"), package_json).unwrap();
 }
 
+const CONFIG_PACKAGE: &str = "@lovable.dev/vite-tanstack-config";
+
 /// The installed config package under this version, in its package.json
 /// alone: the reader goes by that file's version, and by its dependencies
-/// for the framework crawl, and reads nothing else of the package.
+/// for the framework crawl, and reads nothing else of the package. For a
+/// version the reader declines, where no engine runs.
 fn relabel_config_package(root: &Path, fixture: &Path, version: &str) {
-    let name = "@lovable.dev/vite-tanstack-config";
-    let manifest = fixture.join("node_modules").join(name).join("package.json");
+    let manifest = fixture
+        .join("node_modules")
+        .join(CONFIG_PACKAGE)
+        .join("package.json");
     let mut json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(manifest).unwrap()).unwrap();
     json["version"] = serde_json::Value::String(version.to_string());
     shadow_package(
         root,
         fixture,
-        name,
+        CONFIG_PACKAGE,
         &serde_json::to_string_pretty(&json).unwrap(),
     );
+}
+
+/// The config package at this version, the real one: the fixture's
+/// `versions` workspace installs each older version the reader takes under
+/// an npm alias (`vite-tanstack-config-<version>`), and the app's
+/// `node_modules/@lovable.dev/vite-tanstack-config` becomes a symlink to
+/// it, so the engine evaluates that version's code and the reader reads its
+/// package.json. The fixture's own install (2.30.0) needs no link.
+fn install_config_package(root: &Path, fixture: &Path, version: &str) {
+    let alias = fixture
+        .join("node_modules")
+        .join(format!("vite-tanstack-config-{version}"));
+    let installed = std::fs::read_to_string(alias.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|json| json["version"].as_str().map(str::to_string));
+    assert_eq!(
+        installed.as_deref(),
+        Some(version),
+        "the fixture's versions workspace installs {CONFIG_PACKAGE} {version} at {}",
+        alias.display()
+    );
+    let shadow = shadow_path(root, fixture, CONFIG_PACKAGE);
+    std::os::unix::fs::symlink(alias, shadow).unwrap();
 }
 
 fn both(root: &Path, vite: &Path) -> (Option<serde_json::Value>, serde_json::Value) {
@@ -182,7 +217,9 @@ fn each_env_shape_read_in_rust_equals_the_engine_evaluation() {
     if fixture().is_none() {
         return;
     }
-    let shapes: [(&str, &[(&str, &str)]); 16] = [
+    // A shape named `<version>:<env>` installs that config package version
+    // first (`install_config_package`); the rest run the fixture's 2.30.0.
+    let shapes: &[(&str, &[(&str, &str)])] = &[
         ("plain", &[("VITE_FROM_SHELL", "shell")]),
         ("sandbox", &[("LOVABLE_SANDBOX", "1")]),
         (
@@ -222,6 +259,11 @@ fn each_env_shape_read_in_rust_equals_the_engine_evaluation() {
             "plain-native-bridge",
             &[("LOVABLE_DEV_SERVER_BRIDGE", "native")],
         ),
+        ("plain-native-assets", &[("LOVABLE_ASSETS_PROXY", "native")]),
+        (
+            "sandbox-native-assets",
+            &[("LOVABLE_SANDBOX", "1"), ("LOVABLE_ASSETS_PROXY", "native")],
+        ),
         // The sandbox by its other variable, with the Supabase plugin on top.
         (
             "sandbox-supabase-native-both",
@@ -232,7 +274,17 @@ fn each_env_shape_read_in_rust_equals_the_engine_evaluation() {
                 ("LOVABLE_ASSETS_PROXY", "native"),
             ],
         ),
-        // Only the value `native` says the dev server carries the work.
+        // That variable empty is no sandbox: the assets proxy alone goes.
+        (
+            "project-path-empty-native-both",
+            &[
+                ("DEV_SERVER__PROJECT_PATH", ""),
+                ("LOVABLE_DEV_SERVER_BRIDGE", "native"),
+                ("LOVABLE_ASSETS_PROXY", "native"),
+            ],
+        ),
+        // Only the value `native`, as written, says the dev server carries
+        // the work.
         (
             "sandbox-markers-not-native",
             &[
@@ -249,11 +301,21 @@ fn each_env_shape_read_in_rust_equals_the_engine_evaluation() {
                 ("LOVABLE_ASSETS_PROXY", ""),
             ],
         ),
-        // The installed package relabelled as an older version the reader
-        // takes: what the reader says it leaves out follows the label, not
-        // the package's code (the engine is not asked: the code is 2.30.0's).
         (
-            "label-2.28.0-sandbox-native-both",
+            "sandbox-markers-cased",
+            &[
+                ("LOVABLE_SANDBOX", "1"),
+                ("LOVABLE_DEV_SERVER_BRIDGE", "NATIVE"),
+                ("LOVABLE_ASSETS_PROXY", " native"),
+            ],
+        ),
+        // The older versions the reader takes, each the real package
+        // (`install_config_package`), read both ways: before 2.29.0 the
+        // markers mean nothing to the package, 2.29.0 leaves the bridge out
+        // and keeps the assets proxy.
+        ("2.28.0:plain", &[("VITE_FROM_SHELL", "shell")]),
+        (
+            "2.28.0:sandbox-native-both",
             &[
                 ("LOVABLE_SANDBOX", "1"),
                 ("LOVABLE_DEV_SERVER_BRIDGE", "native"),
@@ -261,7 +323,24 @@ fn each_env_shape_read_in_rust_equals_the_engine_evaluation() {
             ],
         ),
         (
-            "label-2.28.1-sandbox-native-both",
+            "2.28.0:native-assets",
+            &[
+                ("LOVABLE_DEV_SERVER_BRIDGE", "native"),
+                ("LOVABLE_ASSETS_PROXY", "native"),
+            ],
+        ),
+        ("2.28.1:plain", &[("VITE_FROM_SHELL", "shell")]),
+        (
+            "2.28.1:sandbox-native-both",
+            &[
+                ("LOVABLE_SANDBOX", "1"),
+                ("LOVABLE_DEV_SERVER_BRIDGE", "native"),
+                ("LOVABLE_ASSETS_PROXY", "native"),
+            ],
+        ),
+        ("2.29.0:plain", &[("VITE_FROM_SHELL", "shell")]),
+        (
+            "2.29.0:sandbox-native-both",
             &[
                 ("LOVABLE_SANDBOX", "1"),
                 ("LOVABLE_DEV_SERVER_BRIDGE", "native"),
@@ -269,24 +348,27 @@ fn each_env_shape_read_in_rust_equals_the_engine_evaluation() {
             ],
         ),
         (
-            "label-2.29.0-sandbox-native-both",
+            "2.29.0:native-assets",
             &[
-                ("LOVABLE_SANDBOX", "1"),
                 ("LOVABLE_DEV_SERVER_BRIDGE", "native"),
                 ("LOVABLE_ASSETS_PROXY", "native"),
             ],
         ),
         (
-            "label-2.29.0-native-assets",
+            "2.29.0:sandbox-native-assets",
+            &[("LOVABLE_SANDBOX", "1"), ("LOVABLE_ASSETS_PROXY", "native")],
+        ),
+        (
+            "2.29.0:sandbox-supabase-native-both",
             &[
+                ("DEV_SERVER__PROJECT_PATH", "/p"),
+                ("SUPABASE_URL", "http://127.0.0.1:54321"),
                 ("LOVABLE_DEV_SERVER_BRIDGE", "native"),
                 ("LOVABLE_ASSETS_PROXY", "native"),
             ],
         ),
-        ("label-2.29.0-sandbox", &[("LOVABLE_SANDBOX", "1")]),
-        ("label-2.28.1-plain", &[("VITE_FROM_SHELL", "shell")]),
     ];
-    for (shape, vars) in shapes {
+    for &(shape, vars) in shapes {
         let mut child = Command::new(std::env::current_exe().unwrap());
         child
             .args(["--exact", "shape_case", "--nocapture", "--include-ignored"])
@@ -324,59 +406,60 @@ fn shape_case() {
         dir.path(),
         "import { defineConfig } from \"@lovable.dev/vite-tanstack-config\";\n\nexport default defineConfig({\n  tanstackStart: { server: { entry: \"server\" } },\n});\n",
     );
-    let declined = || -> serde_json::Value {
+    let (version, env) = match shape.split_once(':') {
+        Some((version, env)) => {
+            install_config_package(&root, &fixture, version);
+            (version, env)
+        }
+        None => ("2.30.0", shape.as_str()),
+    };
+    let (read, evaluated) = both(&root, &vite);
+    let read = read.unwrap_or_else(|| {
         panic!(
             "Rust declines the config: {}",
             oj_server::plugins::static_extraction_declined(&root, &vite).unwrap_or_default()
         )
-    };
-    if let Some(rest) = shape.strip_prefix("label-") {
-        let (version, env) = rest.split_once('-').unwrap();
-        relabel_config_package(&root, &fixture, version);
-        let read = oj_server::plugins::static_extraction(&root, &vite).unwrap_or_else(declined);
-        let plugins = match (version, env) {
-            // Before 2.29.0 the markers mean nothing to the package.
-            ("2.28.0" | "2.28.1", "sandbox-native-both") => 44,
-            // 2.29.0 leaves the bridge out, the assets proxy stays.
-            ("2.29.0", "sandbox-native-both") => 43,
-            ("2.29.0", "native-assets") => 42,
-            ("2.29.0", "sandbox") => 44,
-            ("2.28.1", "plain") => 42,
-            other => panic!("unknown label shape {other:?}"),
-        };
-        assert_eq!(read["activePlugins"], plugins, "shape {shape}");
-        assert_eq!(
-            read["editorHmrGate"],
-            env.starts_with("sandbox"),
-            "shape {shape}"
-        );
-        return;
-    }
-    let (read, evaluated) = both(&root, &vite);
-    let read = read.unwrap_or_else(declined);
+    });
     assert_eq!(read, evaluated, "shape {shape}");
-    let (plugins, gate, strict) = match shape.as_str() {
-        "plain" => (42, false, false),
-        "sandbox" => (44, true, true),
-        "sandbox-supabase" => (45, true, true),
-        "sandbox-native-bridge" => (43, true, true),
-        "sandbox-native-both" => (42, true, true),
-        "native-assets" => (41, false, false),
-        "plain-native-bridge" => (42, false, false),
-        "sandbox-supabase-native-both" => (43, true, true),
-        "sandbox-markers-not-native" | "sandbox-markers-empty" => (44, true, true),
-        other => panic!("unknown shape {other}"),
+    let plugins = match (version, env) {
+        // No marker: the same under every version.
+        (_, "plain") => 42,
+        (_, "sandbox") => 44,
+        (_, "sandbox-supabase") => 45,
+        // A marker no version reads: the bridge's outside a sandbox, a
+        // value other than `native`.
+        (_, "plain-native-bridge") => 42,
+        (_, "sandbox-markers-not-native" | "sandbox-markers-empty") => 44,
+        (_, "sandbox-markers-cased") => 44,
+        // 2.30.0 leaves the bridge out of a sandbox and the assets proxy
+        // out of every serve.
+        ("2.30.0", "sandbox-native-bridge") => 43,
+        ("2.30.0", "sandbox-native-both") => 42,
+        ("2.30.0", "sandbox-native-assets") => 43,
+        ("2.30.0", "sandbox-supabase-native-both") => 43,
+        ("2.30.0", "native-assets" | "plain-native-assets") => 41,
+        ("2.30.0", "project-path-empty-native-both") => 41,
+        // Before 2.29.0 the markers mean nothing to the package.
+        ("2.28.0" | "2.28.1", "sandbox-native-both") => 44,
+        ("2.28.0", "native-assets") => 42,
+        // 2.29.0 leaves the bridge out, the assets proxy stays.
+        ("2.29.0", "sandbox-native-both") => 43,
+        ("2.29.0", "native-assets") => 42,
+        ("2.29.0", "sandbox-native-assets") => 44,
+        ("2.29.0", "sandbox-supabase-native-both") => 44,
+        other => panic!("unknown shape {other:?}"),
     };
+    let sandbox = env.starts_with("sandbox");
     assert_eq!(evaluated["activePlugins"], plugins, "shape {shape}");
-    assert_eq!(evaluated["editorHmrGate"], gate, "shape {shape}");
+    assert_eq!(evaluated["editorHmrGate"], sandbox, "shape {shape}");
     assert_eq!(
-        evaluated["serverFlags"]["strictPort"], strict,
+        evaluated["serverFlags"]["strictPort"], sandbox,
         "shape {shape}"
     );
-    if shape == "plain" {
+    if env == "plain" {
         assert_eq!(
-            evaluated["define"]["import.meta.env.VITE_FROM_SHELL"],
-            "\"shell\""
+            evaluated["define"]["import.meta.env.VITE_FROM_SHELL"], "\"shell\"",
+            "shape {shape}"
         );
     }
     // The symlinked node_modules: the entries and the crawl go by real paths.
@@ -513,44 +596,52 @@ fn what_the_reader_declines_goes_to_the_engine() {
         "the reason names the package and both versions: {reason}"
     );
 
-    // A config package version the reader was not taken from, before the
-    // first it accepts or after the last: the output may be another one's.
-    for version in ["2.27.3", "2.31.0"] {
+    // A config package version the reader was not taken from: before the
+    // first it accepts, between two, after the last. The output may be
+    // another one's, so the engine decides.
+    for version in ["2.27.3", "2.28.2", "2.31.0"] {
         let dir = tempfile::tempdir().unwrap();
         let (root, vite) = app(&fixture, dir.path(), package);
         relabel_config_package(&root, &fixture, version);
         let reason = declined(&root, &vite);
-        assert!(
-            reason.contains(&format!(
-                "@lovable.dev/vite-tanstack-config {version} installed"
-            )) && reason.contains("2.28.0 to 2.30.0"),
-            "the reason names the package, its version and the accepted range: {reason}"
+        assert_eq!(
+            reason,
+            format!(
+                "@lovable.dev/vite-tanstack-config {version} installed, \
+                 the template is for 2.28.0, 2.28.1, 2.29.0 or 2.30.0"
+            )
         );
     }
 }
 
-/// The installed config package relabelled as each version the reader
-/// takes, read in place of the fixture's: each goes through the reader, and
-/// with no marker set the output is the engine's for the real package.
+/// The reader goes by the installed config package's version: the fixture's
+/// package relabelled as each version the table names is read, under the
+/// same layout a version it does not name is declined. (What each real
+/// version yields is the parity shapes' business: `install_config_package`.)
 #[test]
-fn each_accepted_config_package_version_is_read() {
+fn the_installed_config_package_version_decides_whether_the_reader_reads() {
     let Some(fixture) = fixture() else {
         return;
     };
-    engine_via_subprocess();
     let package = "import { defineConfig } from \"@lovable.dev/vite-tanstack-config\";\nexport default defineConfig();\n";
-    for version in ["2.28.0", "2.28.1", "2.29.0", "2.30.0"] {
+    for (version, read) in [
+        ("2.28.0", true),
+        ("2.28.1", true),
+        ("2.29.0", true),
+        ("2.30.0", true),
+        ("2.28.2", false),
+        ("2.29.1", false),
+        ("2.30.0-rc.1", false),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let (root, vite) = app(&fixture, dir.path(), package);
-        let (_, evaluated) = both(&root, &vite);
         relabel_config_package(&root, &fixture, version);
-        let read = oj_server::plugins::static_extraction(&root, &vite).unwrap_or_else(|| {
-            panic!(
-                "Rust declines the config under {version}: {}",
-                oj_server::plugins::static_extraction_declined(&root, &vite).unwrap_or_default()
-            )
-        });
-        assert_eq!(read, evaluated, "config package {version}");
-        assert_eq!(read["activePlugins"], 42, "config package {version}");
+        let declined = oj_server::plugins::static_extraction_declined(&root, &vite);
+        assert_eq!(
+            oj_server::plugins::static_extraction(&root, &vite).is_some(),
+            read,
+            "config package {version}: {declined:?}"
+        );
+        assert_eq!(declined.is_none(), read, "config package {version}");
     }
 }

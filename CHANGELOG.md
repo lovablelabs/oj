@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The Rust reader of a TanStack Start config package's config (0.5.6) takes `@lovable.dev/vite-tanstack-config` 2.28.1, 2.29.0 and 2.30.0 beside 2.28.0, so an app on one of them boots without an engine as before. From 2.29.0 the package leaves its dev-server bridge out when the dev server carries it (`LOVABLE_DEV_SERVER_BRIDGE=native`), from 2.30.0 its assets proxy too (`LOVABLE_ASSETS_PROXY=native`); the reader counts the hosted plugins as the package lists them under each.
+- The Rust reader of a TanStack Start config package's config (0.5.6) takes `@lovable.dev/vite-tanstack-config` 2.28.1, 2.29.0 and 2.30.0 beside 2.28.0, so an app on one of them boots without an engine, as on 2.28.0. From 2.29.0 the package leaves its dev-server bridge out when the dev server carries it (`LOVABLE_DEV_SERVER_BRIDGE=native`, in a sandbox, the only place the package adds it), from 2.30.0 its assets proxy too (`LOVABLE_ASSETS_PROXY=native`); the reader counts the hosted plugins as the package lists them under each. Any other version of the package is still declined, with the accepted versions in the reason.
 
 ## [0.5.7] - 2026-12-08
 

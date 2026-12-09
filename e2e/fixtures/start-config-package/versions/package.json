@@ -1,0 +1,10 @@
+{
+  "name": "oj-start-config-package-versions",
+  "private": true,
+  "description": "The older config package versions the reader takes, for the parity test to run the engine on: npm aliases, in a workspace so the root's dependency crawl does not see them.",
+  "devDependencies": {
+    "vite-tanstack-config-2.28.0": "npm:@lovable.dev/vite-tanstack-config@2.28.0",
+    "vite-tanstack-config-2.28.1": "npm:@lovable.dev/vite-tanstack-config@2.28.1",
+    "vite-tanstack-config-2.29.0": "npm:@lovable.dev/vite-tanstack-config@2.29.0"
+  }
+}
