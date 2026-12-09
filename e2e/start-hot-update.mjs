@@ -230,17 +230,25 @@ try {
   // That rewrite changed files the server render had imported, behind the
   // watcher's back. An unrelated file event next (an editor's or Finder's
   // stray write) names nothing any module graph knows, so it reloads
-  // nothing: Vite acts on an event through that event's own file alone.
+  // nothing: Vite acts on an event through that event's own file alone. The
+  // run's own verdict on the event is the receipt that the watcher saw it.
   const strayMark = log.length;
   fs.writeFileSync(stray, "notes");
   must(
-    await settles(() => log.slice(strayMark).includes("stray-notes.txt"), { timeoutMs: 30000, pollMs: 50 }),
-    "the watcher never reported the stray file",
+    await settles(() => log.slice(strayMark).includes("change outside every served graph"), {
+      timeoutMs: 30000,
+      pollMs: 50,
+    }),
+    `the watcher never reported the stray file as outside every served graph:\n${log.slice(strayMark)}`,
   );
   await sleep(3000);
   must(
     (await page.evaluate(() => window.__hotProbe)) === "kept",
     `an unrelated file event reloaded the page:\n${log.slice(strayMark)}`,
+  );
+  must(
+    !/oj start: (rebuilt|updated|hot updated)/.test(log.slice(strayMark)),
+    `an unrelated file event rebundled or updated the pages:\n${log.slice(strayMark)}`,
   );
 
   // An edit no module accepts (a plain function the route imports): the page
