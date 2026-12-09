@@ -1314,7 +1314,7 @@ fn an_updated_module_in_an_at_named_root_folder_is_stamped() {
 
 #[test]
 fn proxy_regex_contexts_match_path_and_query_like_vite() {
-    let entries: Vec<(String, oj_config::ProxyEntry)> = [
+    let routes: Vec<ProxyRoute> = [
         ("/api", "http://a"),
         ("/api/v2", "http://a2"),
         ("^/re/.*", "http://re"),
@@ -1322,19 +1322,14 @@ fn proxy_regex_contexts_match_path_and_query_like_vite() {
         ("^(", "http://bad"),
     ]
     .iter()
-    .map(|(c, t)| (c.to_string(), oj_config::ProxyEntry::Target(t.to_string())))
+    .map(|(c, t)| ProxyRoute::new(c.to_string(), oj_config::ProxyEntry::Target(t.to_string())))
     .collect();
-    let regexes: Vec<Option<regex::Regex>> = entries
-        .iter()
-        .map(|(c, _)| proxy_context_regex(c))
-        .collect();
-    assert!(regexes[0].is_none() && regexes[2].is_some());
+    assert!(routes[0].context_regex.is_none() && routes[2].context_regex.is_some());
     assert!(
-        regexes[4].is_none(),
+        routes[4].context_regex.is_none(),
         "an invalid pattern degrades to a never-matching prefix"
     );
-    let pick =
-        |url: &str| select_proxy(&entries, &regexes, url).map(|(_, e)| e.target().to_string());
+    let pick = |url: &str| select_proxy(&routes, url).map(|r| r.entry.target().to_string());
     assert_eq!(pick("/api/x"), Some("http://a".into()));
     assert_eq!(
         pick("/api/v2/x"),
@@ -1364,20 +1359,16 @@ fn proxy_regex_contexts_match_path_and_query_like_vite() {
 #[test]
 fn proxy_contexts_are_tried_in_the_order_written() {
     let pick = |ctxs: &[&str], url: &str| {
-        let entries: Vec<(String, oj_config::ProxyEntry)> = ctxs
+        let routes: Vec<ProxyRoute> = ctxs
             .iter()
             .map(|c| {
-                (
+                ProxyRoute::new(
                     c.to_string(),
                     oj_config::ProxyEntry::Target(format!("http://{c}")),
                 )
             })
             .collect();
-        let regexes: Vec<Option<regex::Regex>> = entries
-            .iter()
-            .map(|(c, _)| proxy_context_regex(c))
-            .collect();
-        select_proxy(&entries, &regexes, url).map(|(ctx, _)| ctx.to_string())
+        select_proxy(&routes, url).map(|r| r.context.clone())
     };
     let rx = r"^/api/[^/?]+\.json(\?|$)";
     assert_eq!(pick(&[rx, "/api"], "/api/x.json"), Some(rx.to_string()));

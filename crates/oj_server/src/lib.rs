@@ -457,10 +457,9 @@ struct ServerState {
     /// resolves through.
     glob_alias: Arc<[(String, String)]>,
     preload_snapshot: Vec<String>,
-    proxy: Vec<(String, oj_config::ProxyEntry)>,
-    /// Per `proxy` entry: the compiled pattern of a `^` (regex) context, `None`
-    /// for a plain prefix. Built once so request matching does not recompile.
-    proxy_regex: Vec<Option<regex::Regex>>,
+    /// `server.proxy` in the config's order, each entry's regexes and headers
+    /// built once, so a request compiles and parses nothing.
+    proxy: Arc<[ProxyRoute]>,
     http: reqwest::Client,
     /// For `server.proxy` entries with `secure: false`: accepts any certificate.
     /// Built on first use, so projects that never opt in pay nothing.
@@ -2235,7 +2234,7 @@ impl DevServer {
         let port = self.port.or(server_cfg.port).unwrap_or(5199);
         let strict_port = oj_config::server_strict_port(&config);
         let host = resolve_host(self.host.as_deref().or(server_cfg.host.as_deref()));
-        let (proxy, proxy_regex) = proxy_table(&server_cfg);
+        let proxy = proxy_table(&server_cfg);
 
         // TanStack Start owns its module graph and SSR; oj runs the plugin host only
         // for configureServer middleware, in start mode so lifecycle hooks are tolerated.
@@ -2347,8 +2346,8 @@ impl DevServer {
             defines
         };
         let server_cfg = config.server.clone().unwrap_or_default();
-        let (port, strict_port, host, proxy, proxy_regex) = if reread {
-            let (proxy, proxy_regex) = proxy_table(&server_cfg);
+        let (port, strict_port, host, proxy) = if reread {
+            let proxy = proxy_table(&server_cfg);
             // These values were resolved under the command line's (Vite's
             // inline config): a hook that set the port or host afterwards
             // wins, as in Vite.
@@ -2357,10 +2356,9 @@ impl DevServer {
                 oj_config::server_strict_port(&config),
                 resolve_host(server_cfg.host.as_deref().or(self.host.as_deref())),
                 proxy,
-                proxy_regex,
             )
         } else {
-            (port, strict_port, host, proxy, proxy_regex)
+            (port, strict_port, host, proxy)
         };
         on_plugin_host(plugin_host.clone());
         let plugin_names = match &plugin_host {
@@ -2640,7 +2638,6 @@ impl DevServer {
             dir_cache: Arc::new(Mutex::new(DirCache::new())),
             preload_snapshot: load_graph_snapshot(&root),
             proxy,
-            proxy_regex,
             http: plugin_mw::browser_hop_client(false),
             http_insecure: std::sync::OnceLock::new(),
             proxy_tls: [std::sync::OnceLock::new(), std::sync::OnceLock::new()],
@@ -2819,7 +2816,7 @@ impl DevServer {
             spawn_crawl(Arc::clone(&state), crawl_tx);
         }
 
-        let proxy_prefixes: Vec<String> = state.proxy.iter().map(|(p, _)| p.clone()).collect();
+        let proxy_prefixes: Vec<String> = state.proxy.iter().map(|r| r.context.clone()).collect();
         let content = Arc::clone(&state.content);
         let hmr_ping_ms = Arc::clone(&state.hmr_ping_ms);
         let hmr_gate = state.hmr_gate.as_ref().map(|_| HmrGateHandle {
@@ -2981,27 +2978,18 @@ async fn close_environment(env: &str, container: Option<&PluginHost>) {
     }
 }
 
-/// The built-in proxy's table, in the config's order, with each `^` context
-/// compiled. An entry whose target the config could not name (a socket path)
-/// is the plugin host's alone, which the server keeps for it.
-fn proxy_table(
-    server_cfg: &oj_config::ServerConfig,
-) -> (
-    Vec<(String, oj_config::ProxyEntry)>,
-    Vec<Option<regex::Regex>>,
-) {
-    let proxy: Vec<(String, oj_config::ProxyEntry)> = server_cfg
+/// The built-in proxy's table, in the config's order, each route's regexes
+/// and headers built once. An entry whose target the config could not name
+/// (a socket path) is the plugin host's alone, which the server keeps for it.
+fn proxy_table(server_cfg: &oj_config::ServerConfig) -> Arc<[ProxyRoute]> {
+    server_cfg
         .proxy
         .clone()
         .unwrap_or_default()
         .into_iter()
         .filter(|(_, entry)| !entry.target().is_empty())
-        .collect();
-    let proxy_regex = proxy
-        .iter()
-        .map(|(ctx, _)| proxy_context_regex(ctx))
-        .collect();
-    (proxy, proxy_regex)
+        .map(|(context, entry)| ProxyRoute::new(context, entry))
+        .collect()
 }
 
 pub fn resolve_host(host: Option<&str>) -> std::net::IpAddr {

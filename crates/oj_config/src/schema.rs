@@ -505,8 +505,12 @@ impl ProxyEntry {
             ProxyEntry::Target(_) => None,
         }
     }
+    /// Whether the entry takes WebSocket upgrades: `ws: true`, or a `ws:` or
+    /// `wss:` target, as Vite's upgrade listener reads it.
     pub fn ws(&self) -> bool {
         matches!(self, ProxyEntry::Options(o) if o.ws.unwrap_or(false))
+            || self.target().starts_with("ws:")
+            || self.target().starts_with("wss:")
     }
     pub fn rewrite_ws_origin(&self) -> bool {
         matches!(self, ProxyEntry::Options(o) if o.rewrite_ws_origin.unwrap_or(false))
@@ -814,6 +818,17 @@ mod proxy_entry_tests {
             json.get("rewrite").is_none(),
             "unset options are left out: {json}"
         );
+    }
+
+    /// Vite proxies an upgrade for `ws: true`, or for a `ws:`/`wss:` target.
+    #[test]
+    fn ws_entries_follow_vite() {
+        let entry = |json: &str| serde_json::from_str::<ProxyEntry>(json).unwrap();
+        assert!(entry(r#"{"target":"http://a.test","ws":true}"#).ws());
+        assert!(entry(r#"{"target":"wss://a.test"}"#).ws());
+        assert!(entry(r#""ws://a.test""#).ws());
+        assert!(!entry(r#"{"target":"http://a.test"}"#).ws());
+        assert!(!entry(r#"{"target":"http://a.test","ws":false}"#).ws());
     }
 
     /// The map keeps the order written: the first matching context wins.
