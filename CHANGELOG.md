@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The plugin host no longer logs `change to <file> matched no module in any runner environment` for every saved file of an app with no runner-backed environment (a plain app, or a TanStack Start app whose pages oj serves itself). There every environment is oj's stand-in and the host walks no module graph, so the line, meant to flag a runner graph serving a stale copy under another spelling of the file, fired on every save, `tsconfig.tsbuildinfo` included. The walk now ends before the graph lookups when no runner-backed environment exists; under a runner (a Cloudflare worker) it reports as before, once per file.
+
 ## [0.5.7] - 2026-12-08
 
 ### Added
