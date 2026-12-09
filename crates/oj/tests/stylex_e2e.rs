@@ -407,6 +407,14 @@ fn cloudflare_app(name: &str) -> Option<(PathBuf, PathBuf)> {
             "tanstackStart(),",
             "cloudflare({ viteEnvironment: { name: \"ssr\" } }), tanstackStart(),",
             1,
+        )
+        // The copies share the fixture's node_modules: each keeps Vite's
+        // optimized deps under its own root, or two servers at once race on one
+        // `.vite` and a boot reads files the other just replaced.
+        .replacen(
+            "export default defineConfig({",
+            "export default defineConfig({\n  cacheDir: \".vite-cache\",",
+            1,
         );
     assert!(
         config.contains("cloudflare({"),
