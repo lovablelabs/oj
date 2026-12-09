@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `server.proxy`: an entry's `headers` (http-proxy's, a map of header to value) is set on every request the built-in proxy sends to the target, after the browser's headers, so the entry's value wins.
+
+### Changed
+
+- A `server.proxy` entry no longer keeps the plugin host by itself: an app whose plugins oj runs natively and whose proxy entries are plain (a target string, or options the config can carry: `changeOrigin`, `ws`, `secure`, `rewrite` as `{from, to}`, `headers`, the redirect and cookie rewrites) boots with no JS engine, the built-in proxy serving the entries as it did while the host booted. An entry whose `rewrite`, `bypass` or `configure` is a function, whose `target` is a URL or an object, or whose `^` context oj's regex engine cannot compile, keeps the host, which runs the proxy as before.
+
 ## [0.5.8] - 2026-12-09
 
 ### Changed

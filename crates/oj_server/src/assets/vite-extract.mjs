@@ -1408,14 +1408,27 @@ const warn = (msg) => {
   if (!quietWarnings) emitStderr(`oj: vite.config: ${msg}\n`);
 };
 
+// http-proxy's target forms as one string: a URL instance or
+// `{ protocol, host, port }` beside the plain string; null for anything else.
+function proxyTargetString(t) {
+  if (typeof t === "string") return t;
+  if (t instanceof URL) return t.href;
+  if (t && typeof t === "object" && typeof t.host === "string") {
+    const protocol = typeof t.protocol === "string" ? t.protocol.replace(/:?$/, ":") : "http:";
+    const port = t.port != null && t.port !== "" ? `:${t.port}` : "";
+    return `${protocol}//${t.host}${port}`;
+  }
+  return null;
+}
+
 function extractProxy(proxy) {
   if (!proxy || typeof proxy !== "object") return null;
   const out = {};
   for (const [ctx, v] of Object.entries(proxy)) {
     if (typeof v === "string") {
       out[ctx] = v;
-    } else if (v && typeof v === "object" && typeof v.target === "string") {
-      const entry = { target: v.target };
+    } else if (v && typeof v === "object" && proxyTargetString(v.target) !== null) {
+      const entry = { target: proxyTargetString(v.target) };
       if (typeof v.changeOrigin === "boolean") entry.changeOrigin = v.changeOrigin;
       if (typeof v.ws === "boolean") entry.ws = v.ws;
       if (typeof v.secure === "boolean") entry.secure = v.secure;
@@ -1435,6 +1448,13 @@ function extractProxy(proxy) {
           if (map) entry[key] = map;
         }
       }
+      const headers = stringMap(v.headers);
+      if (headers) entry.headers = headers;
+      // The options only the plugin host can apply (a function, a target that
+      // is not a string): oj keeps the host for an entry that has one.
+      const hosted = ["rewrite", "bypass", "configure"].filter((key) => typeof v[key] === "function");
+      if (typeof v.target !== "string") hosted.unshift("target");
+      if (hosted.length) entry.hosted = hosted;
       // A FUNCTION `rewrite` cannot cross this JSON config bridge, but it is no
       // longer dropped: when a plugin host runs it hosts the single
       // `server.proxy` from the app's real (un-serialized) config, where the

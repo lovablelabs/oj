@@ -472,6 +472,8 @@ pub struct FsConfig {
 
 // Serialize too: `server.proxy` from an oj config is forwarded to the plugin
 // host, which runs the proxy. A function rewrite cannot cross; `{from,to}` can.
+// Nearly every entry is the options form; boxing it would buy nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum ProxyEntry {
@@ -511,6 +513,10 @@ impl ProxyEntry {
             ProxyEntry::Options(o) => o.secure.unwrap_or(true),
             ProxyEntry::Target(_) => true,
         }
+    }
+    /// Whether an option of the entry runs on the plugin host alone.
+    pub fn needs_plugin_host(&self) -> bool {
+        matches!(self, ProxyEntry::Options(o) if o.hosted.as_ref().is_some_and(|h| !h.is_empty()))
     }
     pub fn rewrite(&self) -> Option<(&str, &str)> {
         match self {
@@ -554,6 +560,14 @@ pub struct ProxyOptions {
     pub cookie_path_rewrite: Option<CookieRewrite>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub xfwd: Option<bool>,
+    /// http-proxy's `headers`: set on every request sent to the target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, String>>,
+    /// The options only the plugin host can apply, as the Vite config reader
+    /// names them: a `rewrite`, `bypass` or `configure` that is a function,
+    /// a `target` that is not a string. The host runs an entry that has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<Vec<String>>,
 }
 
 /// http-proxy's `cookieDomainRewrite` / `cookiePathRewrite`: `false` (off), a

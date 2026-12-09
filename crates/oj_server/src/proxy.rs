@@ -145,6 +145,17 @@ async fn forward_direct(
         }
         outgoing.append(name, value.clone());
     }
+    // http-proxy's `headers`: set after the browser's, so an entry's value wins.
+    if let Some(headers) = opts.and_then(|o| o.headers.as_ref()) {
+        for (name, value) in headers {
+            if let (Ok(name), Ok(value)) = (
+                header::HeaderName::from_bytes(name.as_bytes()),
+                header::HeaderValue::from_str(value),
+            ) {
+                outgoing.insert(name, value);
+            }
+        }
+    }
     let host = req_headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())

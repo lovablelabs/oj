@@ -2168,11 +2168,20 @@ impl DevServer {
         let config = load_dev_config(&root, config_file.as_deref(), &dev_mode);
         plugins::withdraw_host_engine(&root);
         let config = config?;
-        let has_proxy = config
+        // A `server.proxy` entry with an option only the host can apply (a
+        // function `rewrite`, `bypass` or `configure`, a target that is not a
+        // string), or a `^` context oj's regex engine cannot compile, runs on
+        // the plugin host; every other entry the built-in proxy serves.
+        let proxy_needs_host = config
             .server
             .as_ref()
             .and_then(|s| s.proxy.as_ref())
-            .is_some_and(|p| !p.is_empty());
+            .is_some_and(|p| {
+                p.iter().any(|(ctx, entry)| {
+                    entry.needs_plugin_host()
+                        || (ctx.starts_with('^') && regex::Regex::new(ctx).is_err())
+                })
+            });
         // A function `build.assetsInlineLimit` (top-level or an environment's)
         // lives in the plugin host, which dev asks per file, so the host
         // stays even with no plugin to run.
@@ -2190,7 +2199,7 @@ impl DevServer {
             Some(f)
                 if f.format == PluginsFormat::Vite
                     && config.vite_active_plugins == Some(0)
-                    && !has_proxy
+                    && !proxy_needs_host
                     && !inline_limit_fn =>
             {
                 println!("  plugins: {} (none active; served natively)", f.label);
@@ -2199,7 +2208,7 @@ impl DevServer {
             other => (other, prewarm),
         };
         let plugin_file =
-            plugin_file.or_else(|| has_proxy.then(|| empty_plugin_file(&root)).flatten());
+            plugin_file.or_else(|| proxy_needs_host.then(|| empty_plugin_file(&root)).flatten());
 
         // Vite's resolveConfig refuses an `envPrefix` with an empty entry.
         let env_prefixes =
@@ -2274,7 +2283,7 @@ impl DevServer {
                     &payload,
                     &engine_registry,
                     prewarm,
-                    has_proxy || inline_limit_fn,
+                    proxy_needs_host || inline_limit_fn,
                     is_start,
                     boot_preseed,
                 )

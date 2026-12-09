@@ -78,10 +78,9 @@ async fn server_proxy_passes_a_redirect_and_its_cookies_to_the_browser() {
         ("index.html", crate::INDEX_HTML),
     ]);
     let server = app.serve().await;
-    // The path every vite.config app takes: oj -> the loopback hop -> the
-    // plugin host's http-proxy -> the backend. (The Rust-only fallback shares
-    // the same no-redirect client; plugin_mw's unit tests pin it.)
-    middleware_ready(&server).await;
+    // A plain entry runs on the built-in proxy, with no plugin host; the
+    // plugin host's http-proxy path is pinned by the tests below that keep one.
+    assert!(server.built.plugin_host.is_none());
 
     for method in ["GET", "POST"] {
         for status in [302u16, 303, 307] {
@@ -258,8 +257,8 @@ async fn plugin_host_proxy_applies_http_proxy_opt_in_options() {
     assert_opt_in_options(&server, &visits).await;
 }
 
-/// The same options from an oj config cross to the plugin host's proxy as
-/// the config wrote them.
+/// The same options from an oj config apply on the built-in proxy, which
+/// serves the plain entries with no plugin host.
 #[tokio::test(flavor = "multi_thread")]
 async fn oj_config_proxy_applies_http_proxy_opt_in_options() {
     let visits = Arc::new(AtomicUsize::new(0));
@@ -279,7 +278,7 @@ async fn oj_config_proxy_applies_http_proxy_opt_in_options() {
         ("index.html", crate::INDEX_HTML),
     ]);
     let server = app.serve().await;
-    middleware_ready(&server).await;
+    assert!(server.built.plugin_host.is_none());
     assert_opt_in_options(&server, &visits).await;
 }
 
@@ -300,7 +299,7 @@ async fn string_proxy_entry_changes_origin() {
         ("index.html", crate::INDEX_HTML),
     ]);
     let server = app.serve().await;
-    middleware_ready(&server).await;
+    assert!(server.built.plugin_host.is_none());
     let res = server
         .request(
             Request::builder()
