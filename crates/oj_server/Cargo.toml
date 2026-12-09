@@ -23,7 +23,7 @@ axum.workspace = true
 oxc_sourcemap.workspace = true
 tokio.workspace = true
 notify.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
 json-strip-comments = "3.1.2"
 blake3.workspace = true
 simdutf8.workspace = true

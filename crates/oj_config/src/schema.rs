@@ -349,7 +349,7 @@ pub struct ServerConfig {
     pub hmr_gate: Option<bool>,
     pub allowed_hosts: Option<AllowedHosts>,
     pub headers: Option<BTreeMap<String, String>>,
-    pub proxy: Option<BTreeMap<String, ProxyEntry>>,
+    pub proxy: Option<ProxyMap>,
     pub fs: Option<FsConfig>,
     pub warmup: Option<WarmupConfig>,
     pub watch: Option<WatchConfig>,
@@ -470,8 +470,13 @@ pub struct FsConfig {
     pub deny: Option<Vec<String>>,
 }
 
+/// `server.proxy` in the order written: Vite takes the first matching context.
+pub type ProxyMap = indexmap::IndexMap<String, ProxyEntry>;
+
 // Serialize too: `server.proxy` from an oj config is forwarded to the plugin
 // host, which runs the proxy. A function rewrite cannot cross; `{from,to}` can.
+// Nearly every entry is the options form; boxing it would buy nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum ProxyEntry {
@@ -500,8 +505,12 @@ impl ProxyEntry {
             ProxyEntry::Target(_) => None,
         }
     }
+    /// Whether the entry takes WebSocket upgrades: `ws: true`, or a `ws:` or
+    /// `wss:` target, as Vite's upgrade listener reads it.
     pub fn ws(&self) -> bool {
         matches!(self, ProxyEntry::Options(o) if o.ws.unwrap_or(false))
+            || self.target().starts_with("ws:")
+            || self.target().starts_with("wss:")
     }
     pub fn rewrite_ws_origin(&self) -> bool {
         matches!(self, ProxyEntry::Options(o) if o.rewrite_ws_origin.unwrap_or(false))
@@ -511,6 +520,10 @@ impl ProxyEntry {
             ProxyEntry::Options(o) => o.secure.unwrap_or(true),
             ProxyEntry::Target(_) => true,
         }
+    }
+    /// Whether an option of the entry runs on the plugin host alone.
+    pub fn needs_plugin_host(&self) -> bool {
+        matches!(self, ProxyEntry::Options(o) if o.hosted.as_ref().is_some_and(|h| !h.is_empty()))
     }
     pub fn rewrite(&self) -> Option<(&str, &str)> {
         match self {
@@ -554,6 +567,14 @@ pub struct ProxyOptions {
     pub cookie_path_rewrite: Option<CookieRewrite>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub xfwd: Option<bool>,
+    /// http-proxy's `headers`: set on every request sent to the target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, String>>,
+    /// The options only the plugin host can apply, as the Vite config reader
+    /// names them: a `rewrite`, `bypass` or `configure` that is a function,
+    /// a `target` that is not a string. The host runs an entry that has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<Vec<String>>,
 }
 
 /// http-proxy's `cookieDomainRewrite` / `cookiePathRewrite`: `false` (off), a
@@ -774,6 +795,66 @@ pub struct LibConfig {
     pub file_name: Option<String>,
     /// Name of the emitted stylesheet without extension (Vite `build.lib.cssFileName`).
     pub css_file_name: Option<String>,
+}
+
+#[cfg(test)]
+mod proxy_entry_tests {
+    use super::*;
+
+    /// `hosted` names the options only the plugin host applies; an empty list,
+    /// none, or a string entry needs no host. `headers` and `hosted` round-trip.
+    #[test]
+    fn hosted_options_need_the_plugin_host() {
+        let entry = |json: &str| serde_json::from_str::<ProxyEntry>(json).unwrap();
+        assert!(!entry(r#""http://a.test""#).needs_plugin_host());
+        assert!(!entry(r#"{"target":"http://a.test","changeOrigin":true}"#).needs_plugin_host());
+        assert!(!entry(r#"{"target":"http://a.test","hosted":[]}"#).needs_plugin_host());
+        let hosted = entry(r#"{"target":"","hosted":["target"],"headers":{"x-k":"1"}}"#);
+        assert!(hosted.needs_plugin_host());
+        let json = serde_json::to_value(&hosted).unwrap();
+        assert_eq!(json["hosted"], serde_json::json!(["target"]));
+        assert_eq!(json["headers"]["x-k"], "1");
+        assert!(
+            json.get("rewrite").is_none(),
+            "unset options are left out: {json}"
+        );
+    }
+
+    /// Vite proxies an upgrade for `ws: true`, or for a `ws:`/`wss:` target.
+    #[test]
+    fn ws_entries_follow_vite() {
+        let entry = |json: &str| serde_json::from_str::<ProxyEntry>(json).unwrap();
+        assert!(entry(r#"{"target":"http://a.test","ws":true}"#).ws());
+        assert!(entry(r#"{"target":"wss://a.test"}"#).ws());
+        assert!(entry(r#""ws://a.test""#).ws());
+        assert!(!entry(r#"{"target":"http://a.test"}"#).ws());
+        assert!(!entry(r#"{"target":"http://a.test","ws":false}"#).ws());
+    }
+
+    /// The map keeps the order written: the first matching context wins.
+    #[test]
+    fn proxy_keeps_the_order_written() {
+        let cfg: OjConfig = serde_json::from_str(
+            r#"{"server":{"proxy":{"/z":"http://z.test","/api/v2":"http://v2.test","/api":"http://a.test"}}}"#,
+        )
+        .unwrap();
+        let proxy = cfg.server.unwrap().proxy.unwrap();
+        assert_eq!(proxy.keys().collect::<Vec<_>>(), ["/z", "/api/v2", "/api"]);
+        let again: OjConfig = serde_json::from_str(
+            &serde_json::to_string(&serde_json::json!({"server": {"proxy": proxy}})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            again
+                .server
+                .unwrap()
+                .proxy
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["/z", "/api/v2", "/api"]
+        );
+    }
 }
 
 #[cfg(test)]

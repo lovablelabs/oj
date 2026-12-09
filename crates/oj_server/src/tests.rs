@@ -1314,7 +1314,7 @@ fn an_updated_module_in_an_at_named_root_folder_is_stamped() {
 
 #[test]
 fn proxy_regex_contexts_match_path_and_query_like_vite() {
-    let entries: Vec<(String, oj_config::ProxyEntry)> = [
+    let routes: Vec<ProxyRoute> = [
         ("/api", "http://a"),
         ("/api/v2", "http://a2"),
         ("^/re/.*", "http://re"),
@@ -1322,24 +1322,19 @@ fn proxy_regex_contexts_match_path_and_query_like_vite() {
         ("^(", "http://bad"),
     ]
     .iter()
-    .map(|(c, t)| (c.to_string(), oj_config::ProxyEntry::Target(t.to_string())))
+    .map(|(c, t)| ProxyRoute::new(c.to_string(), oj_config::ProxyEntry::Target(t.to_string())))
     .collect();
-    let regexes: Vec<Option<regex::Regex>> = entries
-        .iter()
-        .map(|(c, _)| proxy_context_regex(c))
-        .collect();
-    assert!(regexes[0].is_none() && regexes[2].is_some());
+    assert!(routes[0].context_regex.is_none() && routes[2].context_regex.is_some());
     assert!(
-        regexes[4].is_none(),
+        routes[4].context_regex.is_none(),
         "an invalid pattern degrades to a never-matching prefix"
     );
-    let pick =
-        |url: &str| select_proxy(&entries, &regexes, url).map(|(_, e)| e.target().to_string());
+    let pick = |url: &str| select_proxy(&routes, url).map(|r| r.entry.target().to_string());
     assert_eq!(pick("/api/x"), Some("http://a".into()));
     assert_eq!(
         pick("/api/v2/x"),
-        Some("http://a2".into()),
-        "longest prefix wins"
+        Some("http://a".into()),
+        "the first matching context wins, as in Vite; the order is the config's"
     );
     assert_eq!(pick("/re/anything?x=1"), Some("http://re".into()));
     assert_eq!(
@@ -1355,6 +1350,36 @@ fn proxy_regex_contexts_match_path_and_query_like_vite() {
         "anchored, not a substring"
     );
     assert!(proxy_context_matches("/api", "/api/x?y=1"));
+}
+
+// The order is the config's, whatever the kind of context: a regex written
+// first takes a url a later prefix matches too, and a prefix written first
+// takes one a later regex matches; a regex that did not compile is passed
+// over, not matched as a prefix.
+#[test]
+fn proxy_contexts_are_tried_in_the_order_written() {
+    let pick = |ctxs: &[&str], url: &str| {
+        let routes: Vec<ProxyRoute> = ctxs
+            .iter()
+            .map(|c| {
+                ProxyRoute::new(
+                    c.to_string(),
+                    oj_config::ProxyEntry::Target(format!("http://{c}")),
+                )
+            })
+            .collect();
+        select_proxy(&routes, url).map(|r| r.context.clone())
+    };
+    let rx = r"^/api/[^/?]+\.json(\?|$)";
+    assert_eq!(pick(&[rx, "/api"], "/api/x.json"), Some(rx.to_string()));
+    assert_eq!(pick(&["/api", rx], "/api/x.json"), Some("/api".to_string()));
+    assert_eq!(pick(&[rx, "/api"], "/api/x.txt"), Some("/api".to_string()));
+    assert_eq!(pick(&["^(", "/"], "/x"), Some("/".to_string()));
+    assert_eq!(pick(&["^(", "/api"], "/x"), None);
+    assert_eq!(
+        pick(&["/api/v2", "/api"], "/api/v2/x"),
+        Some("/api/v2".to_string())
+    );
 }
 
 #[test]

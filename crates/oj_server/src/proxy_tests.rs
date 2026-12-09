@@ -4,6 +4,11 @@ fn opts(json: &str) -> oj_config::ProxyOptions {
     serde_json::from_str(json).unwrap()
 }
 
+/// A route for an entry's JSON, on the context `/`.
+fn route(json: &str) -> ProxyRoute {
+    ProxyRoute::new("/".into(), serde_json::from_str(json).unwrap())
+}
+
 fn reply(status: u16, location: &str, cookies: &[&str]) -> (u16, HeaderMap) {
     let mut headers = HeaderMap::new();
     headers.insert(header::LOCATION, location.parse().unwrap());
@@ -249,12 +254,176 @@ async fn websocket_upgrade_carries_forwarded_headers_with_xfwd() {
         encrypted: true,
     };
     let req = crate::tls::with_client_conn(conn, async {
-        upstream_ws_request("ws://127.0.0.1:9/socket", &h, Some(&entry)).unwrap()
+        upstream_ws_request(
+            "ws://127.0.0.1:9/socket",
+            &h,
+            Some(&ProxyRoute::new("/socket".into(), entry.clone())),
+        )
+        .unwrap()
     })
     .await;
     assert_eq!(req.headers()["x-forwarded-for"], "2001:db8::1");
     assert_eq!(req.headers()["x-forwarded-port"], "5173");
     assert_eq!(req.headers()["x-forwarded-proto"], "wss");
+}
+
+// http-proxy's `headers`: an entry's value over the browser's; a name or
+// value http cannot carry is skipped, the rest still set.
+#[test]
+fn entry_headers_follow_http_proxy() {
+    let r = route(
+        r#"{"target":"http://127.0.0.1:9","headers":{"x-dev-key":"k1","accept":"text/plain","bad name":"x","x-nl":"a\nb"}}"#,
+    );
+    assert_eq!(
+        r.headers.len(),
+        2,
+        "the bad name and value are left out at boot"
+    );
+    let mut h = HeaderMap::new();
+    h.insert(header::ACCEPT, "*/*".parse().unwrap());
+    h.insert(header::COOKIE, "s=1".parse().unwrap());
+    set_entry_headers(&mut h, &r.headers);
+    assert_eq!(h["x-dev-key"], "k1");
+    assert_eq!(h["accept"], "text/plain", "the entry's value wins");
+    set_entry_headers(
+        &mut h,
+        &route(r#"{"target":"http://127.0.0.1:9","headers":{"X-Dev-Key":"k2"}}"#).headers,
+    );
+    assert_eq!(h["x-dev-key"], "k2", "a name is read whatever its case");
+    assert_eq!(h.get_all("x-dev-key").iter().count(), 1);
+    assert_eq!(
+        h["cookie"], "s=1",
+        "a browser header the entry does not name stays"
+    );
+    assert!(!h.contains_key("bad name") && !h.contains_key("x-nl"));
+    assert_eq!(h.len(), 3);
+    let mut none = HeaderMap::new();
+    set_entry_headers(&mut none, &route(r#""http://127.0.0.1:9""#).headers);
+    set_entry_headers(
+        &mut none,
+        &route(r#"{"target":"http://127.0.0.1:9"}"#).headers,
+    );
+    assert!(none.is_empty());
+}
+
+// A `{from, to}` rewrite is a regex over path plus query with a JS
+// replacement, as the plugin host runs it; a `from` that does not compile
+// is taken literally.
+#[test]
+fn object_rewrites_run_as_the_host_runs_them() {
+    let target = |from: &str, to: &str, path: &str, query: Option<&str>| {
+        let r = route(&format!(
+            r#"{{"target":"http://t/","rewrite":{{"from":{from:?},"to":{to:?}}}}}"#
+        ));
+        proxy_target(&r, path, query)
+    };
+    assert_eq!(target("^/api", "", "/api/x", Some("a=1")), "http://t/x?a=1");
+    assert_eq!(
+        target(r"^/api/(v\d+)", "/$1", "/api/v2/x", None),
+        "http://t/v2/x"
+    );
+    assert_eq!(target("^/api/?", "/", "/api", None), "http://t/");
+    assert_eq!(
+        target(r"^/(\w+)", "/$1-$1x$&", "/a/b", None),
+        "http://t/a-ax/a/b"
+    );
+    assert_eq!(
+        target(r"\?v=(\d+)$", "/$1", "/f", Some("v=3")),
+        "http://t/f/3"
+    );
+    assert_eq!(
+        target("/api", "/x", "/a/api/api", None),
+        "http://t/a/x/api",
+        "once"
+    );
+    assert_eq!(
+        target("^/api(?=/)", "", "/api/x", None),
+        "http://t/api/x",
+        "a lookahead is literal"
+    );
+    assert_eq!(
+        target("x$", "y$$", "/ax", None),
+        "http://t/ay$",
+        "a literal dollar"
+    );
+    assert_eq!(
+        proxy_target(&route(r#""http://t""#), "/p", Some("q")),
+        "http://t/p?q"
+    );
+}
+
+// On the upgrade the entry's headers are set too, and `changeOrigin` puts
+// the target's Host over an entry header of that name, as http-proxy orders
+// it; without `changeOrigin` the entry's Host is sent.
+#[test]
+fn websocket_upgrade_carries_the_entry_headers() {
+    let h = {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "localhost:5173".parse().unwrap());
+        h.insert("x-dev-key", "browser".parse().unwrap());
+        h
+    };
+    let json = |change_origin: bool| {
+        format!(
+            r#"{{"target":"ws://127.0.0.1:9","ws":true,"changeOrigin":{change_origin},"headers":{{"x-dev-key":"k3","host":"named.test"}}}}"#
+        )
+    };
+    let entry: oj_config::ProxyEntry = serde_json::from_str(&json(true)).unwrap();
+    let req = upstream_ws_request(
+        "ws://127.0.0.1:9/socket",
+        &h,
+        Some(&ProxyRoute::new("/socket".into(), entry.clone())),
+    )
+    .unwrap();
+    assert_eq!(req.headers()["x-dev-key"], "k3");
+    assert_eq!(req.headers()["host"], "127.0.0.1:9");
+    assert_eq!(
+        req.headers()["upgrade"],
+        "websocket",
+        "the handshake headers stay"
+    );
+    let entry: oj_config::ProxyEntry = serde_json::from_str(&json(false)).unwrap();
+    let req = upstream_ws_request(
+        "ws://127.0.0.1:9/socket",
+        &h,
+        Some(&ProxyRoute::new("/socket".into(), entry.clone())),
+    )
+    .unwrap();
+    assert_eq!(req.headers()["host"], "named.test");
+    // `rewriteWsOrigin` runs after the headers in Vite, so its Origin wins.
+    let entry: oj_config::ProxyEntry = serde_json::from_str(
+        r#"{"target":"ws://127.0.0.1:9","ws":true,"rewriteWsOrigin":true,"headers":{"origin":"http://named.test"}}"#,
+    )
+    .unwrap();
+    let mut with_origin = h.clone();
+    with_origin.insert(header::ORIGIN, "http://localhost:5173".parse().unwrap());
+    let req = upstream_ws_request(
+        "ws://127.0.0.1:9/socket",
+        &with_origin,
+        Some(&ProxyRoute::new("/socket".into(), entry.clone())),
+    )
+    .unwrap();
+    assert_eq!(req.headers()["origin"], "http://127.0.0.1:9");
+    // An entry's Origin counts as one the request carries, as in Vite; a
+    // request with none sent gets none.
+    let req = upstream_ws_request(
+        "ws://127.0.0.1:9/socket",
+        &h,
+        Some(&ProxyRoute::new("/socket".into(), entry.clone())),
+    )
+    .unwrap();
+    assert_eq!(req.headers()["origin"], "http://127.0.0.1:9");
+    let no_header: oj_config::ProxyEntry = serde_json::from_str(
+        r#"{"target":"ws://127.0.0.1:9","ws":true,"rewriteWsOrigin":true,"headers":{"x-k":"1"}}"#,
+    )
+    .unwrap();
+    let req = upstream_ws_request(
+        "ws://127.0.0.1:9/socket",
+        &h,
+        Some(&ProxyRoute::new("/socket".into(), no_header)),
+    )
+    .unwrap();
+    assert!(!req.headers().contains_key("origin"));
 }
 
 // The loopback hop carries the connection and drops a client's copy.

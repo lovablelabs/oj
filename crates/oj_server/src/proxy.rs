@@ -42,28 +42,118 @@ fn bad_gateway(msg: String) -> Response {
     (StatusCode::BAD_GATEWAY, msg).into_response()
 }
 
-pub(crate) fn proxy_target(
-    entry: &oj_config::ProxyEntry,
-    path: &str,
-    query: Option<&str>,
-) -> String {
-    let mut fwd_path = path.to_string();
-    if let Some((from, to)) = entry.rewrite() {
-        if let Some(stripped) = from.strip_prefix('^') {
-            if let Some(rest) = fwd_path.strip_prefix(stripped) {
-                fwd_path = format!("{to}{rest}");
-            }
-        } else {
-            fwd_path = fwd_path.replacen(from, to, 1);
+/// A `server.proxy` entry as the built-in proxy reads it per request, built
+/// once at boot: a `^` context compiled, a `{from, to}` rewrite compiled with
+/// its replacement translated, the entry's `headers` parsed.
+#[derive(Debug)]
+pub struct ProxyRoute {
+    pub context: String,
+    pub entry: oj_config::ProxyEntry,
+    /// `Some` for a `^` context the engine compiled; `None` for a prefix, and
+    /// for a `^` context it could not compile, which never matches here.
+    pub(crate) context_regex: Option<regex::Regex>,
+    /// The rewrite's `from` compiled and its `to` as the regex crate reads it;
+    /// `None` when there is no rewrite, or `from` does not compile (then the
+    /// entry's `from` is taken literally).
+    pub(crate) rewrite: Option<(regex::Regex, String)>,
+    /// The entry's `headers`; a name or value http cannot carry is left out.
+    pub(crate) headers: Vec<(header::HeaderName, header::HeaderValue)>,
+}
+
+impl ProxyRoute {
+    pub fn new(context: String, entry: oj_config::ProxyEntry) -> Self {
+        let context_regex = proxy_context_regex(&context);
+        let rewrite = entry.rewrite().and_then(|(from, to)| {
+            regex::Regex::new(from)
+                .ok()
+                .map(|re| (re, js_replacement(to)))
+        });
+        let headers = entry
+            .options()
+            .and_then(|o| o.headers.as_ref())
+            .map(|headers| {
+                headers
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        Some((
+                            header::HeaderName::from_bytes(name.as_bytes()).ok()?,
+                            header::HeaderValue::from_str(value).ok()?,
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            context,
+            entry,
+            context_regex,
+            rewrite,
+            headers,
         }
     }
-    let query = query.map(|q| format!("?{q}")).unwrap_or_default();
-    format!(
-        "{}{}{}",
-        entry.target().trim_end_matches('/'),
-        fwd_path,
-        query
-    )
+}
+
+/// The url the target gets: the request's path and query, through the
+/// entry's `{from, to}` rewrite. `from` is a regex over path plus query and
+/// `to` its JS replacement (`$1`, `$&`), as the plugin host applies it,
+/// Vite's rewrite seeing `req.url`; a `from` oj's engine cannot compile is
+/// taken literally (the host is kept for such an entry).
+pub(crate) fn proxy_target(route: &ProxyRoute, path: &str, query: Option<&str>) -> String {
+    let mut url = match query {
+        Some(q) => format!("{path}?{q}"),
+        None => path.to_string(),
+    };
+    if let Some((from, to)) = route.entry.rewrite() {
+        url = match &route.rewrite {
+            Some((re, to)) => re.replacen(&url, 1, to.as_str()).into_owned(),
+            None => url.replacen(from, to, 1),
+        };
+    }
+    format!("{}{}", route.entry.target().trim_end_matches('/'), url)
+}
+
+/// A JS `String.replace` replacement as the regex crate reads it: `$&` is
+/// `$0`, and a numbered group is braced so a letter after it is text.
+fn js_replacement(to: &str) -> String {
+    let mut out = String::with_capacity(to.len() + 4);
+    let mut chars = to.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('&') => {
+                chars.next();
+                out.push_str("${0}");
+            }
+            Some('$') => {
+                chars.next();
+                out.push_str("$$");
+            }
+            Some(d) if d.is_ascii_digit() => {
+                let mut digits = String::new();
+                while let Some(d) = chars.peek().filter(|d| d.is_ascii_digit()) {
+                    digits.push(*d);
+                    chars.next();
+                }
+                out.push_str(&format!("${{{digits}}}"));
+            }
+            _ => out.push('$'),
+        }
+    }
+    out
+}
+
+/// http-proxy's `headers`: each set on the outgoing request, over a
+/// browser header of the same name.
+fn set_entry_headers(
+    outgoing: &mut HeaderMap,
+    headers: &[(header::HeaderName, header::HeaderValue)],
+) {
+    for (name, value) in headers {
+        outgoing.insert(name.clone(), value.clone());
+    }
 }
 
 pub(crate) async fn proxy_middleware(
@@ -78,20 +168,19 @@ pub(crate) async fn proxy_middleware(
         Some(q) => format!("{path}?{q}"),
         None => path.clone(),
     };
-    let matched = select_proxy(&state.proxy, &state.proxy_regex, &url);
-    let Some((prefix, entry)) = matched else {
+    let routes = Arc::clone(&state.proxy);
+    let Some(route) = select_proxy(&routes, &url) else {
         // A `^` context oj's regex engine cannot compile never matches here
-        // (warned once at startup); the worker path still proxies it.
+        // (noted once at startup): the plugin host, kept for it, proxies the
+        // request when no route claims it.
         return next.run(req).await;
     };
-    let prefix = prefix.to_string();
-    let entry = entry.clone();
 
     // `ws: true` upgrades are tunneled by the Rust proxy; the Node proxy never
     // handles upgrades (a worker's outbound fetch is never one).
-    if entry.ws() && is_websocket_upgrade(req.headers()) {
-        let target = proxy_target(&entry, &path, req.uri().query());
-        return proxy_websocket(state, req, Some(&entry), &target).await;
+    if route.entry.ws() && is_websocket_upgrade(req.headers()) {
+        let target = proxy_target(route, &path, req.uri().query());
+        return proxy_websocket(state, req, Some(route), &target).await;
     }
 
     // `ws: false` (Vite default): relay the upgrade to the plugin middleware
@@ -111,19 +200,20 @@ pub(crate) async fn proxy_middleware(
 
     // Fallback (no plugin host, or the boot window before the middleware port
     // is known): the Rust proxy forwards directly with the {from,to} rewrite.
-    let target = proxy_target(&entry, &path, req.uri().query());
-    forward_direct(&state, req, &entry, &prefix, &target).await
+    let target = proxy_target(route, &path, req.uri().query());
+    forward_direct(&state, req, route, &target).await
 }
 
 /// The Rust-side proxy: forward to `target` and stream the reply back.
 async fn forward_direct(
     state: &ServerState,
     req: axum::extract::Request,
-    entry: &oj_config::ProxyEntry,
-    prefix: &str,
+    route: &ProxyRoute,
     target: &str,
 ) -> Response {
     const BUFFER_LIMIT: usize = 1024 * 1024;
+    let entry = &route.entry;
+    let prefix = route.context.as_str();
     let opts = entry.options();
     let follow = opts.is_some_and(|o| o.follow_redirects == Some(true));
     let method = req.method().clone();
@@ -140,10 +230,13 @@ async fn forward_direct(
     };
     let mut outgoing = HeaderMap::new();
     for (name, value) in req_headers.iter() {
-        if entry.change_origin() && name == header::HOST {
-            continue;
-        }
         outgoing.append(name, value.clone());
+    }
+    // http-proxy's `headers`: set after the browser's, so an entry's value
+    // wins; `changeOrigin` then drops the Host, so the target's wins over both.
+    set_entry_headers(&mut outgoing, &route.headers);
+    if entry.change_origin() {
+        outgoing.remove(header::HOST);
     }
     let host = req_headers
         .get(header::HOST)
@@ -475,7 +568,8 @@ fn cookie_property_regex(property: &str) -> regex::Regex {
 }
 
 /// Compiled `^` proxy context (Vite: `new RegExp(context)`); `None` for prefixes.
-/// An uncompilable pattern warns once and then never matches.
+/// An uncompilable pattern is noted once and then never matches here: the
+/// plugin host, which the dev server keeps for it, runs it as JS does.
 pub(crate) fn proxy_context_regex(context: &str) -> Option<regex::Regex> {
     if !context.starts_with('^') {
         return None;
@@ -484,10 +578,8 @@ pub(crate) fn proxy_context_regex(context: &str) -> Option<regex::Regex> {
         Ok(re) => Some(re),
         Err(err) => {
             eprintln!(
-                "oj: warning: server.proxy context {context:?} uses a regex oj cannot compile \
-                 ({err}) — likely a JS RegExp lookahead/backreference/alternation. Browser \
-                 requests to it are matched by literal prefix and may not proxy (the worker path \
-                 still proxies it); please file an issue if you need full JS-regex proxy contexts."
+                "oj: server.proxy context {context:?} is a regex oj's engine cannot compile \
+                 ({err}), a JS lookahead or backreference, say: the plugin host runs it."
             );
             None
         }
@@ -503,25 +595,13 @@ pub fn proxy_context_matches(context: &str, url: &str) -> bool {
     url.starts_with(context)
 }
 
-/// The proxy entry for a url: longest matching plain prefix wins, a regex
-/// context applies when no prefix matches (oj's config is a sorted map).
-pub(crate) fn select_proxy<'a>(
-    entries: &'a [(String, oj_config::ProxyEntry)],
-    regexes: &[Option<regex::Regex>],
-    url: &str,
-) -> Option<(&'a str, &'a oj_config::ProxyEntry)> {
-    let prefix = entries
-        .iter()
-        .zip(regexes)
-        .filter(|((ctx, _), re)| re.is_none() && url.starts_with(ctx.as_str()))
-        .max_by_key(|((ctx, _), _)| ctx.len())
-        .map(|((ctx, entry), _)| (ctx.as_str(), entry));
-    prefix.or_else(|| {
-        entries
-            .iter()
-            .zip(regexes)
-            .find(|(_, re)| re.as_ref().is_some_and(|re| re.is_match(url)))
-            .map(|((ctx, entry), _)| (ctx.as_str(), entry))
+/// The route for a url: the first matching context in the order the config
+/// writes them, as Vite's proxy middleware takes it (a `^` context that did
+/// not compile never matches).
+pub(crate) fn select_proxy<'a>(routes: &'a [ProxyRoute], url: &str) -> Option<&'a ProxyRoute> {
+    routes.iter().find(|route| match &route.context_regex {
+        Some(re) => re.is_match(url),
+        None => !route.context.starts_with('^') && url.starts_with(route.context.as_str()),
     })
 }
 
@@ -672,7 +752,7 @@ pub(crate) async fn relay_upgrade_to_plugin_middleware(
 pub(crate) async fn proxy_websocket(
     state: Arc<ServerState>,
     req: axum::extract::Request,
-    entry: Option<&oj_config::ProxyEntry>,
+    route: Option<&ProxyRoute>,
     target: &str,
 ) -> Response {
     let (mut parts, _body) = req.into_parts();
@@ -681,14 +761,14 @@ pub(crate) async fn proxy_websocket(
         Err(rejection) => return rejection.into_response(),
     };
     let url = ws_target_url(target);
-    let upstream_req = match upstream_ws_request(&url, &parts.headers, entry) {
+    let upstream_req = match upstream_ws_request(&url, &parts.headers, route) {
         Ok(r) => r,
         Err(msg) => return bad_gateway(msg),
     };
     // `wss://`: tungstenite dials TCP and TLS itself with the rustls config
     // (`secure: false` accepts any certificate), as http-proxy does.
     let connector = if url.starts_with("wss://") {
-        match state.proxy_tls_config(entry.is_none_or(|e| e.secure())) {
+        match state.proxy_tls_config(route.is_none_or(|r| r.entry.secure())) {
             Ok(cfg) => Some(tokio_tungstenite::Connector::Rustls(cfg)),
             Err(e) => return bad_gateway(format!("oj proxy: tls config: {e}")),
         }
@@ -722,8 +802,9 @@ pub(crate) async fn proxy_websocket(
 fn upstream_ws_request(
     url: &str,
     headers: &HeaderMap,
-    entry: Option<&oj_config::ProxyEntry>,
+    route: Option<&ProxyRoute>,
 ) -> Result<axum::http::Request<()>, String> {
+    let entry = route.map(|r| &r.entry);
     let target_uri: Uri = url
         .parse()
         .map_err(|e| format!("oj proxy: bad websocket target {url}: {e}"))?;
@@ -735,7 +816,8 @@ fn upstream_ws_request(
     };
     // http-proxy keeps the browser's Host unless `changeOrigin` asks for the
     // target's; `rewriteWsOrigin` (Vite) swaps the Origin for the target's origin.
-    let host = if entry.is_some_and(|e| e.change_origin()) {
+    let change_origin = entry.is_some_and(|e| e.change_origin());
+    let host = if change_origin {
         target_host
     } else {
         headers
@@ -746,7 +828,7 @@ fn upstream_ws_request(
     };
     let mut builder = axum::http::Request::builder()
         .uri(url)
-        .header(header::HOST, host)
+        .header(header::HOST, host.as_str())
         .header(header::CONNECTION, "Upgrade")
         .header(header::UPGRADE, "websocket")
         .header(header::SEC_WEBSOCKET_VERSION, "13")
@@ -772,9 +854,26 @@ fn upstream_ws_request(
         }
         builder = builder.header(name, value);
     }
-    builder
+    let mut req = builder
         .body(())
-        .map_err(|e| format!("oj proxy: ws request: {e}"))
+        .map_err(|e| format!("oj proxy: ws request: {e}"))?;
+    // http-proxy sets an entry's `headers` on the upgrade too, then
+    // `changeOrigin` the target's Host and `rewriteWsOrigin` (Vite, in
+    // proxyReqWs) the target's Origin over them.
+    if let Some(route) = route.filter(|r| !r.headers.is_empty()) {
+        set_entry_headers(req.headers_mut(), &route.headers);
+        if change_origin {
+            if let Ok(value) = header::HeaderValue::from_str(&host) {
+                req.headers_mut().insert(header::HOST, value);
+            }
+        }
+        if rewrite_origin && req.headers().contains_key(header::ORIGIN) {
+            if let Ok(value) = header::HeaderValue::from_str(&ws_target_origin(url)) {
+                req.headers_mut().insert(header::ORIGIN, value);
+            }
+        }
+    }
+    Ok(req)
 }
 
 /// Pump messages both ways until either side ends, then close the other.

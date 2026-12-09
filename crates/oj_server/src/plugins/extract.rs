@@ -1613,10 +1613,7 @@ pub(crate) fn merge_vite_values(config: &mut oj_config::OjConfig, v: ViteValues)
     if let Some(proxy) = v.proxy {
         let sc = config.server.get_or_insert_with(Default::default);
         if sc.proxy.is_none() {
-            if let Ok(map) = serde_json::from_value::<
-                std::collections::BTreeMap<String, oj_config::ProxyEntry>,
-            >(proxy)
-            {
+            if let Ok(map) = serde_json::from_value::<oj_config::ProxyMap>(proxy) {
                 if !map.is_empty() {
                     sc.proxy = Some(map);
                 }
