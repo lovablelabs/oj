@@ -44,7 +44,6 @@ pub(crate) const CONFIG_PACKAGE: &str = "@lovable.dev/vite-tanstack-config";
 /// the entry aliases, the dedupe and optimizeDeps lists, the router options,
 /// the server defaults. Any other version goes to the engine.
 const VITE: &str = "8.1.7";
-const CONFIG_PACKAGE_VERSION: &str = "2.28.0";
 const REACT_START: &str = "1.168.61";
 const START_PLUGIN_CORE: &str = "1.171.50";
 const ROUTER_PLUGIN: &str = "1.168.43";
@@ -54,12 +53,61 @@ const DEVTOOLS_VITE: &str = "0.8.3";
 const TAILWIND_VITE: &str = "4.3.5";
 const TSCONFIG_PATHS: &str = "6.1.1";
 
+/// The config package versions whose `defineConfig` resolves this config,
+/// each with the plugins it leaves out when the dev server carries their
+/// work (the sandbox says so: `LOVABLE_DEV_SERVER_BRIDGE=native`,
+/// `LOVABLE_ASSETS_PROXY=native`). 2.28.0 is the install the template was
+/// taken from; 2.28.1 reads the assets proxy's env when the server starts;
+/// 2.29.0 leaves the dev-server bridge out; 2.30.0 (the parity test's
+/// install) the assets proxy too. The config is otherwise the same. Any
+/// other version goes to the engine.
+const CONFIG_PACKAGE_VERSIONS: [(&str, LeavesOut); 4] = [
+    (
+        "2.28.0",
+        LeavesOut {
+            bridge: false,
+            assets_proxy: false,
+        },
+    ),
+    (
+        "2.28.1",
+        LeavesOut {
+            bridge: false,
+            assets_proxy: false,
+        },
+    ),
+    (
+        "2.29.0",
+        LeavesOut {
+            bridge: true,
+            assets_proxy: false,
+        },
+    ),
+    (
+        "2.30.0",
+        LeavesOut {
+            bridge: true,
+            assets_proxy: true,
+        },
+    ),
+];
+
+/// Which of its plugins a config package version leaves out when the dev
+/// server carries the work.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LeavesOut {
+    bridge: bool,
+    assets_proxy: bool,
+}
+
 /// The plugins the config lists that oj runs on a host (vite-extract.mjs
 /// `activePluginCount`: the flattened list less oj's native stand-ins, the
-/// devtools source-tags plugin among them), outside a sandbox, and the two
-/// the sandbox adds (its linked-dependencies and dev-server-bridge plugins;
-/// its HMR gate is oj's native one). The sandbox's Supabase env plugin is
-/// one more.
+/// devtools source-tags plugin among them), outside a sandbox, the assets
+/// proxy among them, and the two the sandbox adds (its linked-dependencies
+/// and dev-server-bridge plugins; its HMR gate is oj's native one). The
+/// sandbox's Supabase env plugin is one more; the assets proxy and the
+/// bridge are each one fewer when the package leaves it out
+/// ([`plugin_count`]).
 const ACTIVE_PLUGINS: u64 = 42;
 const SANDBOX_PLUGINS: u64 = 2;
 
@@ -125,7 +173,7 @@ pub(crate) fn read_static(
     }
 
     let packages = Packages::locate(root)?;
-    packages.check_pins()?;
+    let leaves_out = packages.check_pins()?;
 
     let unreadable = |e: std::io::Error| format!("{} unreadable: {e}", vite.display());
     let source = std::fs::read_to_string(vite).map_err(unreadable)?;
@@ -272,14 +320,12 @@ pub(crate) fn read_static(
         ]
         .into_iter()
         .any(|key| env.var(key).is_some_and(|v| !v.is_empty()));
-    let mut plugins = ACTIVE_PLUGINS;
-    if sandbox {
-        plugins += SANDBOX_PLUGINS;
-    }
-    if supabase {
-        plugins += 1;
-    }
-    fields.insert("activePlugins".into(), Value::from(plugins));
+    fields.insert(
+        "activePlugins".into(),
+        Value::from(plugin_count(sandbox, supabase, leaves_out, |key| {
+            env.var(key)
+        })),
+    );
     // The package's `/devtools-vite` injectSource is oj's own tagging
     // (vite-extract.mjs `sourceTagsOf`); its ignore reads each file for react-three.
     fields.insert(
@@ -344,6 +390,33 @@ fn linked_dependencies(root: &Path, allow: &mut Value) -> Result<(), String> {
 fn is_sandbox<'a>(var: impl Fn(&str) -> Option<&'a str>) -> bool {
     var("LOVABLE_SANDBOX") == Some("1")
         || var("DEV_SERVER__PROJECT_PATH").is_some_and(|v| !v.is_empty())
+}
+
+/// How many of the config's plugins the host runs: the list's, less the
+/// assets proxy and (in a sandbox) the dev-server bridge when the package
+/// leaves each out for a dev server that carries it, plus the sandbox's two
+/// and its Supabase plugin.
+fn plugin_count<'a>(
+    sandbox: bool,
+    supabase: bool,
+    leaves_out: LeavesOut,
+    var: impl Fn(&str) -> Option<&'a str>,
+) -> u64 {
+    let carried = |key| var(key) == Some("native");
+    let mut plugins = ACTIVE_PLUGINS;
+    if leaves_out.assets_proxy && carried("LOVABLE_ASSETS_PROXY") {
+        plugins -= 1;
+    }
+    if sandbox {
+        plugins += SANDBOX_PLUGINS;
+        if leaves_out.bridge && carried("LOVABLE_DEV_SERVER_BRIDGE") {
+            plugins -= 1;
+        }
+    }
+    if supabase {
+        plugins += 1;
+    }
+    plugins
 }
 
 /// `JSON.stringify` of a string, as the config writes each define.
@@ -426,12 +499,24 @@ impl Packages {
         })
     }
 
-    /// Why the installed toolchain is not the one the template was taken
-    /// from: the first package whose version differs, or Ok.
-    fn check_pins(&self) -> Result<(), String> {
+    /// Why the installed toolchain is not one the template was taken from:
+    /// the first package whose version differs. Else what the config
+    /// package's version leaves out.
+    fn check_pins(&self) -> Result<LeavesOut, String> {
+        let config = package_version(&self.config)
+            .ok_or_else(|| format!("{CONFIG_PACKAGE}'s package.json has no readable version"))?;
+        let leaves_out = CONFIG_PACKAGE_VERSIONS
+            .iter()
+            .find(|(version, _)| *version == config)
+            .map(|(_, leaves_out)| *leaves_out)
+            .ok_or_else(|| {
+                let (first, _) = CONFIG_PACKAGE_VERSIONS[0];
+                let (last, _) = CONFIG_PACKAGE_VERSIONS[CONFIG_PACKAGE_VERSIONS.len() - 1];
+                let range = format!("{first} to {last}");
+                format!("{CONFIG_PACKAGE} {config} installed, the template is for {range}")
+            })?;
         let pins = [
             ("vite", &self.vite, VITE),
-            (CONFIG_PACKAGE, &self.config, CONFIG_PACKAGE_VERSION),
             ("@tanstack/react-start", &self.react_start, REACT_START),
             (
                 "@tanstack/start-plugin-core",
@@ -468,7 +553,7 @@ impl Packages {
                 None => return Err(format!("{name}'s package.json has no readable version")),
             }
         }
-        Ok(())
+        Ok(leaves_out)
     }
 }
 
@@ -728,7 +813,10 @@ fn entry_name(name: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{applies, escape_glob_path, is_sandbox, read_config};
+    use super::{
+        applies, escape_glob_path, is_sandbox, plugin_count, read_config, LeavesOut,
+        CONFIG_PACKAGE_VERSIONS,
+    };
     use std::path::Path;
 
     fn read(config: &str) -> Option<Option<String>> {
@@ -853,5 +941,70 @@ mod tests {
         assert!(is_sandbox(vars(&[("DEV_SERVER__PROJECT_PATH", "/p")])));
         assert!(!is_sandbox(vars(&[("DEV_SERVER__PROJECT_PATH", "")])));
         assert!(!is_sandbox(vars(&[])));
+    }
+
+    #[test]
+    fn the_plugin_count_follows_what_the_package_leaves_out() {
+        let vars = |set: &'static [(&'static str, &'static str)]| {
+            move |key: &str| set.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+        };
+        let version = |v: &str| {
+            CONFIG_PACKAGE_VERSIONS
+                .iter()
+                .find(|(version, _)| *version == v)
+                .map(|(_, leaves_out)| *leaves_out)
+                .unwrap()
+        };
+        let (none, both) = (version("2.28.0"), version("2.30.0"));
+        assert_eq!(version("2.28.1"), none);
+        assert_eq!(
+            version("2.29.0"),
+            LeavesOut {
+                bridge: true,
+                assets_proxy: false
+            }
+        );
+        let native = &[
+            ("LOVABLE_DEV_SERVER_BRIDGE", "native"),
+            ("LOVABLE_ASSETS_PROXY", "native"),
+        ];
+
+        // Without the markers every version lists the same plugins.
+        assert_eq!(plugin_count(false, false, none, vars(&[])), 42);
+        assert_eq!(plugin_count(false, false, both, vars(&[])), 42);
+        assert_eq!(plugin_count(true, false, both, vars(&[])), 44);
+        assert_eq!(plugin_count(true, true, both, vars(&[])), 45);
+
+        // A version before the markers lists the plugins whatever they say.
+        assert_eq!(plugin_count(true, false, none, vars(native)), 44);
+        // 2.29.0 leaves the bridge out, the assets proxy stays.
+        assert_eq!(
+            plugin_count(true, false, version("2.29.0"), vars(native)),
+            43
+        );
+        // 2.30.0 leaves both out; the bridge is a sandbox plugin, the assets
+        // proxy is listed in every serve.
+        assert_eq!(plugin_count(true, false, both, vars(native)), 42);
+        assert_eq!(plugin_count(true, true, both, vars(native)), 43);
+        assert_eq!(plugin_count(false, false, both, vars(native)), 41);
+        assert_eq!(
+            plugin_count(
+                true,
+                false,
+                both,
+                vars(&[("LOVABLE_DEV_SERVER_BRIDGE", "native")])
+            ),
+            43
+        );
+        // Only the value `native` says the dev server carries the work.
+        assert_eq!(
+            plugin_count(
+                true,
+                false,
+                both,
+                vars(&[("LOVABLE_DEV_SERVER_BRIDGE", "1")])
+            ),
+            44
+        );
     }
 }

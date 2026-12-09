@@ -129,7 +129,7 @@ fn each_env_shape_read_in_rust_equals_the_engine_evaluation() {
     if fixture().is_none() {
         return;
     }
-    let shapes: [(&str, &[(&str, &str)]); 3] = [
+    let shapes: [(&str, &[(&str, &str)]); 6] = [
         ("plain", &[("VITE_FROM_SHELL", "shell")]),
         ("sandbox", &[("LOVABLE_SANDBOX", "1")]),
         (
@@ -137,6 +137,32 @@ fn each_env_shape_read_in_rust_equals_the_engine_evaluation() {
             &[
                 ("DEV_SERVER__PROJECT_PATH", "/p"),
                 ("SUPABASE_URL", "http://127.0.0.1:54321"),
+            ],
+        ),
+        // The dev server carries the bridge, the assets proxy, both: the
+        // package (2.29.0, 2.30.0) leaves each out.
+        (
+            "sandbox-native-bridge",
+            &[
+                ("LOVABLE_SANDBOX", "1"),
+                ("LOVABLE_DEV_SERVER_BRIDGE", "native"),
+            ],
+        ),
+        (
+            "sandbox-native-both",
+            &[
+                ("LOVABLE_SANDBOX", "1"),
+                ("LOVABLE_DEV_SERVER_BRIDGE", "native"),
+                ("LOVABLE_ASSETS_PROXY", "native"),
+            ],
+        ),
+        // Outside a sandbox there is no bridge to leave out; the assets
+        // proxy is a plugin of every serve.
+        (
+            "native-assets",
+            &[
+                ("LOVABLE_DEV_SERVER_BRIDGE", "native"),
+                ("LOVABLE_ASSETS_PROXY", "native"),
             ],
         ),
     ];
@@ -149,7 +175,9 @@ fn each_env_shape_read_in_rust_equals_the_engine_evaluation() {
             .env_remove("DEV_SERVER__PROJECT_PATH")
             .env_remove("SUPABASE_URL")
             .env_remove("SUPABASE_PUBLISHABLE_KEY")
-            .env_remove("SUPABASE_ANON_KEY");
+            .env_remove("SUPABASE_ANON_KEY")
+            .env_remove("LOVABLE_DEV_SERVER_BRIDGE")
+            .env_remove("LOVABLE_ASSETS_PROXY");
         for (key, value) in vars {
             child.env(key, value);
         }
@@ -188,6 +216,9 @@ fn shape_case() {
         "plain" => (42, false, false),
         "sandbox" => (44, true, true),
         "sandbox-supabase" => (45, true, true),
+        "sandbox-native-bridge" => (43, true, true),
+        "sandbox-native-both" => (42, true, true),
+        "native-assets" => (41, false, false),
         other => panic!("unknown shape {other}"),
     };
     assert_eq!(evaluated["activePlugins"], plugins, "shape {shape}");
@@ -346,5 +377,34 @@ fn what_the_reader_declines_goes_to_the_engine() {
     assert!(
         reason.contains("vite 8.0.0 installed"),
         "the reason names the package and both versions: {reason}"
+    );
+
+    // A config package version the reader was not taken from: before the
+    // first it accepts, the output is another one's.
+    let dir = tempfile::tempdir().unwrap();
+    let (root, vite) = app(&fixture, dir.path(), package);
+    std::fs::remove_file(root.join("node_modules")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/@lovable.dev/vite-tanstack-config")).unwrap();
+    for entry in std::fs::read_dir(fixture.join("node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() == "@lovable.dev" {
+            continue;
+        }
+        std::os::unix::fs::symlink(
+            entry.path(),
+            root.join("node_modules").join(entry.file_name()),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("node_modules/@lovable.dev/vite-tanstack-config/package.json"),
+        "{ \"name\": \"@lovable.dev/vite-tanstack-config\", \"version\": \"2.27.3\" }\n",
+    )
+    .unwrap();
+    let reason = declined(&root, &vite);
+    assert!(
+        reason.contains("@lovable.dev/vite-tanstack-config 2.27.3 installed")
+            && reason.contains("2.28.0 to 2.30.0"),
+        "the reason names the package, its version and the accepted range: {reason}"
     );
 }
