@@ -60,10 +60,11 @@ const TSCONFIG_PATHS: &str = "6.1.1";
 /// work (the env says so: `LOVABLE_DEV_SERVER_BRIDGE=native`,
 /// `LOVABLE_ASSETS_PROXY=native`). 2.28.0 is the install the template was
 /// taken from; 2.28.1 reads the assets proxy's env when the server starts;
-/// 2.29.0 leaves the dev-server bridge out; 2.30.0 (the parity test's
-/// install) the assets proxy too. The config is otherwise the same. Any
-/// other version goes to the engine.
-const CONFIG_PACKAGE_VERSIONS: [(&str, LeavesOut); 4] = [
+/// 2.29.0 leaves the dev-server bridge out; 2.30.0 the assets proxy too;
+/// 2.30.1 (the parity test's install) adds a plugin to the nitro
+/// environment of a build, nothing to a serve. The config is otherwise the
+/// same. Any other version goes to the engine.
+const CONFIG_PACKAGE_VERSIONS: [(&str, LeavesOut); 5] = [
     (
         "2.28.0",
         LeavesOut {
@@ -87,6 +88,13 @@ const CONFIG_PACKAGE_VERSIONS: [(&str, LeavesOut); 4] = [
     ),
     (
         "2.30.0",
+        LeavesOut {
+            bridge: true,
+            assets_proxy: true,
+        },
+    ),
+    (
+        "2.30.1",
         LeavesOut {
             bridge: true,
             assets_proxy: true,
@@ -1002,6 +1010,7 @@ mod tests {
         let version = leaves_out;
         let (none, both) = (version("2.28.0"), version("2.30.0"));
         assert_eq!(version("2.28.1"), none);
+        assert_eq!(version("2.30.1"), both, "2.30.1 adds to a build only");
         assert_eq!(
             version("2.29.0"),
             LeavesOut {
@@ -1127,16 +1136,17 @@ mod tests {
             "3.0.0",
             "2.28.2",
             "2.29.1",
-            "2.30.0-rc.1",
+            "2.30.2",
+            "2.30.1-rc.1",
             "2.30",
-            "v2.30.0",
+            "v2.30.1",
         ] {
             let reason = pins(&[(CONFIG_PACKAGE, version)]).unwrap_err();
             assert_eq!(
                 reason,
                 format!(
                     "{CONFIG_PACKAGE} {version} installed, \
-                     the template is for 2.28.0, 2.28.1, 2.29.0 or 2.30.0"
+                     the template is for 2.28.0, 2.28.1, 2.29.0, 2.30.0 or 2.30.1"
                 ),
                 "{version}: the reason names the package, its version and the accepted ones"
             );
@@ -1154,7 +1164,7 @@ mod tests {
 
     #[test]
     fn the_other_pins_still_hold_under_an_accepted_config_package_version() {
-        for version in ["2.28.0", "2.30.0"] {
+        for version in ["2.28.0", "2.30.1"] {
             let reason = pins(&[(CONFIG_PACKAGE, version), ("vite", "8.0.0")]).unwrap_err();
             assert_eq!(
                 reason, "vite 8.0.0 installed, the template is for 8.1.7",
@@ -1183,7 +1193,7 @@ mod tests {
         // `read_static` locates before it checks versions, so a missing
         // package is the reason whatever the versions of the rest.
         let dir = tempfile::tempdir().unwrap();
-        install(dir.path(), &[(CONFIG_PACKAGE, "2.30.0"), ("vite", "8.0.0")]);
+        install(dir.path(), &[(CONFIG_PACKAGE, "2.30.1"), ("vite", "8.0.0")]);
         std::fs::remove_dir_all(dir.path().join("node_modules/@tailwindcss/vite")).unwrap();
         let missing = |root: &Path| Packages::locate(root).map(|_| ()).unwrap_err();
         assert_eq!(missing(dir.path()), "@tailwindcss/vite not installed");
