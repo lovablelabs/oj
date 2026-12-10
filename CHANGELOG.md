@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.12] - 2026-12-10
+
 ### Added
 
 - The Rust reader of a literal `vite.config` (a dev boot with no JS engine) reads the shapes a plain React app's config takes: a function of the config env (`({ mode, command }) => ({...})`, as `defineConfig`'s argument or bare, an expression or a block returning the object), a plugin behind a guard on `mode` or `command` (`mode === "development" && componentTagger()`), a plugin list ending in `.filter(Boolean)`, `server.hmr.overlay` and `resolve.dedupe`. `lovable-tagger`'s `componentTagger()` is one of oj's own plugins: listed in a development serve it turns oj's source tags on and is not hosted, as TanStack Devtools' source tags plugin, so an app whose config lists `react()` and it starts no plugin host. The reader accepts the Vite and plugin-react versions its parity test has proved equal (vite 8.3.5 and 8.3.8, plugin-react 6.0.5 and 6.1.2) and says which versions it is for when another is installed.
