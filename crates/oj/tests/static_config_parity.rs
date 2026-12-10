@@ -4,25 +4,38 @@
 //! oj reads a literal vite.config in Rust (oj_server's static_config) instead
 //! of evaluating it with Vite on a JS engine. Its output must equal the
 //! engine's, field for field, or a boot without an engine serves a different
-//! config. Runs against e2e/fixtures/stylex-app's installed Vite,
-//! `@vitejs/plugin-react` and `@stylexjs/unplugin` (`npm ci` there); skips
+//! config. //! Runs against e2e/fixtures/stylex-app's installed Vite,
+//! `@vitejs/plugin-react` and `@stylexjs/unplugin`, and against
+//! e2e/fixtures/classic-app's (another Vite and plugin-react, and
+//! `lovable-tagger`) for the shapes that need it (`npm ci` in each); skips
 //! without them unless `OJ_REQUIRE_FIXTURES` is set.
 
 use std::path::{Path, PathBuf};
 
 fn fixture() -> Option<PathBuf> {
+    installed("stylex-app", "vite")
+}
+
+/// The classic fixture: the toolchain of a plain React app (vite 8.3.8,
+/// plugin-react 6.0.5) and `lovable-tagger`.
+fn classic_fixture() -> Option<PathBuf> {
+    installed("classic-app", "lovable-tagger")
+}
+
+fn installed(name: &str, package: &str) -> Option<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../e2e/fixtures/stylex-app")
+        .join("../../e2e/fixtures")
+        .join(name)
         .canonicalize()
         .unwrap();
-    if dir.join("node_modules/vite").is_dir() {
+    if dir.join("node_modules").join(package).is_dir() {
         return Some(dir);
     }
     assert!(
         std::env::var_os("OJ_REQUIRE_FIXTURES").is_none(),
-        "OJ_REQUIRE_FIXTURES is set but the stylex-app fixture is not installed"
+        "OJ_REQUIRE_FIXTURES is set but the {name} fixture is not installed"
     );
-    eprintln!("skipping: npm ci --prefix e2e/fixtures/stylex-app");
+    eprintln!("skipping: npm ci --prefix e2e/fixtures/{name}");
     None
 }
 
@@ -136,6 +149,93 @@ export default {
     ),
 ];
 
+/// The shapes a plain React app's config takes (the Lovable template's
+/// among them): a function of the config env, a guard on `mode` or
+/// `command` before a plugin, `.filter(Boolean)`, `componentTagger()`,
+/// `server.hmr.overlay`, `resolve.dedupe`. On the classic fixture, which
+/// has `lovable-tagger`.
+const CLASSIC_CONFIGS: &[(&str, &str, &str)] = &[
+    (
+        "the Lovable template: a function of mode, the tagger in development, filter(Boolean), hmr overlay, dedupe",
+        "vite.config.ts",
+        r#"import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import path from "path";
+import { componentTagger } from "lovable-tagger";
+
+// https://vitejs.dev/config/
+export default defineConfig(({ mode }) => ({
+  server: {
+    host: "::",
+    port: 8080,
+    hmr: {
+      overlay: false,
+    },
+  },
+  plugins: [react(), mode === "development" && componentTagger()].filter(Boolean),
+  resolve: {
+    alias: {
+      "@": path.resolve(__dirname, "./src"),
+    },
+    dedupe: ["react", "react-dom", "react/jsx-runtime", "react/jsx-dev-runtime", "@tanstack/react-query", "@tanstack/query-core"],
+  },
+}));
+"#,
+    ),
+    (
+        "a block body, a command guard, no filter, both env names",
+        "vite.config.ts",
+        r#"import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import { componentTagger } from "lovable-tagger";
+export default defineConfig(({ command, mode }) => {
+  return {
+    plugins: [mode !== "production" && react(), command === "serve" && componentTagger()],
+    server: { hmr: { overlay: true } },
+  };
+});
+"#,
+    ),
+    (
+        "a guard that does not hold leaves the tagger out",
+        "vite.config.mjs",
+        r#"import react from "@vitejs/plugin-react";
+import { componentTagger } from "lovable-tagger";
+export default ({ mode }) => ({
+  plugins: [react(), mode === "production" && componentTagger()].filter(Boolean),
+});
+"#,
+    ),
+    (
+        "the tagger unguarded in a plain object, an empty dedupe",
+        "vite.config.mjs",
+        r#"import react from "@vitejs/plugin-react";
+import { componentTagger } from "lovable-tagger";
+export default { plugins: [react(), componentTagger()], resolve: { dedupe: [] } };
+"#,
+    ),
+    (
+        "a function of nothing",
+        "vite.config.ts",
+        r#"import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import { componentTagger } from "lovable-tagger";
+export default defineConfig(() => ({ plugins: [react(), componentTagger()] }));
+"#,
+    ),
+    (
+        "loose equality with the literal first, a renamed import",
+        "vite.config.mjs",
+        r#"import react from "@vitejs/plugin-react";
+import { componentTagger as tag } from "lovable-tagger";
+export default ({ mode, command }) => ({
+  plugins: [("build" != command) && react(), ("development" == mode) && tag()],
+  resolve: { dedupe: ["react"] },
+});
+"#,
+    ),
+];
+
 #[test]
 fn literal_configs_read_in_rust_equal_the_engine_evaluation() {
     let Some(fixture) = fixture() else {
@@ -148,6 +248,76 @@ fn literal_configs_read_in_rust_equal_the_engine_evaluation() {
         let (read, evaluated) = both(&root, &vite);
         let read = read.unwrap_or_else(|| panic!("{name}: Rust declined the config"));
         assert_eq!(read, evaluated, "{name}");
+    }
+}
+
+/// The classic shapes, read and evaluated on the classic fixture; the
+/// tagger's presence in the serve decides `sourceTags`, as the engine's
+/// count of what it ignores does.
+#[test]
+fn classic_configs_read_in_rust_equal_the_engine_evaluation() {
+    let Some(fixture) = classic_fixture() else {
+        return;
+    };
+    oj_server::plugins::engine_jobs_via_subprocess(PathBuf::from(env!("CARGO_BIN_EXE_oj")));
+    for (name, file, config) in CLASSIC_CONFIGS {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, vite) = app(&fixture, dir.path(), file, config);
+        let declined = oj_server::plugins::static_extraction_declined(&root, &vite);
+        let (read, evaluated) = both(&root, &vite);
+        let read = read.unwrap_or_else(|| panic!("{name}: Rust declined the config: {declined:?}"));
+        assert_eq!(read, evaluated, "{name}");
+        let tagged = !name.contains("does not hold");
+        assert_eq!(
+            read["sourceTags"],
+            if tagged {
+                serde_json::json!({ "ignoreReactThree": false })
+            } else {
+                serde_json::Value::Null
+            },
+            "{name}: source tags follow the tagger"
+        );
+        assert_eq!(
+            read["activePlugins"], 0,
+            "{name}: no plugin is left to host"
+        );
+    }
+}
+
+/// The reader's one template serves every Vite and plugin-react version it
+/// accepts: the engine's output for a config is the same on the stylex
+/// fixture (vite 8.3.5, plugin-react 6.1.2) and the classic one (8.3.8,
+/// 6.0.5), the fixture's own path apart, and the reader reads both.
+#[test]
+fn the_engine_reads_the_same_values_under_every_accepted_toolchain() {
+    let (Some(stylex), Some(classic)) = (fixture(), classic_fixture()) else {
+        return;
+    };
+    oj_server::plugins::engine_jobs_via_subprocess(PathBuf::from(env!("CARGO_BIN_EXE_oj")));
+    let shared: Vec<_> = CONFIGS
+        .iter()
+        .filter(|(_, _, config)| !config.contains("stylex"))
+        .collect();
+    assert!(shared.len() >= 2, "react-only configs to compare");
+    for (name, file, config) in shared {
+        let mut outputs = Vec::new();
+        for fixture in [&stylex, &classic] {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, vite) = app(fixture, dir.path(), file, config);
+            let (read, evaluated) = both(&root, &vite);
+            assert_eq!(
+                read.as_ref(),
+                Some(&evaluated),
+                "{name} on {}",
+                fixture.display()
+            );
+            let text = serde_json::to_string_pretty(&evaluated).unwrap();
+            outputs.push(
+                text.replace(root.to_str().unwrap(), "<root>")
+                    .replace(fixture.to_str().unwrap(), "<fixture>"),
+            );
+        }
+        assert_eq!(outputs[0], outputs[1], "{name}: the toolchains differ");
     }
 }
 
@@ -582,6 +752,14 @@ fn another_vite_version_goes_to_the_engine() {
         "the template's own version is read"
     );
     assert!(
+        with_vite("8.3.8").is_some(),
+        "a version the parity test proved equal is read"
+    );
+    assert!(
+        with_vite("8.3.9").is_none(),
+        "a patch the parity test has not run must go to the engine"
+    );
+    assert!(
         with_vite("8.0.0").is_none(),
         "Vite 8.0 must go to the engine"
     );
@@ -597,8 +775,30 @@ fn configs_outside_the_literal_shape_go_to_the_engine() {
     let declined = [
         "import react from \"@vitejs/plugin-react\";\nexport default { plugins: [react()], server: { host: true } };\n",
         "import react from \"@vitejs/plugin-react\";\nexport default { plugins: [react(), { name: \"mine\" }] };\n",
-        "import react from \"@vitejs/plugin-react\";\nexport default ({ mode }) => ({ plugins: [react()] });\n",
         "import react from \"@vitejs/plugin-react\";\nexport default { plugins: [react()], server: { port: Number(process.env.PORT) } };\n",
+        // A function config beyond `({ mode, command }) => object`: the env used
+        // elsewhere, another parameter, a default, a rest, async, a statement.
+        "import react from \"@vitejs/plugin-react\";\nexport default ({ mode }) => ({ plugins: [react()], define: { M: JSON.stringify(mode) } });\n",
+        "import react from \"@vitejs/plugin-react\";\nexport default (env) => ({ plugins: [react()] });\n",
+        "import react from \"@vitejs/plugin-react\";\nexport default ({ mode = \"development\" }) => ({ plugins: [react()] });\n",
+        "import react from \"@vitejs/plugin-react\";\nexport default ({ mode, ...rest }) => ({ plugins: [react()] });\n",
+        "import react from \"@vitejs/plugin-react\";\nexport default async ({ mode }) => ({ plugins: [react()] });\n",
+        "import react from \"@vitejs/plugin-react\";\nexport default ({ mode }) => { const extra = []; return { plugins: [react(), ...extra] }; };\n",
+        "import react from \"@vitejs/plugin-react\";\nexport default ({ isSsrBuild }) => ({ plugins: [react()] });\n",
+        // A guard on anything but a string compared with mode or command, or
+        // a filter that is not Boolean.
+        "import react from \"@vitejs/plugin-react\";\nexport default ({ mode }) => ({ plugins: [mode && react()] });\n",
+        "import react from \"@vitejs/plugin-react\";\nexport default ({ mode }) => ({ plugins: [mode === \"development\" || react()] });\n",
+        "import react from \"@vitejs/plugin-react\";\nexport default ({ mode }) => ({ plugins: [process.env.TAG === \"1\" && react()] });\n",
+        "import react from \"@vitejs/plugin-react\";\nexport default ({ mode }) => ({ plugins: [mode === process.env.MODE && react()] });\n",
+        "import react from \"@vitejs/plugin-react\";\nexport default { plugins: [react()].filter((p) => p) };\n",
+        "import react from \"@vitejs/plugin-react\";\nexport default { plugins: [react()].filter(Boolean, this) };\n",
+        // hmr options the client would see, or an hmr that is off.
+        "import react from \"@vitejs/plugin-react\";\nexport default { plugins: [react()], server: { hmr: { port: 24678 } } };\n",
+        "import react from \"@vitejs/plugin-react\";\nexport default { plugins: [react()], server: { hmr: false } };\n",
+        // dedupe that is not a list of strings.
+        "import react from \"@vitejs/plugin-react\";\nexport default { plugins: [react()], resolve: { dedupe: [\"react\", 1] } };\n",
+        "import react from \"@vitejs/plugin-react\";\nexport default { plugins: [react()], resolve: { dedupe: \"react\" } };\n",
         "import react from \"@vitejs/plugin-react\";\nconsole.log(1);\nexport default { plugins: [react()] };\n",
         "import stylex from \"@stylexjs/unplugin\";\nexport default { plugins: [stylex.vite()] };\n",
         "import react from \"@vitejs/plugin-react\";\nexport default { plugins: [react({ babel: {} })] };\n",

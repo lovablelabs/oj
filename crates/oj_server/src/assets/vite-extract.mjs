@@ -14,6 +14,7 @@ import {
   startRouterGenerator,
 } from "./vite-config-node.mjs";
 import {
+  LOVABLE_TAGGER_PLUGIN,
   OJ_NATIVE_PLUGIN_NAMES,
   OJ_UNSUPPORTED_PLUGIN_NAMES,
   flattenPlugins,
@@ -2263,12 +2264,15 @@ async function hasEditorHmrGate(raw) {
 // development serve (its `apply`): whether a file that uses react-three-fiber
 // is left alone, asked by running its transform on such a file (an editor's
 // config lists those files in `ignore.files` with a matcher of its own, which
-// no option names). null: no such plugin, or not a development serve.
+// no option names). lovable-tagger listed (`LOVABLE_TAGGER_PLUGIN`) ignores
+// nothing: it is not asked. null: no such plugin, or not a development serve.
 async function sourceTagsOf(raw) {
   if (command !== "serve" || !raw) return null;
   let plugin;
   try {
-    plugin = (await flattenPlugins(raw.plugins)).find(isSourceTagsPlugin);
+    const plugins = await flattenPlugins(raw.plugins);
+    if (plugins.some((p) => p && p.name === LOVABLE_TAGGER_PLUGIN)) return { ignoreReactThree: false };
+    plugin = plugins.find(isSourceTagsPlugin);
   } catch {
     return null;
   }

@@ -359,6 +359,11 @@ impl Server {
         self.output.lock().unwrap().clone()
     }
 
+    /// The server process id.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
