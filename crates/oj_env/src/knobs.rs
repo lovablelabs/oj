@@ -56,8 +56,9 @@ pub struct Knobs {
     /// `OJ_ASSETS_ORIGIN`, when not blank: the origin (`https://host`) that
     /// serves the project's uploaded assets, which `oj dev` forwards to it.
     /// Else `LOVABLE_PREVIEW_HOST`, the host a Lovable sandbox names, over
-    /// https (a value with a scheme is no host and is ignored), as the hmr
-    /// gate reads `LOVABLE_DEV_SERVER` beside `OJ_HMR_GATE`.
+    /// https (a value that carries a scheme is taken as it is, so one that
+    /// is no URL is reported, not dropped), as the hmr gate reads
+    /// `LOVABLE_DEV_SERVER` beside `OJ_HMR_GATE`.
     pub assets_origin: Option<String>,
     /// `OJ_ASSETS_TOKEN`, else `LOVABLE_PREVIEW_TOKEN`, when not blank: the
     /// token that forward carries.
@@ -144,9 +145,13 @@ impl Knobs {
                 .map(PathBuf::from),
             hmr_gate: one_or_true("OJ_HMR_GATE") || one_or_true("LOVABLE_DEV_SERVER"),
             assets_origin: non_blank("OJ_ASSETS_ORIGIN").or_else(|| {
-                non_blank("LOVABLE_PREVIEW_HOST")
-                    .filter(|host| !host.contains("://"))
-                    .map(|host| format!("https://{host}"))
+                non_blank("LOVABLE_PREVIEW_HOST").map(|host| {
+                    if host.contains("://") {
+                        host
+                    } else {
+                        format!("https://{host}")
+                    }
+                })
             }),
             assets_token: non_blank("OJ_ASSETS_TOKEN")
                 .or_else(|| non_blank("LOVABLE_PREVIEW_TOKEN")),
@@ -290,8 +295,9 @@ mod tests {
             Some("tok".into())
         );
         assert_eq!(knobs(&[("OJ_ASSETS_TOKEN", "")]).assets_token, None);
-        // The sandbox's own names stand in, the host as an https origin and
-        // nothing else (a scheme makes it no host); oj's names win over them.
+        // The sandbox's own names stand in, the host as an https origin; a
+        // value with a scheme goes as written (the server judges it); oj's
+        // names win over them.
         assert_eq!(
             knobs(&[("LOVABLE_PREVIEW_HOST", " id-preview--p.lovable.app ")]).assets_origin,
             Some("https://id-preview--p.lovable.app".into())
@@ -301,8 +307,8 @@ mod tests {
             Some("https://p.lovable.app:8443".into())
         );
         assert_eq!(
-            knobs(&[("LOVABLE_PREVIEW_HOST", "http://127.0.0.1:9")]).assets_origin,
-            None
+            knobs(&[("LOVABLE_PREVIEW_HOST", "ftp://p.lovable.app")]).assets_origin,
+            Some("ftp://p.lovable.app".into())
         );
         assert_eq!(knobs(&[("LOVABLE_PREVIEW_HOST", " ")]).assets_origin, None);
         assert_eq!(

@@ -18,12 +18,21 @@ use tower::util::ServiceExt;
 use crate::{App, Server, INDEX_HTML};
 
 /// What the upstream saw of one request.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 struct Seen {
     method: String,
     url: String,
     host: Option<String>,
     cookie: Option<String>,
+    /// The browser's conditional, range and encoding headers, and its
+    /// referer: forwarded as the plugin forwarded them.
+    range: Option<String>,
+    if_none_match: Option<String>,
+    accept_encoding: Option<String>,
+    referer: Option<String>,
+    /// Never forwarded: the forward sends no body.
+    content_length: Option<String>,
+    transfer_encoding: Option<String>,
 }
 
 type Log = Arc<Mutex<Vec<Seen>>>;
@@ -51,6 +60,12 @@ async fn upstream(
                 url: req.uri().to_string(),
                 host: header("host"),
                 cookie: header("cookie"),
+                range: header("range"),
+                if_none_match: header("if-none-match"),
+                accept_encoding: header("accept-encoding"),
+                referer: header("referer"),
+                content_length: header("content-length"),
+                transfer_encoding: header("transfer-encoding"),
             });
             respond(count.fetch_add(1, Ordering::SeqCst))
         }
@@ -125,6 +140,11 @@ where
 
 /// Reads the request head off `stream` (the forward sends no body).
 async fn read_head(stream: &mut tokio::net::TcpStream) {
+    read_head_text(stream).await;
+}
+
+/// [`read_head`], giving the head's text.
+async fn read_head_text(stream: &mut tokio::net::TcpStream) -> String {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     while !buf.ends_with(b"\r\n\r\n") {
@@ -133,6 +153,7 @@ async fn read_head(stream: &mut tokio::net::TcpStream) {
         }
         buf.push(byte[0]);
     }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// The response to an asset request as the router gives it, body unread.
@@ -174,6 +195,7 @@ async fn an_asset_request_reaches_the_preview_host_with_the_token_and_no_cookie(
             url: "/__l5e/assets-v1/abc/logo.webp?width=64&__lovable_token=tok".into(),
             host: Some(format!("127.0.0.1:{port}")),
             cookie: None,
+            ..Default::default()
         }]
     );
 }
@@ -285,12 +307,9 @@ async fn a_gateway_error_that_persists_is_answered_as_sent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreachable_preview_host_answers_502_not_index_html() {
-    // A port nothing listens on.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    // Port 1: nothing listens there, and no test's upstream can take it.
     let app = App::new(&files());
-    let server = forwarding(&app, port).await;
+    let server = forwarding(&app, 1).await;
     let res = server.get("/__l5e/assets-v1/abc/logo.webp").await;
     assert_eq!(res.status, 502);
     assert!(!res.body.contains("<!doctype html>"), "{}", res.body);
@@ -386,8 +405,8 @@ async fn a_not_modified_passes_through() {
     assert_eq!(res.headers.get(header::ETAG).unwrap(), "\"v1\"");
 }
 
-// A token the page's URL carried is replaced by the sandbox's, the other
-// parameters kept, as the plugin's `URLSearchParams.set` did.
+// A token the page's URL carried is replaced where it stood by the sandbox's,
+// the other parameters kept, as the plugin's `URLSearchParams.set` did.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_in_the_page_s_url_is_replaced() {
     let log: Log = Arc::default();
@@ -400,7 +419,7 @@ async fn a_token_in_the_page_s_url_is_replaced() {
     assert_eq!(res.status, 200);
     assert_eq!(
         log.lock().unwrap()[0].url,
-        "/__l5e/assets-v1/abc/logo.webp?w=1&__lovable_token=tok"
+        "/__l5e/assets-v1/abc/logo.webp?__lovable_token=tok&w=1"
     );
 }
 
@@ -457,10 +476,11 @@ async fn a_preview_host_that_never_answers_is_retried_then_502() {
     let res = server.get("/__l5e/assets-v1/abc/logo.webp").await;
     assert_eq!(res.status, 502);
     assert_eq!(accepted.load(Ordering::SeqCst), 3, "two retries");
+    // Three waits of 200 ms, and the 200 ms and 600 ms before the retries.
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
+        elapsed >= Duration::from_millis(1400) && elapsed < Duration::from_secs(5),
+        "{elapsed:?}"
     );
 }
 
@@ -541,4 +561,136 @@ async fn a_body_that_stalls_upstream_ends_the_response() {
     .expect("the body ends");
     assert!(body.is_err(), "{body:?}");
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+// The browser's conditional, range and encoding headers and its referer go
+// upstream, as the plugin forwarded them; a body's framing headers do not,
+// since the forward sends none. A 206 comes back with its range.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_browser_s_request_headers_go_upstream_but_a_body_s_framing_does_not() {
+    let log: Log = Arc::default();
+    let port = upstream(Arc::clone(&log), |_| {
+        axum::response::Response::builder()
+            .status(206)
+            .header(header::CONTENT_RANGE, "bytes 0-1/4")
+            .body(Body::from("WE"))
+            .unwrap()
+    })
+    .await;
+    let app = App::new(&files());
+    let server = forwarding(&app, port).await;
+    let res = server
+        .request(
+            Request::get("/__l5e/assets-v1/abc/logo.webp")
+                .header(header::RANGE, "bytes=0-1")
+                .header(header::IF_NONE_MATCH, "\"v1\"")
+                .header(header::ACCEPT_ENCODING, "gzip, br")
+                .header(header::REFERER, "http://localhost:8080/")
+                .header(header::CONTENT_LENGTH, "3")
+                .body(Body::from("abc"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!((res.status, res.body.as_str()), (206, "WE"));
+    assert_eq!(
+        res.headers.get(header::CONTENT_RANGE).unwrap(),
+        "bytes 0-1/4"
+    );
+    let seen = &log.lock().unwrap()[0];
+    assert_eq!(seen.range.as_deref(), Some("bytes=0-1"));
+    assert_eq!(seen.if_none_match.as_deref(), Some("\"v1\""));
+    assert_eq!(seen.accept_encoding.as_deref(), Some("gzip, br"));
+    assert_eq!(seen.referer.as_deref(), Some("http://localhost:8080/"));
+    assert_eq!(seen.content_length, None);
+    assert_eq!(seen.transfer_encoding, None);
+}
+
+// A conditional request is answered by the preview host, which sees the
+// browser's validator: 304 on a match, the asset otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conditional_request_reaches_the_preview_host_with_its_validator() {
+    let (port, _) = raw_upstream(|mut stream, _| async move {
+        let head = read_head_text(&mut stream).await;
+        let reply = if head.to_ascii_lowercase().contains("if-none-match: \"v1\"") {
+            "HTTP/1.1 304 Not Modified\r\netag: \"v1\"\r\n\r\n".to_string()
+        } else {
+            "HTTP/1.1 200 OK\r\netag: \"v1\"\r\ncontent-length: 4\r\n\r\nWEBP".to_string()
+        };
+        let _ = stream.write_all(reply.as_bytes()).await;
+    })
+    .await;
+    let app = App::new(&files());
+    let server = forwarding(&app, port).await;
+    let fresh = server.get("/__l5e/assets-v1/abc/logo.webp").await;
+    assert_eq!((fresh.status, fresh.body.as_str()), (200, "WEBP"));
+    let cached = server
+        .request(
+            Request::get("/__l5e/assets-v1/abc/logo.webp")
+                .header(header::IF_NONE_MATCH, "\"v1\"")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!((cached.status, cached.body.as_str()), (304, ""));
+}
+
+// Any answer carrying `Location` is a redirect for the forward (201, 300
+// too), as for the plugin: 401 and nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn any_status_with_a_location_is_answered_401() {
+    for code in [201u16, 300, 307] {
+        let log: Log = Arc::default();
+        let port = upstream(Arc::clone(&log), move |_| {
+            axum::response::Response::builder()
+                .status(code)
+                .header(header::LOCATION, "/x?__lovable_token=tok")
+                .body(Body::from("created"))
+                .unwrap()
+        })
+        .await;
+        let app = App::new(&files());
+        let server = forwarding(&app, port).await;
+        let res = server.get("/__l5e/assets-v1/abc/logo.webp").await;
+        assert_eq!((res.status, res.body.as_str()), (401, ""), "{code}");
+        assert!(res.headers.get(header::LOCATION).is_none(), "{code}");
+    }
+}
+
+// A 500 is the preview host's answer, relayed at once; a gateway status on
+// the last attempt is relayed with its body; a second retry can succeed.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_gateway_statuses_are_retried_and_the_last_is_relayed_whole() {
+    let log: Log = Arc::default();
+    let port = upstream(Arc::clone(&log), |_| status(500)).await;
+    let app = App::new(&files());
+    let server = forwarding(&app, port).await;
+    assert_eq!(
+        server.get("/__l5e/assets-v1/abc/logo.webp").await.status,
+        500
+    );
+    assert_eq!(log.lock().unwrap().len(), 1, "no retry on a 500");
+
+    let log: Log = Arc::default();
+    let port = upstream(Arc::clone(&log), |_| {
+        axum::response::Response::builder()
+            .status(503)
+            .body(Body::from("busy"))
+            .unwrap()
+    })
+    .await;
+    let server = forwarding(&app, port).await;
+    let res = server.get("/__l5e/assets-v1/abc/logo.webp").await;
+    assert_eq!((res.status, res.body.as_str()), (503, "busy"));
+    assert_eq!(log.lock().unwrap().len(), 3);
+
+    let log: Log = Arc::default();
+    let port = upstream(
+        Arc::clone(&log),
+        |n| if n < 2 { status(502) } else { webp() },
+    )
+    .await;
+    let server = forwarding(&app, port).await;
+    let res = server.get("/__l5e/assets-v1/abc/logo.webp").await;
+    assert_eq!((res.status, res.body.as_str()), (200, "WEBP"));
+    assert_eq!(log.lock().unwrap().len(), 3, "the second retry succeeded");
 }

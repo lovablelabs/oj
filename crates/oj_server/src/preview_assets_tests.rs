@@ -58,8 +58,8 @@ fn an_encoded_dot_segment_resolves_off_the_route_too() {
     );
 }
 
-// `URLSearchParams.set`: a token the page's URL carried is replaced, the
-// other parameters kept in their order.
+// `URLSearchParams.set`: a token the page's URL carried is replaced where
+// it stood, any other dropped, the other parameters kept in their order.
 #[test]
 fn a_token_the_url_carried_is_replaced_by_the_sandbox_s() {
     assert_eq!(
@@ -69,7 +69,17 @@ fn a_token_the_url_carried_is_replaced_by_the_sandbox_s() {
         )
         .as_deref(),
         Some(
-            "https://id-preview--p.example.test/__l5e/assets-v1/abc/x.png?w=1&__lovable_token=tok"
+            "https://id-preview--p.example.test/__l5e/assets-v1/abc/x.png?__lovable_token=tok&w=1"
+        )
+    );
+    assert_eq!(
+        upstream(
+            "/__l5e/assets-v1/abc/x.png?w=1&__lovable_token=old&h=2&__lovable_token=older",
+            Some("tok")
+        )
+        .as_deref(),
+        Some(
+            "https://id-preview--p.example.test/__l5e/assets-v1/abc/x.png?w=1&__lovable_token=tok&h=2"
         )
     );
     // Without a token of its own the forward sends the URL as it came.
@@ -117,4 +127,52 @@ fn the_knobs_give_an_origin_only_for_an_http_url() {
     assert_eq!(assets.idle_timeout, super::IDLE_TIMEOUT);
     assert!(with("http://127.0.0.1:9").is_some());
     assert!(super::PreviewAssets::from_knobs(&oj_env::Knobs::default()).is_none());
+}
+
+// The query goes as `URLSearchParams` serialized it with a token (the
+// plugin's `parsed.search` after `set`), and as written without one; a
+// bare `?` is no query either way.
+#[test]
+fn the_query_is_serialized_as_the_plugin_s_was() {
+    let base = "https://id-preview--p.example.test/__l5e/assets-v1/abc/x.png";
+    for (written, with_token) in [
+        ("w=64", "w=64&__lovable_token=tok"),
+        ("a=1%20b", "a=1+b&__lovable_token=tok"),
+        ("a=1+b", "a=1+b&__lovable_token=tok"),
+        ("a=%2B%26%3D", "a=%2B%26%3D&__lovable_token=tok"),
+        ("x=", "x=&__lovable_token=tok"),
+        ("x", "x=&__lovable_token=tok"),
+        ("b=2&a=1&b=3", "b=2&a=1&b=3&__lovable_token=tok"),
+        ("n=%C3%A9", "n=%C3%A9&__lovable_token=tok"),
+        ("n=\u{e9}", "n=%C3%A9&__lovable_token=tok"),
+        ("s=a;b", "s=a%3Bb&__lovable_token=tok"),
+        ("p=100%25", "p=100%25&__lovable_token=tok"),
+        ("q='\"<>[]", "q=%27%22%3C%3E%5B%5D&__lovable_token=tok"),
+        ("q=~!*()", "q=%7E%21*%28%29&__lovable_token=tok"),
+    ] {
+        let path = format!("/__l5e/assets-v1/abc/x.png?{written}");
+        assert_eq!(
+            upstream(&path, Some("tok")).as_deref(),
+            Some(format!("{base}?{with_token}").as_str()),
+            "{written} with a token"
+        );
+        let verbatim = reqwest::Url::parse(&format!("http://x{path}"))
+            .unwrap()
+            .query()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            upstream(&path, None).as_deref(),
+            Some(format!("{base}?{verbatim}").as_str()),
+            "{written} without a token"
+        );
+    }
+    assert_eq!(
+        upstream("/__l5e/assets-v1/abc/x.png?", None).as_deref(),
+        Some(base)
+    );
+    assert_eq!(
+        upstream("/__l5e/assets-v1/abc/x.png?", Some("tok")).as_deref(),
+        Some(format!("{base}?__lovable_token=tok").as_str())
+    );
 }

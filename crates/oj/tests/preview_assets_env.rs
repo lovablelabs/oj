@@ -152,9 +152,8 @@ fn the_sandbox_s_names_switch_the_forward_on_over_https() {
 // cannot be reached, and never the token.
 #[test]
 fn the_token_never_reaches_the_log() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed = listener.local_addr().unwrap().port();
-    drop(listener);
+    // Port 1: nothing listens there, and no test's upstream can take it.
+    let closed = 1;
     let root = plain_app("token-log");
     let server = Server::oj_dev_with(
         &root,
@@ -169,7 +168,61 @@ fn the_token_never_reaches_the_log() {
         server.logs("preview asset /__l5e/assets-v1/abc/logo.webp -> 127.0.0.1 failed"),
         "{output}"
     );
+    // With its cause, as the plugin's log line had it.
+    assert!(output.contains("refused"), "{output}");
     assert!(!output.contains("sekret"), "{output}");
+}
+
+// A sandbox host value that carries a scheme goes as written: an https one
+// is the same origin, anything else is reported at boot, not dropped.
+#[test]
+fn a_sandbox_host_with_a_scheme_is_judged_as_an_origin() {
+    let root = plain_app("scheme-host");
+    let server = Server::oj_dev_with(&root, &[("LOVABLE_PREVIEW_HOST", "ftp://p.example.test")]);
+    let (status, body) = asset(&server);
+    assert_ne!(status, 502, "{body}");
+    assert!(
+        server
+            .output()
+            .contains("the assets origin \"ftp://p.example.test\" is not an http(s) URL"),
+        "{}",
+        server.output()
+    );
+
+    let (up, accepted) = upstream();
+    let root = plain_app("https-host");
+    let server = Server::oj_dev_with(
+        &root,
+        &[("LOVABLE_PREVIEW_HOST", &format!("https://127.0.0.1:{up}"))],
+    );
+    assert_eq!(
+        asset(&server).0,
+        502,
+        "a plain socket refuses the TLS handshake"
+    );
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+// HEAD over a real socket: the preview host's headers, no body.
+#[test]
+fn a_head_request_over_the_wire_has_the_headers_and_no_body() {
+    let (up, _) = upstream();
+    let root = plain_app("head-wire");
+    let server = Server::oj_dev_with(
+        &root,
+        &[("OJ_ASSETS_ORIGIN", &format!("http://127.0.0.1:{up}"))],
+    );
+    let (status, headers, body) = server.fetch("HEAD", "/__l5e/assets-v1/abc/logo.webp", &[]);
+    assert_eq!(status, 200);
+    assert!(body.is_empty(), "{body:?}");
+    let length = headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .map(|(_, value)| value.as_str());
+    let expected = "UP:/__l5e/assets-v1/abc/logo.webp;cookie=none"
+        .len()
+        .to_string();
+    assert_eq!(length, Some(expected.as_str()), "{headers:?}");
 }
 
 // An origin that is not an http(s) URL is said once at boot; nothing is

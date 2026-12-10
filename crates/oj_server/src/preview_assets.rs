@@ -82,12 +82,21 @@ fn request_header_dropped(name: &header::HeaderName) -> bool {
     )
 }
 
-/// Not relayed to the browser: connection-level headers and the preview
-/// host's cookies.
+/// Not relayed to the browser: connection-level headers (the plugin's list,
+/// less `content-length`, which holds since the body is relayed as sent) and
+/// the preview host's cookies.
 fn response_header_dropped(name: &header::HeaderName) -> bool {
     matches!(
         name.as_str(),
-        "connection" | "keep-alive" | "transfer-encoding" | "upgrade" | "set-cookie"
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "set-cookie"
     )
 }
 
@@ -113,19 +122,29 @@ pub(crate) fn upstream_url(
     }
     let mut url = origin.clone();
     url.set_path(resolved.path());
-    url.set_query(resolved.query());
+    // A bare `?` is no query (`parsed.search` was "").
+    url.set_query(resolved.query().filter(|q| !q.is_empty()));
     if let Some(token) = token {
-        // The sandbox's token, in place of one the page's URL carried, as
-        // `URLSearchParams.set` replaced it.
-        let kept: Vec<(String, String)> = resolved
-            .query_pairs()
-            .filter(|(name, _)| name != TOKEN_PARAM)
-            .map(|(name, value)| (name.into_owned(), value.into_owned()))
-            .collect();
+        // The sandbox's token as `URLSearchParams.set` put it: in the place
+        // of the first one the page's URL carried, any other dropped, else
+        // appended; the other pairs re-serialized as that did.
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut placed = false;
+        for (name, value) in resolved.query_pairs() {
+            if name == TOKEN_PARAM {
+                if !placed {
+                    pairs.push((TOKEN_PARAM.into(), token.into()));
+                    placed = true;
+                }
+                continue;
+            }
+            pairs.push((name.into_owned(), value.into_owned()));
+        }
+        if !placed {
+            pairs.push((TOKEN_PARAM.into(), token.into()));
+        }
         url.set_query(None);
-        let mut pairs = url.query_pairs_mut();
-        pairs.extend_pairs(kept);
-        pairs.append_pair(TOKEN_PARAM, token);
+        url.query_pairs_mut().extend_pairs(pairs);
     }
     Some(url)
 }
@@ -192,10 +211,8 @@ async fn forward(
             .send();
         let upstream = match tokio::time::timeout(idle_timeout, sent).await {
             Ok(Ok(upstream)) => upstream,
-            // Without the URL: reqwest's text carries it, token included,
-            // and this ends up in the dev server's log.
             Ok(Err(e)) => {
-                last_error = e.without_url().to_string();
+                last_error = describe(e);
                 continue;
             }
             Err(_) => {
@@ -235,6 +252,21 @@ async fn forward(
     StatusCode::BAD_GATEWAY.into_response()
 }
 
+/// A request error with its causes ("error sending request: tcp connect
+/// error: Connection refused"), without the URL reqwest's own text carries:
+/// it is the request's, token included, and this goes to the dev server's log.
+fn describe(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut text = error.to_string();
+    let mut cause = std::error::Error::source(&error);
+    while let Some(c) = cause {
+        text.push_str(": ");
+        text.push_str(&c.to_string());
+        cause = c.source();
+    }
+    text
+}
+
 /// The upstream body, ended with an error when no chunk arrives for
 /// `idle_timeout` or the upstream breaks off: an upstream that stalls
 /// mid-body must end the browser's response rather than leave it open. Said
@@ -255,7 +287,7 @@ fn idle_limited(
             let mut stream = stream?;
             match tokio::time::timeout(idle_timeout, stream.next()).await {
                 Ok(Some(Ok(chunk))) => Some((Ok(chunk), Some(stream))),
-                Ok(Some(Err(e))) => Some((Err(broke_off(e.without_url().to_string())), None)),
+                Ok(Some(Err(e))) => Some((Err(broke_off(describe(e))), None)),
                 Ok(None) => None,
                 Err(_) => Some((
                     Err(broke_off(format!(
