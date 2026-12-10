@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `OJ_SERVER_PROXY`: `server.proxy` entries, as a JSON object of context to target or options as a config writes them, that `oj dev` serves ahead of the config's own (the first match wins, so one of the same context takes it) on the built-in proxy, whatever the config runs: a plugin host kept for the config's entries has no entry for these. For a launcher that knows a target the config does not, or one it varies per run (a token in an entry's `headers`): the variable is read in Rust at boot, so it costs no config evaluation and misses no config cache. An entry the built-in proxy could not serve on its own (a target that is not a url, an option only the plugin host applies, a regex oj's engine cannot compile) refuses the boot, naming the entry.
+
 ## [0.5.9] - 2026-12-09
 
 ### Added

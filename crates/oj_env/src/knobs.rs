@@ -107,6 +107,10 @@ pub struct Knobs {
     /// or `.env` edit), so a set value outlives the restart. Not for a user
     /// to set.
     pub runtime_env_set: Option<String>,
+    /// `OJ_SERVER_PROXY`, when not blank: `server.proxy` entries as a JSON
+    /// object, which a dev server serves ahead of its config's (the server
+    /// parses it; see `oj_server::parse_server_proxy`).
+    pub server_proxy: Option<String>,
 }
 
 impl Knobs {
@@ -166,6 +170,7 @@ impl Knobs {
             stylex_cache_off: var("STYLEX_CACHE").as_deref() == Some("0"),
             runtime_env_keys: var("OJ_RUNTIME_ENV_KEYS").filter(|v| !v.trim().is_empty()),
             runtime_env_set: var("OJ_RUNTIME_ENV_SET").filter(|v| !v.is_empty()),
+            server_proxy: var("OJ_SERVER_PROXY").filter(|v| !v.trim().is_empty()),
         }
     }
 }
@@ -208,6 +213,17 @@ mod tests {
 
     fn knobs(vars: &[(&str, &str)]) -> super::Knobs {
         Env::from_vars(vars.iter().map(|(k, v)| (*k, *v))).knobs
+    }
+
+    #[test]
+    fn server_proxy_is_the_value_as_written_unless_blank() {
+        assert_eq!(knobs(&[]).server_proxy, None);
+        assert_eq!(knobs(&[("OJ_SERVER_PROXY", " \n")]).server_proxy, None);
+        let raw = r#"{"/api": "http://127.0.0.1:9"}"#;
+        assert_eq!(
+            knobs(&[("OJ_SERVER_PROXY", raw)]).server_proxy.as_deref(),
+            Some(raw)
+        );
     }
 
     #[test]

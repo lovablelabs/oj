@@ -366,6 +366,10 @@ pub struct DevServer {
     pub mode: Option<String>,
     /// `import.meta.env` keys served at request time ([`runtime_env`]).
     pub runtime_env: Option<RuntimeEnvConfig>,
+    /// `server.proxy` entries served ahead of the config's by the built-in
+    /// proxy, whatever the config runs: the CLI's `OJ_SERVER_PROXY`
+    /// ([`server_proxy_knob`]).
+    pub extra_proxy: Option<oj_config::ProxyMap>,
     /// The runtime the dep optimizer's rolldown runs on (see
     /// [`rolldown_runtime`]).
     pub rolldown: tokio::runtime::Handle,
@@ -2234,7 +2238,7 @@ impl DevServer {
         let port = self.port.or(server_cfg.port).unwrap_or(5199);
         let strict_port = oj_config::server_strict_port(&config);
         let host = resolve_host(self.host.as_deref().or(server_cfg.host.as_deref()));
-        let proxy = proxy_table(&server_cfg);
+        let proxy = proxy_table(&server_cfg, self.extra_proxy.as_ref());
 
         // TanStack Start owns its module graph and SSR; oj runs the plugin host only
         // for configureServer middleware, in start mode so lifecycle hooks are tolerated.
@@ -2347,7 +2351,7 @@ impl DevServer {
         };
         let server_cfg = config.server.clone().unwrap_or_default();
         let (port, strict_port, host, proxy) = if reread {
-            let proxy = proxy_table(&server_cfg);
+            let proxy = proxy_table(&server_cfg, self.extra_proxy.as_ref());
             // These values were resolved under the command line's (Vite's
             // inline config): a hook that set the port or host afterwards
             // wins, as in Vite.
@@ -2978,18 +2982,27 @@ async fn close_environment(env: &str, container: Option<&PluginHost>) {
     }
 }
 
-/// The built-in proxy's table, in the config's order, each route's regexes
-/// and headers built once. An entry whose target the config could not name
-/// (a socket path) is the plugin host's alone, which the server keeps for it.
-fn proxy_table(server_cfg: &oj_config::ServerConfig) -> Arc<[ProxyRoute]> {
-    server_cfg
+/// The built-in proxy's table: a launcher's entries first (`OJ_SERVER_PROXY`,
+/// served here whatever the config runs), then the config's in its order,
+/// each route's regexes and headers built once. An entry whose target the
+/// config could not name (a socket path) is the plugin host's alone, which
+/// the server keeps for it.
+fn proxy_table(
+    server_cfg: &oj_config::ServerConfig,
+    extra: Option<&oj_config::ProxyMap>,
+) -> Arc<[ProxyRoute]> {
+    let launcher = extra
+        .into_iter()
+        .flatten()
+        .map(|(context, entry)| ProxyRoute::direct(context.clone(), entry.clone()));
+    let config = server_cfg
         .proxy
         .clone()
         .unwrap_or_default()
         .into_iter()
         .filter(|(_, entry)| !entry.target().is_empty())
-        .map(|(context, entry)| ProxyRoute::new(context, entry))
-        .collect()
+        .map(|(context, entry)| ProxyRoute::new(context, entry));
+    launcher.chain(config).collect()
 }
 
 pub fn resolve_host(host: Option<&str>) -> std::net::IpAddr {

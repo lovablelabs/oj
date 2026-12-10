@@ -32,6 +32,7 @@ pub async fn ssr_dev(
     viewer_bridge: bool,
     forward_console_log: Option<PathBuf>,
     source_tags: bool,
+    extra_proxy: Option<oj_config::ProxyMap>,
     rolldown: tokio::runtime::Handle,
 ) -> anyhow::Result<()> {
     // Before boot: a signal while plugins are still spawning must still sweep.
@@ -49,6 +50,7 @@ pub async fn ssr_dev(
         source_tags,
         mode: None,
         runtime_env: None,
+        extra_proxy,
         rolldown,
     }
     .build_app()

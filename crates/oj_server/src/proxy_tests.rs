@@ -456,3 +456,51 @@ async fn loopback_hop_carries_the_connection_privately() {
     assert_eq!(get("x-oj-remote-address"), ["203.0.113.7"]);
     assert!(get("x-oj-encrypted").is_empty());
 }
+
+// OJ_SERVER_PROXY is read as a config's server.proxy, in the order written;
+// an entry the built-in proxy could not serve alone is refused, with the
+// entry and the reason named.
+#[test]
+fn launcher_entries_are_the_config_s_shape_or_refused() {
+    let map = parse_server_proxy(
+        r#"{"/b": "http://t", "/a": {"target": "http://t/", "changeOrigin": true, "headers": {"x-k": "v"}, "rewrite": {"from": "^/a", "to": ""}}}"#,
+    )
+    .unwrap();
+    assert_eq!(map.keys().collect::<Vec<_>>(), ["/b", "/a"]);
+    let a = map["/a"].options().unwrap();
+    assert_eq!(a.change_origin, Some(true));
+    assert_eq!(a.headers.as_ref().unwrap()["x-k"], "v");
+    assert_eq!(map["/a"].rewrite(), Some(("^/a", "")));
+    assert_eq!(map["/b"].target(), "http://t");
+
+    for (raw, why) in [
+        ("[]", "not a JSON object"),
+        ("{", "not a JSON object"),
+        (r#"{"/a": 1}"#, "not a JSON object"),
+        (
+            r#"{"/a": {"target": ""}}"#,
+            "entry \"/a\": the target must be a url",
+        ),
+        (r#"{"/a": {"target": {"host": "t"}}}"#, "not a JSON object"),
+        (
+            r#"{"/a": {"target": "http://t", "hosted": ["configure"]}}"#,
+            "entry \"/a\": an option only the plugin host",
+        ),
+        (
+            r#"{"^/a(": "http://t"}"#,
+            "entry \"^/a(\": the context does not compile",
+        ),
+        (
+            r#"{"/a": {"target": "http://t", "rewrite": {"from": "(", "to": ""}}}"#,
+            "entry \"/a\": the rewrite's from does not compile",
+        ),
+    ] {
+        let err = parse_server_proxy(raw).unwrap_err();
+        assert!(err.contains(why), "{raw}: {err}");
+    }
+
+    // Its routes are the built-in proxy's whatever runs; a config's are not.
+    let launcher = ProxyRoute::direct("/a".into(), map["/a"].clone());
+    assert!(launcher.direct && launcher.rewrite.is_some());
+    assert!(!route(r#"{"target":"http://t"}"#).direct);
+}

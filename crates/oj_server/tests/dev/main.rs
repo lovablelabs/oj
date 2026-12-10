@@ -209,6 +209,7 @@ impl App {
             source_tags: false,
             mode: None,
             runtime_env: None,
+            extra_proxy: None,
             // The test's own runtime.
             rolldown: tokio::runtime::Handle::current(),
         }

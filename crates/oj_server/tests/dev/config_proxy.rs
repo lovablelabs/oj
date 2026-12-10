@@ -513,3 +513,93 @@ async fn a_socket_path_target_is_left_to_the_host() {
     crate::plugin_middleware::middleware_ready(&server).await;
     assert_eq!(server.text("/api/x").await, "BACKEND:/api/x");
 }
+
+/// A dev server with `extra` as the launcher's entries (`OJ_SERVER_PROXY`).
+async fn serve_with_launcher_entries(app: &App, extra: &str) -> crate::Server {
+    let mut dev = app.dev();
+    dev.extra_proxy = Some(oj_server::parse_server_proxy(extra).unwrap());
+    crate::serve(dev).await
+}
+
+// A launcher's entries are served ahead of the config's, with their headers,
+// the config's own still served after them; none of it keeps a plugin host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launcher_s_entries_come_ahead_of_the_config_s() {
+    let port = backend().await;
+    let config = format!(
+        "export default {{ plugins: [], server: {{ proxy: {{ \"/api\": {{ target: \"http://127.0.0.1:{port}\", headers: {{ \"x-dev-key\": \"config\" }} }} }} }} }};\n"
+    );
+    let app = proxy_app("launcher-entries-app", &config);
+    let extra = format!(
+        r#"{{"/api/assets/": {{"target": "http://127.0.0.1:{port}", "changeOrigin": true, "headers": {{"x-dev-key": "launcher"}}}}, "/files": "http://127.0.0.1:{port}"}}"#
+    );
+    let server = serve_with_launcher_entries(&app, &extra).await;
+    assert!(server.built.plugin_host.is_none());
+    assert_eq!(
+        server.built.proxy_prefixes,
+        vec!["/api/assets/", "/files", "/api"]
+    );
+    assert_eq!(
+        server.text("/api/assets/a.png?w=1").await,
+        "BACKEND:/api/assets/a.png?w=1;key=launcher"
+    );
+    assert_eq!(server.text("/api/x").await, "BACKEND:/api/x;key=config");
+    assert_eq!(server.text("/files/a").await, "BACKEND:/files/a");
+}
+
+// The launcher's entry for a context the config also names is the one
+// served: the first match wins, and the launcher's come first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launcher_s_entry_wins_over_the_config_s_for_the_same_context() {
+    let port = backend().await;
+    let config = format!(
+        "export default {{ plugins: [], server: {{ proxy: {{ \"/api\": {{ target: \"http://127.0.0.1:{port}\", headers: {{ \"x-dev-key\": \"config\" }} }} }} }} }};\n"
+    );
+    let app = proxy_app("launcher-same-context-app", &config);
+    let extra = format!(
+        r#"{{"/api": {{"target": "http://127.0.0.1:{port}", "headers": {{"x-dev-key": "launcher"}}}}}}"#
+    );
+    let server = serve_with_launcher_entries(&app, &extra).await;
+    assert_eq!(server.text("/api/x").await, "BACKEND:/api/x;key=launcher");
+}
+
+// A launcher's entry is the built-in proxy's whatever the config runs: a
+// plugin host kept for the config's own entries has no entry for it, so the
+// request is forwarded here, not handed to the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launcher_s_entry_is_served_directly_beside_a_hosted_one() {
+    let port = backend().await;
+    let config = format!(
+        "export default {{ plugins: [], server: {{ proxy: {{ \"/other\": {{ target: \"http://127.0.0.1:{port}\", rewrite: (p) => p.replace(/^\\/other/, \"/o\") }} }} }} }};\n"
+    );
+    let app = proxy_app("launcher-beside-host-app", &config);
+    let extra = format!(
+        r#"{{"/assets/": {{"target": "http://127.0.0.1:{port}", "headers": {{"x-dev-key": "launcher"}}}}}}"#
+    );
+    let server = serve_with_launcher_entries(&app, &extra).await;
+    assert!(
+        server.built.plugin_host.is_some(),
+        "the config's rewrite needs the host"
+    );
+    crate::plugin_middleware::middleware_ready(&server).await;
+    assert_eq!(
+        server.text("/assets/x").await,
+        "BACKEND:/assets/x;key=launcher"
+    );
+    assert_eq!(server.text("/other/x").await, "BACKEND:/o/x");
+}
+
+// A config with no proxy of its own and no plugin: the launcher's entries
+// alone, served with no host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launcher_s_entries_need_no_config_proxy() {
+    let port = backend().await;
+    let app = proxy_app("launcher-only-app", "export default { plugins: [] };\n");
+    let extra = format!(r#"{{"/assets/": "http://127.0.0.1:{port}"}}"#);
+    let server = serve_with_launcher_entries(&app, &extra).await;
+    assert!(server.built.plugin_host.is_none());
+    assert_eq!(server.built.proxy_prefixes, vec!["/assets/"]);
+    assert_eq!(server.text("/assets/x").await, "BACKEND:/assets/x");
+    // The page is still the app's.
+    assert!(server.text("/").await.contains("<!doctype html>"));
+}

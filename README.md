@@ -47,6 +47,16 @@ curl http://localhost:<port>/@oj/env                                            
 
 When a value changes, open pages reload and pick it up. Nothing is recompiled. `%KEY%` in index.html follows the values too.
 
+## Proxy entries from the environment
+
+`OJ_SERVER_PROXY` adds `server.proxy` entries to `oj dev` from outside the config, for a launcher that knows a target the config does not, or one that changes per run:
+
+```sh
+OJ_SERVER_PROXY='{"/uploads/": {"target": "https://files.example.test", "changeOrigin": true, "headers": {"x-upload-token": "..."}}}' oj dev
+```
+
+The value is a JSON object of context to target or options, as a config writes them. Its entries come before the config's own (the first match wins), and the built-in proxy serves them whatever the config runs, a plugin host kept for the config's entries having no entry for them. The variable is read when the server starts, not by the config, so a value that differs on every run costs no config evaluation and misses no config cache. An entry the built-in proxy could not serve on its own (a target that is not a url, an option only the plugin host applies, a regex oj cannot compile) stops the start, naming the entry.
+
 A value set this way wins over the `.env` literal. Set values survive a restart of the dev server (a config or `.env` edit).
 
 The endpoint only answers a direct caller on the same machine. A request from another machine, from a browser or through a proxy is refused.

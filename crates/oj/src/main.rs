@@ -690,6 +690,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                 oj_server::forward_console_log_path(forward_console_log, &oj_env::get().knobs)?;
             let runtime_env = oj_server::RuntimeEnvConfig::from_knobs(&oj_env::get().knobs)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let extra_proxy = oj_server::server_proxy_knob()?;
             if let Some(entry) = ssr {
                 if runtime_env.is_some() {
                     eprintln!("oj: OJ_RUNTIME_ENV_KEYS is not applied by `oj dev --ssr` yet; the keys keep their literals");
@@ -703,6 +704,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                     viewer_bridge,
                     forward_console_log,
                     source_tags,
+                    extra_proxy,
                     rolldown,
                 )
                 .await
@@ -720,6 +722,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                     viewer_bridge,
                     forward_console_log,
                     source_tags,
+                    extra_proxy,
                     rolldown,
                 )
                 .await
@@ -736,6 +739,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                     source_tags,
                     mode,
                     runtime_env,
+                    extra_proxy,
                     rolldown,
                 }
                 .run()

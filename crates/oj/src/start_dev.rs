@@ -342,6 +342,7 @@ pub async fn start_dev(
     viewer_bridge: bool,
     forward_console_log: Option<PathBuf>,
     source_tags: bool,
+    extra_proxy: Option<oj_config::ProxyMap>,
     rolldown: tokio::runtime::Handle,
 ) -> anyhow::Result<()> {
     let root = root
@@ -393,6 +394,7 @@ pub async fn start_dev(
             source_tags,
             mode: Some(mode.clone()),
             runtime_env: None,
+            extra_proxy,
             rolldown: rolldown.clone(),
         };
         async move {

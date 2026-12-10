@@ -58,9 +58,21 @@ pub struct ProxyRoute {
     pub(crate) rewrite: Option<(regex::Regex, String)>,
     /// The entry's `headers`; a name or value http cannot carry is left out.
     pub(crate) headers: Vec<(header::HeaderName, header::HeaderValue)>,
+    /// A launcher's entry (`OJ_SERVER_PROXY`), not the config's: the plugin
+    /// host's proxy has no entry for it, so the built-in proxy serves it
+    /// whatever the config runs.
+    pub(crate) direct: bool,
 }
 
 impl ProxyRoute {
+    /// A launcher's route (see [`server_proxy_knob`]).
+    pub fn direct(context: String, entry: oj_config::ProxyEntry) -> Self {
+        Self {
+            direct: true,
+            ..Self::new(context, entry)
+        }
+    }
+
     pub fn new(context: String, entry: oj_config::ProxyEntry) -> Self {
         let context_regex = proxy_context_regex(&context);
         let rewrite = entry.rewrite().and_then(|(from, to)| {
@@ -89,8 +101,53 @@ impl ProxyRoute {
             context_regex,
             rewrite,
             headers,
+            direct: false,
         }
     }
+}
+
+/// The `server.proxy` entries a launcher hands `oj dev` in `OJ_SERVER_PROXY`
+/// (a JSON object of context to target or options, as a config writes them),
+/// served ahead of the config's by the built-in proxy; None when unset. Read
+/// in Rust at boot, not by the config: an entry a launcher varies per run (a
+/// token in its `headers`) costs no config evaluation and misses no cache.
+pub fn server_proxy_knob() -> anyhow::Result<Option<oj_config::ProxyMap>> {
+    match &oj_env::get().knobs.server_proxy {
+        Some(raw) => parse_server_proxy(raw)
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("OJ_SERVER_PROXY: {e}")),
+        None => Ok(None),
+    }
+}
+
+/// `OJ_SERVER_PROXY`'s value as a proxy map, in the order written. An entry
+/// the built-in proxy could not serve on its own is refused, not left to a
+/// plugin host that never sees it: a target that is not a url string, an
+/// option only the host applies, a `^` context or a rewrite's `from` oj's
+/// regex engine cannot compile.
+pub fn parse_server_proxy(raw: &str) -> Result<oj_config::ProxyMap, String> {
+    let map: oj_config::ProxyMap = serde_json::from_str(raw)
+        .map_err(|e| format!("not a JSON object of server.proxy entries: {e}"))?;
+    for (context, entry) in &map {
+        if entry.target().is_empty() {
+            return Err(format!("entry {context:?}: the target must be a url"));
+        }
+        if entry.needs_plugin_host() {
+            return Err(format!(
+                "entry {context:?}: an option only the plugin host applies"
+            ));
+        }
+        if context.starts_with('^') {
+            regex::Regex::new(context)
+                .map_err(|e| format!("entry {context:?}: the context does not compile: {e}"))?;
+        }
+        if let Some((from, _)) = entry.rewrite() {
+            regex::Regex::new(from).map_err(|e| {
+                format!("entry {context:?}: the rewrite's from does not compile: {e}")
+            })?;
+        }
+    }
+    Ok(map)
 }
 
 /// The url the target gets: the request's path and query, through the
@@ -193,9 +250,12 @@ pub(crate) async fn proxy_middleware(
 
     // With a plugin host running, browser and worker share ONE Vite-shaped proxy
     // there (function rewrite/configure/bypass intact); the ORIGINAL unstripped
-    // path is forwarded and re-matched by the Node proxy.
-    if let Some(port) = state.plugin_serve.mw_port() {
-        return delegate_to_node_proxy(next, port, req).await;
+    // path is forwarded and re-matched by the Node proxy. Not a launcher's
+    // route: the host's config has no entry for it.
+    if !route.direct {
+        if let Some(port) = state.plugin_serve.mw_port() {
+            return delegate_to_node_proxy(next, port, req).await;
+        }
     }
 
     // Fallback (no plugin host, or the boot window before the middleware port
