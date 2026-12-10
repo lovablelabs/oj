@@ -230,7 +230,8 @@ fn each_env_shape_read_in_rust_equals_the_engine_evaluation() {
             ],
         ),
         // The dev server carries the bridge, the assets proxy, both: the
-        // package (2.29.0 the bridge, 2.30.0 on both) leaves each out.
+        // package leaves each out (the bridge from 2.29.0, both from 2.30.0;
+        // the fixture's 2.30.1 as 2.30.0).
         (
             "sandbox-native-bridge",
             &[
@@ -369,6 +370,13 @@ fn each_env_shape_read_in_rust_equals_the_engine_evaluation() {
             ],
         ),
         ("2.30.0:plain", &[("VITE_FROM_SHELL", "shell")]),
+        (
+            "2.30.0:sandbox-native-bridge",
+            &[
+                ("LOVABLE_SANDBOX", "1"),
+                ("LOVABLE_DEV_SERVER_BRIDGE", "native"),
+            ],
+        ),
         (
             "2.30.0:sandbox-native-both",
             &[
@@ -628,8 +636,8 @@ fn what_the_reader_declines_goes_to_the_engine() {
     );
 
     // A config package version the reader was not taken from: before the
-    // first it accepts, between two, after the last. The output may be
-    // another one's, so the engine decides.
+    // first it accepts, between two, after the last (a patch and a minor).
+    // The output may be another one's, so the engine decides.
     for version in ["2.27.3", "2.28.2", "2.30.2", "2.31.0"] {
         let dir = tempfile::tempdir().unwrap();
         let (root, vite) = app(&fixture, dir.path(), package);
