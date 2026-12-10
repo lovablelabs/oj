@@ -39,3 +39,82 @@ fn the_token_is_escaped_as_a_query_value() {
     let url = upstream("/__l5e/assets-v1/abc/a.png", Some("a b&c=d")).unwrap();
     assert!(url.ends_with("?__lovable_token=a+b%26c%3Dd"), "{url}");
 }
+
+#[test]
+fn an_encoded_dot_segment_resolves_off_the_route_too() {
+    assert_eq!(
+        upstream("/__l5e/assets-v1/%2e%2e/documents/secrets.pdf", Some("tok")),
+        None
+    );
+    assert_eq!(
+        upstream("/__l5e/assets-v1/abc/%2e%2e/%2e%2e/x", Some("tok")),
+        None
+    );
+    assert_eq!(upstream("/__l5e/assets-v1/abc/.%2e/x", Some("tok")), None);
+    // A query value is not a path: forwarded as written.
+    assert_eq!(
+        upstream("/__l5e/assets-v1/abc/x.png?next=/../", None).as_deref(),
+        Some("https://id-preview--p.example.test/__l5e/assets-v1/abc/x.png?next=/../")
+    );
+}
+
+// `URLSearchParams.set`: a token the page's URL carried is replaced, the
+// other parameters kept in their order.
+#[test]
+fn a_token_the_url_carried_is_replaced_by_the_sandbox_s() {
+    assert_eq!(
+        upstream(
+            "/__l5e/assets-v1/abc/x.png?__lovable_token=old&w=1",
+            Some("tok")
+        )
+        .as_deref(),
+        Some(
+            "https://id-preview--p.example.test/__l5e/assets-v1/abc/x.png?w=1&__lovable_token=tok"
+        )
+    );
+    // Without a token of its own the forward sends the URL as it came.
+    assert_eq!(
+        upstream("/__l5e/assets-v1/abc/x.png?__lovable_token=old", None).as_deref(),
+        Some("https://id-preview--p.example.test/__l5e/assets-v1/abc/x.png?__lovable_token=old")
+    );
+}
+
+// An origin's port is kept; a path or query it carries is not the route's.
+#[test]
+fn the_origin_s_path_and_query_give_way_to_the_asset_s() {
+    let origin = reqwest::Url::parse("https://h:8443/base/?q=1").unwrap();
+    assert_eq!(
+        upstream_url(&origin, "/__l5e/assets-v1/a/b", None)
+            .unwrap()
+            .to_string(),
+        "https://h:8443/__l5e/assets-v1/a/b"
+    );
+}
+
+// Only an http(s) URL with a host is an origin; anything else forwards
+// nothing (and says so on stderr).
+#[test]
+fn the_knobs_give_an_origin_only_for_an_http_url() {
+    let with = |origin: &str| {
+        super::PreviewAssets::from_knobs(&oj_env::Knobs {
+            assets_origin: Some(origin.into()),
+            assets_token: Some("tok".into()),
+            ..Default::default()
+        })
+    };
+    for bad in [
+        "p.lovable.app",
+        "localhost:8080",
+        "ftp://h",
+        "https://",
+        "not a url",
+    ] {
+        assert!(with(bad).is_none(), "{bad}");
+    }
+    let assets = with("https://h/base/?q=1").unwrap();
+    assert_eq!(assets.origin.as_str(), "https://h/base/?q=1");
+    assert_eq!(assets.token.as_deref(), Some("tok"));
+    assert_eq!(assets.idle_timeout, super::IDLE_TIMEOUT);
+    assert!(with("http://127.0.0.1:9").is_some());
+    assert!(super::PreviewAssets::from_knobs(&oj_env::Knobs::default()).is_none());
+}

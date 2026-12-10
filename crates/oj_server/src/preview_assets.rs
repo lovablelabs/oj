@@ -26,16 +26,30 @@ pub struct PreviewAssets {
     /// `OJ_ASSETS_TOKEN` (else `LOVABLE_PREVIEW_TOKEN`): sent as
     /// `__lovable_token`, in place of the cookies the forward drops.
     pub token: Option<String>,
+    /// How long the forward waits for the response, and then for each chunk
+    /// of the body, before it gives up on the attempt ([`IDLE_TIMEOUT`]).
+    pub idle_timeout: Duration,
 }
 
 impl PreviewAssets {
-    /// From the environment: `None` without an origin, or with one that is
-    /// not a URL.
+    /// From the environment: `None` without an origin. An origin that is
+    /// not an http(s) URL is `None` too, said once on stderr: the forward
+    /// would otherwise be off with no word, every asset the SPA page again.
     pub fn from_knobs(knobs: &oj_env::Knobs) -> Option<Self> {
-        let origin = reqwest::Url::parse(knobs.assets_origin.as_deref()?).ok()?;
+        let value = knobs.assets_origin.as_deref()?;
+        let origin = reqwest::Url::parse(value)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+        let Some(origin) = origin else {
+            eprintln!(
+                "oj: warning: the assets origin {value:?} is not an http(s) URL; uploaded assets are not forwarded"
+            );
+            return None;
+        };
         Some(Self {
             origin,
             token: knobs.assets_token.clone(),
+            idle_timeout: IDLE_TIMEOUT,
         })
     }
 }
@@ -101,13 +115,23 @@ pub(crate) fn upstream_url(
     url.set_path(resolved.path());
     url.set_query(resolved.query());
     if let Some(token) = token {
-        url.query_pairs_mut().append_pair(TOKEN_PARAM, token);
+        // The sandbox's token, in place of one the page's URL carried, as
+        // `URLSearchParams.set` replaced it.
+        let kept: Vec<(String, String)> = resolved
+            .query_pairs()
+            .filter(|(name, _)| name != TOKEN_PARAM)
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect();
+        url.set_query(None);
+        let mut pairs = url.query_pairs_mut();
+        pairs.extend_pairs(kept);
+        pairs.append_pair(TOKEN_PARAM, token);
     }
     Some(url)
 }
 
-/// Forwards an asset route request to the preview host; everything else,
-/// and a request with a body, goes on to the dev server.
+/// Forwards an asset route request to the preview host, without a body it
+/// may carry (the route takes none); everything else goes on to the dev server.
 pub(crate) async fn preview_assets_middleware(
     State(state): State<Arc<ServerState>>,
     req: axum::extract::Request,
@@ -138,7 +162,15 @@ pub(crate) async fn preview_assets_middleware(
         }
     }
     drop(req);
-    forward(&state.http, url, method, headers, &path).await
+    forward(
+        &state.http,
+        url,
+        method,
+        headers,
+        &path,
+        assets.idle_timeout,
+    )
+    .await
 }
 
 async fn forward(
@@ -147,6 +179,7 @@ async fn forward(
     method: Method,
     headers: HeaderMap,
     path: &str,
+    idle_timeout: Duration,
 ) -> Response {
     let mut last_error = String::new();
     for attempt in 0..=RETRY_DELAYS.len() {
@@ -157,14 +190,16 @@ async fn forward(
             .request(method.clone(), url.clone())
             .headers(headers.clone())
             .send();
-        let upstream = match tokio::time::timeout(IDLE_TIMEOUT, sent).await {
+        let upstream = match tokio::time::timeout(idle_timeout, sent).await {
             Ok(Ok(upstream)) => upstream,
+            // Without the URL: reqwest's text carries it, token included,
+            // and this ends up in the dev server's log.
             Ok(Err(e)) => {
-                last_error = e.to_string();
+                last_error = e.without_url().to_string();
                 continue;
             }
             Err(_) => {
-                last_error = format!("idle for {}ms", IDLE_TIMEOUT.as_millis());
+                last_error = format!("idle for {}ms", idle_timeout.as_millis());
                 continue;
             }
         };
@@ -179,7 +214,12 @@ async fn forward(
             return StatusCode::UNAUTHORIZED.into_response();
         }
         let upstream_headers = upstream.headers().clone();
-        let mut response = Response::new(Body::from_stream(idle_limited(upstream.bytes_stream())));
+        let body = idle_limited(
+            upstream.bytes_stream(),
+            idle_timeout,
+            format!("{path} -> {}", url.host_str().unwrap_or("?")),
+        );
+        let mut response = Response::new(Body::from_stream(body));
         *response.status_mut() = status;
         for (name, value) in upstream_headers.iter() {
             if !response_header_dropped(name) {
@@ -196,18 +236,35 @@ async fn forward(
 }
 
 /// The upstream body, ended with an error when no chunk arrives for
-/// [`IDLE_TIMEOUT`]: an upstream that stalls mid-body must end the browser's
-/// response rather than leave it open.
+/// `idle_timeout` or the upstream breaks off: an upstream that stalls
+/// mid-body must end the browser's response rather than leave it open. Said
+/// on stderr with `what` (path and host), as the failure before the
+/// response is.
 fn idle_limited(
     stream: impl futures_util::Stream<Item = Result<axum::body::Bytes, reqwest::Error>> + Send + 'static,
+    idle_timeout: Duration,
+    what: String,
 ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send + 'static {
-    futures_util::stream::unfold(Some(Box::pin(stream)), |stream| async move {
-        let mut stream = stream?;
-        match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
-            Ok(Some(Ok(chunk))) => Some((Ok(chunk), Some(stream))),
-            Ok(Some(Err(e))) => Some((Err(std::io::Error::other(e)), None)),
-            Ok(None) => None,
-            Err(_) => Some((Err(std::io::Error::other("upstream idle")), None)),
+    let broke_off = move |why: String| {
+        eprintln!("oj: warning: preview asset {what} broke off: {why}");
+        std::io::Error::other(why)
+    };
+    futures_util::stream::unfold(Some(Box::pin(stream)), move |stream| {
+        let broke_off = broke_off.clone();
+        async move {
+            let mut stream = stream?;
+            match tokio::time::timeout(idle_timeout, stream.next()).await {
+                Ok(Some(Ok(chunk))) => Some((Ok(chunk), Some(stream))),
+                Ok(Some(Err(e))) => Some((Err(broke_off(e.without_url().to_string())), None)),
+                Ok(None) => None,
+                Err(_) => Some((
+                    Err(broke_off(format!(
+                        "idle for {}ms",
+                        idle_timeout.as_millis()
+                    ))),
+                    None,
+                )),
+            }
         }
     })
 }

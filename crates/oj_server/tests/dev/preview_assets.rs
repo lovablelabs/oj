@@ -8,9 +8,12 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{header, Request};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tower::util::ServiceExt;
 
 use crate::{App, Server, INDEX_HTML};
 
@@ -84,12 +87,61 @@ fn files() -> Vec<(&'static str, &'static str)> {
 
 /// A dev server forwarding to `http://127.0.0.1:{port}` with token `tok`.
 async fn forwarding(app: &App, port: u16) -> Server {
+    forwarding_within(app, port, Duration::from_secs(15)).await
+}
+
+/// [`forwarding`] with `idle` as the wait for a response and for each chunk.
+async fn forwarding_within(app: &App, port: u16, idle: Duration) -> Server {
     let mut dev = app.dev();
     dev.preview_assets = Some(oj_server::PreviewAssets {
         origin: format!("http://127.0.0.1:{port}").parse().unwrap(),
         token: Some("tok".into()),
+        idle_timeout: idle,
     });
     crate::serve(dev).await
+}
+
+/// A raw upstream: `handle` gets each accepted connection and its ordinal,
+/// so a test can hold, cut or reset a connection as a real server might.
+async fn raw_upstream<F, Fut>(handle: F) -> (u16, Arc<AtomicUsize>)
+where
+    F: Fn(tokio::net::TcpStream, usize) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&accepted);
+    let handle = Arc::new(handle);
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(handle(stream, n));
+        }
+    });
+    (port, accepted)
+}
+
+/// Reads the request head off `stream` (the forward sends no body).
+async fn read_head(stream: &mut tokio::net::TcpStream) {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        if stream.read(&mut byte).await.unwrap_or(0) == 0 {
+            break;
+        }
+        buf.push(byte[0]);
+    }
+}
+
+/// The response to an asset request as the router gives it, body unread.
+async fn raw_get(server: &Server, path: &str) -> axum::response::Response {
+    let req = Request::get(path)
+        .header(header::HOST, "localhost")
+        .body(Body::empty())
+        .unwrap();
+    server.built.router.clone().oneshot(req).await.unwrap()
 }
 
 fn with_cookie(path: &str) -> Request<Body> {
@@ -251,4 +303,242 @@ async fn without_a_preview_host_nothing_is_forwarded() {
     let res = server.get("/__l5e/assets-v1/abc/logo.webp").await;
     assert_ne!(res.status, 502);
     assert_ne!(res.body, "WEBP");
+}
+
+// HEAD gets the preview host's headers, `content-length` among them, and
+// no body.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_request_keeps_the_content_length_with_no_body() {
+    let log: Log = Arc::default();
+    let port = upstream(Arc::clone(&log), |_| webp()).await;
+    let app = App::new(&files());
+    let server = forwarding(&app, port).await;
+    let res = server
+        .request(
+            Request::head("/__l5e/assets-v1/abc/logo.webp")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.headers.get(header::CONTENT_LENGTH).unwrap(), "4");
+    assert_eq!(res.body, "");
+}
+
+// The preview host's headers and bytes come through as sent: an encoded
+// body keeps its `content-encoding` and `content-length` (the client
+// decompresses nothing), and `etag` / `cache-control` let the browser cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_response_is_relayed_as_the_preview_host_sent_it() {
+    let log: Log = Arc::default();
+    let port = upstream(Arc::clone(&log), |_| {
+        axum::response::Response::builder()
+            .header(header::CONTENT_TYPE, "image/svg+xml")
+            .header(header::CONTENT_ENCODING, "gzip")
+            .header(header::ETAG, "\"v1\"")
+            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+            .body(Body::from(&b"\x1f\x8b\x08\x00gzipped"[..]))
+            .unwrap()
+    })
+    .await;
+    let app = App::new(&files());
+    let server = forwarding(&app, port).await;
+    let res = raw_get(&server, "/__l5e/assets-v1/abc/logo.svg").await;
+    assert_eq!(res.status(), 200);
+    let headers = res.headers().clone();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], &b"\x1f\x8b\x08\x00gzipped"[..]);
+    assert_eq!(headers.get(header::CONTENT_ENCODING).unwrap(), "gzip");
+    assert_eq!(headers.get(header::CONTENT_LENGTH).unwrap(), "11");
+    assert_eq!(headers.get(header::ETAG).unwrap(), "\"v1\"");
+    assert_eq!(
+        headers.get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+}
+
+// A 304 for a conditional request is the preview host's answer, not a
+// redirect: relayed with its `etag`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_not_modified_passes_through() {
+    let log: Log = Arc::default();
+    let port = upstream(Arc::clone(&log), |_| {
+        axum::response::Response::builder()
+            .status(304)
+            .header(header::ETAG, "\"v1\"")
+            .body(Body::empty())
+            .unwrap()
+    })
+    .await;
+    let app = App::new(&files());
+    let server = forwarding(&app, port).await;
+    let res = server
+        .request(
+            Request::get("/__l5e/assets-v1/abc/logo.webp")
+                .header(header::IF_NONE_MATCH, "\"v1\"")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status, 304);
+    assert_eq!(res.headers.get(header::ETAG).unwrap(), "\"v1\"");
+}
+
+// A token the page's URL carried is replaced by the sandbox's, the other
+// parameters kept, as the plugin's `URLSearchParams.set` did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_in_the_page_s_url_is_replaced() {
+    let log: Log = Arc::default();
+    let port = upstream(Arc::clone(&log), |_| webp()).await;
+    let app = App::new(&files());
+    let server = forwarding(&app, port).await;
+    let res = server
+        .get("/__l5e/assets-v1/abc/logo.webp?__lovable_token=old&w=1")
+        .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        log.lock().unwrap()[0].url,
+        "/__l5e/assets-v1/abc/logo.webp?w=1&__lovable_token=tok"
+    );
+}
+
+// An encoded dot segment through the server: resolved before the match, so
+// it is never forwarded (the in-process client sends the URI as written).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encoded_dot_segment_never_reaches_the_preview_host() {
+    let log: Log = Arc::default();
+    let port = upstream(Arc::clone(&log), |_| webp()).await;
+    let app = App::new(&files());
+    let server = forwarding(&app, port).await;
+    for path in [
+        "/__l5e/assets-v1/%2e%2e/documents/secrets.pdf",
+        "/__l5e/assets-v1/abc/%2e%2e/%2e%2e/x",
+    ] {
+        let res = server.get(path).await;
+        assert_ne!(res.body, "WEBP", "{path} was forwarded");
+    }
+    assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+}
+
+// The host check runs first, as Vite's does before a plugin's middleware: a
+// request with a foreign Host is refused before anything is forwarded.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_check_comes_before_the_forward() {
+    let log: Log = Arc::default();
+    let port = upstream(Arc::clone(&log), |_| webp()).await;
+    let app = App::new(&files());
+    let server = forwarding(&app, port).await;
+    let res = server
+        .request(
+            Request::get("/__l5e/assets-v1/abc/logo.webp")
+                .header(header::HOST, "evil.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status, 403);
+    assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+}
+
+// A preview host that accepts and never answers: each attempt is given the
+// idle wait, then the request is answered 502, not left open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_host_that_never_answers_is_retried_then_502() {
+    let (port, accepted) = raw_upstream(|mut stream, _| async move {
+        read_head(&mut stream).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    })
+    .await;
+    let app = App::new(&files());
+    let server = forwarding_within(&app, port, Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    let res = server.get("/__l5e/assets-v1/abc/logo.webp").await;
+    assert_eq!(res.status, 502);
+    assert_eq!(accepted.load(Ordering::SeqCst), 3, "two retries");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+// A connection the preview host drops before answering is retried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_connection_is_retried() {
+    let (port, accepted) = raw_upstream(|mut stream, n| async move {
+        read_head(&mut stream).await;
+        if n == 0 {
+            drop(stream);
+            return;
+        }
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: image/webp\r\ncontent-length: 4\r\n\r\nWEBP",
+            )
+            .await;
+    })
+    .await;
+    let app = App::new(&files());
+    let server = forwarding(&app, port).await;
+    let res = server.get("/__l5e/assets-v1/abc/logo.webp").await;
+    assert_eq!((res.status, res.body.as_str()), (200, "WEBP"));
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+}
+
+// A body the preview host cuts short ends the browser's response with an
+// error, never as a complete shorter asset.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_cut_off_upstream_ends_the_response_with_an_error() {
+    let (port, _) = raw_upstream(|mut stream, _| async move {
+        read_head(&mut stream).await;
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: image/webp\r\ncontent-length: 100\r\n\r\nWEBP",
+            )
+            .await;
+        drop(stream);
+    })
+    .await;
+    let app = App::new(&files());
+    let server = forwarding(&app, port).await;
+    let res = raw_get(&server, "/__l5e/assets-v1/abc/logo.webp").await;
+    assert_eq!(res.status(), 200);
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        axum::body::to_bytes(res.into_body(), usize::MAX),
+    )
+    .await
+    .expect("the body ends");
+    assert!(body.is_err(), "a short body read as complete: {body:?}");
+}
+
+// A body the preview host stalls mid-way ends the same way once the idle
+// wait passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_that_stalls_upstream_ends_the_response() {
+    let (port, _) = raw_upstream(|mut stream, _| async move {
+        read_head(&mut stream).await;
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: image/webp\r\ncontent-length: 100\r\n\r\nWEBP",
+            )
+            .await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    })
+    .await;
+    let app = App::new(&files());
+    let server = forwarding_within(&app, port, Duration::from_millis(200)).await;
+    let res = raw_get(&server, "/__l5e/assets-v1/abc/logo.webp").await;
+    assert_eq!(res.status(), 200);
+    let started = std::time::Instant::now();
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        axum::body::to_bytes(res.into_body(), usize::MAX),
+    )
+    .await
+    .expect("the body ends");
+    assert!(body.is_err(), "{body:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
