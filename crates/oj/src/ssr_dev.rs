@@ -49,6 +49,7 @@ pub async fn ssr_dev(
         source_tags,
         mode: None,
         runtime_env: None,
+        preview_assets: oj_server::PreviewAssets::from_knobs(&oj_env::get().knobs),
         rolldown,
     }
     .build_app()
