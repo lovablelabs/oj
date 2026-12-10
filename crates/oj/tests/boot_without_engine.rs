@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Raphael Amorim
 
-//! A plain React app on the classic template's config (a function of
-//! `mode`, `react()` and `componentTagger()` behind a guard, `.filter(Boolean)`,
+//! A plain React app whose config is a function of
+//! `mode` (`react()` and `componentTagger()` behind a guard, `.filter(Boolean)`,
 //! an alias, `resolve.dedupe`, `server.hmr.overlay`) boots `oj dev` with no
 //! JS engine at all: the config is read in Rust and every plugin is oj's own.
 //!
-//! Runs on e2e/fixtures/classic-app's install (vite 8.3.8, plugin-react
+//! Runs on e2e/fixtures/react-app's install (vite 8.3.8, plugin-react
 //! 6.0.5, lovable-tagger); skips without it unless `OJ_REQUIRE_FIXTURES`.
 
+#[allow(dead_code)]
 mod start_app;
 
 use std::path::{Path, PathBuf};
@@ -17,7 +18,7 @@ use start_app::Server;
 
 fn fixture() -> Option<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../e2e/fixtures/classic-app")
+        .join("../../e2e/fixtures/react-app")
         .canonicalize()
         .unwrap();
     if dir.join("node_modules/lovable-tagger").is_dir() {
@@ -25,9 +26,9 @@ fn fixture() -> Option<PathBuf> {
     }
     assert!(
         std::env::var_os("OJ_REQUIRE_FIXTURES").is_none(),
-        "OJ_REQUIRE_FIXTURES is set but the classic-app fixture is not installed"
+        "OJ_REQUIRE_FIXTURES is set but the react-app fixture is not installed"
     );
-    eprintln!("skipping: npm ci --prefix e2e/fixtures/classic-app");
+    eprintln!("skipping: npm ci --prefix e2e/fixtures/react-app");
     None
 }
 
@@ -38,7 +39,7 @@ fn app(name: &str) -> Option<start_app::App> {
     let root = std::env::temp_dir()
         .canonicalize()
         .unwrap()
-        .join(format!("oj-classic-{name}-{}", std::process::id()));
+        .join(format!("oj-react-app-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("src")).unwrap();
     for file in [
@@ -69,7 +70,7 @@ fn thread_names(pid: u32) -> Vec<String> {
 }
 
 #[test]
-fn the_classic_template_boots_with_no_engine_and_no_plugin_host() {
+fn a_plain_react_app_boots_with_no_engine_and_no_plugin_host() {
     let Some(app) = app("no-engine") else {
         return;
     };

@@ -40,7 +40,7 @@ const TEMPLATE: &str = include_str!("../assets/vite8-react-serve.json");
 
 /// The installs the template was taken from, and the parity test runs
 /// against on the fixtures that pin them (e2e/fixtures/stylex-app,
-/// e2e/fixtures/classic-app): the extractor's output is the same under
+/// e2e/fixtures/react-app): the extractor's output is the same under
 /// every version listed. Defaults move between minors (8.0's `fs.deny`, its
 /// `build.rolldownOptions.platform`) and can between patches, so a version
 /// not listed goes to the engine; one the parity test proves equal is added
@@ -1105,9 +1105,9 @@ mod tests {
         );
     }
 
-    /// A root with the classic toolchain's versions (none of the packages
+    /// A root with the react-app toolchain's versions (none of the packages
     /// themselves: the reader looks at versions alone).
-    fn classic_root() -> (tempfile::TempDir, std::path::PathBuf) {
+    fn react_root() -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         install(&root, "vite", "8.3.8");
@@ -1118,7 +1118,7 @@ mod tests {
         (dir, root)
     }
 
-    const TEMPLATE_CONFIG: &str = r#"import { defineConfig } from "vite";
+    const REACT_APP_CONFIG: &str = r#"import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "path";
 import { componentTagger } from "lovable-tagger";
@@ -1142,13 +1142,13 @@ export default defineConfig(({ mode }) => ({
 }));
 "#;
 
-    /// The classic template, read on its toolchain: every value it sets
+    /// A plain React app's config, read on its toolchain: every value it sets
     /// lands where the extractor puts it.
     #[test]
-    fn the_classic_template_reads_as_its_values() {
-        let (_dir, root) = classic_root();
+    fn the_react_app_config_reads_as_its_values() {
+        let (_dir, root) = react_root();
         let config = root.join("vite.config.ts");
-        std::fs::write(&config, TEMPLATE_CONFIG).unwrap();
+        std::fs::write(&config, REACT_APP_CONFIG).unwrap();
         let out = read_static(&root, &config, "serve", "development").unwrap();
         assert_eq!(out["port"], 8080);
         assert_eq!(out["host"], "::");
@@ -1183,7 +1183,7 @@ export default defineConfig(({ mode }) => ({
     /// accepts, and what it reads from it.
     #[test]
     fn the_function_config_shapes_read() {
-        let (_dir, root) = classic_root();
+        let (_dir, root) = react_root();
         let config = root.join("vite.config.ts");
         let read = |source: &str| {
             std::fs::write(&config, source).unwrap();
@@ -1232,7 +1232,7 @@ export default defineConfig(({ mode }) => ({
     /// template counts on its config hook, so the config is evaluation's.
     #[test]
     fn react_behind_a_false_guard_is_not_listed() {
-        let (_dir, root) = classic_root();
+        let (_dir, root) = react_root();
         let config = root.join("vite.config.mjs");
         std::fs::write(
             &config,
@@ -1252,7 +1252,7 @@ export default defineConfig(({ mode }) => ({
     /// with a value guessed).
     #[test]
     fn the_shapes_beside_the_accepted_ones_are_declined() {
-        let (_dir, root) = classic_root();
+        let (_dir, root) = react_root();
         let config = root.join("vite.config.ts");
         let decline = |source: &str| {
             std::fs::write(&config, source).unwrap();
@@ -1356,9 +1356,9 @@ export default defineConfig(({ mode }) => ({
     /// a production serve are not the reader's at all.
     #[test]
     fn the_tagger_turns_source_tags_on_in_a_development_serve_only() {
-        let (_dir, root) = classic_root();
+        let (_dir, root) = react_root();
         let config = root.join("vite.config.ts");
-        std::fs::write(&config, TEMPLATE_CONFIG).unwrap();
+        std::fs::write(&config, REACT_APP_CONFIG).unwrap();
         assert_eq!(
             read_static(&root, &config, "serve", "development").unwrap()["sourceTags"],
             serde_json::json!({ "ignoreReactThree": false })
@@ -1377,13 +1377,13 @@ export default defineConfig(({ mode }) => ({
         );
     }
 
-    /// A toolchain off the list, on the template: declined by the version,
+    /// A toolchain off the list, on the React app's config: declined by the version,
     /// before the shape is read.
     #[test]
-    fn the_template_on_another_toolchain_goes_to_the_engine() {
-        let (_dir, root) = classic_root();
+    fn the_react_app_config_on_another_toolchain_goes_to_the_engine() {
+        let (_dir, root) = react_root();
         let config = root.join("vite.config.ts");
-        std::fs::write(&config, TEMPLATE_CONFIG).unwrap();
+        std::fs::write(&config, REACT_APP_CONFIG).unwrap();
         install(&root, "@vitejs/plugin-react", "6.2.0");
         assert_eq!(
             read_static(&root, &config, "serve", "development")

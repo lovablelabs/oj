@@ -81,7 +81,7 @@ jobs:
         run: |
           npm ci --prefix e2e/fixtures/stylex-app
           npm ci --prefix e2e/fixtures/start-stylex-app
-          npm ci --prefix e2e/fixtures/classic-app
+          npm ci --prefix e2e/fixtures/react-app
       # The dev tests that need a page drive headless Chrome over the DevTools
       # protocol and skip without one; Playwright only installs the browser.
       - run: npm install --prefix e2e

@@ -6,7 +6,7 @@
 //! engine's, field for field, or a boot without an engine serves a different
 //! config. //! Runs against e2e/fixtures/stylex-app's installed Vite,
 //! `@vitejs/plugin-react` and `@stylexjs/unplugin`, and against
-//! e2e/fixtures/classic-app's (another Vite and plugin-react, and
+//! e2e/fixtures/react-app's (another Vite and plugin-react, and
 //! `lovable-tagger`) for the shapes that need it (`npm ci` in each); skips
 //! without them unless `OJ_REQUIRE_FIXTURES` is set.
 
@@ -16,10 +16,10 @@ fn fixture() -> Option<PathBuf> {
     installed("stylex-app", "vite")
 }
 
-/// The classic fixture: the toolchain of a plain React app (vite 8.3.8,
+/// The react-app fixture: the toolchain of a plain React app (vite 8.3.8,
 /// plugin-react 6.0.5) and `lovable-tagger`.
-fn classic_fixture() -> Option<PathBuf> {
-    installed("classic-app", "lovable-tagger")
+fn react_fixture() -> Option<PathBuf> {
+    installed("react-app", "lovable-tagger")
 }
 
 fn installed(name: &str, package: &str) -> Option<PathBuf> {
@@ -149,14 +149,14 @@ export default {
     ),
 ];
 
-/// The shapes a plain React app's config takes (the Lovable template's
+/// The shapes a plain React app's config takes (a React app is commonly scaffolded with these
 /// among them): a function of the config env, a guard on `mode` or
 /// `command` before a plugin, `.filter(Boolean)`, `componentTagger()`,
-/// `server.hmr.overlay`, `resolve.dedupe`. On the classic fixture, which
+/// `server.hmr.overlay`, `resolve.dedupe`. On the react-app fixture, which
 /// has `lovable-tagger`.
-const CLASSIC_CONFIGS: &[(&str, &str, &str)] = &[
+const REACT_APP_CONFIGS: &[(&str, &str, &str)] = &[
     (
-        "the Lovable template: a function of mode, the tagger in development, filter(Boolean), hmr overlay, dedupe",
+        "a React app as scaffolded: a function of mode, the tagger in development, filter(Boolean), hmr overlay, dedupe",
         "vite.config.ts",
         r#"import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
@@ -251,16 +251,16 @@ fn literal_configs_read_in_rust_equal_the_engine_evaluation() {
     }
 }
 
-/// The classic shapes, read and evaluated on the classic fixture; the
+/// The react-app shapes, read and evaluated on the react-app fixture; the
 /// tagger's presence in the serve decides `sourceTags`, as the engine's
 /// count of what it ignores does.
 #[test]
-fn classic_configs_read_in_rust_equal_the_engine_evaluation() {
-    let Some(fixture) = classic_fixture() else {
+fn react_app_configs_read_in_rust_equal_the_engine_evaluation() {
+    let Some(fixture) = react_fixture() else {
         return;
     };
     oj_server::plugins::engine_jobs_via_subprocess(PathBuf::from(env!("CARGO_BIN_EXE_oj")));
-    for (name, file, config) in CLASSIC_CONFIGS {
+    for (name, file, config) in REACT_APP_CONFIGS {
         let dir = tempfile::tempdir().unwrap();
         let (root, vite) = app(&fixture, dir.path(), file, config);
         let declined = oj_server::plugins::static_extraction_declined(&root, &vite);
@@ -286,11 +286,11 @@ fn classic_configs_read_in_rust_equal_the_engine_evaluation() {
 
 /// The reader's one template serves every Vite and plugin-react version it
 /// accepts: the engine's output for a config is the same on the stylex
-/// fixture (vite 8.3.5, plugin-react 6.1.2) and the classic one (8.3.8,
+/// fixture (vite 8.3.5, plugin-react 6.1.2) and the react-app one (8.3.8,
 /// 6.0.5), the fixture's own path apart, and the reader reads both.
 #[test]
 fn the_engine_reads_the_same_values_under_every_accepted_toolchain() {
-    let (Some(stylex), Some(classic)) = (fixture(), classic_fixture()) else {
+    let (Some(stylex), Some(react)) = (fixture(), react_fixture()) else {
         return;
     };
     oj_server::plugins::engine_jobs_via_subprocess(PathBuf::from(env!("CARGO_BIN_EXE_oj")));
@@ -301,7 +301,7 @@ fn the_engine_reads_the_same_values_under_every_accepted_toolchain() {
     assert!(shared.len() >= 2, "react-only configs to compare");
     for (name, file, config) in shared {
         let mut outputs = Vec::new();
-        for fixture in [&stylex, &classic] {
+        for fixture in [&stylex, &react] {
             let dir = tempfile::tempdir().unwrap();
             let (root, vite) = app(fixture, dir.path(), file, config);
             let (read, evaluated) = both(&root, &vite);
