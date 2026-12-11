@@ -6387,6 +6387,7 @@ dependencies = [
  "oj_stylex",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

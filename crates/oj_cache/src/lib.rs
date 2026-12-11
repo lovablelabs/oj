@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub mod config_extract;
+pub mod css_sheet;
 pub mod integrity;
 pub mod start_bundle;
 

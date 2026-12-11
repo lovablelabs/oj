@@ -373,11 +373,158 @@ impl TailwindSheets {
     }
 }
 
-fn source_digest(source: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    source.hash(&mut h);
-    h.finish()
+/// The sheet's text hashed once: the first eight bytes key the sheets of
+/// this process, the whole hash the entry on disk.
+fn source_digest(source: &str) -> (u64, oj_cache::SourceHash) {
+    let hash = oj_cache::source_hash(source.as_bytes());
+    (u64::from_le_bytes(hash[..8].try_into().unwrap()), hash)
+}
+
+/// What a compile reads outside the files it declares: the root (an entry
+/// stamps the files of the app that wrote it, so a copy of the app, or
+/// another app under one `OJ_CACHE_DIR`, must not read it), the mode the
+/// toolchain sees (Tailwind's own switches and browserslist's with it) and
+/// the PostCSS config's path, which decides whether the config or Tailwind
+/// v4's compiler runs. Part of the sheet cache's key.
+fn sheet_env(root: &Path, postcss_config: Option<&Path>) -> String {
+    let mut env = format!("dev\0{}", root.display());
+    for name in [
+        "NODE_ENV",
+        "TAILWIND_MODE",
+        "TAILWIND_DISABLE_TOUCH",
+        "BROWSERSLIST",
+        "BROWSERSLIST_ENV",
+        "BROWSERSLIST_CONFIG",
+    ] {
+        env.push('\0');
+        if let Some(value) = oj_env::get().var(name) {
+            env.push_str(value);
+        }
+    }
+    env.push('\0');
+    if let Some(config) = postcss_config {
+        env.push_str(&config.to_string_lossy());
+    }
+    env
+}
+
+/// The files a compile reads without declaring them, stamped beside its
+/// deps: the PostCSS config; what pins the installed toolchain (the
+/// package.json, the lockfiles, npm's installed-tree record) and the
+/// package.json of each toolchain package the compile ran on; the Tailwind
+/// config's names, which Tailwind 3 declares only once one exists (a config
+/// created later is then a change), under the root and under the launch
+/// directory, where Tailwind 3 looks; browserslist's files, which
+/// autoprefixer reads from the sheet's directory up; the root's .gitignore
+/// and the repository's exclude file, which shape what Tailwind v4's scanner
+/// reads. A package the lockfiles do not pin, linked from a workspace and
+/// edited in place, is not seen.
+fn sheet_undeclared_inputs(
+    root: &Path,
+    sheet: &Path,
+    postcss_config: Option<&Path>,
+    packages: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = [
+        "package.json",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "bun.lockb",
+        "bun.lock",
+        "node_modules/.package-lock.json",
+        "tailwind.config.js",
+        "tailwind.config.cjs",
+        "tailwind.config.mjs",
+        "tailwind.config.ts",
+        "tailwind.config.cts",
+        "tailwind.config.mts",
+        ".gitignore",
+        ".git/info/exclude",
+    ]
+    .iter()
+    .map(|name| root.join(name))
+    .collect();
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd != root {
+            for name in [
+                "tailwind.config.js",
+                "tailwind.config.cjs",
+                "tailwind.config.mjs",
+                "tailwind.config.ts",
+                "tailwind.config.cts",
+                "tailwind.config.mts",
+            ] {
+                files.push(cwd.join(name));
+            }
+        }
+    }
+    // browserslist's findConfigFile: from the sheet's directory up.
+    let mut dir = sheet.parent();
+    while let Some(d) = dir {
+        files.push(d.join(".browserslistrc"));
+        files.push(d.join("browserslist"));
+        if d == root || !d.starts_with(root) {
+            break;
+        }
+        dir = d.parent();
+    }
+    files.extend(postcss_config.map(Path::to_path_buf));
+    files.extend(packages.iter().cloned());
+    files
+}
+
+/// A `dir-dependency` expanded for the sheet cache: the files the glob names
+/// now, as the watcher's expansion names them.
+fn expand_dir_glob(dir: &Path, glob: &str) -> Vec<PathBuf> {
+    css_dep_files_with(
+        CssDeps {
+            dirs: vec![(dir.to_path_buf(), glob.to_string())],
+            ..Default::default()
+        },
+        None,
+        true,
+    )
+}
+
+/// The sheet's file, from its url.
+fn sheet_file(root: &Path, url: &str) -> PathBuf {
+    let path = sheet_url(url);
+    match path.strip_prefix("/@fs/") {
+        Some(fs) => PathBuf::from(format!("/{fs}")),
+        None => root.join(path.trim_start_matches('/')),
+    }
+}
+
+/// The compile's deps as the entry stamps them. Nothing under oj's own
+/// cache directory is an input: Tailwind v4's scanner takes it for a source
+/// directory when no .gitignore covers it, and the files there move on
+/// every start (the engine modules written at boot, the crawl's snapshot),
+/// which would miss the entry on every start.
+fn sheet_deps_of(root: &Path, deps: &CssDeps) -> oj_cache::css_sheet::SheetDeps {
+    let cache = oj_cache::cache_base(root);
+    oj_cache::css_sheet::SheetDeps {
+        files: deps
+            .files
+            .iter()
+            .filter(|f| !f.starts_with(&cache))
+            .cloned()
+            .collect(),
+        dirs: deps
+            .dirs
+            .iter()
+            .filter(|(dir, _)| !dir.starts_with(&cache))
+            .cloned()
+            .collect(),
+    }
+}
+
+fn css_deps_of(deps: oj_cache::css_sheet::SheetDeps) -> CssDeps {
+    CssDeps {
+        files: deps.files,
+        dirs: deps.dirs,
+        packages: Vec::new(),
+    }
 }
 
 /// A Tailwind sheet compiled, with the files its `@import`s inlined. Under a
@@ -419,7 +566,7 @@ async fn compile_tailwind_sheet(
     url: &str,
     source: &str,
 ) -> Result<String, String> {
-    let digest = source_digest(source);
+    let (digest, source_hash) = source_digest(source);
     let sheets = &state.tailwind_sheets;
     if let Some(css) = sheets.get(url, digest) {
         return Ok(css.to_string());
@@ -441,12 +588,100 @@ async fn compile_tailwind_sheet(
         return Ok(css.to_string());
     }
     let generation = sheets.generation();
+    // The sheet as the last compile of this text left it, on disk from an
+    // earlier start of this server or an earlier generation of this one,
+    // while every file that compile read reads the same: served with no
+    // engine. A stat of each scanned file and a walk of each glob's
+    // directory, not a compile.
+    let postcss_config = find_postcss_config(&state.root);
+    let env = sheet_env(&state.root, postcss_config.as_deref());
+    let key = sheet_url(url).to_string();
+    let cached = {
+        let store = Arc::clone(&state.sheet_store);
+        let (key, env) = (key.clone(), env.clone());
+        tokio::task::spawn_blocking(move || {
+            let inputs = oj_cache::css_sheet::SheetInputs {
+                url: &key,
+                text: &source_hash,
+                env: &env,
+            };
+            store.lookup(&inputs, &expand_dir_glob)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    };
+    match cached {
+        Ok(hit) => {
+            crate::boot_phase(&format!("tailwind sheet {key} from cache (no engine)"));
+            watch_css_deps(state, css_deps_of(hit.deps)).await;
+            let css: Arc<str> = hit.css.into();
+            sheets.put(url, digest, generation, Arc::clone(&css));
+            return Ok(css.to_string());
+        }
+        Err(why) => crate::boot_phase(&format!("tailwind sheet {key} cache miss: {why}")),
+    }
+    let started = state.sheet_store.clock();
     let engine = lazy_engine(state, EngineKind::Tailwind).await?;
     let (css, deps) = engine.compile_tracked(source, url).await?;
-    watch_css_deps(state, deps).await;
+    crate::boot_phase(&format!("tailwind sheet {key} compiled (engine)"));
     let css: Arc<str> = css.into();
     sheets.put(url, digest, generation, Arc::clone(&css));
+    store_sheet(
+        state,
+        key,
+        env,
+        source_hash,
+        &css,
+        &deps,
+        postcss_config.as_deref(),
+        started,
+        generation,
+    );
+    watch_css_deps(state, deps).await;
     Ok(css.to_string())
+}
+
+/// Writes the compile to the sheet cache, off the request: stamping the
+/// scanned files reads each one. Not when a change the watcher delivered
+/// moved the generation since the compile started, nor (the store's own
+/// check) when a stamped file was written at or after `started`: the
+/// compile may have read either side of it.
+#[allow(clippy::too_many_arguments)]
+fn store_sheet(
+    state: &Arc<ServerState>,
+    key: String,
+    env: String,
+    source_hash: oj_cache::SourceHash,
+    css: &Arc<str>,
+    deps: &CssDeps,
+    postcss_config: Option<&Path>,
+    started: std::time::SystemTime,
+    generation: u64,
+) {
+    let store = Arc::clone(&state.sheet_store);
+    let sheets_generation = {
+        let state = Arc::clone(state);
+        move || state.tailwind_sheets.generation()
+    };
+    let css = Arc::clone(css);
+    let sheet_deps = sheet_deps_of(&state.root, deps);
+    let also = sheet_undeclared_inputs(
+        &state.root,
+        &sheet_file(&state.root, &key),
+        postcss_config,
+        &deps.packages,
+    );
+    tokio::task::spawn_blocking(move || {
+        if sheets_generation() != generation {
+            return;
+        }
+        let inputs = oj_cache::css_sheet::SheetInputs {
+            url: &key,
+            text: &source_hash,
+            env: &env,
+        };
+        store.store(&inputs, &css, &sheet_deps, &also, started, &expand_dir_glob);
+    });
 }
 
 /// Vite's compileCSS hands a sheet's PostCSS deps to the watcher
@@ -484,10 +719,21 @@ fn outside_root_deps(root: &Path, deps: CssDeps) -> Vec<PathBuf> {
 
 /// A compile's deps as files, as Vite's compileCSS collects them: a
 /// `dir-dependency` expands as its globSync does, files under `dir` matching
-/// `glob` with no node_modules and no dotfiles. `prune` is a subtree left
-/// out (already watched).
+/// `glob` with no node_modules and no dotfiles; a linked directory is
+/// walked, as fast-glob and Tailwind's scanner walk it, each real directory
+/// once. `prune` is a subtree left out (already watched).
 pub(crate) fn css_dep_files(deps: CssDeps, prune: Option<&Path>) -> Vec<PathBuf> {
+    css_dep_files_with(deps, prune, false)
+}
+
+/// [`css_dep_files`] with `dot`: dot entries walked and matched too (`.git`
+/// aside), as Tailwind v4's scanner reads them, and every `.gitignore` met
+/// named whether or not the glob matches it, as it shapes what the scanner
+/// reads. The sheet cache expands with it; the watcher without, as Vite's
+/// globSync. A glob with no `**` reaches as deep as it has segments.
+pub(crate) fn css_dep_files_with(deps: CssDeps, prune: Option<&Path>, dot: bool) -> Vec<PathBuf> {
     let mut out = deps.files;
+    let mut seen = std::collections::HashSet::new();
     for (dir, glob) in deps.dirs {
         if prune.is_some_and(|p| dir.starts_with(p)) {
             continue;
@@ -499,25 +745,42 @@ pub(crate) fn css_dep_files(deps: CssDeps, prune: Option<&Path>) -> Vec<PathBuf>
         else {
             continue;
         };
-        let mut stack = vec![dir.clone()];
-        while let Some(at) = stack.pop() {
+        let depth_cap = (!glob.contains("**")).then(|| glob.split('/').count());
+        seen.clear();
+        let mut stack = vec![(dir.clone(), 1usize)];
+        while let Some((at, depth)) = stack.pop() {
+            if let Ok(real) = std::fs::canonicalize(&at) {
+                if !seen.insert(real) {
+                    continue;
+                }
+            }
             let Ok(entries) = std::fs::read_dir(&at) else {
                 continue;
             };
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if name.to_string_lossy().starts_with('.') || name == "node_modules" {
+                let name = name.to_string_lossy();
+                if name == "node_modules" || name == ".git" || (!dot && name.starts_with('.')) {
                     continue;
                 }
                 let path = entry.path();
                 if prune.is_some_and(|p| path == p) {
                     continue;
                 }
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    stack.push(path);
-                } else if path
-                    .strip_prefix(&dir)
-                    .is_ok_and(|rel| matcher.is_match(rel))
+                let file_type = entry.file_type();
+                let is_dir = match file_type {
+                    Ok(t) if t.is_symlink() => path.is_dir(),
+                    Ok(t) => t.is_dir(),
+                    Err(_) => false,
+                };
+                if is_dir {
+                    if depth_cap.is_none_or(|cap| depth < cap) {
+                        stack.push((path, depth + 1));
+                    }
+                } else if (dot && name == ".gitignore")
+                    || path
+                        .strip_prefix(&dir)
+                        .is_ok_and(|rel| matcher.is_match(rel))
                 {
                     out.push(path);
                 }
@@ -563,7 +826,7 @@ mod tailwind_sheet_tests {
     #[test]
     fn a_sheet_serves_until_its_source_or_a_watched_file_changes() {
         let sheets = TailwindSheets::default();
-        let src = source_digest("@tailwind utilities;");
+        let src = source_digest("@tailwind utilities;").0;
         assert!(sheets.get("/src/index.css", src).is_none());
 
         let generation = sheets.generation();
@@ -571,7 +834,7 @@ mod tailwind_sheet_tests {
         assert_eq!(sheets.get("/src/index.css", src).as_deref(), Some("a{}"));
         assert!(sheets.get("/src/other.css", src).is_none());
         assert!(sheets
-            .get("/src/index.css", source_digest("@tailwind base;"))
+            .get("/src/index.css", source_digest("@tailwind base;").0)
             .is_none());
 
         sheets.invalidate();
@@ -585,7 +848,7 @@ mod tailwind_sheet_tests {
     #[test]
     fn a_sheets_direct_and_inline_forms_share_its_compile() {
         let sheets = TailwindSheets::default();
-        let src = source_digest("@tailwind utilities;");
+        let src = source_digest("@tailwind utilities;").0;
         sheets.put("/src/index.css", src, sheets.generation(), "a{}".into());
         for form in ["/src/index.css?direct", "/src/index.css?inline"] {
             assert_eq!(sheets.get(form, src).as_deref(), Some("a{}"), "{form}");
@@ -614,9 +877,14 @@ mod tailwind_sheet_tests {
             pkg.join("src/deep"),
             pkg.join("node_modules/x"),
             pkg.join(".cache"),
+            base.join("shared"),
         ] {
             std::fs::create_dir_all(dir).unwrap();
         }
+        // A linked directory under a content dir is walked, as fast-glob
+        // walks it; the link back to the root is not walked twice.
+        std::os::unix::fs::symlink(base.join("shared"), pkg.join("src/linked")).unwrap();
+        std::os::unix::fs::symlink(&pkg, pkg.join("src/self")).unwrap();
         for file in [
             root.join("src/App.tsx"),
             pkg.join("src/Button.tsx"),
@@ -625,6 +893,7 @@ mod tailwind_sheet_tests {
             pkg.join("node_modules/x/y.tsx"),
             pkg.join(".cache/z.tsx"),
             base.join("theme.css"),
+            base.join("shared/Linked.tsx"),
         ] {
             std::fs::write(file, "").unwrap();
         }
@@ -635,6 +904,7 @@ mod tailwind_sheet_tests {
                 (base.clone(), "app/**/*.tsx".into()),
                 (root.join("src"), "**/*.tsx".into()),
             ],
+            packages: Vec::new(),
         };
         let mut got = outside_root_deps(&root, deps);
         got.sort();
@@ -643,15 +913,172 @@ mod tailwind_sheet_tests {
             vec![
                 pkg.join("src/Button.tsx"),
                 pkg.join("src/deep/Card.tsx"),
+                pkg.join("src/linked/Linked.tsx"),
                 base.join("theme.css"),
             ]
+        );
+    }
+
+    /// The entry's key beside the files: two apps with one sheet url never
+    /// read each other's entry (the stamps name one app's files), nor a
+    /// serve under another PostCSS config path or mode.
+    #[test]
+    fn the_sheet_key_binds_the_root_the_mode_and_the_config_path() {
+        let a = sheet_env(Path::new("/apps/a"), None);
+        assert_ne!(a, sheet_env(Path::new("/apps/b"), None));
+        assert_ne!(
+            a,
+            sheet_env(
+                Path::new("/apps/a"),
+                Some(Path::new("/apps/a/postcss.config.js"))
+            )
+        );
+        assert_eq!(a, sheet_env(Path::new("/apps/a"), None));
+        for name in [
+            "NODE_ENV",
+            "TAILWIND_MODE",
+            "TAILWIND_DISABLE_TOUCH",
+            "BROWSERSLIST",
+            "BROWSERSLIST_ENV",
+        ] {
+            let value = oj_env::get().var(name).unwrap_or("");
+            assert!(a.contains(&format!("\0{value}")), "{name}");
+        }
+    }
+
+    /// What a compile reads without declaring it, stamped with its deps:
+    /// absent files among them, so one created later is a change.
+    #[test]
+    fn the_undeclared_inputs_name_the_lockfiles_the_configs_and_the_packages() {
+        let root = Path::new("/apps/a");
+        let packages = vec![PathBuf::from(
+            "/apps/a/node_modules/tailwindcss/package.json",
+        )];
+        let files = sheet_undeclared_inputs(
+            root,
+            Path::new("/apps/a/src/styles/index.css"),
+            Some(Path::new("/ws/postcss.config.js")),
+            &packages,
+        );
+        for rel in [
+            "package.json",
+            "package-lock.json",
+            "yarn.lock",
+            "pnpm-lock.yaml",
+            "bun.lockb",
+            "bun.lock",
+            "node_modules/.package-lock.json",
+            "tailwind.config.js",
+            "tailwind.config.cjs",
+            "tailwind.config.mjs",
+            "tailwind.config.ts",
+            "tailwind.config.cts",
+            "tailwind.config.mts",
+            ".gitignore",
+            ".git/info/exclude",
+            ".browserslistrc",
+            "browserslist",
+            "src/.browserslistrc",
+            "src/browserslist",
+            "src/styles/.browserslistrc",
+            "src/styles/browserslist",
+        ] {
+            assert!(files.contains(&root.join(rel)), "{rel}");
+        }
+        assert!(files.contains(&PathBuf::from("/ws/postcss.config.js")));
+        assert!(files.contains(&packages[0]));
+        assert!(
+            !files
+                .iter()
+                .any(|f| f.starts_with("/apps/a/..") || f == Path::new("/.browserslistrc")),
+            "nothing above the root: {files:?}"
+        );
+        assert_eq!(
+            sheet_file(root, "/src/index.css?direct"),
+            PathBuf::from("/apps/a/src/index.css")
+        );
+        assert_eq!(
+            sheet_file(root, "/@fs/pkg/theme.css"),
+            PathBuf::from("/pkg/theme.css")
+        );
+    }
+
+    /// The cache's expansion reads dot entries (Tailwind v4's scanner does),
+    /// names every .gitignore it meets, and walks a glob with no `**` no
+    /// deeper than its segments; the watcher's expansion skips dot entries,
+    /// as Vite's globSync does.
+    #[test]
+    fn the_caches_expansion_reads_dot_entries_and_gitignores() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        for dir in [
+            root.join("src/deep/deeper"),
+            root.join(".hid"),
+            root.join(".git"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for file in [
+            "src/A.tsx",
+            "src/.B.tsx",
+            "src/deep/C.tsx",
+            "src/deep/deeper/D.tsx",
+            "src/deep/.gitignore",
+            ".hid/E.tsx",
+            ".hidden.tsx",
+            ".gitignore",
+            ".git/F.tsx",
+            "G.tsx",
+        ] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let deps = |glob: &str| CssDeps {
+            dirs: vec![(root.clone(), glob.to_string())],
+            ..Default::default()
+        };
+        let sorted = |mut v: Vec<PathBuf>| {
+            v.sort();
+            v.iter()
+                .map(|p| p.strip_prefix(&root).unwrap().display().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            sorted(css_dep_files_with(deps("**/*.tsx"), None, true)),
+            [
+                ".gitignore",
+                ".hid/E.tsx",
+                ".hidden.tsx",
+                "G.tsx",
+                "src/.B.tsx",
+                "src/A.tsx",
+                "src/deep/.gitignore",
+                "src/deep/C.tsx",
+                "src/deep/deeper/D.tsx",
+            ]
+        );
+        assert_eq!(
+            sorted(css_dep_files(deps("**/*.tsx"), None)),
+            [
+                "G.tsx",
+                "src/A.tsx",
+                "src/deep/C.tsx",
+                "src/deep/deeper/D.tsx"
+            ]
+        );
+        assert_eq!(
+            sorted(css_dep_files_with(deps("*"), None, true)),
+            [".gitignore", ".hidden.tsx", "G.tsx"]
+        );
+        assert_eq!(
+            sorted(css_dep_files_with(deps("src/*/*.tsx"), None, true)),
+            [".gitignore", "src/deep/.gitignore", "src/deep/C.tsx"]
         );
     }
 
     #[test]
     fn a_change_during_the_compile_leaves_its_sheet_stale() {
         let sheets = TailwindSheets::default();
-        let src = source_digest("@tailwind utilities;");
+        let src = source_digest("@tailwind utilities;").0;
         let started = sheets.generation();
         sheets.invalidate();
         sheets.put("/src/index.css", src, started, "a{}".into());
