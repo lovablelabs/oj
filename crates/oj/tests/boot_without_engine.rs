@@ -106,12 +106,15 @@ fn a_plain_react_app_boots_with_no_engine_and_no_plugin_host() {
         module.contains("\"data-tsd-source\": \"/src/App.tsx:"),
         "the source tags are not on:\n{module}"
     );
-    // The page's own module: dedupe and the alias reach the served graph as
-    // Vite would resolve them (react from the app's own copy).
+    // The page's own module serves from the read config too.
     let (status, main) = server.request("GET", "/src/main.tsx", &[]);
     assert_eq!(status, 200, "{main}");
     assert!(main.contains("react-dom"), "{main}");
 
+    // Extraction runs in a child process either way, so the log line above is
+    // what says the config was read with no engine; the server's own threads
+    // say no plugin host (and no CSS engine, the app having no stylesheet)
+    // started in it.
     if cfg!(target_os = "linux") {
         let names = thread_names(server.pid());
         assert!(!names.is_empty(), "no threads read for the server");

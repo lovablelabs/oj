@@ -129,6 +129,28 @@ export default defineConfig({
 "#,
     ),
     (
+        "a function of mode: the hmr overlay, dedupe, filter(Boolean), no tagger",
+        "vite.config.ts",
+        r#"import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+export default defineConfig(({ mode }) => ({
+  server: { host: "::", port: 8080, hmr: { overlay: false } },
+  plugins: [mode === "production" && react(), react()].filter(Boolean),
+  resolve: { dedupe: ["react", "react-dom", "react/jsx-runtime", "react/jsx-dev-runtime"] },
+}));
+"#,
+    ),
+    (
+        "a guard on command that does not hold, no filter: false reaches the plugin list",
+        "vite.config.ts",
+        r#"import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+export default defineConfig(({ command }) => {
+  return { plugins: [command === "build" && react(), react()], server: { hmr: { overlay: true } } };
+});
+"#,
+    ),
+    (
         "an IPv4 host with stylex",
         "vite.config.mjs",
         r#"import stylex from "@stylexjs/unplugin";
@@ -232,6 +254,18 @@ export default ({ mode, command }) => ({
   plugins: [("build" != command) && react(), ("development" == mode) && tag()],
   resolve: { dedupe: ["react"] },
 });
+"#,
+    ),
+    (
+        "the tagger behind a guard that does not hold, no filter, dedupe with a repeat",
+        "vite.config.ts",
+        r#"import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import { componentTagger } from "lovable-tagger";
+export default defineConfig(({ mode }) => ({
+  plugins: [react(), mode === "production" && componentTagger()],
+  resolve: { dedupe: ["react", "react", "react-dom"] },
+}));
 "#,
     ),
 ];
