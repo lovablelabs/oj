@@ -28,15 +28,17 @@ leaves unset, alias entries resolve alongside tsconfig `paths`, in both `oj dev`
 
 `oj dev` boots a plain React app with no JavaScript engine at all. Vite resolves a config by evaluating it; oj reads it in Rust instead when it is in the literal shape such a config takes (an object, or a function of `{ mode, command }` returning one, with `react()`, a plugin behind a guard on `mode` or `command`, `.filter(Boolean)`, `server.port`, `host` and `hmr.overlay`, `resolve.alias` and `dedupe`) and the installed Vite, plugin-react and lovable-tagger are versions a parity test has proved: the read fills the same result the evaluation would, checked equal on every accepted shape (`crates/oj/tests/static_config_parity.rs`). Every plugin such a config lists is one oj runs natively (`@vitejs/plugin-react`'s refresh, `lovable-tagger`'s and TanStack Devtools' source tags, an HMR gate, `@stylexjs/unplugin`), so no plugin host starts either. Anything beside that shape, or another toolchain version, goes to the engine as before: the reader is a shortcut with the same output, never a different answer. `DEBUG=oj:boot` prints `vite-extract static (no engine)` on such a boot, and why it declined otherwise.
 
-Measured on a plain React + Tailwind 3 app (vite 8.3.8, plugin-react 6.0.5, lovable-tagger 1.3.4), release builds, five cold boots each (extraction cache and `node_modules/.vite` removed before every boot), medians, on a 56-core Linux box. Time from spawn to the first 200 on `/` and on a module; RSS and threads a second after the eager module graph is ready.
+Measured on a plain React + Tailwind 3 app (vite 8.3.8, plugin-react 6.0.5, lovable-tagger 1.3.4), release builds, five boots each, medians, on a 56-core Linux box. A cold boot has every cache removed before it (`.oj-cache` and `node_modules/.vite`); a warm boot keeps `.oj-cache` from a boot before, with the compiled stylesheet in it (the next section). Time from spawn to the first 200 on `/` and on a module; RSS and threads a second after the eager module graph is ready.
 
-| oj | config | first `/` | first module | RSS | threads | JS engine |
-|---|---|---|---|---|---|---|
-| **0.5.12, engineless** | **read in Rust** | **76 ms** | **92 ms** | **231 MB** | **204** | **none for the config or a plugin** |
-| 0.5.12, the same app with one env read in its config | evaluated | 622 ms | 638 ms | 264 MB | 260 | evaluates the config |
-| 0.5.11 | evaluated | 725 ms | 741 ms | 331 MB | 313 | evaluates the config, hosts the tagger |
+| oj | boot | config | first `/` | first module | RSS | threads | JS engine |
+|---|---|---|---|---|---|---|---|
+| **after 0.5.12, engineless** | **warm** | **read in Rust** | **38 ms** | **55 ms** | **42 MB** | **110** | **none at all** |
+| after 0.5.12, engineless | cold | read in Rust | 40 ms | 57 ms | 233 MB | 201 | compiles the stylesheet |
+| 0.5.12, engineless | cold | read in Rust | 76 ms | 92 ms | 231 MB | 204 | compiles the stylesheet |
+| 0.5.12, the same app with one env read in its config | cold | evaluated | 622 ms | 638 ms | 264 MB | 260 | evaluates the config, compiles the stylesheet |
+| 0.5.11 | cold | evaluated | 725 ms | 741 ms | 331 MB | 313 | evaluates the config, hosts the tagger, compiles the stylesheet |
 
-The six engine threads left in every row are Tailwind 3's CSS pipeline (PostCSS runs on the embedded engine, spawned on the first stylesheet). Without the stylesheet the engineless boot has no V8 thread at all: 105 MB resident, the whole module graph ready 102 ms after spawn.
+On a cold boot the six engine threads left are Tailwind 3's CSS pipeline (PostCSS runs on the embedded engine, spawned on the first stylesheet), and the stylesheet itself serves some 850 ms after spawn. A warm boot serves it from the cache 57 ms after spawn and starts no engine: no V8 thread in the process, the whole module graph ready 64 ms after spawn. The 36 ms between the two cold rows is the boot's own waste, removed after 0.5.12 (the changelog's Unreleased entry).
 
 ## Source tags
 
