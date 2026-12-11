@@ -14,16 +14,16 @@ It optimizes for memory and cold start, where running many builds (CI, agents, m
 
 Run the dev server without the JavaScript Engine. It depends of the configuration file and if the plugins can be served completely native.
 
-> The numbers below come from one build of oj on a plain React + Tailwind 3 app (vite 8.3.8, plugin-react 6.0.5, lovable-tagger 1.3.4), five boots per row, medians, on a 56-core Linux box. Cold boots start with `.oj-cache` and `node_modules/.vite` removed.
+> Every row below is oj: one build of it on a plain React + Tailwind 3 app (vite 8.3.8, plugin-react 6.0.5, lovable-tagger 1.3.4), five boots per row, medians, on a 56-core Linux box. Cold boots start with `.oj-cache` and `node_modules/.vite` removed.
 
 The rows differ only in what the boot has to run. The warm boot keeps `.oj-cache` from an earlier boot, so the compiled stylesheet is already in it (see the next section). The "config evaluated" row is the same app with one `process.env` read in its config, which puts it outside the shape the reader accepts. Times are from process start to the first 200 on `/` and on a module. RSS and threads are sampled a second after the eager module graph is ready.
 
-| what the boot runs | boot | first `/` | first module | RSS | threads | V8 threads |
+| `oj dev`, what the boot runs | boot | first `/` | first module | RSS | threads | V8 threads |
 |---|---|---|---|---|---|---|
-| **nothing but Rust** (config read, stylesheet from the cache) | **warm** | **39 ms** | **55 ms** | **42 MB** | **111** | **0** |
-| the CSS engine (config read, stylesheet compiled) | cold | 39 ms | 55 ms | 230 MB | 202 | 6 |
-| the config on the engine, then the CSS engine | cold | 385 ms | 402 ms | 270 MB | 258 | 6 |
-| the config on the engine, a plugin host, the CSS engine | cold | 649 ms | 666 ms | 316 MB | 311 | 8 |
+| **oj, nothing but Rust** (config read, stylesheet from the cache) | **warm** | **39 ms** | **55 ms** | **42 MB** | **111** | **0** |
+| oj with the CSS engine (config read, stylesheet compiled) | cold | 39 ms | 55 ms | 230 MB | 202 | 6 |
+| oj with the config on the engine, then the CSS engine | cold | 385 ms | 402 ms | 270 MB | 258 | 6 |
+| oj with the config on the engine, a plugin host, the CSS engine | cold | 649 ms | 666 ms | 316 MB | 311 | 8 |
 
 ## Compiled stylesheets across starts
 
