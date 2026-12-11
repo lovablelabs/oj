@@ -69,6 +69,10 @@ pub struct CssDeps {
     pub files: Vec<PathBuf>,
     /// `(dir, glob)`: the files under `dir` matching `glob`.
     pub dirs: Vec<(PathBuf, String)>,
+    /// The package.json of each toolchain package the compile ran on
+    /// (postcss, the config's plugins, tailwindcss): what stamps its
+    /// version for the sheet cache. Not watched; a package is not edited.
+    pub packages: Vec<PathBuf>,
 }
 
 impl CssDeps {
@@ -94,8 +98,15 @@ impl CssDeps {
         CssDeps {
             files: paths("deps"),
             dirs,
+            packages: paths("packages"),
         }
     }
+}
+
+/// The Tailwind compile module's hash: part of the sheet cache's salt, so
+/// a build with another pipeline reads no entry an older one wrote.
+pub(crate) fn tailwind_script_hash() -> String {
+    blake3::hash(TAILWIND_JS.as_bytes()).to_hex().to_string()
 }
 
 impl CssEngine {

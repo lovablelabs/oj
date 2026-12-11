@@ -6387,6 +6387,7 @@ dependencies = [
  "oj_stylex",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -6746,6 +6747,7 @@ dependencies = [
  "blake3",
  "deno_signals",
  "futures-util",
+ "getrandom 0.3.4",
  "glob",
  "globset",
  "hyper",

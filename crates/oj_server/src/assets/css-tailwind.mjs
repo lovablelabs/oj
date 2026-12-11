@@ -8,7 +8,7 @@
 import { createRequire } from "node:module";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve as resolvePath, resolve } from "node:path";
 
 const processors = new Map();
 
@@ -72,6 +72,27 @@ async function importPkg(base, spec, anchors, hint) {
   if (!p) throw missingPackage(hint, `cannot resolve '${spec}' from ${base}`);
   const m = await import(pathToFileURL(p).href);
   return m.default ?? m;
+}
+
+// The package.json of the package `resolved` (a module file) belongs to:
+// the nearest one up from it that names a package. A compile's output
+// changes with its toolchain's versions, which the host stamps by these.
+function packageJsonAbove(resolved) {
+  let dir = dirname(resolved);
+  for (let i = 0; i < 16; i++) {
+    const cand = join(dir, "package.json");
+    try {
+      if (typeof JSON.parse(readFileSync(cand, "utf8")).name === "string") return cand;
+    } catch {}
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+function packagesOf(paths) {
+  return [...new Set(paths.map((p) => p && packageJsonAbove(p)).filter(Boolean))];
 }
 
 // The config file oj found the way postcss-load-config does (`postcssConfig` on
@@ -141,6 +162,10 @@ async function loadPostcss(base, cfgPath) {
   const key = `${base}\0${cfgPath || ""}`;
   if (processors.has(key)) return processors.get(key);
   let processor = null;
+  const loaded = [];
+  // @tailwindcss/postcss reports its scanner's globs but leaves out the one
+  // for its base's own files (`*`), which it scans: added back here.
+  let scanRoot = null;
   const found = await readPostcssConfig(base, cfgPath);
   if (found) {
     const resolve = resolver(found.dir === base ? [base] : [found.dir, base]);
@@ -148,6 +173,7 @@ async function loadPostcss(base, cfgPath) {
     // A config always runs: Vite has its own postcss. Without one here the
     // config would be skipped silently, so say what is missing instead.
     if (!postcssPath) throw missingPackage("postcss", `cannot resolve 'postcss' from ${found.dir}`);
+    loaded.push(postcssPath);
     const postcss = (await import(pathToFileURL(postcssPath).href)).default;
     const raw = found.config.plugins ?? {};
     const plugins = [];
@@ -156,15 +182,22 @@ async function loadPostcss(base, cfgPath) {
     } else {
       for (const [name, opts] of Object.entries(raw)) {
         if (opts === false) continue;
-        const imported = await import(pathToFileURL(resolve(name)).href);
+        const resolved = resolve(name);
+        loaded.push(resolved);
+        if (name === "@tailwindcss/postcss") scanRoot = resolvePath(opts?.base ?? process.cwd());
+        const imported = await import(pathToFileURL(resolved).href);
         const factory = imported.default ?? imported;
         plugins.push(typeof factory === "function" ? factory(opts ?? {}) : factory);
       }
     }
     processor = postcss(plugins);
   }
-  processors.set(key, processor);
-  return processor;
+  // Tailwind's PostCSS plugin resolves nothing the config names: the
+  // package the app installed, whichever major, is part of the toolchain.
+  if (processor) loaded.push(resolvePkg(base, "tailwindcss/package.json"));
+  const entry = processor ? { processor, packages: packagesOf(loaded), scanRoot } : null;
+  processors.set(key, entry);
+  return entry;
 }
 
 // Tailwind v4 with no PostCSS config, compiled as @tailwindcss/postcss does:
@@ -198,6 +231,9 @@ async function v4Compile(base, css, from) {
   const anchors = ["@tailwindcss/vite", "@tailwindcss/postcss", "tailwindcss"];
   const tw = await importPkg(base, "@tailwindcss/node", anchors, "tailwindcss");
   const oxide = await importPkg(base, "@tailwindcss/oxide", anchors, "tailwindcss");
+  const packages = packagesOf(
+    ["@tailwindcss/node", "@tailwindcss/oxide", "tailwindcss"].map((spec) => resolvePkg(base, spec, anchors)),
+  );
   const root = rootFor(`${base}\0${from ?? ""}`);
   const first = root.compiler === null;
   const setup = async () => {
@@ -240,12 +276,13 @@ async function v4Compile(base, css, from) {
     for (const file of root.scanner.files) {
       if (file !== from) deps.push(file);
     }
+    // The scanner's globs, the root's own files (`*` on the base) among
+    // them: a file created there is scanned too.
     for (const { base: dir, pattern } of root.scanner.globs) {
-      if (pattern === "*" && dir === base) continue;
       if (pattern === "") deps.push(resolve(dir));
       else dirDeps.push({ dir: resolve(dir), glob: pattern });
     }
-    return { css: compiler.build(candidates), deps, dirDeps };
+    return { css: compiler.build(candidates), deps, dirDeps, packages };
   } catch (err) {
     root.compiler = null;
     throw err;
@@ -283,9 +320,9 @@ export async function compile(request) {
   // (lowering and minifying with lightningcss); this engine's env is its
   // own, so the request's side says which.
   if (!process.env.NODE_ENV) process.env.NODE_ENV = request.dev ? "development" : "production";
-  const processor = await loadPostcss(base, request.postcssConfig || null);
-  if (processor) {
-    const result = await processor.process(css, { from, map: false });
+  const loaded = await loadPostcss(base, request.postcssConfig || null);
+  if (loaded) {
+    const result = await loaded.processor.process(css, { from, map: false });
     const deps = [];
     const dirDeps = [];
     for (const message of result.messages) {
@@ -295,7 +332,8 @@ export async function compile(request) {
         dirDeps.push({ dir: resolve(dirname(from), message.dir), glob: message.glob || "**" });
       }
     }
-    return { css: result.css, deps, dirDeps };
+    if (loaded.scanRoot) dirDeps.push({ dir: loaded.scanRoot, glob: "*" });
+    return { css: result.css, deps, dirDeps, packages: loaded.packages };
   }
   return v4Compile(base, css, from);
 }

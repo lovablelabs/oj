@@ -57,6 +57,18 @@ impl fmt::Display for VerifyError {
     }
 }
 
+/// Recorded for a file that could not be read, so a later create is a
+/// change like any edit.
+pub(crate) const ABSENT: &str = "-";
+
+/// A file's blake3 as hex, [`ABSENT`] when it cannot be read.
+pub(crate) fn file_digest(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => blake3::hash(&bytes).to_hex().to_string(),
+        Err(_) => ABSENT.to_string(),
+    }
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path.parent().ok_or_else(|| {
         io::Error::new(
@@ -68,7 +80,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("artifact");
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Two writes of one file in one process (a store still hashing when
+    // the next compile's starts) must not share the temporary.
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.tmp-{}-{serial}", std::process::id()));
     write_via_tmp(&tmp, path, bytes)
 }
 

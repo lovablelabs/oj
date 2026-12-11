@@ -144,16 +144,21 @@ const SANDBOX_WATCH_IGNORED: [&str; 5] = [
 /// Whether `vite` is a config this reader is for: one that imports the
 /// config package (a mention elsewhere, a comment's, leaves it to the
 /// literal reader). Its shape is checked by [`read_static`].
-pub(crate) fn applies(vite: &Path) -> bool {
-    std::fs::read_to_string(vite).is_ok_and(|source| {
-        source.contains(&format!("\"{CONFIG_PACKAGE}\""))
-            || source.contains(&format!("'{CONFIG_PACKAGE}'"))
-    })
+#[cfg(test)]
+fn applies(vite: &Path) -> bool {
+    std::fs::read_to_string(vite).is_ok_and(|source| applies_to(&source))
 }
 
-pub(crate) fn read_static(
+/// [`applies`] on the config's text.
+pub(crate) fn applies_to(source: &str) -> bool {
+    source.contains(&format!("\"{CONFIG_PACKAGE}\""))
+        || source.contains(&format!("'{CONFIG_PACKAGE}'"))
+}
+
+pub(crate) fn read_source(
     root: &Path,
     vite: &Path,
+    source: &str,
     command: &str,
     mode: &str,
 ) -> Result<Value, String> {
@@ -186,12 +191,11 @@ pub(crate) fn read_static(
     let leaves_out = packages.check_pins()?;
 
     let unreadable = |e: std::io::Error| format!("{} unreadable: {e}", vite.display());
-    let source = std::fs::read_to_string(vite).map_err(unreadable)?;
     let real = vite.canonicalize().map_err(unreadable)?;
     if let Some(reason) = config_load_fails(vite, &real) {
         return Err(reason);
     }
-    let config = read_config(&source, &real).ok_or(
+    let config = read_config(source, &real).ok_or(
         "config is outside the config package shape (a statement, key or value only evaluation reads)",
     )?;
 

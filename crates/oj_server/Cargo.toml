@@ -39,6 +39,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "s
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
+getrandom = "0.3"
 # `server.https` (dev TLS with ALPN h2+http/1.1): the acceptor and the PEM
 # reader for the Vite-shaped secure dev server; hyper-util drives axum's
 # router per connection where axum::serve would pin HTTP/1.1.

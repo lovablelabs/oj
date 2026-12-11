@@ -152,10 +152,6 @@ struct FileStamp {
     digest: String,
 }
 
-/// Digest recorded for a file that could not be read, so a later create is
-/// a change like any edit.
-const ABSENT: &str = "-";
-
 impl FileStamp {
     fn of(path: &Path) -> Self {
         Self {
@@ -281,12 +277,7 @@ impl ConfigExtractStore {
     }
 }
 
-fn file_digest(path: &Path) -> String {
-    match fs::read(path) {
-        Ok(bytes) => blake3::hash(&bytes).to_hex().to_string(),
-        Err(_) => ABSENT.to_string(),
-    }
-}
+use integrity::file_digest;
 
 fn env_epoch(root: &Path) -> String {
     env_epoch_in(oj_env::get(), root)

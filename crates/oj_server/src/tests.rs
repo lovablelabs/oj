@@ -1209,6 +1209,21 @@ fn forward_console_resolves_like_vite() {
 }
 
 #[test]
+fn ws_tokens_are_fresh_lowercase_hex() {
+    let (a, b) = (client_js::new_ws_token(), client_js::new_ws_token());
+    for token in [&a, &b] {
+        assert_eq!(token.len(), 32, "{token}");
+        assert!(
+            token
+                .bytes()
+                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
+            "{token}"
+        );
+    }
+    assert_ne!(a, b);
+}
+
+#[test]
 fn ws_token_is_demanded_only_from_browser_upgrades() {
     let mut h = HeaderMap::new();
     assert!(

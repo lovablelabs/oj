@@ -233,13 +233,12 @@ pub(crate) fn resolve_forward_console(
 }
 
 /// A fresh random token for this process (Vite: `crypto.randomBytes(9)` base64url).
-/// rustls' provider RNG, with a hash of process-unique state as the fallback.
+/// The OS's random source, with a hash of process-unique state as the
+/// fallback. Not rustls' provider: aws-lc runs its self-tests on first use,
+/// some 35 ms on the thread that is about to bind the listener, for 16 bytes.
 pub(crate) fn new_ws_token() -> String {
     let mut bytes = [0u8; 16];
-    let filled = rustls::crypto::aws_lc_rs::default_provider()
-        .secure_random
-        .fill(&mut bytes)
-        .is_ok();
+    let filled = getrandom::fill(&mut bytes).is_ok();
     if !filled {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
