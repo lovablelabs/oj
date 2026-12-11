@@ -176,7 +176,7 @@ pub(crate) async fn ensure_module_as(
         // Vite's StyleX pass (`enforce: 'pre'`) runs before the server-fn
         // rewrite, so the stub keeps the module's rules, which its SSR compile
         // records under the same id.
-        if let Some(pre) = crate::stylex::pre_transform(state, &hook, &source)? {
+        if let Some(pre) = crate::stylex::pre_transform(state, &hook, &source, false)? {
             module.stylex_rules = pre.rules;
         }
         let module = Arc::new(module);
@@ -184,19 +184,29 @@ pub(crate) async fn ensure_module_as(
         return Ok((key, module));
     }
 
+    // The StyleX plugin is `enforce: 'pre'`: it compiles the module's own
+    // source, ahead of the app's transforms and oj's CJS-interop rewrite.
+    // Where neither an app plugin nor a hook stands between that and oj's
+    // compile, the compile job runs it (see `stylex_runs_in_compile`).
+    let stylex = state
+        .stylex
+        .as_ref()
+        .filter(|plugin| plugin.handles(transform_id, &source));
+    let stylex_in_compile = stylex.filter(|_| {
+        !is_dep && !is_preprocessor(url) && stylex_runs_in_compile(state, file, transform_id)
+    });
     // Source tags ahead of StyleX and the plugins, as their plugin runs ahead
     // of both: StyleX reprints the module, and a later plugin that claims it
     // has the host strip its JSX, after which the compile's own pass would
-    // tag reprinted code, or nothing. A module neither touches keeps the
-    // compile's pass, on the AST it parses anyway.
+    // tag reprinted code, or nothing. A module neither touches — or one whose
+    // StyleX compile runs inside oj's own compile (`stylex_in_compile`) —
+    // keeps the compile's pass, on the AST it parses anyway.
     let text_tags = match &state.source_tags {
         Some(tags)
             if !is_dep
                 && !is_stylesheet
-                && (state
-                    .stylex
-                    .as_ref()
-                    .is_some_and(|plugin| plugin.handles(transform_id, &source))
+                && stylex_in_compile.is_none()
+                && (stylex.is_some()
                     || state.plugins.as_ref().is_some_and(|host| {
                         state.plugins_have_transform
                             && host.hook_wants_transform(transform_id, &source)
@@ -225,20 +235,27 @@ pub(crate) async fn ensure_module_as(
         }
         None => (source, None),
     };
-    // The StyleX plugin is `enforce: 'pre'`: it compiles the module's own
-    // source, ahead of the app's transforms and oj's CJS-interop rewrite (off
-    // the async workers: a large module's compile is real work).
-    let (source, stylex_map, stylex_rules) = match &state.stylex {
-        Some(plugin) if plugin.handles(transform_id, &source) => {
+    let (source, stylex_map, stylex_rules) = match stylex {
+        // Off the async workers: a large module's compile is real work.
+        Some(_) if stylex_in_compile.is_none() => {
             let (st, id) = (Arc::clone(state), transform_id.to_string());
-            let pre = tokio::task::spawn_blocking(move || {
-                crate::stylex::pre_transform(&st, &id, &source).map(|pre| {
-                    pre.unwrap_or_else(|| crate::stylex::PreTransformed::unchanged(source))
+            // A dependency's compile folds no input map.
+            let want_map = !is_dep;
+            tokio::task::spawn_blocking(move || {
+                let pre = crate::stylex::pre_transform(&st, &id, &source, want_map)?;
+                Ok::<_, String>(match pre {
+                    Some(pre) => {
+                        let map = pre.map.map(|mappings| StylexMap {
+                            mappings,
+                            original: source,
+                        });
+                        (pre.code, map, Some(pre.rules))
+                    }
+                    None => (source, None, Some(Vec::new())),
                 })
             })
             .await
-            .map_err(|e| format!("StyleX compile task failed: {e}"))??;
-            (pre.code, pre.map, Some(pre.rules))
+            .map_err(|e| format!("StyleX compile task failed: {e}"))??
         }
         _ => (source, None, None),
     };
@@ -246,14 +263,15 @@ pub(crate) async fn ensure_module_as(
     // vite:css makes of it, and its "post" ones what vite:css-post serves
     // (css_serve). Any other module goes through the whole chain.
     let phase = |slot| is_stylesheet.then_some(slot);
-    let mut transformed =
-        plugin_transform_phase(state, file, transform_id, source, is_dep, phase("pre")).await?;
-    if let Some(map) = stylex_map {
-        transformed.maps.insert(0, map);
-    }
-    if let Some(map) = tags_map {
-        transformed.maps.insert(0, map);
-    }
+    let mut transformed = if stylex_in_compile.is_some() {
+        // The chain's own log for a module its gate passes over.
+        if state.plugins.is_some() && state.plugins_have_transform && plugins::hook_gate_debug() {
+            eprintln!("oj: hook gate skipped transform for {transform_id}");
+        }
+        Transformed::untouched(source)
+    } else {
+        plugin_transform_phase(state, file, transform_id, source, is_dep, phase("pre")).await?
+    };
     let mut css = CssState::default();
     // PostCSS parses a SugarSS sheet itself: its module names hash that text.
     if sidecar::is_sugarss(url) {
@@ -358,6 +376,9 @@ pub(crate) async fn ensure_module_as(
         verbatim_module_syntax,
         importer_format,
         css,
+        stylex: stylex_in_compile.cloned(),
+        tags_map,
+        stylex_map,
         plugin_maps: transformed.maps,
         text_tagged,
         dep_map,
@@ -831,6 +852,49 @@ pub(crate) struct Transformed {
     maps: Vec<String>,
 }
 
+impl Transformed {
+    /// What the plugins' transforms make of a module none of them takes.
+    fn untouched(code: String) -> Self {
+        Self {
+            code,
+            watch_files: Vec::new(),
+            maps: Vec::new(),
+        }
+    }
+}
+
+/// The StyleX transform's positions, with the source they point into.
+struct StylexMap {
+    mappings: oj_stylex::api::SourceMappings,
+    original: String,
+}
+
+/// Whether the compile job can run the StyleX transform of the app module
+/// `file` itself (`oj_compiler::compile_stylex_module`), parsing it once,
+/// and serve what running the transform ahead of the plugin chain does: so
+/// only where nothing but oj's own compile reads the transform's output.
+///
+/// - No app plugin's `transform` takes the id, whatever its code (the filter
+///   gate reads the code StyleX wrote; an id no filter takes passes over
+///   every code). Decided here, once, off the hook plan as it stands: the
+///   chain is not asked again for this compile.
+/// - No `resolveId` hook is offered the module's bare imports, which are
+///   read off the transform's output too.
+/// - The module compiles under its own path and language, the one StyleX
+///   names it by.
+fn stylex_runs_in_compile(state: &ServerState, file: &Path, transform_id: &str) -> bool {
+    let transform_passes = match &state.plugins {
+        Some(host) if state.plugins_have_transform => !host.hook_may_want_transform(transform_id),
+        _ => true,
+    };
+    let resolve_passes = state.plugins.is_none()
+        || (!state.plugins_have_resolve_id
+            && state.pre_resolve_id_res.as_ref().is_some_and(Vec::is_empty));
+    let own_path = Path::new(transform_id.split('?').next().unwrap_or(transform_id)) == file
+        && oxc_span::SourceType::from_path(file).is_ok();
+    transform_passes && resolve_passes && own_path
+}
+
 pub(crate) async fn plugin_transform(
     state: &ServerState,
     file: &Path,
@@ -852,11 +916,6 @@ pub(crate) async fn plugin_transform_phase(
     is_dep: bool,
     phase: Option<&str>,
 ) -> Result<Transformed, String> {
-    let untouched = |code| Transformed {
-        code,
-        watch_files: Vec::new(),
-        maps: Vec::new(),
-    };
     let dep_wants_transform = is_dep
         && (state.optimize_view.is_excluded(file)
             || state
@@ -865,13 +924,13 @@ pub(crate) async fn plugin_transform_phase(
                 .any(|re| re.is_match(&source)));
     let host = match &state.plugins {
         Some(host) if state.plugins_have_transform && (!is_dep || dep_wants_transform) => host,
-        _ => return Ok(untouched(source)),
+        _ => return Ok(Transformed::untouched(source)),
     };
     if !host.hook_wants_transform(transform_id, &source) {
         if plugins::hook_gate_debug() {
             eprintln!("oj: hook gate skipped transform for {transform_id}");
         }
-        return Ok(untouched(source));
+        return Ok(Transformed::untouched(source));
     }
     let transformed = match phase {
         Some(phase) => host.transform_phase(&source, transform_id, phase).await,
@@ -1281,6 +1340,15 @@ struct CompileJob {
     verbatim_module_syntax: bool,
     importer_format: oj_compiler::interop::ImporterFormat,
     css: CssState,
+    /// The StyleX plugin, when this compile runs its transform (`source` is
+    /// then the module's own); see [`stylex_runs_in_compile`].
+    stylex: Option<Arc<oj_stylex::plugin::StylexPlugin>>,
+    /// The source-tags map when the tags went into the text ahead of StyleX
+    /// and the plugins: the first of the input maps.
+    tags_map: Option<String>,
+    /// The StyleX transform's map when it ran ahead of the plugin chain: after
+    /// `tags_map`, ahead of `plugin_maps`.
+    stylex_map: Option<StylexMap>,
     plugin_maps: Vec<String>,
     /// The source tags went into the text ahead of the transforms (see
     /// `ensure_module_as`): the compile's own pass is off, as the plugin
@@ -1338,24 +1406,28 @@ impl CompileJob {
         })
     }
 
-    fn compile_script(self) -> Result<CachedModule, String> {
+    fn compile_script(mut self) -> Result<CachedModule, String> {
+        let stylex_map = self.stylex_map.take();
         let rw = ImportRewrite {
             job: &self,
             unresolved: RefCell::new(None),
             public_non_asset: RefCell::new(None),
             interop_urls: RefCell::default(),
         };
+        let compile_error = |err: oj_compiler::CompileError| format!("compile error:\n{err}");
         let output = if self.is_dep {
-            self.compile_dep(&rw)
+            self.compile_dep(&rw).map_err(compile_error)
         } else {
-            self.compile_app(&rw)
-        }
-        .map_err(|err| format!("compile error:\n{err}"))?;
+            self.compile_app(&rw, stylex_map).map_err(|err| match err {
+                oj_compiler::StylexModuleError::Stylex(message) => message,
+                oj_compiler::StylexModuleError::Compile(err) => compile_error(err),
+            })
+        }?;
         if let Some(spec) = rw.public_non_asset.borrow().as_ref() {
             return Err(crate::rewrite::public_non_asset_import_error(
                 &self.state.root,
                 &self.file,
-                &self.source,
+                &self.imports_source(),
                 spec,
             ));
         }
@@ -1363,7 +1435,7 @@ impl CompileJob {
             return Err(unresolved_import_error(
                 &self.state.root,
                 &self.file,
-                &self.source,
+                &self.imports_source(),
                 spec,
             ));
         }
@@ -1451,22 +1523,30 @@ impl CompileJob {
         }
     }
 
+    /// The text an import error quotes: the module as the plugin chain left
+    /// it, which is the StyleX transform's output when this compile ran it.
+    fn imports_source(&self) -> std::borrow::Cow<'_, str> {
+        let transformed = self.stylex.as_ref().and_then(|stylex| {
+            stylex
+                .transform_source_mapped(&self.file, &self.source, false)
+                .ok()
+                .flatten()
+        });
+        match transformed {
+            Some(out) => out.code.into(),
+            None => self.source.as_str().into(),
+        }
+    }
+
     fn compile_app(
         &self,
         rw: &ImportRewrite<'_>,
-    ) -> Result<oj_compiler::CompileOutput, oj_compiler::CompileError> {
-        let interop = |source: &str| {
-            oj_compiler::interop::rewrite_cjs_interop_logged(
-                source,
-                &self.file,
-                self.importer_format,
-                &self.later_transforms(),
-                &|spec: &str| rw.may_need_interop(spec),
-                &|spec: &str| rw.cjs_interop_url(spec),
-                &mut warn_interop_once,
-            )
-        };
-        let mut interopped = interop(&self.source);
+        stylex_map: Option<StylexMap>,
+    ) -> Result<oj_compiler::CompileOutput, oj_compiler::StylexModuleError> {
+        let later = self.later_transforms();
+        let may_need_interop = |spec: &str| rw.may_need_interop(spec);
+        let interop = |spec: &str| rw.cjs_interop_url(spec);
+        let mut rewrite = |spec: &str| rw.rewrite(spec, &self.state.resolver);
         let mut opts = dev_compile_opts(&self.state);
         if self.is_svelte {
             opts.refresh = false;
@@ -1475,13 +1555,42 @@ impl CompileJob {
         // compile must never re-derive it from a synthetic one.
         opts.class_field_set_semantics = Some(self.class_field_semantics);
         opts.verbatim_module_syntax = Some(self.verbatim_module_syntax);
-        // StyleX ran ahead of the app's plugins (see ensure_module_as).
+        // StyleX runs ahead of the app's plugins (see ensure_module_as), or
+        // as this compile's first step below.
         opts.stylex = None;
         // A synthetic compile path (an svg's `.svg.tsx`, a svelte component's)
         // is no source to tag; a text tagged ahead of the transforms is done.
         if self.text_tagged || self.file.to_string_lossy() != self.importer_abs {
             opts.source_tags = None;
         }
+        if let Some(stylex) = &self.stylex {
+            return oj_compiler::compile_stylex_module(
+                &self.file,
+                &self.source,
+                &opts,
+                stylex,
+                oj_compiler::InteropPass {
+                    format: self.importer_format,
+                    later: &later,
+                    may_need_interop: &may_need_interop,
+                    interop: &interop,
+                    warn: &mut warn_interop_once,
+                },
+                &mut rewrite,
+            );
+        }
+        let run_interop = |source: &str| {
+            oj_compiler::interop::rewrite_cjs_interop_logged(
+                source,
+                &self.file,
+                self.importer_format,
+                &later,
+                &may_need_interop,
+                &interop,
+                &mut warn_interop_once,
+            )
+        };
+        let mut interopped = run_interop(&self.source);
         // The interop rewrite moves text on a line (its bindings onto the
         // first statement's, a dynamic import in place) and keeps every line's
         // number. A module whose rewritten lines hold an element is tagged in
@@ -1490,7 +1599,7 @@ impl CompileJob {
         // the compile's own pass over the rewritten text, where every element
         // keeps its line and column. The react-three rule is asked of the
         // source as written: the rewrite moves the imports it looks for.
-        let mut maps = None;
+        let mut interop_tags_map = None;
         if let (Some(rewritten), Some(tags)) = (interopped.as_deref(), opts.source_tags.clone()) {
             if oj_compiler::source_tags::leaves_text(&self.source, &tags) {
                 opts.source_tags = None;
@@ -1499,10 +1608,9 @@ impl CompileJob {
                 if let Some(tagged) =
                     oj_compiler::source_tags::tag_text(&self.source, &self.file, &tags)
                 {
-                    let mut chain = self.plugin_maps.clone();
-                    chain.push(tagged.map_json(&self.file.to_string_lossy(), &self.source));
-                    maps = Some(chain);
-                    interopped = interop(&tagged.code).or(Some(tagged.code));
+                    interop_tags_map =
+                        Some(tagged.map_json(&self.file.to_string_lossy(), &self.source));
+                    interopped = run_interop(&tagged.code).or(Some(tagged.code));
                     // Tagged: the compile's pass would find nothing to do.
                     opts.source_tags = None;
                 }
@@ -1510,13 +1618,29 @@ impl CompileJob {
                 // plugin's would also refuse): the compile's pass stands.
             }
         }
-        oj_compiler::compile_module_with_maps(
+        let tags_map = self.tags_map.as_deref().map(oj_compiler::InputMap::Json);
+        let (mappings, original) = stylex_map.map(|map| (map.mappings, map.original)).unzip();
+        let stylex_map = mappings.map(|mappings: oj_stylex::api::SourceMappings| {
+            oj_compiler::InputMap::Parsed(mappings.into_sourcemap(original.as_deref()))
+        });
+        let plugin_maps = self
+            .plugin_maps
+            .iter()
+            .map(|map| oj_compiler::InputMap::Json(map));
+        let interop_tags_map = interop_tags_map.as_deref().map(oj_compiler::InputMap::Json);
+        let input_maps: Vec<oj_compiler::InputMap> = tags_map
+            .into_iter()
+            .chain(stylex_map)
+            .chain(plugin_maps)
+            .chain(interop_tags_map)
+            .collect();
+        Ok(oj_compiler::compile_module_with_input_maps(
             &self.file,
             interopped.as_deref().unwrap_or(&self.source),
             &opts,
-            Some(&mut |spec: &str| rw.rewrite(spec, &self.state.resolver)),
-            maps.as_deref().unwrap_or(&self.plugin_maps),
-        )
+            Some(&mut rewrite),
+            &input_maps,
+        )?)
     }
 }
 
