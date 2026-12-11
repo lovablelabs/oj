@@ -10,6 +10,25 @@ Experimental next generation frontend tooling.
 
 It optimizes for memory and cold start, where running many builds (CI, agents, multi-tenant) under Vite gets expensive. OJ is meant to run real production React apps without changes to their source.
 
+## Engineless dev server
+
+Vite loads `vite.config.ts` by running it. oj reads the file instead, when it has the shape a plain React app's config usually has: an object, or a function of `{ mode, command }` that returns one, with `react()`, a plugin behind a guard on `mode` or `command`, `.filter(Boolean)`, `server.port`, `host`, `hmr.overlay`, `resolve.alias` and `dedupe`. The reader only accepts the versions of Vite, plugin-react and lovable-tagger that a parity test has checked against the real evaluation (`crates/oj/tests/static_config_parity.rs`). The plugins such a config lists all have native implementations in oj (`@vitejs/plugin-react`'s refresh, the source tags of `lovable-tagger` and TanStack Devtools, the HMR gate, `@stylexjs/unplugin`), so no plugin host starts either. Any other shape or version falls back to evaluating the config, as before. Run with `DEBUG=oj:boot` to see `vite-extract static (no engine)`, or the reason the reader declined.
+
+The numbers below come from one build of oj on a plain React + Tailwind 3 app (vite 8.3.8, plugin-react 6.0.5, lovable-tagger 1.3.4), release build, five boots per row, medians, on a 56-core Linux box. The rows differ only in what the boot has to run. Cold boots start with `.oj-cache` and `node_modules/.vite` removed. The warm boot keeps `.oj-cache` from an earlier boot, so the compiled stylesheet is already in it (see the next section). The "config evaluated" row is the same app with one `process.env` read in its config, which puts it outside the shape the reader accepts. The "plugin host" row adds a plugin oj has no native version of. Times are from process start to the first 200 on `/` and on a module. RSS and threads are sampled a second after the eager module graph is ready.
+
+| what the boot runs | boot | first `/` | first module | RSS | threads | V8 threads |
+|---|---|---|---|---|---|---|
+| **nothing but Rust** (config read, stylesheet from the cache) | **warm** | **39 ms** | **55 ms** | **42 MB** | **111** | **0** |
+| the CSS engine (config read, stylesheet compiled) | cold | 39 ms | 55 ms | 230 MB | 202 | 6 |
+| the config on the engine, then the CSS engine | cold | 385 ms | 402 ms | 270 MB | 258 | 6 |
+| the config on the engine, a plugin host, the CSS engine | cold | 649 ms | 666 ms | 316 MB | 311 | 8 |
+
+Each engine the boot avoids is worth a few hundred milliseconds before the page, and a few dozen threads and tens of megabytes for the rest of the session. The stylesheet is the last of them: a cold boot compiles it about 850 ms after start, a warm boot serves it from the cache 57 ms after start.
+
+## Compiled stylesheets across starts
+
+`oj dev` stores each compiled Tailwind/PostCSS stylesheet in `.oj-cache/v1/css-sheets` (or under `OJ_CACHE_DIR`). On the next start it serves the stored copy without starting the CSS engine, as long as nothing the compile depended on has changed: the stylesheet's text, the files the compile read (the Tailwind config and its imports, every file the content globs match), the PostCSS config, the lockfiles, the toolchain's `package.json` files and the mode. If any of those changed, or oj itself is a different version, the sheet is compiled again. On the Tailwind 3 app above this saves about 850 ms on the second boot. `DEBUG=oj:boot` prints `tailwind sheet <url> from cache (no engine)`, `compiled (engine)` or `cache miss: <reason>`. Delete the directory to clear the cache.
+
 ## Server rendering
 
 There is an SSR mode: `oj dev --ssr src/entry-server.tsx` in dev, and `oj build --ssr` for production. It streams the HTML out with `renderToReadableStream` instead of buffering, and the client hydrates through
@@ -24,29 +43,9 @@ Vite/Rollup-style plugins run through a persistent Node plugin host. Drop an `oj
 A TypeScript config (including one that imports local `.ts` files) is loaded via Vite's own config loader when Vite is installed, or bundled with the app's esbuild otherwise. From a `vite.config` oj also adopts the app's `base`, `server.port`/`host`, `define`, and `resolve.alias` for any field its own config
 leaves unset, alias entries resolve alongside tsconfig `paths`, in both `oj dev` and `oj build`.
 
-## Engineless dev server
-
-Vite loads `vite.config.ts` by running it. oj reads the file instead, when it has the shape a plain React app's config usually has: an object, or a function of `{ mode, command }` that returns one, with `react()`, a plugin behind a guard on `mode` or `command`, `.filter(Boolean)`, `server.port`, `host`, `hmr.overlay`, `resolve.alias` and `dedupe`. The reader only accepts the versions of Vite, plugin-react and lovable-tagger that a parity test has checked against the real evaluation (`crates/oj/tests/static_config_parity.rs`). The plugins such a config lists all have native implementations in oj (`@vitejs/plugin-react`'s refresh, the source tags of `lovable-tagger` and TanStack Devtools, the HMR gate, `@stylexjs/unplugin`), so no plugin host starts either. Any other shape or version falls back to evaluating the config, as before. Run with `DEBUG=oj:boot` to see `vite-extract static (no engine)`, or the reason the reader declined.
-
-The numbers below come from a plain React + Tailwind 3 app (vite 8.3.8, plugin-react 6.0.5, lovable-tagger 1.3.4), release builds, five boots each, medians, on a 56-core Linux box. Cold boots start with `.oj-cache` and `node_modules/.vite` removed. Warm boots keep `.oj-cache` from an earlier boot, so the compiled stylesheet is already in it (see the next section). Times are from process start to the first 200 on `/` and on a module. RSS and threads are sampled a second after the eager module graph is ready.
-
-| oj | boot | config | first `/` | first module | RSS | threads | JS engine |
-|---|---|---|---|---|---|---|---|
-| **after 0.5.12, engineless** | **warm** | **read in Rust** | **38 ms** | **55 ms** | **42 MB** | **110** | **none at all** |
-| after 0.5.12, engineless | cold | read in Rust | 40 ms | 57 ms | 233 MB | 201 | compiles the stylesheet |
-| 0.5.12, engineless | cold | read in Rust | 76 ms | 92 ms | 231 MB | 204 | compiles the stylesheet |
-| 0.5.12, the same app with one env read in its config | cold | evaluated | 622 ms | 638 ms | 264 MB | 260 | evaluates the config, compiles the stylesheet |
-| 0.5.11 | cold | evaluated | 725 ms | 741 ms | 331 MB | 313 | evaluates the config, hosts the tagger, compiles the stylesheet |
-
-On a cold boot the six engine threads that remain belong to Tailwind 3's PostCSS pipeline, which runs on the embedded engine once the first stylesheet is requested. That stylesheet arrives about 850 ms after start. A warm boot serves it from the cache 57 ms after start and starts no engine at all; the module graph is complete 64 ms after start. The 36 ms between the two cold rows is boot overhead removed after 0.5.12 (see the Unreleased entry in the changelog).
-
 ## Source tags
 
 `oj dev --source-tags` gives every JSX element of an app module a `data-tsd-source="file:line:col"` attribute, the attribute TanStack Devtools' Vite plugin (`@tanstack/devtools-vite`, `injectSource`) writes, so an editor or a devtools panel can map a rendered element back to its source. A development-mode config that carries that plugin gets the same without the flag, and the plugin host leaves the plugin out: oj tags on the AST its compile parses anyway, or in the module's text ahead of a transform that must see the tagged source, in the dev server, the SSR pipeline and a TanStack Start app's client bundle alike. The plugin's rules hold (only JSX inside a function, never a Fragment or an element that spreads the enclosing function's props, the file from the root with a leading slash, 1-based line and UTF-16 column, nothing under `node_modules`, `dist` or `build`); a source file a plugin loads is tagged, a virtual module or a generated component (an svg's, an MDX page's) is not; whether the plugin leaves files that use react-three-fiber alone is asked of the instance, its other `ignore` patterns are not read. oj itself tags nothing in a build.
-
-## Compiled stylesheets across starts
-
-`oj dev` stores each compiled Tailwind/PostCSS stylesheet in `.oj-cache/v1/css-sheets` (or under `OJ_CACHE_DIR`). On the next start it serves the stored copy without starting the CSS engine, as long as nothing the compile depended on has changed: the stylesheet's text, the files the compile read (the Tailwind config and its imports, every file the content globs match), the PostCSS config, the lockfiles, the toolchain's `package.json` files and the mode. If any of those changed, or oj itself is a different version, the sheet is compiled again. On the Tailwind 3 app above this saves about 850 ms on the second boot. `DEBUG=oj:boot` prints `tailwind sheet <url> from cache (no engine)`, `compiled (engine)` or `cache miss: <reason>`. Delete the directory to clear the cache.
 
 ## Runtime env
 
