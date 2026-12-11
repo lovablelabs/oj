@@ -373,11 +373,95 @@ impl TailwindSheets {
     }
 }
 
-fn source_digest(source: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    source.hash(&mut h);
-    h.finish()
+/// The sheet's text hashed once: the first eight bytes key the sheets of
+/// this process, the whole hash the entry on disk.
+fn source_digest(source: &str) -> (u64, oj_cache::SourceHash) {
+    let hash = oj_cache::source_hash(source.as_bytes());
+    (u64::from_le_bytes(hash[..8].try_into().unwrap()), hash)
+}
+
+/// What a compile reads outside the files it declares: the mode the
+/// toolchain sees (Tailwind's own switches with it) and the PostCSS
+/// config's path, which decides whether the config or Tailwind v4's compiler
+/// runs. Part of the sheet cache's key.
+fn sheet_env(state: &ServerState) -> String {
+    let mut env = String::from("dev");
+    for name in ["NODE_ENV", "TAILWIND_MODE", "TAILWIND_DISABLE_TOUCH"] {
+        env.push('\0');
+        if let Some(value) = oj_env::get().var(name) {
+            env.push_str(value);
+        }
+    }
+    env.push('\0');
+    if let Some(config) = find_postcss_config(&state.root) {
+        env.push_str(&config.to_string_lossy());
+    }
+    env
+}
+
+/// The files a compile reads without declaring them, stamped beside its
+/// deps: the PostCSS config, what pins the installed toolchain (the
+/// package.json, the lockfiles, npm's installed-tree record) and the
+/// package.json of each toolchain package the compile ran on.
+fn sheet_undeclared_inputs(root: &Path, packages: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = [
+        "package.json",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "bun.lockb",
+        "bun.lock",
+        "node_modules/.package-lock.json",
+    ]
+    .iter()
+    .map(|name| root.join(name))
+    .collect();
+    files.extend(find_postcss_config(root));
+    files.extend(packages.iter().cloned());
+    files
+}
+
+/// A `dir-dependency` expanded for the sheet cache: the files the glob names
+/// now, as the watcher's expansion names them.
+fn expand_dir_glob(dir: &Path, glob: &str) -> Vec<PathBuf> {
+    css_dep_files(
+        CssDeps {
+            dirs: vec![(dir.to_path_buf(), glob.to_string())],
+            ..Default::default()
+        },
+        None,
+    )
+}
+
+/// The compile's deps as the entry stamps them. Nothing under oj's own
+/// cache directory is an input: Tailwind v4's scanner takes it for a source
+/// directory when no .gitignore covers it, and the files there move on
+/// every start (the engine modules written at boot, the crawl's snapshot),
+/// which would miss the entry on every start.
+fn sheet_deps_of(root: &Path, deps: &CssDeps) -> oj_cache::css_sheet::SheetDeps {
+    let cache = oj_cache::cache_base(root);
+    oj_cache::css_sheet::SheetDeps {
+        files: deps
+            .files
+            .iter()
+            .filter(|f| !f.starts_with(&cache))
+            .cloned()
+            .collect(),
+        dirs: deps
+            .dirs
+            .iter()
+            .filter(|(dir, _)| !dir.starts_with(&cache))
+            .cloned()
+            .collect(),
+    }
+}
+
+fn css_deps_of(deps: oj_cache::css_sheet::SheetDeps) -> CssDeps {
+    CssDeps {
+        files: deps.files,
+        dirs: deps.dirs,
+        packages: Vec::new(),
+    }
 }
 
 /// A Tailwind sheet compiled, with the files its `@import`s inlined. Under a
@@ -419,7 +503,7 @@ async fn compile_tailwind_sheet(
     url: &str,
     source: &str,
 ) -> Result<String, String> {
-    let digest = source_digest(source);
+    let (digest, source_hash) = source_digest(source);
     let sheets = &state.tailwind_sheets;
     if let Some(css) = sheets.get(url, digest) {
         return Ok(css.to_string());
@@ -441,12 +525,91 @@ async fn compile_tailwind_sheet(
         return Ok(css.to_string());
     }
     let generation = sheets.generation();
+    // The sheet as the last compile of this text left it, on disk from an
+    // earlier start of this server or an earlier generation of this one,
+    // while every file that compile read reads the same: served with no
+    // engine. A stat walk over the scanned files, not a compile.
+    let env = sheet_env(state);
+    let key = sheet_url(url).to_string();
+    let cached = {
+        let store = Arc::clone(&state.sheet_store);
+        let (key, env) = (key.clone(), env.clone());
+        tokio::task::spawn_blocking(move || {
+            let inputs = oj_cache::css_sheet::SheetInputs {
+                url: &key,
+                source: &source_hash,
+                env: &env,
+            };
+            store.lookup(&inputs, &expand_dir_glob)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    };
+    match cached {
+        Ok(hit) => {
+            crate::boot_phase(&format!("tailwind sheet {key} from cache (no engine)"));
+            watch_css_deps(state, css_deps_of(hit.deps)).await;
+            let css: Arc<str> = hit.css.into();
+            sheets.put(url, digest, generation, Arc::clone(&css));
+            return Ok(css.to_string());
+        }
+        Err(why) => crate::boot_phase(&format!("tailwind sheet {key} cache miss: {why}")),
+    }
+    let started = std::time::SystemTime::now();
     let engine = lazy_engine(state, EngineKind::Tailwind).await?;
     let (css, deps) = engine.compile_tracked(source, url).await?;
-    watch_css_deps(state, deps).await;
+    crate::boot_phase(&format!("tailwind sheet {key} compiled (engine)"));
     let css: Arc<str> = css.into();
     sheets.put(url, digest, generation, Arc::clone(&css));
+    store_sheet(
+        state,
+        key,
+        env,
+        source_hash,
+        &css,
+        &deps,
+        started,
+        generation,
+    );
+    watch_css_deps(state, deps).await;
     Ok(css.to_string())
+}
+
+/// Writes the compile to the sheet cache, off the request: stamping the
+/// scanned files reads each one. Not when a change the watcher delivered
+/// moved the generation since the compile started, nor (the store's own
+/// check) when a stamped file was written at or after `started`: the
+/// compile may have read either side of it.
+#[allow(clippy::too_many_arguments)]
+fn store_sheet(
+    state: &Arc<ServerState>,
+    key: String,
+    env: String,
+    source_hash: oj_cache::SourceHash,
+    css: &Arc<str>,
+    deps: &CssDeps,
+    started: std::time::SystemTime,
+    generation: u64,
+) {
+    let store = Arc::clone(&state.sheet_store);
+    let sheets_generation = {
+        let state = Arc::clone(state);
+        move || state.tailwind_sheets.generation()
+    };
+    let css = Arc::clone(css);
+    let sheet_deps = sheet_deps_of(&state.root, deps);
+    let also = sheet_undeclared_inputs(&state.root, &deps.packages);
+    tokio::task::spawn_blocking(move || {
+        if sheets_generation() != generation {
+            return;
+        }
+        let inputs = oj_cache::css_sheet::SheetInputs {
+            url: &key,
+            source: &source_hash,
+            env: &env,
+        };
+        store.store(&inputs, &css, &sheet_deps, &also, started, &expand_dir_glob);
+    });
 }
 
 /// Vite's compileCSS hands a sheet's PostCSS deps to the watcher
@@ -563,7 +726,7 @@ mod tailwind_sheet_tests {
     #[test]
     fn a_sheet_serves_until_its_source_or_a_watched_file_changes() {
         let sheets = TailwindSheets::default();
-        let src = source_digest("@tailwind utilities;");
+        let src = source_digest("@tailwind utilities;").0;
         assert!(sheets.get("/src/index.css", src).is_none());
 
         let generation = sheets.generation();
@@ -571,7 +734,7 @@ mod tailwind_sheet_tests {
         assert_eq!(sheets.get("/src/index.css", src).as_deref(), Some("a{}"));
         assert!(sheets.get("/src/other.css", src).is_none());
         assert!(sheets
-            .get("/src/index.css", source_digest("@tailwind base;"))
+            .get("/src/index.css", source_digest("@tailwind base;").0)
             .is_none());
 
         sheets.invalidate();
@@ -585,7 +748,7 @@ mod tailwind_sheet_tests {
     #[test]
     fn a_sheets_direct_and_inline_forms_share_its_compile() {
         let sheets = TailwindSheets::default();
-        let src = source_digest("@tailwind utilities;");
+        let src = source_digest("@tailwind utilities;").0;
         sheets.put("/src/index.css", src, sheets.generation(), "a{}".into());
         for form in ["/src/index.css?direct", "/src/index.css?inline"] {
             assert_eq!(sheets.get(form, src).as_deref(), Some("a{}"), "{form}");
@@ -635,6 +798,7 @@ mod tailwind_sheet_tests {
                 (base.clone(), "app/**/*.tsx".into()),
                 (root.join("src"), "**/*.tsx".into()),
             ],
+            packages: Vec::new(),
         };
         let mut got = outside_root_deps(&root, deps);
         got.sort();
@@ -651,7 +815,7 @@ mod tailwind_sheet_tests {
     #[test]
     fn a_change_during_the_compile_leaves_its_sheet_stale() {
         let sheets = TailwindSheets::default();
-        let src = source_digest("@tailwind utilities;");
+        let src = source_digest("@tailwind utilities;").0;
         let started = sheets.generation();
         sheets.invalidate();
         sheets.put("/src/index.css", src, started, "a{}".into());

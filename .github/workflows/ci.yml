@@ -70,6 +70,10 @@ jobs:
       # reads this fixture's install both ways and skips without it.
       - name: install start-config-package fixture
         run: npm ci --prefix e2e/fixtures/start-config-package
+      # Tailwind 3 with its PostCSS pipeline, for the sheet cache test
+      # (crates/oj/tests/tailwind_sheet_cache.rs), which skips without it.
+      - name: install tailwind-v3 fixture
+        run: npm ci --prefix e2e/fixtures/tailwind-v3
       # The Cloudflare plugin the Start preseed and StyleX tests install beside their apps.
       - name: install cloudflare-deps fixture
         run: npm ci --prefix e2e/fixtures/cloudflare-deps

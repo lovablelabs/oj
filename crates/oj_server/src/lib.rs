@@ -435,6 +435,8 @@ struct ServerState {
     /// edges for HMR as a whole, and Tailwind's sheet watches every source).
     watch_edges: Mutex<WatchEdges>,
     tailwind_sheets: css_serve::TailwindSheets,
+    /// Compiled Tailwind sheets across starts (`.oj-cache/v1/css-sheets`).
+    sheet_store: Arc<oj_cache::css_sheet::SheetStore>,
     has_postcss: bool,
     scss_additional_data: Option<String>,
     sass_additional_data: Option<String>,
@@ -2634,6 +2636,14 @@ impl DevServer {
             post_watch: Mutex::new(HashMap::new()),
             watch_edges: Mutex::new(WatchEdges::default()),
             tailwind_sheets: Default::default(),
+            sheet_store: Arc::new(oj_cache::css_sheet::SheetStore::new(
+                &root,
+                &format!(
+                    "{}\0{}",
+                    env!("CARGO_PKG_VERSION"),
+                    css_engine::tailwind_script_hash()
+                ),
+            )),
             has_postcss: has_postcss_config(&root),
             scss_additional_data: oj_config::css_additional_data(&config, "scss"),
             sass_additional_data: oj_config::css_additional_data(&config, "sass"),

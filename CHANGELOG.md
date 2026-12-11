@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `oj dev` keeps a compiled Tailwind/PostCSS sheet across starts (`.oj-cache/v1/css-sheets`): a start serves it with no CSS engine while the sheet's text and every file the compile read are as they were, and compiles it again otherwise. Stamped are the files the compile declares (the Tailwind config and what it imports, an `@plugin`), the content globs it scans (by the set of files each names, so a file added under one is a change), the PostCSS config, the lockfiles and the package.json of each toolchain package that ran; a file holds by size and mtime, then by content when those moved; the mode and the config's path key the entry, and oj's version with the compiler module salt it. An entry is written only from a compile nothing raced: not when a watched change landed meanwhile, nor when a stamped file was modified at or after the compile started. On a plain Tailwind 3 app the second boot has no V8 thread at all; `DEBUG=oj:boot` says whether a sheet came from the cache or was compiled, and why an entry missed.
+
 ### Changed
 
 - `oj dev` boot: the HMR websocket token comes from the OS's random source, where rustls' provider ran aws-lc's first-use self-tests on the thread about to bind the listener (some 35 ms of every boot, for 16 bytes); the client that forwards the browser's requests (`server.proxy`, the uploaded-asset route) is built on its first use, not at boot (it reads the system's certificate store); the static config read the boot's plugin count takes is handed to the config load instead of read again, and the config file is read once per read; the `.env` files are resolved once when no plugin host changed the config; a stylesheet's import, `?direct` and `?inline` forms share one Tailwind compile, as Vite keys a transform by its file (a `?direct` fetch compiled the whole pipeline again); a compile whose dependencies all lie under the root spawns no task to expand them.
