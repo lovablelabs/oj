@@ -18,10 +18,19 @@
 //! An entry is written only from a compile nothing raced: a stamped file
 //! modified at or after the compile started is left unstamped, as a compile
 //! could have read either side of the write (webpack's snapshot does the
-//! same with its start time), and the caller holds its own check for a
+//! same with its start time). The start is read off the filesystem's own
+//! clock ([`SheetStore::clock`]), the one mtimes come from: coarser than the
+//! system clock and behind it, so a write in the same tick as the start
+//! reads as raced, never as before it. The caller holds its own check for a
 //! change its watcher delivered meanwhile.
+//!
+//! An entry stored from a compile late in a session carries what that
+//! session's compiler had gathered: Tailwind keeps the candidates it has seen
+//! until its context is rebuilt, so a class since removed from the content
+//! stays in the sheet, as it stayed for the session; the next miss compiles
+//! fresh.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -50,7 +59,7 @@ pub struct SheetInputs<'a> {
     pub url: &'a str,
     /// The compiled text's hash (its `@import`s inlined where the server
     /// inlines them, so an import's edit is a text change).
-    pub source: &'a crate::SourceHash,
+    pub text: &'a crate::SourceHash,
     /// Everything else the compile reads outside files: the mode, the
     /// config's path.
     pub env: &'a str,
@@ -69,7 +78,7 @@ pub struct SheetStore {
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
-    source: String,
+    text: String,
     env: String,
     css: String,
     deps: SheetDeps,
@@ -82,7 +91,7 @@ struct Stamp {
     path: String,
     size: u64,
     /// Nanoseconds since the epoch, `None` for a file that was absent.
-    mtime: Option<i128>,
+    mtime: Option<i64>,
     hash: String,
 }
 
@@ -94,11 +103,9 @@ struct GlobSet {
     files: Vec<String>,
 }
 
-/// Recorded for a file that could not be read, so a later create is a change.
-const ABSENT: &str = "-";
-
 impl Stamp {
-    fn of(path: &Path) -> Self {
+    /// Size and mtime now, the hash left for [`Stamp::hashed`].
+    fn stat(path: &Path) -> Self {
         let (size, mtime) = match fs::metadata(path) {
             Ok(meta) => (meta.len(), mtime_nanos(&meta)),
             Err(_) => (0, None),
@@ -107,23 +114,41 @@ impl Stamp {
             path: path.display().to_string(),
             size,
             mtime,
-            hash: file_digest(path),
+            hash: String::new(),
         }
     }
 
+    /// The content hash: the one `known` recorded for this file when it had
+    /// this size and mtime, else read now. The last entry's hashes stand in
+    /// for most of a store, which reads the files that moved alone. A
+    /// directory (a content entry naming one) has no content of its own:
+    /// what it holds is stamped file by file.
+    fn hashed(mut self, known: Option<&Stamp>) -> Self {
+        let path = Path::new(&self.path);
+        self.hash = match known {
+            _ if path.is_dir() => DIRECTORY.to_string(),
+            Some(k) if k.size == self.size && k.mtime == self.mtime && self.mtime.is_some() => {
+                k.hash.clone()
+            }
+            _ => integrity::file_digest(path),
+        };
+        self
+    }
+
     /// Size and mtime as recorded, or the content as recorded when they
-    /// moved; an absent file stays absent.
+    /// moved; an absent file stays absent, a directory a directory.
     fn holds(&self) -> bool {
         let path = Path::new(&self.path);
         match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => self.hash == DIRECTORY,
             Ok(meta) => {
-                if self.hash == ABSENT {
+                if self.hash == integrity::ABSENT || self.hash == DIRECTORY {
                     return false;
                 }
                 (meta.len() == self.size && mtime_nanos(&meta) == self.mtime)
-                    || file_digest(path) == self.hash
+                    || integrity::file_digest(path) == self.hash
             }
-            Err(_) => self.hash == ABSENT,
+            Err(_) => self.hash == integrity::ABSENT,
         }
     }
 
@@ -135,23 +160,19 @@ impl Stamp {
         };
         started
             .duration_since(SystemTime::UNIX_EPOCH)
-            .is_ok_and(|since| mtime >= since.as_nanos() as i128)
+            .is_ok_and(|since| mtime >= since.as_nanos() as i64)
     }
 }
 
-fn mtime_nanos(meta: &fs::Metadata) -> Option<i128> {
+/// Recorded for a directory.
+const DIRECTORY: &str = "dir";
+
+fn mtime_nanos(meta: &fs::Metadata) -> Option<i64> {
     meta.modified()
         .ok()?
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()
-        .map(|d| d.as_nanos() as i128)
-}
-
-fn file_digest(path: &Path) -> String {
-    match fs::read(path) {
-        Ok(bytes) => blake3::hash(&bytes).to_hex().to_string(),
-        Err(_) => ABSENT.to_string(),
-    }
+        .map(|d| d.as_nanos() as i64)
 }
 
 impl SheetStore {
@@ -164,14 +185,53 @@ impl SheetStore {
         }
     }
 
+    /// Now, as the filesystem under the cache stamps it: the `started` a
+    /// compile hands to [`SheetStore::store`]. A file written under the
+    /// cache directory and its mtime read back; the system clock when the
+    /// directory cannot be written (then nothing is stored either).
+    pub fn clock(&self) -> SystemTime {
+        let probe = self.dir.join(".clock");
+        let stamped = fs::create_dir_all(&self.dir)
+            .and_then(|()| fs::write(&probe, b""))
+            .and_then(|()| fs::metadata(&probe))
+            .and_then(|meta| meta.modified());
+        stamped.unwrap_or_else(|_| SystemTime::now())
+    }
+
     /// The sheet as last compiled from these inputs, while every stamped
     /// file and glob reads as it did then; else why not, in a few words.
+    /// The stamps are checked first: an edit to a scanned file is the
+    /// common miss, one stat each; the globs' walk serves the file added or
+    /// removed.
     pub fn lookup(
         &self,
         inputs: &SheetInputs<'_>,
         expand: Expand<'_>,
     ) -> Result<CachedSheet, String> {
-        let path = self.entry_path(inputs.url);
+        let entry = self.read_entry(inputs.url)?;
+        if entry.text != hex(inputs.text) {
+            return Err("the sheet's text changed".into());
+        }
+        if entry.env != inputs.env {
+            return Err("the mode or the config path changed".into());
+        }
+        if let Some(stamp) = entry.stamps.iter().find(|s| !s.holds()) {
+            return Err(format!("{} changed", stamp.path));
+        }
+        for g in &entry.globs {
+            if sorted_paths(expand(Path::new(&g.dir), &g.glob)) != g.files {
+                return Err(format!("the files under {}/{} changed", g.dir, g.glob));
+            }
+        }
+        Ok(CachedSheet {
+            css: entry.css,
+            deps: entry.deps,
+        })
+    }
+
+    /// The entry for `url` as written; a damaged one is removed.
+    fn read_entry(&self, url: &str) -> Result<Entry, String> {
+        let path = self.entry_path(url);
         if !path.exists() {
             return Err("no entry".into());
         }
@@ -187,26 +247,8 @@ impl SheetStore {
                 return Err("the entry was damaged".into());
             }
         };
-        let entry: Entry = integrity::parse_json_or_remove(&path, &payload)
-            .ok_or_else(|| "the entry did not parse".to_string())?;
-        if entry.source != hex(inputs.source) {
-            return Err("the sheet's text changed".into());
-        }
-        if entry.env != inputs.env {
-            return Err("the mode or the config path changed".into());
-        }
-        for g in &entry.globs {
-            if sorted_paths(expand(Path::new(&g.dir), &g.glob)) != g.files {
-                return Err(format!("the files under {}/{} changed", g.dir, g.glob));
-            }
-        }
-        if let Some(stamp) = entry.stamps.iter().find(|s| !s.holds()) {
-            return Err(format!("{} changed", stamp.path));
-        }
-        Ok(CachedSheet {
-            css: entry.css,
-            deps: entry.deps,
-        })
+        integrity::parse_json_or_remove(&path, &payload)
+            .ok_or_else(|| "the entry did not parse".to_string())
     }
 
     /// Writes the entry, unless a file it would stamp was modified at or
@@ -234,15 +276,28 @@ impl SheetStore {
                 files: sorted_paths(named),
             });
         }
-        let stamps: Vec<Stamp> = files.iter().map(|p| Stamp::of(p)).collect();
+        // Stat everything before reading anything: a raced write costs the
+        // stats alone.
+        let stamps: Vec<Stamp> = files.iter().map(|p| Stamp::stat(p)).collect();
         if stamps.iter().any(|s| s.raced(started)) {
             return false;
         }
+        let known: HashMap<String, Stamp> = self
+            .read_entry(inputs.url)
+            .map(|e| e.stamps.into_iter().map(|s| (s.path.clone(), s)).collect())
+            .unwrap_or_default();
+        let stamps: Vec<Stamp> = stamps
+            .into_iter()
+            .map(|s| {
+                let k = known.get(&s.path);
+                s.hashed(k)
+            })
+            .collect();
         if fs::create_dir_all(&self.dir).is_err() {
             return false;
         }
         let entry = Entry {
-            source: hex(inputs.source),
+            text: hex(inputs.text),
             env: inputs.env.to_string(),
             css: css.to_string(),
             deps: deps.clone(),
@@ -334,10 +389,61 @@ mod tests {
         SystemTime::now()
     }
 
+    #[test]
+    fn the_clock_is_the_filesystems_and_a_write_in_its_tick_reads_as_raced() {
+        let f = fixture();
+        let inputs = SheetInputs {
+            url: URL,
+            text: &source("x"),
+            env: "development",
+        };
+        // Written right after the clock was read: on a coarse filesystem
+        // clock the same tick, on a fine one a later nanosecond; raced
+        // either way.
+        let started = f.store.clock();
+        write(&f.root, "src/App.tsx", "italic");
+        assert!(!f
+            .store
+            .store(&inputs, "a{}", &deps(&f.root), &[], started, &expand));
+        // The clock, read after the write, is at or past the write's mtime.
+        let mtime = std::fs::metadata(f.root.join("src/App.tsx"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(f.store.clock() >= mtime);
+    }
+
+    #[test]
+    fn a_content_directory_is_stamped_as_one_and_holds() {
+        let f = fixture();
+        let inputs = SheetInputs {
+            url: URL,
+            text: &source("x"),
+            env: "development",
+        };
+        let deps = SheetDeps {
+            files: vec![f.root.join("src")],
+            dirs: vec![],
+        };
+        assert!(f
+            .store
+            .store(&inputs, "a{}", &deps, &[], started(), &expand));
+        assert!(f.store.lookup(&inputs, &expand).is_ok());
+        // A file added inside moves the directory's mtime: still the
+        // directory, still a hit (its files are the globs' to stamp).
+        std::thread::sleep(Duration::from_millis(20));
+        write(&f.root, "src/B.tsx", "x");
+        assert!(f.store.lookup(&inputs, &expand).is_ok());
+        // Replaced by a file: a change.
+        std::fs::remove_dir_all(f.root.join("src")).unwrap();
+        write(&f.root, "src", "x");
+        assert!(f.store.lookup(&inputs, &expand).is_err());
+    }
+
     fn primed(f: &Fixture) -> SheetInputs<'static> {
         let inputs = SheetInputs {
             url: URL,
-            source: Box::leak(Box::new(source("@tailwind utilities;"))),
+            text: Box::leak(Box::new(source("@tailwind utilities;"))),
             env: "development",
         };
         let also = vec![f.root.join("postcss.config.js")];
@@ -398,7 +504,7 @@ mod tests {
         let inputs = primed(&f);
         let other = source("@tailwind base;");
         let by_text = SheetInputs {
-            source: &other,
+            text: &other,
             ..inputs
         };
         assert!(f.store.lookup(&by_text, &expand).is_err());
@@ -466,7 +572,7 @@ mod tests {
         let f = fixture();
         let inputs = SheetInputs {
             url: URL,
-            source: &source("x"),
+            text: &source("x"),
             env: "development",
         };
         let deps = SheetDeps {
@@ -486,7 +592,7 @@ mod tests {
         let f = fixture();
         let inputs = SheetInputs {
             url: URL,
-            source: &source("x"),
+            text: &source("x"),
             env: "development",
         };
         let started = SystemTime::now();

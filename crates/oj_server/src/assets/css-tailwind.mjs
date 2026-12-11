@@ -8,7 +8,7 @@
 import { createRequire } from "node:module";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve as resolvePath, resolve } from "node:path";
 
 const processors = new Map();
 
@@ -163,6 +163,9 @@ async function loadPostcss(base, cfgPath) {
   if (processors.has(key)) return processors.get(key);
   let processor = null;
   const loaded = [];
+  // @tailwindcss/postcss reports its scanner's globs but leaves out the one
+  // for its base's own files (`*`), which it scans: added back here.
+  let scanRoot = null;
   const found = await readPostcssConfig(base, cfgPath);
   if (found) {
     const resolve = resolver(found.dir === base ? [base] : [found.dir, base]);
@@ -181,6 +184,7 @@ async function loadPostcss(base, cfgPath) {
         if (opts === false) continue;
         const resolved = resolve(name);
         loaded.push(resolved);
+        if (name === "@tailwindcss/postcss") scanRoot = resolvePath(opts?.base ?? process.cwd());
         const imported = await import(pathToFileURL(resolved).href);
         const factory = imported.default ?? imported;
         plugins.push(typeof factory === "function" ? factory(opts ?? {}) : factory);
@@ -191,7 +195,7 @@ async function loadPostcss(base, cfgPath) {
   // Tailwind's PostCSS plugin resolves nothing the config names: the
   // package the app installed, whichever major, is part of the toolchain.
   if (processor) loaded.push(resolvePkg(base, "tailwindcss/package.json"));
-  const entry = processor ? { processor, packages: packagesOf(loaded) } : null;
+  const entry = processor ? { processor, packages: packagesOf(loaded), scanRoot } : null;
   processors.set(key, entry);
   return entry;
 }
@@ -272,8 +276,9 @@ async function v4Compile(base, css, from) {
     for (const file of root.scanner.files) {
       if (file !== from) deps.push(file);
     }
+    // The scanner's globs, the root's own files (`*` on the base) among
+    // them: a file created there is scanned too.
     for (const { base: dir, pattern } of root.scanner.globs) {
-      if (pattern === "*" && dir === base) continue;
       if (pattern === "") deps.push(resolve(dir));
       else dirDeps.push({ dir: resolve(dir), glob: pattern });
     }
@@ -327,6 +332,7 @@ export async function compile(request) {
         dirDeps.push({ dir: resolve(dirname(from), message.dir), glob: message.glob || "**" });
       }
     }
+    if (loaded.scanRoot) dirDeps.push({ dir: loaded.scanRoot, glob: "*" });
     return { css: result.css, deps, dirDeps, packages: loaded.packages };
   }
   return v4Compile(base, css, from);

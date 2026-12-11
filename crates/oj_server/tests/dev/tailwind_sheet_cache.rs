@@ -62,21 +62,61 @@ fn unlink_toolchain(app: &App, postcss: bool) {
     }
 }
 
+/// The entries under the app's cache (the store's own `.clock` aside).
+fn entries(app: &App) -> Vec<std::path::PathBuf> {
+    let dir = oj_cache::cache_root(&app.root).join("css-sheets");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.'))
+        .collect()
+}
+
+/// The one entry under the app's cache, as bytes; none yet is empty.
+fn entry(app: &App) -> Vec<u8> {
+    let files = entries(app);
+    assert!(files.len() <= 1, "one sheet, one entry: {files:?}");
+    files
+        .first()
+        .map(|e| std::fs::read(e).unwrap())
+        .unwrap_or_default()
+}
+
+/// Waits for the entry to be written (off the request, after the compile)
+/// as something other than `before`.
+async fn stored(app: &App, before: &[u8]) -> Vec<u8> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = entry(app);
+        if !now.is_empty() && now != before {
+            return now;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no entry written");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The app's cache is its own: with `OJ_CACHE_DIR` set, the tests running
+/// beside this one share one css-sheets directory and the entry count
+/// above does not hold.
+fn own_cache(app: &App) -> bool {
+    if oj_cache::cache_root(&app.root).starts_with(&app.root) {
+        return true;
+    }
+    eprintln!("skipping: OJ_CACHE_DIR shares the sheet cache");
+    false
+}
+
 /// A served sheet primed on a first server, which is then dropped.
 async fn primed(app: &App) -> String {
     let server = app.serve().await;
     let _listening = server.listen().await;
     let css = server.text(SHEET).await;
     assert!(css.contains(".underline"), "seeded sheet: {css}");
-    // The entry is written off the request, after the compile.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while std::fs::read_dir(oj_cache::cache_root(&app.root).join("css-sheets"))
-        .map(|d| d.count() == 0)
-        .unwrap_or(true)
-    {
-        assert!(tokio::time::Instant::now() < deadline, "no entry written");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    stored(app, &[]).await;
     css
 }
 
@@ -108,6 +148,9 @@ async fn a_compile_fails_now(server: &crate::Server, app: &App) {
 async fn a_second_server_serves_the_cached_sheet(postcss: bool) {
     require_fixture!("tailwindcss", "@tailwindcss", "postcss");
     let app = app(postcss);
+    if !own_cache(&app) {
+        return;
+    }
     let first = primed(&app).await;
     unlink_toolchain(&app, postcss);
 
@@ -141,9 +184,13 @@ async fn a_second_server_serves_the_postcss_sheet_with_no_compile() {
 async fn an_edit_in_the_session_reaches_the_next_server() {
     require_fixture!("tailwindcss", "@tailwindcss", "postcss");
     let app = app(false);
+    if !own_cache(&app) {
+        return;
+    }
     let server = app.serve().await;
     let _listening = server.listen().await;
     assert!(server.text(SHEET).await.contains(".underline"));
+    let first = stored(&app, &[]).await;
     app.write(&[("src/App.tsx", &component("italic"))]);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let mut css = server.text(SHEET).await;
@@ -153,7 +200,7 @@ async fn an_edit_in_the_session_reaches_the_next_server() {
         css = server.text(SHEET).await;
     }
     // The store of that compile runs off the request.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    stored(&app, &first).await;
     drop(server);
     unlink_toolchain(&app, false);
 
@@ -167,10 +214,10 @@ async fn an_edit_in_the_session_reaches_the_next_server() {
 async fn a_change_while_down_compiles_again(change: impl FnOnce(&App)) {
     require_fixture!("tailwindcss", "@tailwindcss", "postcss");
     let app = app(true);
+    if !own_cache(&app) {
+        return;
+    }
     primed(&app).await;
-    // Stamps hold size and mtime: a write within the same tick as the
-    // primed one would read as untouched on a coarse clock.
-    tokio::time::sleep(Duration::from_millis(50)).await;
     change(&app);
     unlink_toolchain(&app, true);
     let server = app.serve().await;
@@ -223,16 +270,46 @@ async fn a_lockfile_written_while_down_compiles_again() {
     .await;
 }
 
-/// A file no glob names is no input: an edit there keeps the cached sheet.
+/// Tailwind v4 scans the root's own files too (its scanner's `*` glob,
+/// which @tailwindcss/postcss leaves out of what it reports): a file created
+/// there while down is a change.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_outside_the_scan_keeps_the_cached_sheet() {
+async fn a_root_file_added_while_down_compiles_again() {
+    a_change_while_down_compiles_again(|app| {
+        app.write(&[("README.md", "italic")]);
+    })
+    .await;
+}
+
+/// Two sheets in one app are two entries, each read back.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_sheets_are_two_entries() {
     require_fixture!("tailwindcss", "@tailwindcss", "postcss");
-    let app = app(true);
-    let first = primed(&app).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    app.write(&[("README.md", "italic")]);
-    unlink_toolchain(&app, true);
+    let app = app(false);
+    if !own_cache(&app) {
+        return;
+    }
+    app.write(&[(
+        "src/other.css",
+        "@import \"tailwindcss\";\n.other { color: red }\n",
+    )]);
     let server = app.serve().await;
     let _listening = server.listen().await;
-    assert_eq!(server.text(SHEET).await, first);
+    let a = server.text(SHEET).await;
+    let b = server.text("/src/other.css?direct").await;
+    assert_ne!(a, b);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while entries(&app).len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "two entries written"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(server);
+    unlink_toolchain(&app, false);
+    let server = app.serve().await;
+    let _listening = server.listen().await;
+    assert_eq!(server.text(SHEET).await, a);
+    assert_eq!(server.text("/src/other.css?direct").await, b);
 }
