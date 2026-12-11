@@ -3,17 +3,19 @@
 
 //! Compiled Tailwind/PostCSS sheets across server starts.
 //!
-//! A sheet's compile reads its own text and a set of files it declares:
-//! PostCSS `dependency` files (the Tailwind config and what it imports, an
-//! `@plugin`), `dir-dependency` globs (the content the utilities are scanned
-//! from) and the toolchain packages that ran. An entry keeps the css with a
-//! stamp of every one of those files and the file list of every glob, and
+//! A sheet's compile reads its own text, a set of files it declares
+//! (PostCSS `dependency` files: the Tailwind config and what it imports, an
+//! `@plugin`; `dir-dependency` globs: the content the utilities are scanned
+//! from) and files it does not declare, which the caller names (the PostCSS
+//! config, the lockfiles, the toolchain packages' package.json). An entry
+//! keeps the css with a stamp of every one of those files and the file list
+//! of every glob, and
 //! holds while all of it reads as it did: a stamped file by size and mtime,
 //! then by content when those moved (a checkout touches files it does not
 //! change), a glob by the set of files it names (a file added under it is a
 //! change with no stamp to miss). The key folds in what the compile reads
-//! outside those files: the sheet's text, the mode, the config's path, the
-//! compiler module and oj's version (the store's salt).
+//! outside those files: the sheet's text, the root, the mode, the config's
+//! path, the compiler module and oj's version (the store's salt).
 //!
 //! An entry is written only from a compile nothing raced: a stamped file
 //! modified at or after the compile started is left unstamped, as a compile
@@ -60,8 +62,8 @@ pub struct SheetInputs<'a> {
     /// The compiled text's hash (its `@import`s inlined where the server
     /// inlines them, so an import's edit is a text change).
     pub text: &'a crate::SourceHash,
-    /// Everything else the compile reads outside files: the mode, the
-    /// config's path.
+    /// Everything else the compile reads outside files: the root (the
+    /// stamps name that app's files), the mode, the config's path.
     pub env: &'a str,
 }
 
@@ -189,10 +191,15 @@ impl SheetStore {
     /// compile hands to [`SheetStore::store`]. A file written under the
     /// cache directory and its mtime read back; the system clock when the
     /// directory cannot be written (then nothing is stored either).
+    /// One probe per process: another server on the root writing the
+    /// same file between the write and the read would hand back its later
+    /// time. One byte written: a data write is stamped on every filesystem,
+    /// a truncation to the same size not on all. With the cache on another
+    /// filesystem than the sources (`OJ_CACHE_DIR`), the clocks may differ.
     pub fn clock(&self) -> SystemTime {
-        let probe = self.dir.join(".clock");
+        let probe = self.dir.join(format!(".clock-{}", std::process::id()));
         let stamped = fs::create_dir_all(&self.dir)
-            .and_then(|()| fs::write(&probe, b""))
+            .and_then(|()| fs::write(&probe, b"."))
             .and_then(|()| fs::metadata(&probe))
             .and_then(|meta| meta.modified());
         stamped.unwrap_or_else(|_| SystemTime::now())
@@ -277,9 +284,19 @@ impl SheetStore {
             });
         }
         // Stat everything before reading anything: a raced write costs the
-        // stats alone.
+        // stats alone. The directories too: a file removed or renamed away
+        // during the compile leaves no mtime of its own, and the glob's
+        // list, taken now, never names it; its directory's mtime moved.
         let stamps: Vec<Stamp> = files.iter().map(|p| Stamp::stat(p)).collect();
         if stamps.iter().any(|s| s.raced(started)) {
+            return false;
+        }
+        let dirs: BTreeSet<&Path> = files
+            .iter()
+            .filter_map(|f| f.parent())
+            .chain(deps.dirs.iter().map(|(d, _)| d.as_path()))
+            .collect();
+        if dirs.iter().any(|d| Stamp::stat(d).raced(started)) {
             return false;
         }
         let known: HashMap<String, Stamp> = self
@@ -411,6 +428,34 @@ mod tests {
             .modified()
             .unwrap();
         assert!(f.store.clock() >= mtime);
+    }
+
+    /// A file removed while the compile ran: no mtime to read, and the
+    /// glob's list is taken after; its directory's mtime says it moved.
+    #[test]
+    fn a_file_removed_during_the_compile_is_not_stored() {
+        let f = fixture();
+        let inputs = SheetInputs {
+            url: URL,
+            text: &source("x"),
+            env: "development",
+        };
+        write(&f.root, "src/Gone.tsx", "italic");
+        // Off the filesystem's clock, as a compile reads it: the removal a
+        // moment later is in its tick or after it.
+        let started = f.store.clock();
+        std::fs::remove_file(f.root.join("src/Gone.tsx")).unwrap();
+        assert!(!f
+            .store
+            .store(&inputs, ".italic{}", &deps(&f.root), &[], started, &expand));
+        assert!(f.store.store(
+            &inputs,
+            "a{}",
+            &deps(&f.root),
+            &[],
+            self::started(),
+            &expand
+        ));
     }
 
     #[test]

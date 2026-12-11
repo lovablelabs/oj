@@ -394,6 +394,7 @@ fn sheet_env(root: &Path, postcss_config: Option<&Path>) -> String {
         "TAILWIND_DISABLE_TOUCH",
         "BROWSERSLIST",
         "BROWSERSLIST_ENV",
+        "BROWSERSLIST_CONFIG",
     ] {
         env.push('\0');
         if let Some(value) = oj_env::get().var(name) {
@@ -412,11 +413,15 @@ fn sheet_env(root: &Path, postcss_config: Option<&Path>) -> String {
 /// package.json, the lockfiles, npm's installed-tree record) and the
 /// package.json of each toolchain package the compile ran on; the Tailwind
 /// config's names, which Tailwind 3 declares only once one exists (a config
-/// created later is then a change); browserslist's files, which
-/// autoprefixer reads. A package the lockfiles do not pin, linked from a
-/// workspace and edited in place, is not seen.
+/// created later is then a change), under the root and under the launch
+/// directory, where Tailwind 3 looks; browserslist's files, which
+/// autoprefixer reads from the sheet's directory up; the root's .gitignore
+/// and the repository's exclude file, which shape what Tailwind v4's scanner
+/// reads. A package the lockfiles do not pin, linked from a workspace and
+/// edited in place, is not seen.
 fn sheet_undeclared_inputs(
     root: &Path,
+    sheet: &Path,
     postcss_config: Option<&Path>,
     packages: &[PathBuf],
 ) -> Vec<PathBuf> {
@@ -434,12 +439,36 @@ fn sheet_undeclared_inputs(
         "tailwind.config.ts",
         "tailwind.config.cts",
         "tailwind.config.mts",
-        ".browserslistrc",
-        "browserslist",
+        ".gitignore",
+        ".git/info/exclude",
     ]
     .iter()
     .map(|name| root.join(name))
     .collect();
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd != root {
+            for name in [
+                "tailwind.config.js",
+                "tailwind.config.cjs",
+                "tailwind.config.mjs",
+                "tailwind.config.ts",
+                "tailwind.config.cts",
+                "tailwind.config.mts",
+            ] {
+                files.push(cwd.join(name));
+            }
+        }
+    }
+    // browserslist's findConfigFile: from the sheet's directory up.
+    let mut dir = sheet.parent();
+    while let Some(d) = dir {
+        files.push(d.join(".browserslistrc"));
+        files.push(d.join("browserslist"));
+        if d == root || !d.starts_with(root) {
+            break;
+        }
+        dir = d.parent();
+    }
     files.extend(postcss_config.map(Path::to_path_buf));
     files.extend(packages.iter().cloned());
     files
@@ -448,13 +477,23 @@ fn sheet_undeclared_inputs(
 /// A `dir-dependency` expanded for the sheet cache: the files the glob names
 /// now, as the watcher's expansion names them.
 fn expand_dir_glob(dir: &Path, glob: &str) -> Vec<PathBuf> {
-    css_dep_files(
+    css_dep_files_with(
         CssDeps {
             dirs: vec![(dir.to_path_buf(), glob.to_string())],
             ..Default::default()
         },
         None,
+        true,
     )
+}
+
+/// The sheet's file, from its url.
+fn sheet_file(root: &Path, url: &str) -> PathBuf {
+    let path = sheet_url(url);
+    match path.strip_prefix("/@fs/") {
+        Some(fs) => PathBuf::from(format!("/{fs}")),
+        None => root.join(path.trim_start_matches('/')),
+    }
 }
 
 /// The compile's deps as the entry stamps them. Nothing under oj's own
@@ -626,7 +665,12 @@ fn store_sheet(
     };
     let css = Arc::clone(css);
     let sheet_deps = sheet_deps_of(&state.root, deps);
-    let also = sheet_undeclared_inputs(&state.root, postcss_config, &deps.packages);
+    let also = sheet_undeclared_inputs(
+        &state.root,
+        &sheet_file(&state.root, &key),
+        postcss_config,
+        &deps.packages,
+    );
     tokio::task::spawn_blocking(move || {
         if sheets_generation() != generation {
             return;
@@ -679,6 +723,15 @@ fn outside_root_deps(root: &Path, deps: CssDeps) -> Vec<PathBuf> {
 /// walked, as fast-glob and Tailwind's scanner walk it, each real directory
 /// once. `prune` is a subtree left out (already watched).
 pub(crate) fn css_dep_files(deps: CssDeps, prune: Option<&Path>) -> Vec<PathBuf> {
+    css_dep_files_with(deps, prune, false)
+}
+
+/// [`css_dep_files`] with `dot`: dot entries walked and matched too (`.git`
+/// aside), as Tailwind v4's scanner reads them, and every `.gitignore` met
+/// named whether or not the glob matches it, as it shapes what the scanner
+/// reads. The sheet cache expands with it; the watcher without, as Vite's
+/// globSync. A glob with no `**` reaches as deep as it has segments.
+pub(crate) fn css_dep_files_with(deps: CssDeps, prune: Option<&Path>, dot: bool) -> Vec<PathBuf> {
     let mut out = deps.files;
     let mut seen = std::collections::HashSet::new();
     for (dir, glob) in deps.dirs {
@@ -692,9 +745,10 @@ pub(crate) fn css_dep_files(deps: CssDeps, prune: Option<&Path>) -> Vec<PathBuf>
         else {
             continue;
         };
+        let depth_cap = (!glob.contains("**")).then(|| glob.split('/').count());
         seen.clear();
-        let mut stack = vec![dir.clone()];
-        while let Some(at) = stack.pop() {
+        let mut stack = vec![(dir.clone(), 1usize)];
+        while let Some((at, depth)) = stack.pop() {
             if let Ok(real) = std::fs::canonicalize(&at) {
                 if !seen.insert(real) {
                     continue;
@@ -705,7 +759,8 @@ pub(crate) fn css_dep_files(deps: CssDeps, prune: Option<&Path>) -> Vec<PathBuf>
             };
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if name.to_string_lossy().starts_with('.') || name == "node_modules" {
+                let name = name.to_string_lossy();
+                if name == "node_modules" || name == ".git" || (!dot && name.starts_with('.')) {
                     continue;
                 }
                 let path = entry.path();
@@ -719,10 +774,13 @@ pub(crate) fn css_dep_files(deps: CssDeps, prune: Option<&Path>) -> Vec<PathBuf>
                     Err(_) => false,
                 };
                 if is_dir {
-                    stack.push(path);
-                } else if path
-                    .strip_prefix(&dir)
-                    .is_ok_and(|rel| matcher.is_match(rel))
+                    if depth_cap.is_none_or(|cap| depth < cap) {
+                        stack.push((path, depth + 1));
+                    }
+                } else if (dot && name == ".gitignore")
+                    || path
+                        .strip_prefix(&dir)
+                        .is_ok_and(|rel| matcher.is_match(rel))
                 {
                     out.push(path);
                 }
@@ -858,6 +916,162 @@ mod tailwind_sheet_tests {
                 pkg.join("src/linked/Linked.tsx"),
                 base.join("theme.css"),
             ]
+        );
+    }
+
+    /// The entry's key beside the files: two apps with one sheet url never
+    /// read each other's entry (the stamps name one app's files), nor a
+    /// serve under another PostCSS config path or mode.
+    #[test]
+    fn the_sheet_key_binds_the_root_the_mode_and_the_config_path() {
+        let a = sheet_env(Path::new("/apps/a"), None);
+        assert_ne!(a, sheet_env(Path::new("/apps/b"), None));
+        assert_ne!(
+            a,
+            sheet_env(
+                Path::new("/apps/a"),
+                Some(Path::new("/apps/a/postcss.config.js"))
+            )
+        );
+        assert_eq!(a, sheet_env(Path::new("/apps/a"), None));
+        for name in [
+            "NODE_ENV",
+            "TAILWIND_MODE",
+            "TAILWIND_DISABLE_TOUCH",
+            "BROWSERSLIST",
+            "BROWSERSLIST_ENV",
+        ] {
+            let value = oj_env::get().var(name).unwrap_or("");
+            assert!(a.contains(&format!("\0{value}")), "{name}");
+        }
+    }
+
+    /// What a compile reads without declaring it, stamped with its deps:
+    /// absent files among them, so one created later is a change.
+    #[test]
+    fn the_undeclared_inputs_name_the_lockfiles_the_configs_and_the_packages() {
+        let root = Path::new("/apps/a");
+        let packages = vec![PathBuf::from(
+            "/apps/a/node_modules/tailwindcss/package.json",
+        )];
+        let files = sheet_undeclared_inputs(
+            root,
+            Path::new("/apps/a/src/styles/index.css"),
+            Some(Path::new("/ws/postcss.config.js")),
+            &packages,
+        );
+        for rel in [
+            "package.json",
+            "package-lock.json",
+            "yarn.lock",
+            "pnpm-lock.yaml",
+            "bun.lockb",
+            "bun.lock",
+            "node_modules/.package-lock.json",
+            "tailwind.config.js",
+            "tailwind.config.cjs",
+            "tailwind.config.mjs",
+            "tailwind.config.ts",
+            "tailwind.config.cts",
+            "tailwind.config.mts",
+            ".gitignore",
+            ".git/info/exclude",
+            ".browserslistrc",
+            "browserslist",
+            "src/.browserslistrc",
+            "src/browserslist",
+            "src/styles/.browserslistrc",
+            "src/styles/browserslist",
+        ] {
+            assert!(files.contains(&root.join(rel)), "{rel}");
+        }
+        assert!(files.contains(&PathBuf::from("/ws/postcss.config.js")));
+        assert!(files.contains(&packages[0]));
+        assert!(
+            !files
+                .iter()
+                .any(|f| f.starts_with("/apps/a/..") || f == Path::new("/.browserslistrc")),
+            "nothing above the root: {files:?}"
+        );
+        assert_eq!(
+            sheet_file(root, "/src/index.css?direct"),
+            PathBuf::from("/apps/a/src/index.css")
+        );
+        assert_eq!(
+            sheet_file(root, "/@fs/pkg/theme.css"),
+            PathBuf::from("/pkg/theme.css")
+        );
+    }
+
+    /// The cache's expansion reads dot entries (Tailwind v4's scanner does),
+    /// names every .gitignore it meets, and walks a glob with no `**` no
+    /// deeper than its segments; the watcher's expansion skips dot entries,
+    /// as Vite's globSync does.
+    #[test]
+    fn the_caches_expansion_reads_dot_entries_and_gitignores() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        for dir in [
+            root.join("src/deep/deeper"),
+            root.join(".hid"),
+            root.join(".git"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for file in [
+            "src/A.tsx",
+            "src/.B.tsx",
+            "src/deep/C.tsx",
+            "src/deep/deeper/D.tsx",
+            "src/deep/.gitignore",
+            ".hid/E.tsx",
+            ".hidden.tsx",
+            ".gitignore",
+            ".git/F.tsx",
+            "G.tsx",
+        ] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let deps = |glob: &str| CssDeps {
+            dirs: vec![(root.clone(), glob.to_string())],
+            ..Default::default()
+        };
+        let sorted = |mut v: Vec<PathBuf>| {
+            v.sort();
+            v.iter()
+                .map(|p| p.strip_prefix(&root).unwrap().display().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            sorted(css_dep_files_with(deps("**/*.tsx"), None, true)),
+            [
+                ".gitignore",
+                ".hid/E.tsx",
+                ".hidden.tsx",
+                "G.tsx",
+                "src/.B.tsx",
+                "src/A.tsx",
+                "src/deep/.gitignore",
+                "src/deep/C.tsx",
+                "src/deep/deeper/D.tsx",
+            ]
+        );
+        assert_eq!(
+            sorted(css_dep_files(deps("**/*.tsx"), None)),
+            [
+                "G.tsx",
+                "src/A.tsx",
+                "src/deep/C.tsx",
+                "src/deep/deeper/D.tsx"
+            ]
+        );
+        assert_eq!(
+            sorted(css_dep_files_with(deps("*"), None, true)),
+            [".gitignore", ".hidden.tsx", "G.tsx"]
+        );
+        assert_eq!(
+            sorted(css_dep_files_with(deps("src/*/*.tsx"), None, true)),
+            [".gitignore", "src/deep/.gitignore", "src/deep/C.tsx"]
         );
     }
 

@@ -30,7 +30,7 @@ leaves unset, alias entries resolve alongside tsconfig `paths`, in both `oj dev`
 
 ## Compiled sheets across starts
 
-`oj dev` keeps each compiled Tailwind/PostCSS sheet under `.oj-cache/v1/css-sheets` (or `OJ_CACHE_DIR`) and serves it without starting the CSS engine while the sheet's text, the files its compile read (the Tailwind config and its imports, the content the globs name, file by file), the PostCSS config, the lockfiles, the toolchain's package.json files and the mode are unchanged; any of those changing, or another oj version, compiles again. On a plain Tailwind 3 app that takes some 850 ms off the second boot, which then runs no JavaScript engine at all. `DEBUG=oj:boot` prints `tailwind sheet <url> from cache (no engine)`, `compiled (engine)` or `cache miss: <why>`; delete the directory to clear it.
+`oj dev` keeps each compiled Tailwind/PostCSS sheet under `.oj-cache/v1/css-sheets` (or `OJ_CACHE_DIR`) and serves it without starting the CSS engine while the sheet's text, the files its compile read (the Tailwind config and its imports, the content the globs name, file by file), the PostCSS config, the lockfiles, the toolchain's package.json files and the mode are unchanged; any of those changing, or another oj version, compiles again. On a plain Tailwind 3 app that takes some 850 ms off the second boot, which then starts no CSS engine (and, when its config needs none either, no JavaScript engine at all). `DEBUG=oj:boot` prints `tailwind sheet <url> from cache (no engine)`, `compiled (engine)` or `cache miss: <why>`; delete the directory to clear it.
 
 ## Runtime env
 

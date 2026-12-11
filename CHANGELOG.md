@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `oj dev` keeps each compiled Tailwind/PostCSS sheet across starts, under `.oj-cache/v1/css-sheets` (or `OJ_CACHE_DIR`), and serves it without starting the CSS engine while the sheet's text, the files its compile read (the Tailwind config and its imports, the content the globs name, file by file), the PostCSS config, the lockfiles, the toolchain's package.json files and the mode are as they were; any of those changing, or another oj version, compiles again. A change made while a server runs is stored too, so the next start serves it; a compile a write raced is not stored. On a plain Tailwind 3 app the second boot has no V8 thread at all. `DEBUG=oj:boot` prints `tailwind sheet <url> from cache (no engine)`, `compiled (engine)` or `cache miss: <why>`; deleting the directory clears it.
+- `oj dev` keeps each compiled Tailwind/PostCSS sheet across starts, under `.oj-cache/v1/css-sheets` (or `OJ_CACHE_DIR`), and serves it without starting the CSS engine while the sheet's text, the files its compile read (the Tailwind config and its imports, the content the globs name, file by file), the PostCSS config, the lockfiles, the toolchain's package.json files and the mode are as they were; any of those changing, or another oj version, compiles again. A change made while a server runs is stored too, so the next start serves it; a compile a write raced is not stored. On a plain Tailwind 3 app the second boot starts no CSS engine (and, when its config needs none either, no JavaScript engine at all). `DEBUG=oj:boot` prints `tailwind sheet <url> from cache (no engine)`, `compiled (engine)` or `cache miss: <why>`; deleting the directory clears it.
 
 ### Changed
 

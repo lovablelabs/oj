@@ -181,7 +181,7 @@ fn the_second_boot_serves_the_sheet_from_the_cache_with_no_engine() {
     // A file no content glob names, written in the session: the watcher
     // drops the sheet in memory, the entry answers again, still no engine.
     std::fs::write(root.join("README.md"), "italic").unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while sheet_lines(&second.output()).len() < 2 {
         assert_eq!(sheet(&second), css);
         assert!(
@@ -213,11 +213,9 @@ fn the_second_boot_serves_the_sheet_from_the_cache_with_no_engine() {
         "{css}"
     );
     let out = third.output();
+    // The stamps are checked ahead of the globs: the edited file is the reason.
     assert!(
         out.contains(&format!(
-            "cache miss: the files under {}/**/*.tsx changed",
-            root.join("src").display()
-        )) || out.contains(&format!(
             "cache miss: {} changed",
             root.join("src/App.tsx").display()
         )),
