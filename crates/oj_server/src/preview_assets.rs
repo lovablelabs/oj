@@ -182,7 +182,7 @@ pub(crate) async fn preview_assets_middleware(
     }
     drop(req);
     forward(
-        &state.http,
+        state.http(),
         url,
         method,
         headers,

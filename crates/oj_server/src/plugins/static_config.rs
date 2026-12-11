@@ -69,10 +69,12 @@ pub(crate) fn read_any(
     command: &str,
     mode: &str,
 ) -> Result<Value, String> {
-    if super::static_start_config::applies(vite) {
-        super::static_start_config::read_static(root, vite, command, mode)
+    let source =
+        std::fs::read_to_string(vite).map_err(|e| format!("{} unreadable: {e}", vite.display()))?;
+    if super::static_start_config::applies_to(&source) {
+        super::static_start_config::read_source(root, vite, &source, command, mode)
     } else {
-        read_static(root, vite, command, mode)
+        read_source(root, vite, &source, command, mode)
     }
 }
 
@@ -159,9 +161,18 @@ pub(super) fn config_load_fails(vite: &Path, real: &Path) -> Option<String> {
     }
 }
 
-pub(crate) fn read_static(
+#[cfg(test)]
+fn read_static(root: &Path, vite: &Path, command: &str, mode: &str) -> Result<Value, String> {
+    let source =
+        std::fs::read_to_string(vite).map_err(|e| format!("{} unreadable: {e}", vite.display()))?;
+    read_source(root, vite, &source, command, mode)
+}
+
+/// [`read_static`] on `vite`'s text, read once by the caller.
+fn read_source(
     root: &Path,
     vite: &Path,
+    source: &str,
     command: &str,
     mode: &str,
 ) -> Result<Value, String> {
@@ -192,14 +203,13 @@ pub(crate) fn read_static(
         return Err(reason);
     }
     let unreadable = |e: std::io::Error| format!("{} unreadable: {e}", vite.display());
-    let source = std::fs::read_to_string(vite).map_err(unreadable)?;
     // Vite bundles the config from its real path, so `__dirname` and
     // `import.meta.dirname` are a symlinked config's target directory.
     let real = vite.canonicalize().map_err(unreadable)?;
     if let Some(reason) = config_load_fails(vite, &real) {
         return Err(reason);
     }
-    let config = read_config(&source, &real).ok_or(
+    let config = read_config(source, &real).ok_or(
         "config is outside the literal shape (a statement, key or value only evaluation reads)",
     )?;
     if !config.react {

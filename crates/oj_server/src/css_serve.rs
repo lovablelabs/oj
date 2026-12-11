@@ -350,10 +350,12 @@ impl TailwindSheets {
         self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// The sheet compiled for `url`: its import, `?direct` and `?inline`
+    /// forms are one compile, as Vite's transform cache keys them by file.
     fn get(&self, url: &str, source: u64) -> Option<Arc<str>> {
         let generation = self.generation();
         let sheets = self.sheets.lock().unwrap();
-        let sheet = sheets.get(url)?;
+        let sheet = sheets.get(crate::module_pipeline::sheet_url(url))?;
         (sheet.source == source && sheet.generation == generation).then(|| Arc::clone(&sheet.css))
     }
 
@@ -361,7 +363,7 @@ impl TailwindSheets {
     /// landing mid-compile leaves the sheet stale, never fresh.
     fn put(&self, url: &str, source: u64, generation: u64, css: Arc<str>) {
         self.sheets.lock().unwrap().insert(
-            url.to_string(),
+            crate::module_pipeline::sheet_url(url).to_string(),
             Sheet {
                 source,
                 generation,
@@ -425,7 +427,14 @@ async fn compile_tailwind_sheet(
     // One compile per sheet at a time: the crawl and the page ask together.
     let lock = {
         let mut locks = state.compile_locks.lock().unwrap();
-        Arc::clone(locks.entry(format!("tailwind:{url}")).or_default())
+        Arc::clone(
+            locks
+                .entry(format!(
+                    "tailwind:{}",
+                    crate::module_pipeline::sheet_url(url)
+                ))
+                .or_default(),
+        )
     };
     let _guard = lock.lock().await;
     if let Some(css) = sheets.get(url, digest) {
@@ -446,6 +455,12 @@ async fn compile_tailwind_sheet(
 /// chokidar's `add`, a watch takes effect a moment after it is asked for.
 async fn watch_css_deps(state: &Arc<ServerState>, deps: CssDeps) {
     let root = state.root.clone();
+    // Everything under the root is watched already: nothing to expand.
+    if deps.files.iter().all(|f| f.starts_with(&root))
+        && deps.dirs.iter().all(|(dir, _)| dir.starts_with(&root))
+    {
+        return;
+    }
     let files = tokio::task::spawn_blocking(move || outside_root_deps(&root, deps))
         .await
         .unwrap_or_default();
@@ -561,6 +576,31 @@ mod tailwind_sheet_tests {
 
         sheets.invalidate();
         assert!(sheets.get("/src/index.css", src).is_none());
+    }
+
+    /// Vite keys a stylesheet's transform by its file: the import, the
+    /// page's `?direct` fetch and an `?inline` import are one compile, where
+    /// each form compiled on its own (a `?direct` fetch after every HMR css
+    /// update ran the whole pipeline again).
+    #[test]
+    fn a_sheets_direct_and_inline_forms_share_its_compile() {
+        let sheets = TailwindSheets::default();
+        let src = source_digest("@tailwind utilities;");
+        sheets.put("/src/index.css", src, sheets.generation(), "a{}".into());
+        for form in ["/src/index.css?direct", "/src/index.css?inline"] {
+            assert_eq!(sheets.get(form, src).as_deref(), Some("a{}"), "{form}");
+        }
+        assert!(
+            sheets.get("/src/index.css?t=1", src).is_none(),
+            "another query is another url"
+        );
+        sheets.put(
+            "/src/other.css?direct",
+            src,
+            sheets.generation(),
+            "b{}".into(),
+        );
+        assert_eq!(sheets.get("/src/other.css", src).as_deref(), Some("b{}"));
     }
 
     #[test]

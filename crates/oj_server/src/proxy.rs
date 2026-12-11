@@ -222,7 +222,7 @@ async fn forward_direct(
         add_forwarded_headers(&mut req_headers, false);
     }
     let client = if entry.secure() {
-        &state.http
+        state.http()
     } else {
         state
             .http_insecure

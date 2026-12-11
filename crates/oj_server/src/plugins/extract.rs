@@ -318,6 +318,26 @@ type HeldValues = std::collections::HashMap<(PathBuf, String, String), serde_jso
 static RESOLVED_VALUES: std::sync::LazyLock<std::sync::Mutex<HeldValues>> =
     std::sync::LazyLock::new(Default::default);
 
+/// A static read the boot's plugin count took, held for the config load that
+/// follows it, keyed like [`RESOLVED_VALUES`] on (root, command, mode). Taken
+/// once: a load after it reads afresh, as a restart's must.
+type StaticHandoff = std::collections::HashMap<(PathBuf, String, String), serde_json::Value>;
+static STATIC_HANDOFF: std::sync::LazyLock<std::sync::Mutex<StaticHandoff>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn handoff_key(root: &Path, command: &str, mode: &str) -> (PathBuf, String, String) {
+    (root.to_path_buf(), command.to_string(), mode.to_string())
+}
+
+/// The static read [`cached_active_plugins`] held for this (root, command,
+/// mode), if one is waiting.
+fn take_static_handoff(root: &Path, command: &str, mode: &str) -> Option<serde_json::Value> {
+    STATIC_HANDOFF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&handoff_key(root, command, mode))
+}
+
 type EngineRuns = std::collections::HashMap<PathBuf, Option<(String, String)>>;
 static ENGINE_RUN: std::sync::LazyLock<std::sync::Mutex<EngineRuns>> =
     std::sync::LazyLock::new(Default::default);
@@ -728,7 +748,12 @@ pub(crate) fn cached_active_plugins(
     }
     let vite = vite_config_file(root, config)?;
     if let Some(json) = super::static_config::static_extraction(root, &vite, "serve", mode) {
-        return json.get("activePlugins")?.as_u64().map(|n| n as usize);
+        let active = json.get("activePlugins")?.as_u64().map(|n| n as usize);
+        STATIC_HANDOFF
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(handoff_key(root, "serve", mode), json);
+        return active;
     }
     let hit = extraction_store(root).lookup(
         &vite,
@@ -815,7 +840,9 @@ fn extraction(
         if let Some(json) = held {
             return Ok((parse_vite_values(&json), false));
         }
-        if let Some(json) = super::static_config::static_extraction(root, &vite, command, mode) {
+        let json = take_static_handoff(root, command, mode)
+            .or_else(|| super::static_config::static_extraction(root, &vite, command, mode));
+        if let Some(json) = json {
             crate::boot_phase("vite-extract static (no engine)");
             return Ok((parse_vite_values(&json), false));
         }
@@ -2279,6 +2306,52 @@ mod exit_signal_tests {
         assert_eq!(signal_name(9), "SIGKILL (signal 9)");
         assert_eq!(signal_name(15), "SIGTERM (signal 15)");
         assert_eq!(signal_name(31), "signal 31");
+    }
+}
+
+#[cfg(test)]
+mod static_handoff_tests {
+    use super::*;
+
+    fn install(root: &Path, name: &str, version: &str) {
+        let dir = root.join("node_modules").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            format!("{{\"name\":\"{name}\",\"version\":\"{version}\"}}"),
+        )
+        .unwrap();
+    }
+
+    /// The plugin count's static read is the config load's: one read of the
+    /// config and the toolchain per boot, taken once, so the load after a
+    /// restart reads afresh.
+    #[test]
+    fn the_plugin_counts_static_read_is_handed_to_the_config_load_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        install(&root, "vite", "8.3.5");
+        install(&root, "@vitejs/plugin-react", "6.1.2");
+        std::fs::create_dir_all(root.join("node_modules/vite/dist/client")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("vite.config.ts"),
+            "import react from \"@vitejs/plugin-react\";\nexport default { plugins: [react()] };\n",
+        )
+        .unwrap();
+        assert!(take_static_handoff(&root, "serve", "development").is_none());
+        assert_eq!(cached_active_plugins(&root, None, "development"), Some(0));
+        let handed = take_static_handoff(&root, "serve", "development")
+            .expect("the read is held for the load");
+        assert_eq!(handed["activePlugins"], 0);
+        assert!(
+            take_static_handoff(&root, "serve", "development").is_none(),
+            "taken once"
+        );
+        assert!(
+            take_static_handoff(&root, "build", "development").is_none(),
+            "another command is another load"
+        );
     }
 }
 

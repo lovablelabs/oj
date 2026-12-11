@@ -465,7 +465,9 @@ struct ServerState {
     /// `server.proxy` in the config's order, each entry's regexes and headers
     /// built once, so a request compiles and parses nothing.
     proxy: Arc<[ProxyRoute]>,
-    http: reqwest::Client,
+    /// The client for a hop that forwards the browser's request, built on
+    /// the first one (its build reads the system's certificate store).
+    http: std::sync::OnceLock<reqwest::Client>,
     preview_assets: Option<PreviewAssets>,
     /// For `server.proxy` entries with `secure: false`: accepts any certificate.
     /// Built on first use, so projects that never opt in pay nothing.
@@ -599,6 +601,13 @@ struct ServerState {
 }
 
 impl ServerState {
+    /// The client for hops that forward the browser's request (`server.proxy`,
+    /// the uploaded-asset route), built on the first.
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        self.http
+            .get_or_init(|| plugin_mw::browser_hop_client(false))
+    }
+
     /// Whether a plugin may make a plain `.svg` import a component (svgr),
     /// so the import stays a module request rather than a `?url` asset. A
     /// `load` hook counts as much as a `transform`: Vite offers every
@@ -2243,6 +2252,7 @@ impl DevServer {
             config: &config,
         };
         let defines = client_defines.build(&[]);
+        let ClientDefines { app: app_env, .. } = client_defines;
 
         let server_cfg = config.server.clone().unwrap_or_default();
         let port = self.port.or(server_cfg.port).unwrap_or(5199);
@@ -2344,14 +2354,19 @@ impl DevServer {
             oj_config::resolve_env_prefix(&config).map_err(|e| anyhow::anyhow!(e))?;
         // None for `envDir: false`: no `.env` file is read.
         let env_dir = oj_config::env_dir(&config, &root);
+        // The same config as before the host: the `.env` files read once.
         let client_defines = ClientDefines {
-            app: oj_env::AppEnv::resolve_in(
-                oj_env::get(),
-                env_dir.as_deref(),
-                &dev_mode,
-                env_prefixes.clone(),
-                "development",
-            ),
+            app: if reread {
+                oj_env::AppEnv::resolve_in(
+                    oj_env::get(),
+                    env_dir.as_deref(),
+                    &dev_mode,
+                    env_prefixes.clone(),
+                    "development",
+                )
+            } else {
+                app_env
+            },
             config: &config,
         };
         let mut defines = if reread {
@@ -2652,7 +2667,7 @@ impl DevServer {
             dir_cache: Arc::new(Mutex::new(DirCache::new())),
             preload_snapshot: load_graph_snapshot(&root),
             proxy,
-            http: plugin_mw::browser_hop_client(false),
+            http: std::sync::OnceLock::new(),
             preview_assets: self.preview_assets.clone(),
             http_insecure: std::sync::OnceLock::new(),
             proxy_tls: [std::sync::OnceLock::new(), std::sync::OnceLock::new()],
