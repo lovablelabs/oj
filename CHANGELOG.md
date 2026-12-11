@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `oj dev` boot: the HMR websocket token comes from the OS's random source, where rustls' provider ran aws-lc's first-use self-tests on the thread about to bind the listener (some 35 ms of every boot, for 16 bytes); the client that forwards the browser's requests (`server.proxy`, the uploaded-asset route) is built on its first use, not at boot (it reads the system's certificate store); the static config read the boot's plugin count takes is handed to the config load instead of read again, and the config file is read once per read; the `.env` files are resolved once when no plugin host changed the config; a stylesheet's import, `?direct` and `?inline` forms share one Tailwind compile, as Vite keys a transform by its file (a `?direct` fetch compiled the whole pipeline again); a compile whose dependencies all lie under the root spawns no task to expand them.
+
 ## [0.5.11] - 2026-12-10
 
 ### Added
