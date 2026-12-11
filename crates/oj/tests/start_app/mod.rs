@@ -355,11 +355,6 @@ impl Server {
         );
     }
 
-    /// The server process's pid.
-    pub fn pid(&self) -> u32 {
-        self.child.id()
-    }
-
     pub fn output(&self) -> String {
         self.output.lock().unwrap().clone()
     }
