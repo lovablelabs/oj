@@ -5,24 +5,32 @@
 //! oj's native plugins plus plain values starts no JS engine at all.
 //!
 //! The accepted shape is narrow on purpose: imports of `vite`'s
-//! `defineConfig`, `@vitejs/plugin-react`, `@stylexjs/unplugin` and `path`,
-//! then `export default` of an object (or `defineConfig({...})`) holding
-//! `plugins: [react(), stylex.vite({...})]`, `server.port`, `server.host`,
-//! `resolve.alias` and the inert `logLevel` / `clearScreen`. Anything else
-//! (another statement, a function config, a spread, an env read) returns None
-//! and the config is evaluated on an engine as before.
+//! `defineConfig`, `@vitejs/plugin-react`, `@stylexjs/unplugin`,
+//! `lovable-tagger`'s `componentTagger` and `path`, then `export default`
+//! of an object, of `defineConfig({...})`, or of a function of the config
+//! env (`({ mode, command }) => ({...})`, as `defineConfig`'s argument or
+//! bare) returning such an object, holding `plugins: [react(),
+//! stylex.vite({...}), componentTagger()]` (an entry may be guarded by
+//! `mode === "…" &&` or `command === "…" &&`, and the list may end in
+//! `.filter(Boolean)`), `server.port`, `server.host`, `server.hmr.overlay`,
+//! `resolve.alias`, `resolve.dedupe` and the inert `logLevel` /
+//! `clearScreen`. Anything else (another statement, a spread, an env read,
+//! a plugin with options) returns None and the config is evaluated on an
+//! engine as before.
 //!
 //! The output is what `vite-extract.mjs` emits for that config under the
-//! exact Vite and plugin-react versions below (`vite8-react-serve.json`), with the
+//! Vite and plugin-react versions below (`vite8-react-serve.json`), with the
 //! root-dependent and config-dependent fields filled in;
-//! `crates/oj/tests/static_config_parity.rs` holds the two equal.
+//! `crates/oj/tests/static_config_parity.rs` holds the two equal, under
+//! each of those versions.
 
 use std::path::{Component, Path, PathBuf};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, Expression, ImportDeclarationSpecifier, ModuleExportName,
-    ObjectExpression, ObjectPropertyKind, PropertyKey, PropertyKind, Statement,
+    Argument, ArrowFunctionBody, ArrowFunctionExpression, BinaryOperator, BindingPattern,
+    Expression, ImportDeclarationSpecifier, LogicalOperator, ModuleExportName, ObjectExpression,
+    ObjectPropertyKind, PropertyKey, PropertyKind, Statement,
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
@@ -30,12 +38,27 @@ use serde_json::{Map, Value};
 
 const TEMPLATE: &str = include_str!("../assets/vite8-react-serve.json");
 
-/// The installs the template was taken from (and the parity test runs
-/// against). Defaults move between minors (8.0's `fs.deny`, its
-/// `build.rolldownOptions.platform`), so any other version goes to the engine.
-const VITE: &str = "8.3.5";
-const PLUGIN_REACT: &str = "6.1.2";
-const STYLEX_UNPLUGIN: &str = "0.19.2";
+/// The installs the template was taken from, and the parity test runs
+/// against on the fixtures that pin them: vite 8.3.5 with plugin-react 6.1.2
+/// (e2e/fixtures/stylex-app), vite 8.3.8 with plugin-react 6.0.5
+/// (e2e/fixtures/react-app); the extractor's output is the same on both.
+/// The two pairs across are accepted on that evidence: plugin-react's config
+/// hooks read the command alone, so its contribution does not move with
+/// Vite's version. Defaults move between minors (8.0's `fs.deny`, its
+/// `build.rolldownOptions.platform`) and can between patches, so a version
+/// not listed goes to the engine; one the parity test proves equal is added
+/// here.
+const VITE: &[&str] = &["8.3.5", "8.3.8"];
+const PLUGIN_REACT: &[&str] = &["6.0.5", "6.1.2"];
+const STYLEX_UNPLUGIN: &[&str] = &["0.19.2"];
+/// `lovable-tagger` versions whose plugin is `lovable-plugin`, `enforce: "pre"`,
+/// with no `config` hook and a `configResolved` that only reads, so listing it
+/// changes nothing the extractor reads (checked on each version's dist). The
+/// engine imports the package whenever the config does, so an import with no
+/// install, or another version, goes to the engine.
+const LOVABLE_TAGGER: &[&str] = &[
+    "1.3.0", "1.3.1", "1.3.2", "1.3.3", "1.3.4", "1.3.5", "1.3.6", "1.3.7",
+];
 
 /// The extraction output for `vite` (the app's vite.config), or None when the
 /// config is not one this reader accepts or the installed toolchain is not
@@ -209,14 +232,19 @@ fn read_source(
     if let Some(reason) = config_load_fails(vite, &real) {
         return Err(reason);
     }
-    let config = read_config(source, &real).ok_or(
+    let config = read_config(source, &real, command, mode).ok_or(
         "config is outside the literal shape (a statement, key or value only evaluation reads)",
     )?;
     if !config.react {
         return Err("react() is not listed in plugins".into());
     }
-    if config.stylex.is_some() {
+    if config.stylex_imported {
         if let Some(reason) = toolchain_mismatch(root, &[("@stylexjs/unplugin", STYLEX_UNPLUGIN)]) {
+            return Err(reason);
+        }
+    }
+    if config.tagger_imported {
+        if let Some(reason) = toolchain_mismatch(root, &[("lovable-tagger", LOVABLE_TAGGER)]) {
             return Err(reason);
         }
     }
@@ -247,12 +275,28 @@ fn read_source(
     if let Some(host) = &config.host {
         insert_host(fields, host).ok_or_else(malformed)?;
     }
-    fields
+    let flags = fields
         .get_mut("serverFlags")
         .and_then(Value::as_object_mut)
-        .ok_or_else(malformed)?
-        .insert("forwardConsole".into(), forward_console(|key| env.var(key)));
+        .ok_or_else(malformed)?;
+    flags.insert("forwardConsole".into(), forward_console(|key| env.var(key)));
+    if let Some(overlay) = config.hmr_overlay {
+        flags.insert("hmr".into(), serde_json::json!({ "overlay": overlay }));
+    }
     fields.insert("alias".into(), Value::Object(config.alias));
+    // `resolve.dedupe` reaches every environment (Vite's resolveConfig fills
+    // theirs from the top level); the extractor reads it back from each.
+    let dedupe = Value::Array(config.dedupe.into_iter().map(Value::String).collect());
+    let environment_dedupe = || {
+        if dedupe.as_array().is_some_and(|d| d.is_empty()) {
+            Value::Null
+        } else {
+            dedupe.clone()
+        }
+    };
+    fields.insert("clientDedupe".into(), environment_dedupe());
+    fields.insert("ssrDedupe".into(), environment_dedupe());
+    fields.insert("dedupe".into(), dedupe);
     fields.insert(
         "stylex".into(),
         config
@@ -260,8 +304,17 @@ fn read_source(
             .map(|options| serde_json::json!({ "options": options }))
             .unwrap_or(Value::Null),
     );
-    // The source tags plugin is none of the plugins this reader reads.
-    fields.insert("sourceTags".into(), Value::Null);
+    // lovable-tagger listed in this serve: oj tags the elements itself, as
+    // for TanStack Devtools' plugin (which only evaluation can ask what it
+    // ignores), and leaves no file alone for it.
+    fields.insert(
+        "sourceTags".into(),
+        if config.tagger {
+            serde_json::json!({ "ignoreReactThree": false })
+        } else {
+            Value::Null
+        },
+    );
     let _ = super::CONFIG_DEPS.set(vec![vite.to_path_buf()]);
     Ok(out)
 }
@@ -315,6 +368,24 @@ struct LiteralConfig {
     alias: Map<String, Value>,
     /// `stylex.vite(options)`'s options, when the plugin is listed.
     stylex: Option<Value>,
+    /// `componentTagger()` is listed in this serve: oj's own source tags.
+    tagger: bool,
+    /// `lovable-tagger` is imported, listed or not: the engine loads it.
+    tagger_imported: bool,
+    /// `@stylexjs/unplugin` is imported, listed or not.
+    stylex_imported: bool,
+    /// `server.hmr.overlay`.
+    hmr_overlay: Option<bool>,
+    /// `resolve.dedupe`.
+    dedupe: Vec<String>,
+}
+
+/// The names a function config binds its `ConfigEnv` fields to
+/// (`({ mode, command }) =>`), for the guards its plugin list may carry.
+#[derive(Default)]
+struct EnvNames {
+    mode: Option<String>,
+    command: Option<String>,
 }
 
 /// Local names the config's imports bound.
@@ -323,10 +394,29 @@ struct Bindings {
     define_config: Option<String>,
     react: Option<String>,
     stylex: Option<String>,
+    tagger: Option<String>,
     path: Option<String>,
 }
 
-fn read_config(source: &str, file: &Path) -> Option<LiteralConfig> {
+impl Bindings {
+    /// A name no import bound and no reader rule reads by name (`Boolean`),
+    /// so binding it shadows nothing the reader takes for something else.
+    fn fresh(&self, name: &str) -> bool {
+        name != "Boolean"
+            && [
+                &self.define_config,
+                &self.react,
+                &self.stylex,
+                &self.tagger,
+                &self.path,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|bound| bound != name)
+    }
+}
+
+fn read_config(source: &str, file: &Path, command: &str, mode: &str) -> Option<LiteralConfig> {
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(file).ok()?;
     let parsed = Parser::new(&allocator, source, source_type).parse();
@@ -350,11 +440,11 @@ fn read_config(source: &str, file: &Path) -> Option<LiteralConfig> {
             }
             Statement::ExportDefaultDeclaration(export) if config.is_none() => {
                 let value = export.declaration.as_expression()?;
-                config = Some(read_object(
-                    config_object(value, &bindings)?,
-                    &bindings,
-                    dir,
-                )?);
+                let (object, env) = config_object(value, &bindings)?;
+                let mut read = read_object(object, &bindings, &env, (command, mode), dir)?;
+                read.tagger_imported = bindings.tagger.is_some();
+                read.stylex_imported = bindings.stylex.is_some();
+                config = Some(read);
             }
             _ => return None,
         }
@@ -370,6 +460,10 @@ fn bind_import(
     let [specifier] = specifiers else {
         return None;
     };
+    let local = specifier.local().name.to_string();
+    if !bindings.fresh(&local) {
+        return None;
+    }
     let slot = match (source, specifier) {
         ("vite", ImportDeclarationSpecifier::ImportSpecifier(s)) => {
             let ModuleExportName::IdentifierName(name) = &s.imported else {
@@ -386,6 +480,15 @@ fn bind_import(
         ("@stylexjs/unplugin", ImportDeclarationSpecifier::ImportDefaultSpecifier(_)) => {
             &mut bindings.stylex
         }
+        ("lovable-tagger", ImportDeclarationSpecifier::ImportSpecifier(s)) => {
+            let ModuleExportName::IdentifierName(name) = &s.imported else {
+                return None;
+            };
+            if name.name != "componentTagger" {
+                return None;
+            }
+            &mut bindings.tagger
+        }
         (
             "path" | "node:path",
             ImportDeclarationSpecifier::ImportDefaultSpecifier(_)
@@ -396,7 +499,7 @@ fn bind_import(
     if slot.is_some() {
         return None;
     }
-    *slot = Some(specifier.local().name.to_string());
+    *slot = Some(local);
     Some(())
 }
 
@@ -404,20 +507,125 @@ fn is_binding(expr: &Expression, name: &Option<String>) -> bool {
     matches!((expr, name), (Expression::Identifier(id), Some(n)) if id.name == n.as_str())
 }
 
+/// The config object, and the env names a function config binds: an object,
+/// `defineConfig(object)`, or either with a function in the object's place.
 fn config_object<'a, 'b>(
     value: &'b Expression<'a>,
     bindings: &Bindings,
-) -> Option<&'b ObjectExpression<'a>> {
-    match value {
-        Expression::ObjectExpression(obj) => Some(obj),
+) -> Option<(&'b ObjectExpression<'a>, EnvNames)> {
+    match value.without_parentheses() {
+        Expression::ObjectExpression(obj) => Some((obj, EnvNames::default())),
+        Expression::ArrowFunctionExpression(arrow) => function_config(arrow, bindings),
         Expression::CallExpression(call) if is_binding(&call.callee, &bindings.define_config) => {
             match call.arguments.as_slice() {
-                [Argument::ObjectExpression(obj)] => Some(obj),
+                [Argument::ObjectExpression(obj)] => Some((obj, EnvNames::default())),
+                [Argument::ArrowFunctionExpression(arrow)] => function_config(arrow, bindings),
                 _ => None,
             }
         }
         _ => None,
     }
+}
+
+/// A function config's object and the names it binds: `() => ({...})`,
+/// `({ mode, command }) => ({...})`, or a block whose one statement returns
+/// the object. Anything else (async, a default, a rest, another parameter,
+/// a second statement) returns None: evaluation's.
+fn function_config<'a, 'b>(
+    arrow: &'b ArrowFunctionExpression<'a>,
+    bindings: &Bindings,
+) -> Option<(&'b ObjectExpression<'a>, EnvNames)> {
+    if arrow.r#async || arrow.params.rest.is_some() {
+        return None;
+    }
+    let mut names = EnvNames::default();
+    match arrow.params.items.as_slice() {
+        [] => {}
+        [param] => {
+            if param.initializer.is_some() {
+                return None;
+            }
+            let BindingPattern::ObjectPattern(pattern) = &param.pattern else {
+                return None;
+            };
+            if pattern.rest.is_some() {
+                return None;
+            }
+            for property in &pattern.properties {
+                if property.computed {
+                    return None;
+                }
+                let PropertyKey::StaticIdentifier(key) = &property.key else {
+                    return None;
+                };
+                let BindingPattern::BindingIdentifier(local) = &property.value else {
+                    return None;
+                };
+                // A parameter named as an import shadows it in the body.
+                if !bindings.fresh(&local.name) {
+                    return None;
+                }
+                let slot = match key.name.as_str() {
+                    "mode" => &mut names.mode,
+                    "command" => &mut names.command,
+                    _ => return None,
+                };
+                if slot.is_some() {
+                    return None;
+                }
+                *slot = Some(local.name.to_string());
+            }
+        }
+        _ => return None,
+    }
+    let body = match &arrow.body {
+        ArrowFunctionBody::FunctionBody(body) => {
+            if !body.directives.is_empty() {
+                return None;
+            }
+            let [Statement::ReturnStatement(ret)] = body.statements.as_slice() else {
+                return None;
+            };
+            ret.argument.as_ref()?
+        }
+        other => other.as_expression()?,
+    };
+    let Expression::ObjectExpression(obj) = body.without_parentheses() else {
+        return None;
+    };
+    Some((obj, names))
+}
+
+/// `mode === "development"` (also `!==`, `==`, `!=`, either side first) on
+/// a name the config bound to `mode` or `command`: whether it holds for
+/// this serve. None: not such a condition.
+fn env_condition(expr: &Expression, env: &EnvNames, (command, mode): (&str, &str)) -> Option<bool> {
+    let Expression::BinaryExpression(binary) = expr.without_parentheses() else {
+        return None;
+    };
+    let equal = match binary.operator {
+        BinaryOperator::StrictEquality | BinaryOperator::Equality => true,
+        BinaryOperator::StrictInequality | BinaryOperator::Inequality => false,
+        _ => return None,
+    };
+    let (name, literal) = match (
+        binary.left.without_parentheses(),
+        binary.right.without_parentheses(),
+    ) {
+        (Expression::Identifier(id), Expression::StringLiteral(s))
+        | (Expression::StringLiteral(s), Expression::Identifier(id)) => {
+            (id.name.as_str(), s.value.as_str()?)
+        }
+        _ => return None,
+    };
+    let actual = if env.mode.as_deref() == Some(name) {
+        mode
+    } else if env.command.as_deref() == Some(name) {
+        command
+    } else {
+        return None;
+    };
+    Some((actual == literal) == equal)
 }
 
 /// Each property of a plain object literal, by its static key. A repeated
@@ -449,11 +657,17 @@ pub(super) fn properties<'a, 'b>(
         .collect()
 }
 
-fn read_object(obj: &ObjectExpression, bindings: &Bindings, dir: &Path) -> Option<LiteralConfig> {
+fn read_object(
+    obj: &ObjectExpression,
+    bindings: &Bindings,
+    env: &EnvNames,
+    serve: (&str, &str),
+    dir: &Path,
+) -> Option<LiteralConfig> {
     let mut config = LiteralConfig::default();
     for (key, value) in properties(obj)? {
         match key.as_str() {
-            "plugins" => read_plugins(value, bindings, &mut config)?,
+            "plugins" => read_plugins(value, bindings, env, serve, &mut config)?,
             "server" => {
                 let Expression::ObjectExpression(server) = value else {
                     return None;
@@ -473,6 +687,18 @@ fn read_object(obj: &ObjectExpression, bindings: &Bindings, dir: &Path) -> Optio
                             }
                             config.host = Some(host.to_string());
                         }
+                        // The overlay flag reaches the served client; any
+                        // other hmr option (a port, a host) is evaluation's.
+                        ("hmr", Expression::ObjectExpression(hmr)) => {
+                            for (key, value) in properties(hmr)? {
+                                let ("overlay", Expression::BooleanLiteral(b)) =
+                                    (key.as_str(), value)
+                                else {
+                                    return None;
+                                };
+                                config.hmr_overlay = Some(b.value);
+                            }
+                        }
                         _ => return None,
                     }
                 }
@@ -482,16 +708,29 @@ fn read_object(obj: &ObjectExpression, bindings: &Bindings, dir: &Path) -> Optio
                     return None;
                 };
                 for (key, value) in properties(resolve)? {
-                    let ("alias", Expression::ObjectExpression(alias)) = (key.as_str(), value)
-                    else {
-                        return None;
-                    };
-                    for (find, replacement) in properties(alias)? {
-                        let (find, target) =
-                            normalize_alias(find, path_value(replacement, bindings, dir)?);
-                        // Vite's resolved list keeps the first of a key, as
-                        // vite-extract.mjs does.
-                        config.alias.entry(find).or_insert(Value::String(target));
+                    match (key.as_str(), value) {
+                        ("alias", Expression::ObjectExpression(alias)) => {
+                            for (find, replacement) in properties(alias)? {
+                                let (find, target) =
+                                    normalize_alias(find, path_value(replacement, bindings, dir)?);
+                                // Vite's resolved list keeps the first of a key, as
+                                // vite-extract.mjs does.
+                                config.alias.entry(find).or_insert(Value::String(target));
+                            }
+                        }
+                        ("dedupe", Expression::ArrayExpression(list)) => {
+                            config.dedupe = list
+                                .elements
+                                .iter()
+                                .map(|element| match element.as_expression()? {
+                                    Expression::StringLiteral(s) => {
+                                        s.value.as_str().map(str::to_string)
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Option<_>>()?;
+                        }
+                        _ => return None,
                     }
                 }
             }
@@ -503,16 +742,59 @@ fn read_object(obj: &ObjectExpression, bindings: &Bindings, dir: &Path) -> Optio
     Some(config)
 }
 
-fn read_plugins(value: &Expression, bindings: &Bindings, config: &mut LiteralConfig) -> Option<()> {
-    let Expression::ArrayExpression(list) = value else {
-        return None;
+/// The plugin list: each entry a call of a plugin this reader knows, on its
+/// own or behind a guard on `mode` or `command` (`mode === "development" &&
+/// componentTagger()`), the list bare or ending in `.filter(Boolean)`. A
+/// guarded entry whose guard does not hold is as absent, which is what Vite
+/// makes of a falsy entry, filtered or not.
+fn read_plugins(
+    value: &Expression,
+    bindings: &Bindings,
+    env: &EnvNames,
+    serve: (&str, &str),
+    config: &mut LiteralConfig,
+) -> Option<()> {
+    let list = match value.without_parentheses() {
+        Expression::ArrayExpression(list) => list,
+        Expression::CallExpression(call) => {
+            let Expression::StaticMemberExpression(member) = &call.callee else {
+                return None;
+            };
+            if member.property.name != "filter"
+                || !matches!(call.arguments.as_slice(), [Argument::Identifier(id)] if id.name == "Boolean")
+            {
+                return None;
+            }
+            let Expression::ArrayExpression(list) = member.object.without_parentheses() else {
+                return None;
+            };
+            list
+        }
+        _ => return None,
     };
     for element in &list.elements {
-        let ArrayExpressionElement::CallExpression(call) = element else {
+        let element = element.as_expression()?.without_parentheses();
+        let (listed, call) = match element {
+            Expression::LogicalExpression(logical) if logical.operator == LogicalOperator::And => {
+                (env_condition(&logical.left, env, serve)?, &logical.right)
+            }
+            other => (true, other),
+        };
+        let Expression::CallExpression(call) = call.without_parentheses() else {
             return None;
         };
-        if is_binding(&call.callee, &bindings.react) && call.arguments.is_empty() && !config.react {
-            config.react = true;
+        if is_binding(&call.callee, &bindings.react) {
+            if !call.arguments.is_empty() || config.react {
+                return None;
+            }
+            config.react = listed;
+            continue;
+        }
+        if is_binding(&call.callee, &bindings.tagger) {
+            if !call.arguments.is_empty() || config.tagger {
+                return None;
+            }
+            config.tagger = listed;
             continue;
         }
         let Expression::StaticMemberExpression(member) = &call.callee else {
@@ -529,9 +811,11 @@ fn read_plugins(value: &Expression, bindings: &Bindings, config: &mut LiteralCon
             [Argument::ObjectExpression(obj)] => json_object(obj)?,
             _ => return None,
         };
-        config.stylex = Some(options);
+        if listed {
+            config.stylex = Some(options);
+        }
     }
-    config.react.then_some(())
+    Some(())
 }
 
 /// A string `server.host` as Vite resolves it: `preview.host` inherits it,
@@ -645,15 +929,17 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// Why the installed toolchain is not the one the template was taken from:
-/// the first package in `pinned` whose installed version differs, or None.
-fn toolchain_mismatch(root: &Path, pinned: &[(&str, &str)]) -> Option<String> {
+/// Why the installed toolchain is not one the template was taken from: the
+/// first package in `pinned` whose installed version is none of those
+/// listed for it, or None.
+fn toolchain_mismatch(root: &Path, pinned: &[(&str, &[&str])]) -> Option<String> {
     pinned
         .iter()
         .find_map(|&(name, want)| match installed_version(root, name) {
-            Some(found) if found == want => None,
+            Some(found) if want.contains(&found.as_str()) => None,
             Some(found) => Some(format!(
-                "{name} {found} installed, the template is for {want}"
+                "{name} {found} installed, the template is for {}",
+                one_of(want)
             )),
             None if root.ancestors().any(|dir| {
                 dir.join("node_modules")
@@ -664,20 +950,33 @@ fn toolchain_mismatch(root: &Path, pinned: &[(&str, &str)]) -> Option<String> {
             {
                 Some(format!("{name}'s package.json has no readable version"))
             }
-            None => Some(format!("{name} not installed, the template is for {want}")),
+            None => Some(format!(
+                "{name} not installed, the template is for {}",
+                one_of(want)
+            )),
         })
 }
 
+/// `8.3.5`, `8.3.5 or 8.3.8`, `a, b or c`.
+fn one_of(versions: &[&str]) -> String {
+    match versions {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [init @ .., last] => format!("{} or {last}", init.join(", ")),
+    }
+}
+
 /// The version in `node_modules/<name>/package.json`, looked up from `root`
-/// the way Node resolves a bare package.
+/// the way Node resolves a bare package: the nearest one is the package, a
+/// farther copy is not read in its place when it has no readable version.
 fn installed_version(root: &Path, name: &str) -> Option<String> {
-    root.ancestors().find_map(|dir| {
-        let text =
-            std::fs::read_to_string(dir.join("node_modules").join(name).join("package.json"))
-                .ok()?;
-        let json: Value = serde_json::from_str(&text).ok()?;
-        json.get("version")?.as_str().map(str::to_string)
-    })
+    let nearest = root
+        .ancestors()
+        .map(|dir| dir.join("node_modules").join(name).join("package.json"))
+        .find(|file| file.is_file())?;
+    let text = std::fs::read_to_string(nearest).ok()?;
+    let json: Value = serde_json::from_str(&text).ok()?;
+    json.get("version")?.as_str().map(str::to_string)
 }
 
 /// Vite's default `server.fs.allow` (resolveServerOptions): the workspace
@@ -762,7 +1061,9 @@ fn is_truthy(value: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_static, toolchain_mismatch, PLUGIN_REACT, VITE};
+    use super::{
+        installed_version, read_static, toolchain_mismatch, LOVABLE_TAGGER, PLUGIN_REACT, VITE,
+    };
 
     fn install(root: &std::path::Path, name: &str, version: &str) {
         let dir = root.join("node_modules").join(name);
@@ -782,20 +1083,28 @@ mod tests {
         let root = dir.path();
         install(root, "vite", "8.3.5");
         install(root, "@vitejs/plugin-react", "6.1.3");
-        let pinned = [
-            ("vite", "8.3.5"),
-            ("@vitejs/plugin-react", "6.1.2"),
-            ("absent", "1.0.0"),
+        let pinned: [(&str, &[&str]); 3] = [
+            ("vite", &["8.3.5", "8.3.8"]),
+            ("@vitejs/plugin-react", &["6.0.5", "6.1.2"]),
+            ("absent", &["1.0.0"]),
         ];
         assert_eq!(
             toolchain_mismatch(root, &pinned).as_deref(),
-            Some("@vitejs/plugin-react 6.1.3 installed, the template is for 6.1.2")
+            Some("@vitejs/plugin-react 6.1.3 installed, the template is for 6.0.5 or 6.1.2")
         );
         assert_eq!(
             toolchain_mismatch(root, &pinned[2..]).as_deref(),
             Some("absent not installed, the template is for 1.0.0")
         );
         assert_eq!(toolchain_mismatch(root, &pinned[..1]), None);
+        install(root, "vite", "8.3.8");
+        assert_eq!(toolchain_mismatch(root, &pinned[..1]), None);
+        install(root, "vite", "8.3.9");
+        assert_eq!(
+            toolchain_mismatch(root, &pinned[..1]).as_deref(),
+            Some("vite 8.3.9 installed, the template is for 8.3.5 or 8.3.8")
+        );
+        assert_eq!(super::one_of(&["a", "b", "c"]), "a, b or c");
     }
 
     /// Every decline after the version gate names the check that failed,
@@ -804,8 +1113,8 @@ mod tests {
     fn a_decline_names_the_check_that_failed() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        install(&root, "vite", VITE);
-        install(&root, "@vitejs/plugin-react", PLUGIN_REACT);
+        install(&root, "vite", VITE[0]);
+        install(&root, "@vitejs/plugin-react", PLUGIN_REACT[0]);
         std::fs::write(root.join("package.json"), "{}").unwrap();
         let config = root.join("vite.config.mjs");
         let decline = |source: &str| {
@@ -857,5 +1166,426 @@ mod tests {
             decline(&literal).as_deref(),
             Some("vite's package.json has no readable version")
         );
+    }
+
+    /// A root with the react-app toolchain's versions (none of the packages
+    /// themselves: the reader looks at versions alone).
+    fn react_root() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        install(&root, "vite", "8.3.8");
+        install(&root, "@vitejs/plugin-react", "6.0.5");
+        install(&root, "lovable-tagger", "1.3.4");
+        std::fs::create_dir_all(root.join("node_modules/vite/dist/client")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        (dir, root)
+    }
+
+    const REACT_APP_CONFIG: &str = r#"import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import path from "path";
+import { componentTagger } from "lovable-tagger";
+
+// https://vitejs.dev/config/
+export default defineConfig(({ mode }) => ({
+  server: {
+    host: "::",
+    port: 8080,
+    hmr: {
+      overlay: false,
+    },
+  },
+  plugins: [react(), mode === "development" && componentTagger()].filter(Boolean),
+  resolve: {
+    alias: {
+      "@": path.resolve(__dirname, "./src"),
+    },
+    dedupe: ["react", "react-dom", "react/jsx-runtime", "react/jsx-dev-runtime", "@tanstack/react-query", "@tanstack/query-core"],
+  },
+}));
+"#;
+
+    /// A plain React app's config, read on its toolchain: every value it sets
+    /// lands where the extractor puts it.
+    #[test]
+    fn the_react_app_config_reads_as_its_values() {
+        let (_dir, root) = react_root();
+        let config = root.join("vite.config.ts");
+        std::fs::write(&config, REACT_APP_CONFIG).unwrap();
+        let out = read_static(&root, &config, "serve", "development").unwrap();
+        assert_eq!(out["port"], 8080);
+        assert_eq!(out["host"], "::");
+        assert_eq!(
+            out["serverFlags"]["hmr"],
+            serde_json::json!({ "overlay": false })
+        );
+        let dedupe = serde_json::json!([
+            "react",
+            "react-dom",
+            "react/jsx-runtime",
+            "react/jsx-dev-runtime",
+            "@tanstack/react-query",
+            "@tanstack/query-core"
+        ]);
+        assert_eq!(out["dedupe"], dedupe);
+        assert_eq!(out["clientDedupe"], dedupe);
+        assert_eq!(out["ssrDedupe"], dedupe);
+        assert_eq!(
+            out["alias"]["@"],
+            root.join("src").to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            out["sourceTags"],
+            serde_json::json!({ "ignoreReactThree": false })
+        );
+        assert_eq!(out["activePlugins"], 0);
+        assert_eq!(out["stylex"], serde_json::Value::Null);
+    }
+
+    /// Each shape of the function config and the plugin list the reader
+    /// accepts, and what it reads from it.
+    #[test]
+    fn the_function_config_shapes_read() {
+        let (_dir, root) = react_root();
+        let config = root.join("vite.config.ts");
+        let read = |source: &str| {
+            std::fs::write(&config, source).unwrap();
+            read_static(&root, &config, "serve", "development")
+        };
+        let react = "import react from \"@vitejs/plugin-react\";\n";
+        let tagger = "import { componentTagger } from \"lovable-tagger\";\n";
+        let define = "import { defineConfig } from \"vite\";\n";
+        let tagged = serde_json::json!({ "ignoreReactThree": false });
+        let shapes: &[(&str, bool, Option<u16>)] = &[
+            // (config, the tagger is active, server.port)
+            ("export default () => ({ plugins: [react(), componentTagger()] });\n", true, None),
+            ("export default ({ mode }) => ({ plugins: [react(), mode === \"development\" && componentTagger()] });\n", true, None),
+            ("export default ({ mode }) => ({ plugins: [react(), mode !== \"development\" && componentTagger()] });\n", false, None),
+            ("export default ({ mode }) => ({ plugins: [react(), mode == \"development\" && componentTagger()] });\n", true, None),
+            ("export default ({ mode }) => ({ plugins: [react(), mode != \"production\" && componentTagger()] });\n", true, None),
+            ("export default ({ mode }) => ({ plugins: [react(), \"development\" === mode && componentTagger()] });\n", true, None),
+            ("export default ({ command }) => ({ plugins: [react(), command === \"serve\" && componentTagger()] });\n", true, None),
+            ("export default ({ command }) => ({ plugins: [react(), command === \"build\" && componentTagger()] });\n", false, None),
+            ("export default ({ command, mode }) => ({ plugins: [command === \"serve\" && react(), mode === \"development\" && componentTagger()], server: { port: 3000 } });\n", true, Some(3000)),
+            ("export default ({ mode }) => { return { plugins: [react(), (mode === \"development\") && componentTagger()].filter(Boolean) }; };\n", true, None),
+            ("export default defineConfig(({ mode: m }) => ({ plugins: [react(), m === \"development\" && componentTagger()] }));\n", true, None),
+            ("export default defineConfig(() => ({ plugins: [react()], server: { port: 4000 } }));\n", false, Some(4000)),
+            ("export default defineConfig({ plugins: [react(), componentTagger()].filter(Boolean) });\n", true, None),
+            ("export default { plugins: ([react(), componentTagger()]).filter(Boolean) };\n", true, None),
+            ("export default (({ mode }) => ({ plugins: [react(), mode === \"development\" && componentTagger()] }));\n", true, None),
+        ];
+        for (shape, active, port) in shapes {
+            let out = read(&format!("{define}{react}{tagger}{shape}"))
+                .unwrap_or_else(|reason| panic!("declined ({reason}):\n{shape}"));
+            assert_eq!(
+                out["sourceTags"],
+                if *active {
+                    tagged.clone()
+                } else {
+                    serde_json::Value::Null
+                },
+                "{shape}"
+            );
+            assert_eq!(out["port"], port.unwrap_or(5173), "{shape}");
+            assert_eq!(out["activePlugins"], 0, "{shape}");
+        }
+    }
+
+    /// react() behind a guard that does not hold is no plugin-react: the
+    /// template counts on its config hook, so the config is evaluation's.
+    #[test]
+    fn react_behind_a_false_guard_is_not_listed() {
+        let (_dir, root) = react_root();
+        let config = root.join("vite.config.mjs");
+        std::fs::write(
+            &config,
+            "import react from \"@vitejs/plugin-react\";\nexport default ({ mode }) => ({ plugins: [mode === \"production\" && react()] });\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_static(&root, &config, "serve", "development")
+                .err()
+                .as_deref(),
+            Some("react() is not listed in plugins")
+        );
+    }
+
+    /// The shapes near the accepted ones that stay evaluation's, each
+    /// declined as outside the literal shape (not as malformed, not read
+    /// with a value guessed).
+    #[test]
+    fn the_shapes_beside_the_accepted_ones_are_declined() {
+        let (_dir, root) = react_root();
+        let config = root.join("vite.config.ts");
+        let decline = |source: &str| {
+            std::fs::write(&config, source).unwrap();
+            read_static(&root, &config, "serve", "development").err()
+        };
+        let react = "import react from \"@vitejs/plugin-react\";\n";
+        let tagger = "import { componentTagger } from \"lovable-tagger\";\n";
+        let outside = [
+            // the function
+            "export default async ({ mode }) => ({ plugins: [react(), componentTagger()] });\n",
+            "export default (env) => ({ plugins: [react(), componentTagger()] });\n",
+            "export default ({ mode, isSsrBuild }) => ({ plugins: [react(), componentTagger()] });\n",
+            "export default ({ mode = \"x\" }) => ({ plugins: [react(), componentTagger()] });\n",
+            "export default ({ mode, ...rest }) => ({ plugins: [react(), componentTagger()] });\n",
+            "export default ({ mode }, extra) => ({ plugins: [react(), componentTagger()] });\n",
+            "export default (...args) => ({ plugins: [react(), componentTagger()] });\n",
+            "export default ({ [\"mode\"]: m }) => ({ plugins: [react(), componentTagger()] });\n",
+            "export default ({ mode: { length } }) => ({ plugins: [react(), componentTagger()] });\n",
+            "export default ({ mode, mode: again }) => ({ plugins: [react(), componentTagger()] });\n",
+            "export default ({ mode }) => { \"use strict\"; return { plugins: [react(), componentTagger()] }; };\n",
+            "export default ({ mode }) => { const p = []; return { plugins: [react(), componentTagger()] }; };\n",
+            "export default ({ mode }) => { return; };\n",
+            "export default ({ mode }) => { if (mode) return { plugins: [react()] }; return {}; };\n",
+            "export default function ({ mode }) { return { plugins: [react(), componentTagger()] }; }\n",
+            "export default ({ mode }) => ({ plugins: [react(), componentTagger()], define: { M: JSON.stringify(mode) } });\n",
+            "export default ({ mode }) => ({ plugins: [react(), componentTagger()], mode });\n",
+            // the guard
+            "export default ({ mode }) => ({ plugins: [react(), mode && componentTagger()] });\n",
+            "export default ({ mode }) => ({ plugins: [react(), !mode && componentTagger()] });\n",
+            "export default ({ mode }) => ({ plugins: [react(), mode === \"development\" || componentTagger()] });\n",
+            "export default ({ mode }) => ({ plugins: [react(), mode === \"development\" ?? componentTagger()] });\n",
+            "export default ({ mode }) => ({ plugins: [react(), mode === \"development\" ? componentTagger() : null] });\n",
+            "export default ({ mode }) => ({ plugins: [react(), mode === \"development\" && mode === \"development\" && componentTagger()] });\n",
+            "export default ({ mode }) => ({ plugins: [react(), mode > \"a\" && componentTagger()] });\n",
+            "export default ({ mode }) => ({ plugins: [react(), mode === 1 && componentTagger()] });\n",
+            "export default ({ mode }) => ({ plugins: [react(), mode === `development` && componentTagger()] });\n",
+            "export default ({ mode }) => ({ plugins: [react(), mode === process.env.MODE && componentTagger()] });\n",
+            "export default ({ mode }) => ({ plugins: [react(), other === \"development\" && componentTagger()] });\n",
+            "export default ({ command }) => ({ plugins: [react(), mode === \"development\" && componentTagger()] });\n",
+            "export default () => ({ plugins: [react(), mode === \"development\" && componentTagger()] });\n",
+            "export default ({ mode }) => ({ plugins: [react(), mode === \"development\" && (mode === \"development\" && componentTagger())] });\n",
+            "export default ({ mode }) => ({ plugins: [react(), (mode === \"development\" && componentTagger)()] });\n",
+            // the list
+            "export default { plugins: [react(), componentTagger()].filter((p) => p) };\n",
+            "export default { plugins: [react(), componentTagger()].filter(Boolean, this) };\n",
+            "export default { plugins: [react(), componentTagger()].filter() };\n",
+            "export default { plugins: [react(), componentTagger()].flat() };\n",
+            "export default { plugins: [react(), componentTagger()].filter(Boolean).filter(Boolean) };\n",
+            "export default { plugins: [react(), componentTagger(), ...more] };\n",
+            "export default { plugins: [react(), , componentTagger()] };\n",
+            "export default { plugins: [react(), [componentTagger()]] };\n",
+            "export default { plugins: [react(), componentTagger] };\n",
+            "export default { plugins: [react(), componentTagger({ jsxSource: false })] };\n",
+            "export default { plugins: [react(), componentTagger(), componentTagger()] };\n",
+            "export default { plugins: [react(), react()] };\n",
+            "export default { plugins: [react(), componentTagger?.()] };\n",
+            "export default { plugins: [react(), await componentTagger()] };\n",
+            // the imports
+            "export default { plugins: [react(), tag()] };\n",
+            // hmr and dedupe
+            "export default { plugins: [react()], server: { hmr: { overlay: false, port: 1 } } };\n",
+            "export default { plugins: [react()], server: { hmr: { overlay: \"no\" } } };\n",
+            "export default { plugins: [react()], server: { hmr: false } };\n",
+            "export default { plugins: [react()], server: { hmr: true } };\n",
+            "export default { plugins: [react()], resolve: { dedupe: [\"react\", 1] } };\n",
+            "export default { plugins: [react()], resolve: { dedupe: \"react\" } };\n",
+            "export default { plugins: [react()], resolve: { dedupe: [...base] } };\n",
+            "export default { plugins: [react()], resolve: { dedupe: [`react`] } };\n",
+            "export default { plugins: [react()], resolve: { preserveSymlinks: true } };\n",
+        ];
+        for source in outside {
+            let reason = decline(&format!("{react}{tagger}{source}"));
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("config is outside the literal shape")),
+                "{source}: {reason:?}"
+            );
+        }
+        // An import the reader does not know, lovable-tagger's default or
+        // another of its exports included.
+        for import in [
+            "import tagger from \"lovable-tagger\";\n",
+            "import { other } from \"lovable-tagger\";\n",
+            "import * as tagger from \"lovable-tagger\";\n",
+            "import { componentTagger, other } from \"lovable-tagger\";\n",
+        ] {
+            let reason = decline(&format!(
+                "{react}{import}export default {{ plugins: [react()] }};\n"
+            ));
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("config is outside the literal shape")),
+                "{import}: {reason:?}"
+            );
+        }
+        // A name bound twice, or `Boolean` bound: what the reader would take
+        // for one thing the engine runs as another.
+        for shadowed in [
+            "import react from \"@vitejs/plugin-react\";\nexport default ({ mode: react }) => ({ plugins: [react()] });\n",
+            "import react from \"@vitejs/plugin-react\";\nimport path from \"path\";\nexport default ({ mode: path }) => ({ plugins: [react()], resolve: { alias: { \"@\": path.resolve(__dirname, \"./src\") } } });\n",
+            "import react from \"@vitejs/plugin-react\";\nimport { componentTagger as react } from \"lovable-tagger\";\nexport default () => ({ plugins: [react()] });\n",
+            "import react from \"@vitejs/plugin-react\";\nimport Boolean from \"path\";\nexport default { plugins: [react()].filter(Boolean) };\n",
+            "import react from \"@vitejs/plugin-react\";\nexport default ({ mode: Boolean }) => ({ plugins: [react(), Boolean === \"development\" && react()].filter(Boolean) });\n",
+            "import Boolean from \"@vitejs/plugin-react\";\nexport default { plugins: [Boolean()] };\n",
+        ] {
+            let reason = decline(shadowed);
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("config is outside the literal shape")),
+                "{shadowed}: {reason:?}"
+            );
+        }
+    }
+
+    /// The engine imports `@stylexjs/unplugin` whenever the config does, listed
+    /// or not: an import with no install is the engine's.
+    #[test]
+    fn the_stylex_import_needs_an_install_on_the_list() {
+        let (_dir, root) = react_root();
+        let config = root.join("vite.config.ts");
+        std::fs::write(
+            &config,
+            "import { defineConfig } from \"vite\";\nimport react from \"@vitejs/plugin-react\";\nimport stylex from \"@stylexjs/unplugin\";\nexport default defineConfig(({ mode }) => ({ plugins: [react(), mode === \"production\" && stylex.vite()] }));\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_static(&root, &config, "serve", "development")
+                .err()
+                .as_deref(),
+            Some("@stylexjs/unplugin not installed, the template is for 0.19.2")
+        );
+        install(&root, "@stylexjs/unplugin", "0.19.2");
+        assert!(read_static(&root, &config, "serve", "development").is_ok());
+    }
+
+    /// The tagger listed in a serve turns oj's source tags on; a build and
+    /// a production serve are not the reader's at all.
+    #[test]
+    fn the_tagger_turns_source_tags_on_in_a_development_serve_only() {
+        let (_dir, root) = react_root();
+        let config = root.join("vite.config.ts");
+        std::fs::write(&config, REACT_APP_CONFIG).unwrap();
+        assert_eq!(
+            read_static(&root, &config, "serve", "development").unwrap()["sourceTags"],
+            serde_json::json!({ "ignoreReactThree": false })
+        );
+        assert_eq!(
+            read_static(&root, &config, "serve", "production")
+                .err()
+                .as_deref(),
+            Some("serve in production mode, not a development serve")
+        );
+        assert_eq!(
+            read_static(&root, &config, "build", "development")
+                .err()
+                .as_deref(),
+            Some("build in development mode, not a development serve")
+        );
+        assert_eq!(
+            read_static(&root, &config, "serve", "staging")
+                .err()
+                .as_deref(),
+            Some("serve in staging mode, not a development serve")
+        );
+    }
+
+    /// The engine imports `lovable-tagger` whenever the config does, guard or
+    /// not: an import with no install, or a version off the list, is the
+    /// engine's; a version on the list reads, and a config that never imports
+    /// the package reads whatever is installed.
+    #[test]
+    fn the_tagger_import_needs_an_install_on_the_list() {
+        let (_dir, root) = react_root();
+        let config = root.join("vite.config.ts");
+        std::fs::write(&config, REACT_APP_CONFIG).unwrap();
+        let declined = || {
+            read_static(&root, &config, "serve", "development")
+                .err()
+                .unwrap_or_default()
+        };
+        let want = "the template is for 1.3.0, 1.3.1, 1.3.2, 1.3.3, 1.3.4, 1.3.5, 1.3.6 or 1.3.7";
+        install(&root, "lovable-tagger", "1.2.0");
+        assert_eq!(
+            declined(),
+            format!("lovable-tagger 1.2.0 installed, {want}")
+        );
+        install(&root, "lovable-tagger", "1.4.0");
+        assert_eq!(
+            declined(),
+            format!("lovable-tagger 1.4.0 installed, {want}")
+        );
+        std::fs::remove_dir_all(root.join("node_modules/lovable-tagger")).unwrap();
+        assert_eq!(declined(), format!("lovable-tagger not installed, {want}"));
+        // Behind a guard that does not hold the import still loads.
+        std::fs::write(
+            &config,
+            REACT_APP_CONFIG.replace("mode === \"development\"", "mode === \"production\""),
+        )
+        .unwrap();
+        assert_eq!(declined(), format!("lovable-tagger not installed, {want}"));
+        for version in LOVABLE_TAGGER {
+            install(&root, "lovable-tagger", version);
+            assert!(
+                read_static(&root, &config, "serve", "development").is_ok(),
+                "{version}"
+            );
+        }
+        // No import: the package is not looked at.
+        std::fs::remove_dir_all(root.join("node_modules/lovable-tagger")).unwrap();
+        std::fs::write(
+            &config,
+            "import { defineConfig } from \"vite\";\nimport react from \"@vitejs/plugin-react\";\nexport default defineConfig({ plugins: [react()] });\n",
+        )
+        .unwrap();
+        assert!(read_static(&root, &config, "serve", "development").is_ok());
+    }
+
+    /// The nearest `node_modules/<name>` is the package Node loads: one with no
+    /// readable version declines, a farther copy with one is not read instead.
+    #[test]
+    fn the_nearest_install_is_the_version_read() {
+        let (_dir, root) = react_root();
+        let config = root.join("vite.config.ts");
+        std::fs::write(&config, REACT_APP_CONFIG).unwrap();
+        let nested = root.join("app");
+        std::fs::create_dir_all(nested.join("node_modules/vite")).unwrap();
+        std::fs::write(nested.join("node_modules/vite/package.json"), "{ broken").unwrap();
+        std::fs::write(nested.join("package.json"), "{}").unwrap();
+        let nested_config = nested.join("vite.config.ts");
+        std::fs::write(&nested_config, REACT_APP_CONFIG).unwrap();
+        assert_eq!(
+            read_static(&nested, &nested_config, "serve", "development")
+                .err()
+                .as_deref(),
+            Some("vite's package.json has no readable version")
+        );
+        assert_eq!(installed_version(&nested, "vite"), None);
+        assert_eq!(installed_version(&root, "vite").as_deref(), Some("8.3.8"));
+        assert_eq!(
+            installed_version(&nested, "@vitejs/plugin-react").as_deref(),
+            Some("6.0.5")
+        );
+    }
+
+    /// A toolchain off the list, on the React app's config: declined by the version,
+    /// before the shape is read.
+    #[test]
+    fn the_react_app_config_on_another_toolchain_goes_to_the_engine() {
+        let (_dir, root) = react_root();
+        let config = root.join("vite.config.ts");
+        std::fs::write(&config, REACT_APP_CONFIG).unwrap();
+        install(&root, "@vitejs/plugin-react", "6.2.0");
+        assert_eq!(
+            read_static(&root, &config, "serve", "development")
+                .err()
+                .as_deref(),
+            Some("@vitejs/plugin-react 6.2.0 installed, the template is for 6.0.5 or 6.1.2")
+        );
+        install(&root, "@vitejs/plugin-react", "6.1.2");
+        install(&root, "vite", "8.4.0");
+        assert_eq!(
+            read_static(&root, &config, "serve", "development")
+                .err()
+                .as_deref(),
+            Some("vite 8.4.0 installed, the template is for 8.3.5 or 8.3.8")
+        );
+        install(&root, "vite", "8.3.5");
+        assert!(read_static(&root, &config, "serve", "development").is_ok());
     }
 }

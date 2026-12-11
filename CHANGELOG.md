@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `oj dev` boot: the HMR websocket token comes from the OS's random source, where rustls' provider ran aws-lc's first-use self-tests on the thread about to bind the listener (some 35 ms of every boot, for 16 bytes); the client that forwards the browser's requests (`server.proxy`, the uploaded-asset route) is built on its first use, not at boot (it reads the system's certificate store); the static config read the boot's plugin count takes is handed to the config load instead of read again, and the config file is read once per read; the `.env` files are resolved once when no plugin host changed the config; a stylesheet's import, `?direct` and `?inline` forms share one Tailwind compile, as Vite keys a transform by its file (a `?direct` fetch compiled the whole pipeline again); a compile whose dependencies all lie under the root spawns no task to expand them.
 
+## [0.5.12] - 2026-12-10
+
+### Added
+
+- The Rust reader of a literal `vite.config` (a dev boot with no JS engine) reads the shapes a plain React app's config takes: a function of the config env (`({ mode, command }) => ({...})`, as `defineConfig`'s argument or bare, an expression or a block returning the object), a plugin behind a guard on `mode` or `command` (`mode === "development" && componentTagger()`), a plugin list ending in `.filter(Boolean)`, `server.hmr.overlay` and `resolve.dedupe`. `lovable-tagger`'s `componentTagger()` is one of oj's own plugins: listed in a development serve it turns oj's source tags on and is not hosted, as TanStack Devtools' source tags plugin, so an app whose config lists `react()` and it starts no plugin host. The reader accepts the Vite and plugin-react versions its parity test has proved equal (vite 8.3.5 and 8.3.8, plugin-react 6.0.5 and 6.1.2, and lovable-tagger 1.3.0 through 1.3.7, whose plugin leaves the resolved config as it is) and says which versions it is for when another is installed or a package the config imports is not.
+
 ## [0.5.11] - 2026-12-10
 
 ### Added

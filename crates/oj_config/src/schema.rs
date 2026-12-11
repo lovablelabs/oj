@@ -91,9 +91,10 @@ pub struct OjConfig {
     /// `recordStartImportProtection` writes.
     #[serde(skip)]
     pub vite_start_import_protection: Option<serde_json::Value>,
-    /// The config has TanStack Devtools' source-tags plugin and what it
-    /// ignores, from extraction (not a config key): oj tags the elements
-    /// itself in a development serve (oj_compiler's source_tags).
+    /// The config has a source-tags plugin (TanStack Devtools', or
+    /// lovable-tagger's) and what it ignores, from extraction (not a config
+    /// key): oj tags the elements itself in a development serve
+    /// (oj_compiler's source_tags).
     #[serde(skip)]
     pub vite_source_tags: Option<SourceTagsFact>,
 }
