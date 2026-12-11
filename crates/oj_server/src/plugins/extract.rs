@@ -93,8 +93,9 @@ pub struct ViteValues {
     /// The config has an editor's HMR gate plugin: oj's native gate stands
     /// in for it.
     pub editor_hmr_gate: bool,
-    /// The config has TanStack Devtools' source-tags plugin, and what it
-    /// ignores (`sourceTags`): oj tags the elements itself in a serve.
+    /// The config has a source-tags plugin (TanStack Devtools', or
+    /// lovable-tagger's), and what it ignores (`sourceTags`): oj tags the
+    /// elements itself in a serve.
     pub source_tags: Option<oj_config::SourceTagsFact>,
     /// The routes directory, route tree and options TanStack Start's router
     /// generator ran with (`startRouter`).

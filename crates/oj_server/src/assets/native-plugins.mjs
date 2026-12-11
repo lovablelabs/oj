@@ -5,6 +5,10 @@
 // leaves them out, and config extraction counts what is left, so an app whose
 // every plugin is one of these boots no plugin host at all.
 
+// lovable-tagger's plugin (`componentTagger()`): the same job, done by oj's
+// source tags when the app lists it in a serve.
+export const LOVABLE_TAGGER_PLUGIN = "lovable-plugin";
+
 export const OJ_NATIVE_PLUGIN_NAMES = new Set([
   "vite:react-babel",
   "vite:react-refresh",
@@ -37,6 +41,12 @@ export const OJ_NATIVE_PLUGIN_NAMES = new Set([
   // config extraction turns that gate on when the app has this plugin.
   // Hosted as well, it would gate behind oj's own gate.
   "hmr-gate",
+  // lovable-tagger: an editor's map from a rendered element to its source,
+  // which oj's own source tags carry (oj_compiler's source_tags; config
+  // extraction turns them on when the app lists the plugin in a serve, see
+  // `sourceTagsOf`). The plugin is left out whole, its Tailwind config
+  // feature (a file written for the same editor) with it.
+  LOVABLE_TAGGER_PLUGIN,
 ]);
 
 // Dev-tooling plugins oj cannot host: they drive a full Vite dev server (ws

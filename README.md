@@ -24,6 +24,20 @@ Vite/Rollup-style plugins run through a persistent Node plugin host. Drop an `oj
 A TypeScript config (including one that imports local `.ts` files) is loaded via Vite's own config loader when Vite is installed, or bundled with the app's esbuild otherwise. From a `vite.config` oj also adopts the app's `base`, `server.port`/`host`, `define`, and `resolve.alias` for any field its own config
 leaves unset, alias entries resolve alongside tsconfig `paths`, in both `oj dev` and `oj build`.
 
+## Engineless dev server
+
+`oj dev` boots a plain React app with no JavaScript engine at all. Vite resolves a config by evaluating it; oj reads it in Rust instead when it is in the literal shape such a config takes (an object, or a function of `{ mode, command }` returning one, with `react()`, a plugin behind a guard on `mode` or `command`, `.filter(Boolean)`, `server.port`, `host` and `hmr.overlay`, `resolve.alias` and `dedupe`) and the installed Vite, plugin-react and lovable-tagger are versions a parity test has proved: the read fills the same result the evaluation would, checked equal on every accepted shape (`crates/oj/tests/static_config_parity.rs`). Every plugin such a config lists is one oj runs natively (`@vitejs/plugin-react`'s refresh, `lovable-tagger`'s and TanStack Devtools' source tags, an HMR gate, `@stylexjs/unplugin`), so no plugin host starts either. Anything beside that shape, or another toolchain version, goes to the engine as before: the reader is a shortcut with the same output, never a different answer. `DEBUG=oj:boot` prints `vite-extract static (no engine)` on such a boot, and why it declined otherwise.
+
+Measured on a plain React + Tailwind 3 app (vite 8.3.8, plugin-react 6.0.5, lovable-tagger 1.3.4), release builds, five cold boots each (extraction cache and `node_modules/.vite` removed before every boot), medians, on a 56-core Linux box. Time from spawn to the first 200 on `/` and on a module; RSS and threads a second after the eager module graph is ready.
+
+| oj | config | first `/` | first module | RSS | threads | JS engine |
+|---|---|---|---|---|---|---|
+| **0.5.12, engineless** | **read in Rust** | **76 ms** | **92 ms** | **231 MB** | **204** | **none for the config or a plugin** |
+| 0.5.12, the same app with one env read in its config | evaluated | 622 ms | 638 ms | 264 MB | 260 | evaluates the config |
+| 0.5.11 | evaluated | 725 ms | 741 ms | 331 MB | 313 | evaluates the config, hosts the tagger |
+
+The six engine threads left in every row are Tailwind 3's CSS pipeline (PostCSS runs on the embedded engine, spawned on the first stylesheet). Without the stylesheet the engineless boot has no V8 thread at all: 105 MB resident, the whole module graph ready 102 ms after spawn.
+
 ## Source tags
 
 `oj dev --source-tags` gives every JSX element of an app module a `data-tsd-source="file:line:col"` attribute, the attribute TanStack Devtools' Vite plugin (`@tanstack/devtools-vite`, `injectSource`) writes, so an editor or a devtools panel can map a rendered element back to its source. A development-mode config that carries that plugin gets the same without the flag, and the plugin host leaves the plugin out: oj tags on the AST its compile parses anyway, or in the module's text ahead of a transform that must see the tagged source, in the dev server, the SSR pipeline and a TanStack Start app's client bundle alike. The plugin's rules hold (only JSX inside a function, never a Fragment or an element that spreads the enclosing function's props, the file from the root with a leading slash, 1-based line and UTF-16 column, nothing under `node_modules`, `dist` or `build`); a source file a plugin loads is tagged, a virtual module or a generated component (an svg's, an MDX page's) is not; whether the plugin leaves files that use react-three-fiber alone is asked of the instance, its other `ignore` patterns are not read. oj itself tags nothing in a build.

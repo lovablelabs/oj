@@ -1,0 +1,19 @@
+{
+  "name": "oj-react-app-fixture",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "5.90.2",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "6.0.5",
+    "lovable-tagger": "1.3.4",
+    "vite": "8.3.8"
+  }
+}
