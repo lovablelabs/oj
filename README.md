@@ -12,9 +12,11 @@ It optimizes for memory and cold start, where running many builds (CI, agents, m
 
 ## Engineless dev server
 
-Vite loads `vite.config.ts` by running it. oj reads the file instead, when it has the shape a plain React app's config usually has: an object, or a function of `{ mode, command }` that returns one, with `react()`, a plugin behind a guard on `mode` or `command`, `.filter(Boolean)`, `server.port`, `host`, `hmr.overlay`, `resolve.alias` and `dedupe`. The reader only accepts the versions of Vite, plugin-react and lovable-tagger that a parity test has checked against the real evaluation (`crates/oj/tests/static_config_parity.rs`). The plugins such a config lists all have native implementations in oj (`@vitejs/plugin-react`'s refresh, the source tags of `lovable-tagger` and TanStack Devtools, the HMR gate, `@stylexjs/unplugin`), so no plugin host starts either. Any other shape or version falls back to evaluating the config, as before. Run with `DEBUG=oj:boot` to see `vite-extract static (no engine)`, or the reason the reader declined.
+Run the dev server without the JavaScript Engine. It depends of the configuration file and if the plugins can be served completely native.
 
-The numbers below come from one build of oj on a plain React + Tailwind 3 app (vite 8.3.8, plugin-react 6.0.5, lovable-tagger 1.3.4), release build, five boots per row, medians, on a 56-core Linux box. The rows differ only in what the boot has to run. Cold boots start with `.oj-cache` and `node_modules/.vite` removed. The warm boot keeps `.oj-cache` from an earlier boot, so the compiled stylesheet is already in it (see the next section). The "config evaluated" row is the same app with one `process.env` read in its config, which puts it outside the shape the reader accepts. The "plugin host" row adds a plugin oj has no native version of. Times are from process start to the first 200 on `/` and on a module. RSS and threads are sampled a second after the eager module graph is ready.
+> The numbers below come from one build of oj on a plain React + Tailwind 3 app (vite 8.3.8, plugin-react 6.0.5, lovable-tagger 1.3.4), five boots per row, medians, on a 56-core Linux box. Cold boots start with `.oj-cache` and `node_modules/.vite` removed.
+
+The rows differ only in what the boot has to run. The warm boot keeps `.oj-cache` from an earlier boot, so the compiled stylesheet is already in it (see the next section). The "config evaluated" row is the same app with one `process.env` read in its config, which puts it outside the shape the reader accepts. Times are from process start to the first 200 on `/` and on a module. RSS and threads are sampled a second after the eager module graph is ready.
 
 | what the boot runs | boot | first `/` | first module | RSS | threads | V8 threads |
 |---|---|---|---|---|---|---|
@@ -22,8 +24,6 @@ The numbers below come from one build of oj on a plain React + Tailwind 3 app (v
 | the CSS engine (config read, stylesheet compiled) | cold | 39 ms | 55 ms | 230 MB | 202 | 6 |
 | the config on the engine, then the CSS engine | cold | 385 ms | 402 ms | 270 MB | 258 | 6 |
 | the config on the engine, a plugin host, the CSS engine | cold | 649 ms | 666 ms | 316 MB | 311 | 8 |
-
-Each engine the boot avoids is worth a few hundred milliseconds before the page, and a few dozen threads and tens of megabytes for the rest of the session. The stylesheet is the last of them: a cold boot compiles it about 850 ms after start, a warm boot serves it from the cache 57 ms after start.
 
 ## Compiled stylesheets across starts
 
