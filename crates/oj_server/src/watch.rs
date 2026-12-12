@@ -769,22 +769,27 @@ pub(crate) enum WatchMsg {
     Close(std::sync::mpsc::Sender<()>),
 }
 
-/// The dev watcher's raw events, for servers layered on oj_server (the Start
-/// server's worker invalidation and rebundle). One watcher feeds both, as
-/// Vite's single chokidar instance feeds every environment: a second, narrower
-/// watcher once left edits outside `src/` reaching the browser but never the
-/// worker. Published from the notify callback, ahead of the debounce and of
-/// the watcher thread's plugin-hook RPCs, which block while a plugin host
-/// initializes.
+/// The dev watcher's events, before and after the plugin hooks process them.
 #[derive(Clone, Default)]
-pub struct WatchFeed(pub(crate) Arc<Mutex<Vec<std::sync::mpsc::Sender<notify::Event>>>>);
+pub struct WatchFeed {
+    pub(crate) raw: Arc<Mutex<Vec<std::sync::mpsc::Sender<notify::Event>>>>,
+    settled: Arc<Mutex<Vec<std::sync::mpsc::Sender<notify::Event>>>>,
+}
 
 impl WatchFeed {
-    /// Every event from now on, minus excluded paths (`server.watch.ignored`
-    /// and the cache dir); dropping the receiver unsubscribes.
+    /// Raw events ahead of debounce and plugin initialization, minus excluded
+    /// paths (`server.watch.ignored` and the cache dir). Dropping unsubscribes.
     pub fn subscribe(&self) -> std::sync::mpsc::Receiver<notify::Event> {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.0.lock().unwrap().push(tx);
+        self.raw.lock().unwrap().push(tx);
+        rx
+    }
+
+    /// Settled changes after watcher listeners, `watchChange` and invalidation,
+    /// so a layered server rebuilds after plugins have cleared their caches.
+    pub fn subscribe_settled(&self) -> std::sync::mpsc::Receiver<notify::Event> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.settled.lock().unwrap().push(tx);
         rx
     }
 
@@ -795,7 +800,7 @@ impl WatchFeed {
         root: &Path,
         cache_base: &Path,
     ) {
-        let mut subscribers = self.0.lock().unwrap();
+        let mut subscribers = self.raw.lock().unwrap();
         if subscribers.is_empty() {
             return;
         }
@@ -806,6 +811,24 @@ impl WatchFeed {
             return;
         }
         subscribers.retain(|tx| tx.send(ev.clone()).is_ok());
+    }
+
+    fn publish_settled(&self, paths: &[PathBuf], created: &std::collections::HashSet<PathBuf>) {
+        let mut subscribers = self.settled.lock().unwrap();
+        if subscribers.is_empty() {
+            return;
+        }
+        for path in paths {
+            let kind = if !path.exists() {
+                notify::EventKind::Remove(notify::event::RemoveKind::Any)
+            } else if created.contains(path) {
+                notify::EventKind::Create(notify::event::CreateKind::Any)
+            } else {
+                notify::EventKind::Modify(notify::event::ModifyKind::Any)
+            };
+            let event = notify::Event::new(kind).add_path(path.clone());
+            subscribers.retain(|tx| tx.send(event.clone()).is_ok());
+        }
     }
 }
 
@@ -1600,6 +1623,7 @@ fn handle_batch(
         }
         run_watch_change(&state, &paths, &created).await;
         invalidate_changed(&state, &paths);
+        state.watch_feed.publish_settled(&paths, &created);
         if !dispatch {
             return;
         }

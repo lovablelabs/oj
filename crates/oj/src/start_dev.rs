@@ -405,7 +405,7 @@ pub async fn start_dev(
             // Subscribed the moment the server (and its watcher) exists, not
             // after the client bundle joins: an edit landing during the rest
             // of boot queues for the Start watcher instead of being lost.
-            let watch_rx = built.watch_feed.subscribe();
+            let watch_rx = built.watch_feed.subscribe_settled();
             anyhow::Ok((built, watch_rx))
         }
     });
@@ -1993,17 +1993,8 @@ fn spawn_start_watcher(
                     Err(_) => break,
                 }
             };
-            // A request can arrive milliseconds after a save: invalidate the
-            // worker environments on the first raw event, before the settle
-            // window and the rebuild, so a fast follow-up document is not
-            // rendered from stale modules. The settled batch is invalidated
-            // again below; the host dedups by content identity, so the repeat
-            // send only costs work when a write landed inside the settle
-            // window and actually changed content. The OS watcher's own
-            // delivery latency is the remaining, unclosable window. The
-            // handle is kept: the host's reply says whether a worker graph
-            // matched, and the dedup means the settled send alone can read
-            // as a miss for a change this early send already carried.
+            // Invalidate workers after the plugin hooks, before waiting for
+            // more settled changes. The host dedups the later send by content.
             let early_invalidate = spawn_mw_invalidate(&rt, &state, &paths, &created);
             // The boot batch is queued at once; later events are the next one's.
             if let Some(known) = known.as_mut() {
