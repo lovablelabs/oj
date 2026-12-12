@@ -766,7 +766,7 @@ fn a_watch_file_before_a_load_registers_its_directory_or_nothing() {
 
     let worker = std::thread::spawn(move || match rx.recv() {
         Ok(WatchMsg::Dir(dir, Some(ack))) => {
-            ack.send(()).unwrap();
+            ack.send(true).unwrap();
             dir
         }
         _ => panic!("the watcher thread heard no directory with an ack"),
@@ -776,6 +776,15 @@ fn a_watch_file_before_a_load_registers_its_directory_or_nothing() {
         Some(outside.join("dep"))
     );
     assert_eq!(worker.join().unwrap(), outside.join("dep"));
+
+    // The thread could not watch the directory: nothing to remember.
+    let (tx, rx) = std::sync::mpsc::channel::<WatchMsg>();
+    let refusing = std::thread::spawn(move || match rx.recv() {
+        Ok(WatchMsg::Dir(_, Some(ack))) => ack.send(false).unwrap(),
+        _ => panic!("the watcher thread heard no directory with an ack"),
+    });
+    assert_eq!(watch_file_before_load(&root, &tx, &file), None);
+    refusing.join().unwrap();
 
     let (tx, rx) = std::sync::mpsc::channel::<WatchMsg>();
     drop(rx);

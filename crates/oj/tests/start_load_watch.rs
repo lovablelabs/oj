@@ -743,3 +743,108 @@ fn a_relative_watch_file_resolves_against_the_root_when_the_cwd_differs() {
         serves(&server, value);
     }
 }
+
+/// Whether the server's output shows `times` runs that reloaded the page
+/// within `within`.
+fn reloaded(server: &Server, times: usize, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    while server.output().matches(", reloading").count() < times {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+// A watch file whose mtime stays ahead of the clock (a stamp a generator
+// set, a file system's clock ahead of the server's): the first load finds it
+// written in its own span and drops the importer once; the next load knows
+// the mtime, and no request after it runs the load again. Each request used
+// to, and the stale instances the loads left respawned the engine.
+#[test]
+fn a_watch_file_with_an_mtime_ahead_of_the_clock_loads_once() {
+    let Some(app) = app("future-mtime-load-watch") else {
+        return;
+    };
+    let watched = app.0.join("src/label.txt");
+    write_app(
+        &app.0,
+        &watched,
+        "virtual:label",
+        "console.log('load-watch-call');",
+    );
+    let ahead = std::time::SystemTime::now() + Duration::from_secs(120);
+    std::fs::File::open(&watched)
+        .unwrap()
+        .set_modified(ahead)
+        .unwrap();
+    let server = Server::oj_dev(&app.0);
+    serves(&server, "first-load");
+    for _ in 0..4 {
+        assert_eq!(
+            server.request("GET", "/label", &[]),
+            (200, "first-load".into()),
+            "{}",
+            server.output()
+        );
+    }
+    let loads = server.output().matches("load-watch-call").count();
+    assert!(
+        loads <= 2,
+        "the load ran {loads} times for five requests\n{}",
+        server.output()
+    );
+    assert!(
+        !server.output().contains("engine respawned"),
+        "{}",
+        server.output()
+    );
+    // An edit brings the mtime back to the clock: a change like any other.
+    std::fs::write(&watched, "second-load").unwrap();
+    serves(&server, "second-load");
+}
+
+// An edit of the watch file while the load that declares it runs: the
+// watcher's batch comes before the file is recorded as the module's and
+// bumps nothing, so no run reloads the page; the load, finding the file
+// changed under it, sends the reload the batch owed through the watcher,
+// and the page reloads to the edit.
+#[test]
+fn an_edit_during_the_load_reloads_the_page_after_the_load() {
+    let Some(app) = app("overlapped-load-watch") else {
+        return;
+    };
+    let watched = app.0.join("src/label.txt");
+    write_app(
+        &app.0,
+        &watched,
+        "virtual:label",
+        "await new Promise((r) => setTimeout(r, 1500));",
+    );
+    let server = Server::oj_dev(&app.0);
+    serves(&server, "first-load");
+    std::fs::write(&watched, "second-load").unwrap();
+    assert!(
+        reloaded(&server, 1, WAIT),
+        "the edit's batch reloaded nothing\n{}",
+        server.output()
+    );
+    // The next load reads the file, then waits: the edit lands meanwhile.
+    let editor = {
+        let watched = watched.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            std::fs::write(&watched, "third-load").unwrap();
+        })
+    };
+    let (status, body) = server.request("GET", "/label", &[]);
+    editor.join().unwrap();
+    assert_eq!(status, 200, "{body}\n{}", server.output());
+    assert!(
+        reloaded(&server, 2, Duration::from_secs(20)),
+        "no reload for the edit during the load\n{}",
+        server.output()
+    );
+    serves(&server, "third-load");
+}

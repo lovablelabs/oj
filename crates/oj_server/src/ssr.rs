@@ -234,6 +234,15 @@ impl SsrBridge {
     pub fn module_allowed(&self, path: &Path) -> bool {
         ssr_module_allowed(&self.state, path)
     }
+
+    /// Hands `paths` to the watch feed again, as changes: for an edit
+    /// the watcher's batch passed by before the module it changes was known
+    /// to depend on the file (a watch file a load was still declaring), so
+    /// the consumers of the feed rebuild and reload for it after all. The
+    /// hooks saw the batch; they are not run again.
+    pub fn resettle(&self, paths: &[PathBuf]) {
+        self.state.watch_feed.republish(paths);
+    }
 }
 
 /// Start host resolution: a served module (fs path or virtual id), a resolved
