@@ -2574,6 +2574,7 @@ function decoratePluginError(e, plugin, id) {
 
 const watchedFiles = new Set();
 const transformWatchStore = new AsyncLocalStorage();
+const loadWatchStore = new AsyncLocalStorage();
 // Per-transform map of oj-resolved imports (spec -> id) the Rust side computes and
 // passes in, so a plugin's `this.resolve` during transform is a local lookup rather
 // than a host round-trip. ctx.resolve consults it first.
@@ -2893,9 +2894,12 @@ function pluginContext(c) {
     },
     addWatchFile(id) {
       if (!id) return;
-      watchedFiles.add(String(id));
+      const file = pathResolve(c.resolvedConfig?.root ?? initial.config?.root ?? process.cwd(), String(id));
+      watchedFiles.add(file);
       const bucket = transformWatchStore.getStore();
-      if (bucket) bucket.add(String(id));
+      if (bucket) bucket.add(file);
+      const load = loadWatchStore.getStore();
+      if (load && !load.has(file)) load.set(file, JSON.parse(ojEngineRpc("watchFile", JSON.stringify([file]))));
     },
     getModuleIds() {
       const graph = bundleRpc("bundleModuleIds", [c.id]);
@@ -7515,6 +7519,14 @@ async function load(c, id, phase) {
   const r = await loadFull(c, id, phase);
   return r == null ? null : r.code;
 }
+async function loadWithWatchFiles(c, id, phase) {
+  const started = JSON.parse(ojEngineRpc("loadStart", "[]"));
+  const watched = new Map();
+  return loadWatchStore.run(watched, async () => {
+    const result = await loadFull(c, id, phase);
+    return JSON.stringify({ started, code: result?.code ?? null, watchFiles: Object.fromEntries(watched) });
+  });
+}
 
 async function readModifiedFile(file) {
   const content = await readFile(file, "utf8");
@@ -8332,6 +8344,7 @@ async function run(hook, args, c) {
   if (hook === "scanPluginHooks") return gateOnBuildStart(main).then(() => scanPluginHooks());
   if (hook === "scanPluginHook") return gateOnBuildStart(main).then(() => scanPluginHook(args[0], args[1]));
   if (hook === "load") return gateOnBuildStart(c).then(() => load(c, args[0]));
+  if (hook === "loadWithWatchFiles") return gateOnBuildStart(c).then(() => loadWithWatchFiles(c, args[0], args[1]));
   if (hook === "loadPhase") return gateOnBuildStart(c).then(() => load(c, args[0], args[1]));
   if (hook === "handleHotUpdate") return handleHotUpdate(c, args[0], args[1], args[2], args[3]);
   if (hook === "transformIndexHtml") return gateOnBuildStart(main).then(() => transformIndexHtml(args[0], args[1]));
@@ -8655,6 +8668,7 @@ function hookSubject(hook, args) {
       return typeof args[1] === "string" ? args[1] : null;
     case "load":
     case "loadPhase":
+    case "loadWithWatchFiles":
     case "resolveId":
     case "resolveIdPhase":
     case "scanResolveId":
@@ -8665,7 +8679,7 @@ function hookSubject(hook, args) {
 }
 function hookPhase(hook, args) {
   if (hook === "transformPhase" && typeof args[3] === "string") return args[3];
-  if (hook === "loadPhase" && typeof args[1] === "string") return args[1];
+  if ((hook === "loadPhase" || hook === "loadWithWatchFiles") && typeof args[1] === "string") return args[1];
   return null;
 }
 // Marks the current hook as awaiting `plugin`'s handler and hands back what
