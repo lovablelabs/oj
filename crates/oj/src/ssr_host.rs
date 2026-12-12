@@ -177,10 +177,12 @@ impl VersionGraph {
         files
             .iter()
             .filter(|file| {
-                spellings(file)
+                // Every spelling's note is taken, whenever it was made.
+                let taken: Vec<std::time::Instant> = spellings(file)
                     .iter()
                     .filter_map(|p| graph.missed.remove(p))
-                    .fold(false, |hit, at| hit || at >= since)
+                    .collect();
+                taken.iter().any(|at| *at >= since)
             })
             .cloned()
             .collect()
