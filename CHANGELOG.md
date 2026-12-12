@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The Rust reader of a TanStack Start config package's config (0.5.6) takes `@lovable.dev/vite-tanstack-config` 2.31.0 beside 2.28.0 to 2.30.1. 2.31.0 minifies the server of a build when the build env sets `LOVABLE_SERVER_MINIFY=1` and adds nothing to a serve, so the reader reads it as 2.30.1. Any other version is still declined, with the accepted versions in the reason.
+
 ## [0.5.13] - 2026-12-11
 
 ### Added
