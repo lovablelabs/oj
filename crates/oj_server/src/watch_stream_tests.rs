@@ -713,3 +713,29 @@ fn a_stream_that_fails_to_start_is_retried_cleanly() {
     fs.write(&ws.join("pkg10/x.ts"));
     assert_eq!(received(&rx), [ws.join("pkg10/x.ts")]);
 }
+
+#[test]
+fn a_renamed_file_is_created_in_the_settled_feed() {
+    let (_tmp, root) = tree(["notes".to_string()]);
+    let staged = root.join("staged.txt");
+    let target = root.join("notes/new.txt");
+    std::fs::write(&staged, "new note").unwrap();
+    std::fs::rename(&staged, &target).unwrap();
+    let event = notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Name(
+        notify::event::RenameMode::Both,
+    )))
+    .add_path(staged.clone())
+    .add_path(target.clone());
+    let mut batch = Batch::default();
+    assert!(batch.add(&mut ContentChanges::new(), &event));
+    let feed = WatchFeed::default();
+    let settled = feed.subscribe_settled();
+    feed.publish_settled(&batch.paths.into_iter().collect::<Vec<_>>(), &batch.created);
+    let events: Vec<_> = settled.try_iter().collect();
+    assert!(events
+        .iter()
+        .any(|ev| ev.kind.is_remove() && ev.paths == [staged.clone()]));
+    assert!(events
+        .iter()
+        .any(|ev| ev.kind.is_create() && ev.paths == [target.clone()]));
+}

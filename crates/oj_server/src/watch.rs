@@ -1512,7 +1512,11 @@ impl Batch {
     /// True when `ev` changed any path.
     fn add(&mut self, changes: &mut ContentChanges, ev: &notify::Event) -> bool {
         let changed = changes.changed_paths(ev);
-        if matches!(ev.kind, notify::EventKind::Create(_)) {
+        if matches!(
+            ev.kind,
+            notify::EventKind::Create(_)
+                | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+        ) {
             self.created.extend(changed.iter().cloned());
         }
         let any = !changed.is_empty();
