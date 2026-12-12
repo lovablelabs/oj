@@ -5433,10 +5433,19 @@ async function createProxyMiddleware(proxyConfig, appRoot) {
 
 // Vite runs the server-level setup once per dev server (server/index.ts:
 // configureServer hooks, the proxy, the environments), on plugin instances
-// every environment shares; a per-environment plugin's configureServer is
-// ignored (plugin.ts resolveEnvironmentPlugins). The dev server's host is
-// the client's, and its other environments are containers on it, so the
-// setup runs once, there; a host of the ssr environment (a build's) runs none.
+// every environment shares, over the top-level plugins: `config.plugins`,
+// which `getSortedPluginHooks("configureServer")` reads (config.ts
+// createPluginHookUtils(resolved.plugins)), before any environment picks its
+// own (plugin.ts resolveEnvironmentPlugins). A plugin applied to the ssr
+// environment only still sets the server up; a plugin an applyToEnvironment
+// returns is in an environment's list only, so its configureServer never
+// runs (Vite warns that the hook is ignored, as environmentPlugins does
+// here; oj ran it anyway until it read the top-level list). Vite's `this`
+// there is a BasicMinimalPluginContext with no environment; here it is the
+// client's plugin context, which no plugin is known to read. The dev
+// server's host is the client's, and its other environments are containers
+// on it, so the setup runs once, there; a host of the ssr environment (a
+// build's) runs none.
 const ownsServer = hostEnvName === "client";
 
 // Vite's `server.ssrLoadModule` (ssr/ssrModuleLoader.ts) runs the url in a
@@ -5930,7 +5939,7 @@ async function setupConfigureServer() {
   }
   devServer = server;
   const post = [];
-  for (const { p, fn } of ownsServer ? pluginsWithHook(main, "configureServer") : []) {
+  for (const { p, fn } of ownsServer ? hooksOf(main.topLevelPlugins, "configureServer") : []) {
     let r;
     initStage(`configureServer:${p.name ?? "?"}`);
     try {
