@@ -118,6 +118,25 @@ impl VersionGraph {
         specifier(id, graph.versions.get(id).copied().unwrap_or(0))
     }
 
+    pub(crate) fn record_watch_files(
+        &self,
+        importer: &str,
+        files: &HashMap<String, Option<SystemTime>>,
+    ) {
+        let mut graph = self.graph.lock().unwrap();
+        for (file, mtime) in files {
+            graph
+                .recs
+                .entry(file.clone())
+                .or_insert_with(|| Rec {
+                    mtime: *mtime,
+                    importers: HashSet::new(),
+                })
+                .importers
+                .insert(importer.to_string());
+        }
+    }
+
     /// Records the module's on-disk mtime at load time.
     pub(crate) fn record_loaded(&self, id: &str) {
         self.graph
@@ -127,6 +146,14 @@ impl VersionGraph {
             .entry(id.to_string())
             .or_default()
             .mtime = mtime_of(id);
+    }
+
+    pub(crate) fn record_loaded_if_current(&self, id: &str, version: u64) {
+        let mtime = mtime_of(id);
+        let mut graph = self.graph.lock().unwrap();
+        if graph.versions.get(id).copied().unwrap_or(0) == version {
+            graph.recs.entry(id.to_string()).or_default().mtime = mtime;
+        }
     }
 
     /// Force-bumps one module id (a reload of the entry): its next specifier is

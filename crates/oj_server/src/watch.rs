@@ -763,28 +763,33 @@ fn new_watcher<F: notify::EventHandler>(handler: F) -> notify::Result<notify::Re
 /// channel, so the thread owns the watcher outright with no lock.
 pub(crate) enum WatchMsg {
     Fs(notify::Result<notify::Event>),
-    Dir(PathBuf),
+    Dir(PathBuf, Option<std::sync::mpsc::Sender<()>>),
     /// Stop watching (Vite's `server.close()` closes its watcher); acked once
     /// the watcher is dropped, so no event can follow.
     Close(std::sync::mpsc::Sender<()>),
 }
 
-/// The dev watcher's raw events, for servers layered on oj_server (the Start
-/// server's worker invalidation and rebundle). One watcher feeds both, as
-/// Vite's single chokidar instance feeds every environment: a second, narrower
-/// watcher once left edits outside `src/` reaching the browser but never the
-/// worker. Published from the notify callback, ahead of the debounce and of
-/// the watcher thread's plugin-hook RPCs, which block while a plugin host
-/// initializes.
+/// The dev watcher's events, before and after the plugin hooks process them.
 #[derive(Clone, Default)]
-pub struct WatchFeed(pub(crate) Arc<Mutex<Vec<std::sync::mpsc::Sender<notify::Event>>>>);
+pub struct WatchFeed {
+    pub(crate) raw: Arc<Mutex<Vec<std::sync::mpsc::Sender<notify::Event>>>>,
+    settled: Arc<Mutex<Vec<std::sync::mpsc::Sender<notify::Event>>>>,
+}
 
 impl WatchFeed {
-    /// Every event from now on, minus excluded paths (`server.watch.ignored`
-    /// and the cache dir); dropping the receiver unsubscribes.
+    /// Raw events ahead of debounce and plugin initialization, minus excluded
+    /// paths (`server.watch.ignored` and the cache dir). Dropping unsubscribes.
     pub fn subscribe(&self) -> std::sync::mpsc::Receiver<notify::Event> {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.0.lock().unwrap().push(tx);
+        self.raw.lock().unwrap().push(tx);
+        rx
+    }
+
+    /// Settled changes after watcher listeners, `watchChange` and invalidation,
+    /// so a layered server rebuilds after plugins have cleared their caches.
+    pub fn subscribe_settled(&self) -> std::sync::mpsc::Receiver<notify::Event> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.settled.lock().unwrap().push(tx);
         rx
     }
 
@@ -795,7 +800,7 @@ impl WatchFeed {
         root: &Path,
         cache_base: &Path,
     ) {
-        let mut subscribers = self.0.lock().unwrap();
+        let mut subscribers = self.raw.lock().unwrap();
         if subscribers.is_empty() {
             return;
         }
@@ -806,6 +811,24 @@ impl WatchFeed {
             return;
         }
         subscribers.retain(|tx| tx.send(ev.clone()).is_ok());
+    }
+
+    fn publish_settled(&self, paths: &[PathBuf], created: &std::collections::HashSet<PathBuf>) {
+        let mut subscribers = self.settled.lock().unwrap();
+        if subscribers.is_empty() {
+            return;
+        }
+        for path in paths {
+            let kind = if !path.exists() {
+                notify::EventKind::Remove(notify::event::RemoveKind::Any)
+            } else if created.contains(path) {
+                notify::EventKind::Create(notify::event::CreateKind::Any)
+            } else {
+                notify::EventKind::Modify(notify::event::ModifyKind::Any)
+            };
+            let event = notify::Event::new(kind).add_path(path.clone());
+            subscribers.retain(|tx| tx.send(event.clone()).is_ok());
+        }
     }
 }
 
@@ -853,8 +876,25 @@ pub(crate) fn ensure_watched_file(state: &ServerState, file: &Path) {
         return;
     }
     if let Some(dir) = file.parent() {
-        let _ = state.watch_tx.send(WatchMsg::Dir(dir.to_path_buf()));
+        let _ = state.watch_tx.send(WatchMsg::Dir(dir.to_path_buf(), None));
     }
+}
+
+pub(crate) fn watch_file_before_load(
+    root: &Path,
+    tx: &std::sync::mpsc::Sender<WatchMsg>,
+    file: &Path,
+) -> Result<(), String> {
+    if file.starts_with(root) || file.components().any(|c| c.as_os_str() == "node_modules") {
+        return Ok(());
+    }
+    if let Some(dir) = file.parent() {
+        let (ack, ready) = std::sync::mpsc::channel();
+        tx.send(WatchMsg::Dir(dir.to_path_buf(), Some(ack)))
+            .map_err(|e| e.to_string())?;
+        ready.recv().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Recorded only on success, so a directory that does not exist yet (a plugin
@@ -1472,7 +1512,11 @@ impl Batch {
     /// True when `ev` changed any path.
     fn add(&mut self, changes: &mut ContentChanges, ev: &notify::Event) -> bool {
         let changed = changes.changed_paths(ev);
-        if matches!(ev.kind, notify::EventKind::Create(_)) {
+        if matches!(
+            ev.kind,
+            notify::EventKind::Create(_)
+                | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+        ) {
             self.created.extend(changed.iter().cloned());
         }
         let any = !changed.is_empty();
@@ -1583,6 +1627,7 @@ fn handle_batch(
         }
         run_watch_change(&state, &paths, &created).await;
         invalidate_changed(&state, &paths);
+        state.watch_feed.publish_settled(&paths, &created);
         if !dispatch {
             return;
         }
@@ -1665,8 +1710,11 @@ pub(crate) fn spawn_watcher(
             let first = match rx.recv() {
                 Ok(WatchMsg::Fs(Ok(ev))) => ev,
                 Ok(WatchMsg::Fs(Err(_))) => continue,
-                Ok(WatchMsg::Dir(dir)) => {
+                Ok(WatchMsg::Dir(dir, ack)) => {
                     watch_served_dir(&mut watchers, &mut served_dirs, dir);
+                    if let Some(ack) = ack {
+                        let _ = ack.send(());
+                    }
                     continue;
                 }
                 Ok(WatchMsg::Close(ack)) => {
@@ -1708,8 +1756,11 @@ pub(crate) fn spawn_watcher(
                         }
                     }
                     Ok(WatchMsg::Fs(Err(_))) => {}
-                    Ok(WatchMsg::Dir(dir)) => {
-                        watch_served_dir(&mut watchers, &mut served_dirs, dir)
+                    Ok(WatchMsg::Dir(dir, ack)) => {
+                        watch_served_dir(&mut watchers, &mut served_dirs, dir);
+                        if let Some(ack) = ack {
+                            let _ = ack.send(());
+                        }
                     }
                     Ok(WatchMsg::Close(ack)) => {
                         drop(watchers);

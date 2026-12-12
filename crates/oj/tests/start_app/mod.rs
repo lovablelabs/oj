@@ -397,6 +397,17 @@ impl Server {
         path: &str,
         headers: &[(&str, String)],
     ) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        self.fetch_with_body(method, path, headers, &[])
+    }
+
+    /// [`Self::fetch`] with a request body.
+    pub fn fetch_with_body(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) -> (u16, Vec<(String, String)>, Vec<u8>) {
         // A `Host` among `headers` replaces the server's own.
         let host = if headers
             .iter()
@@ -406,8 +417,10 @@ impl Server {
         } else {
             format!("Host: 127.0.0.1:{}\r\n", self.port)
         };
-        let mut head =
-            format!("{method} {path} HTTP/1.0\r\n{host}Connection: close\r\nContent-Length: 0\r\n");
+        let mut head = format!(
+            "{method} {path} HTTP/1.0\r\n{host}Connection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
         for (name, value) in headers {
             head.push_str(&format!("{name}: {value}\r\n"));
         }
@@ -418,6 +431,7 @@ impl Server {
                 let mut stream = TcpStream::connect(("127.0.0.1", self.port))?;
                 stream.set_read_timeout(Some(WAIT))?;
                 stream.write_all(head.as_bytes())?;
+                stream.write_all(body)?;
                 let mut bytes = Vec::new();
                 stream.read_to_end(&mut bytes)?;
                 Ok::<_, std::io::Error>(bytes)

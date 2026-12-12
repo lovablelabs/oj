@@ -87,12 +87,15 @@ impl SsrBridge {
     /// A stylesheet's `?inline` module under Start dev (see
     /// [`start_dev_inline_style`]), on the server's engines.
     /// The SSR environment's plugins see it as `<file>?inline`, in every slot.
-    pub async fn start_dev_inline_style(&self, path: &Path) -> Result<String, String> {
+    pub async fn start_dev_inline_style(
+        &self,
+        path: &Path,
+        source: String,
+    ) -> Result<String, String> {
         let state = &self.state;
         let host = ssr_plugin_host(state).await;
         let id = format!("{}?inline", path.display());
         let slots = host.as_deref().map(|host| StyleSlots { host, id: &id });
-        let source = read_style_source(slots, path).await?;
         let engine = if needs_preprocess_engine(path) {
             Some(lazy_engine(state, EngineKind::Preprocess).await?.as_ref())
         } else {
@@ -187,6 +190,26 @@ impl SsrBridge {
             ssr_transform_source(&self.state, id, source, from_plugin, false).await
         } else {
             ssr_compile_source(&self.state, id, source, from_plugin, false)
+        }
+    }
+
+    /// Compiles loaded source, including stylesheets.
+    pub async fn transform_loaded_module(
+        &self,
+        id: &str,
+        source: String,
+    ) -> Result<String, SsrModuleError> {
+        let path = Path::new(id);
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(is_style_ext)
+        {
+            ssr_style_module(&self.state, id, path, Some(source))
+                .await
+                .map_err(SsrModuleError::Failed)
+        } else {
+            self.transform_module(id, source, true, true).await
         }
     }
 
@@ -786,7 +809,7 @@ pub(crate) async fn ssr_module_inner(
     };
     if ext.is_some_and(is_style_ext) && (path.is_file() || served().await) {
         let on_disk = path.is_file();
-        return ssr_style_module(state, id, &path).await.map_err(|e| {
+        return ssr_style_module(state, id, &path, None).await.map_err(|e| {
             // No file and no plugin serving it: missing, as before.
             if on_disk {
                 SsrModuleError::Failed(e)
@@ -919,10 +942,14 @@ async fn ssr_style_module(
     state: &Arc<ServerState>,
     id: &str,
     path: &Path,
+    source: Option<String>,
 ) -> Result<String, String> {
     let host = ssr_plugin_host(state).await;
     let slots = host.as_deref().map(|host| StyleSlots { host, id });
-    let source = read_style_source(slots, path).await?;
+    let source = match source {
+        Some(source) => source,
+        None => read_style_source(slots, path).await?,
+    };
     let source = style_slot(slots, source, "pre").await?;
     let module = style_file(state, path, source).await?;
     style_slot(slots, module.css, "normal").await?;
