@@ -559,6 +559,71 @@ pub async fn start_dev(
     let (app_ready, held) = tokio::sync::watch::channel(None);
     let serving = tokio::spawn(built.serve_owned(listener, held_until_ready(held)));
     oj_server::boot_phase(&format!("listening (port {port})"));
+    // The in-process Start runner: an embedded engine whose module host runs
+    // the dev server's SSR pipeline (StartHost); it needs the built app's
+    // SsrBridge, so it comes up once the server build joins, and before the
+    // client bundle does: the bundle's chunk names reach a render through
+    // the manifest's files (`client-entry.json`, `css-urls.json`), read on
+    // every request, never through the engine's modules.
+    let hmr_overlay;
+    let (engine, public_dir, csp_nonce) = {
+        let mut config = oj_config::load(&root).unwrap_or_default();
+        oj_server::plugins::adopt_vite_config_values(
+            &mut config,
+            &root,
+            config_file.as_deref(),
+            "serve",
+            &mode,
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+        hmr_overlay = match config.server.as_ref().and_then(|s| s.hmr.as_ref()) {
+            Some(oj_config::HmrConfig::Options(o)) => o.overlay.unwrap_or(true),
+            _ => true,
+        };
+        let entry = configured_start_server_entry(&config, &root)
+            .unwrap_or_else(|| cache.join("server-entry.tsx"));
+        let init_env = script_vars.to_vec();
+        let public_dir = oj_config::public_dir(&config, &root);
+        let engine = Arc::new(StartEngine::new(
+            root.clone(),
+            &cache,
+            built.ssr.clone(),
+            entry,
+            oj_config::ssr_externals(&config),
+            public_dir.clone(),
+            crate::start_bundle::assets::client_inline_limit(&config),
+            init_env,
+            &crate::start_bundle::StartEntries::resolve(&config, &root),
+        )?);
+        (engine, public_dir, oj_config::html_csp_nonce(&config))
+    };
+    let loopback_port = spawn_engine_loopback(Arc::clone(&engine)).await?;
+    oj_server::boot_phase("engine ready");
+    // The warm render, while the client bundle builds instead of after it:
+    // the first document used to wait for the bundle, then for the whole
+    // cold server graph (the entry, the router, every matched route module,
+    // transformed and evaluated) on top. The document this render makes is
+    // read to its end and dropped, so the chunk names it carries (an earlier
+    // run's, or none) are nobody's. A Cloudflare config decides below
+    // whether its worker environments render, and warms then.
+    let early_warm = (!cf_hint).then(|| {
+        let engine = Arc::clone(&engine);
+        tokio::spawn(async move {
+            if let Ok(resp) = engine
+                .handle(engine_request(
+                    "GET".into(),
+                    "/".into(),
+                    &header::HeaderMap::new(),
+                    None,
+                    false,
+                ))
+                .await
+            {
+                let _ = resp.body_bytes().await;
+            }
+            oj_server::boot_phase("warm render complete");
+        })
+    });
     let bundle_res = bundle.await?;
     // A build error in the app's code (client-error.json records it) keeps
     // the server up, as Vite's bundled dev does: pages render the overlay and
@@ -608,43 +673,6 @@ pub async fn start_dev(
     // the boot's revalidation below still owes the pages a reload.
     let flush_timing = Arc::new(crate::start_reloads::FlushTiming::default());
     oj_server::boot_phase("bundle+build joined");
-    // The in-process Start runner: an embedded engine whose module host runs
-    // the dev server's SSR pipeline (StartHost); it needs the built app's
-    // SsrBridge, so it comes up once the server build joins.
-    let hmr_overlay;
-    let (engine, public_dir, csp_nonce) = {
-        let mut config = oj_config::load(&root).unwrap_or_default();
-        oj_server::plugins::adopt_vite_config_values(
-            &mut config,
-            &root,
-            config_file.as_deref(),
-            "serve",
-            &mode,
-        )
-        .map_err(|e| anyhow::anyhow!(e))?;
-        hmr_overlay = match config.server.as_ref().and_then(|s| s.hmr.as_ref()) {
-            Some(oj_config::HmrConfig::Options(o)) => o.overlay.unwrap_or(true),
-            _ => true,
-        };
-        let entry = configured_start_server_entry(&config, &root)
-            .unwrap_or_else(|| cache.join("server-entry.tsx"));
-        let init_env = script_vars.to_vec();
-        let public_dir = oj_config::public_dir(&config, &root);
-        let engine = Arc::new(StartEngine::new(
-            root.clone(),
-            &cache,
-            built.ssr.clone(),
-            entry,
-            oj_config::ssr_externals(&config),
-            public_dir.clone(),
-            crate::start_bundle::assets::client_inline_limit(&config),
-            init_env,
-            &crate::start_bundle::StartEntries::resolve(&config, &root),
-        )?);
-        (engine, public_dir, oj_config::html_csp_nonce(&config))
-    };
-    let loopback_port = spawn_engine_loopback(Arc::clone(&engine)).await?;
-    oj_server::boot_phase("engine ready");
     // Whether the plugin's worker environments serve the documents is known
     // only once the plugin host announces its serve info (the `{ ojServeInfo }`
     // push, mirrored on the host's watch channel); a Cloudflare config holds
@@ -730,18 +758,26 @@ pub async fn start_dev(
             }
             let _ = runner_documents_tx.send(());
             // The render read to its end, so the deferred content's modules
-            // are warm too.
-            if let Ok(resp) = engine
-                .handle(engine_request(
-                    "GET".into(),
-                    "/".into(),
-                    &header::HeaderMap::new(),
-                    None,
-                    false,
-                ))
-                .await
-            {
-                let _ = resp.body_bytes().await;
+            // are warm too: the one started beside the client bundle, or
+            // one now (a Cloudflare config whose workers do not render).
+            match early_warm {
+                Some(warm) => {
+                    let _ = warm.await;
+                }
+                None => {
+                    if let Ok(resp) = engine
+                        .handle(engine_request(
+                            "GET".into(),
+                            "/".into(),
+                            &header::HeaderMap::new(),
+                            None,
+                            false,
+                        ))
+                        .await
+                    {
+                        let _ = resp.body_bytes().await;
+                    }
+                }
             }
             oj_server::boot_phase("prewarm complete");
             // Tests stretch the gap between the warm render and the
