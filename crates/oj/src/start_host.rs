@@ -1116,19 +1116,30 @@ impl StartHost {
         importer: &str,
         phase: Option<&str>,
     ) -> Result<Option<String>, String> {
+        let began = std::time::Instant::now();
         let loaded = host.load_with_watch_files(id, phase).await?;
-        self.graph.record_watch_files(importer, &loaded.watch_files);
-        let changed: Vec<_> = loaded
+        let known = self.graph.record_watch_files(importer, &loaded.watch_files);
+        let changed: Vec<PathBuf> = loaded
             .watch_files
             .iter()
             .filter(|(file, observed)| {
-                mtime_of(file) != **observed
-                    || observed.is_some_and(|mtime| mtime >= loaded.started)
+                watch_file_changed(file, **observed, loaded.started, known.contains(*file))
             })
             .map(|(file, _)| PathBuf::from(file))
             .collect();
-        if !changed.is_empty() {
-            self.graph.invalidate_for(&changed);
+        if changed.is_empty() {
+            return Ok(loaded.code);
+        }
+        self.graph.invalidate_for(&changed);
+        // The walk dropped the files' records: back, so the watcher's batch
+        // for the edit, when it is still to come, finds the importer to bump
+        // and reloads the page; and so the next load knows these mtimes.
+        self.graph.record_watch_files(importer, &loaded.watch_files);
+        // A batch that came during the load found no record for the file and
+        // reloaded nothing: the reload it owed goes through the watcher now.
+        let missed = self.graph.take_missed_since(&changed, began);
+        if !missed.is_empty() {
+            self.bridge.resettle(&missed);
         }
         Ok(loaded.code)
     }
@@ -1995,9 +2006,124 @@ fn spawn_engine(root: &Path, host: &Arc<StartHost>) -> Result<JsEngine, oj_js::E
     JsEngine::spawn(config, Some(link), None)
 }
 
+/// Whether a watch file a load declared may have changed under the load:
+/// its mtime moved since the load observed it, or the observed mtime falls
+/// in the load's own span, a write after the load began and so possibly
+/// after its read (Vite caches a load only when nothing invalidated the
+/// module since it started, `lastInvalidationTimestamp`). The span rule
+/// fires once per mtime: a file `known` at this mtime was loaded under it
+/// before, and an mtime that stays ahead of the clock (a stamp a generator
+/// set, a clock the file system runs ahead of) would otherwise invalidate
+/// the importer on every request. An mtime on a whole second is a coarse
+/// clock's: a write late in the second the load began in reads as before
+/// the load, so the span starts a second early.
+fn watch_file_changed(
+    file: &str,
+    observed: Option<std::time::SystemTime>,
+    started: std::time::SystemTime,
+    known: bool,
+) -> bool {
+    if mtime_of(file) != observed {
+        return true;
+    }
+    let Some(observed) = observed else {
+        return false;
+    };
+    if known {
+        return false;
+    }
+    let coarse = observed
+        .duration_since(std::time::UNIX_EPOCH)
+        .is_ok_and(|since| since.subsec_nanos() == 0);
+    let slack = if coarse {
+        std::time::Duration::from_secs(1)
+    } else {
+        std::time::Duration::ZERO
+    };
+    observed + slack >= started
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The span rule of `watch_file_changed`: a file written after the load
+    // began is a change until a load knows it at that mtime; a coarse mtime
+    // gets its second of slack; a file written since the observation is a
+    // change whatever the load knows.
+    #[test]
+    fn a_watch_file_changed_under_the_load_once_per_mtime() {
+        use std::time::{Duration, SystemTime};
+        let dir = std::env::temp_dir().join(format!("oj-watch-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("label.txt");
+        std::fs::write(&path, "1").unwrap();
+        let file = path.display().to_string();
+        let observed = mtime_of(&file);
+        let at = observed.unwrap();
+        let before = at - Duration::from_secs(1);
+        let after = at + Duration::from_secs(1);
+        assert!(
+            watch_file_changed(&file, observed, before, false),
+            "written in the load's span"
+        );
+        assert!(
+            !watch_file_changed(&file, observed, before, true),
+            "known at this mtime"
+        );
+        assert!(
+            !watch_file_changed(&file, observed, after, false),
+            "written before the load"
+        );
+        // A coarse clock: the mtime on a whole second, the load begun half a
+        // second into it.
+        let whole = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(whole)
+            .unwrap();
+        let coarse = mtime_of(&file);
+        assert_eq!(coarse, Some(whole));
+        assert!(watch_file_changed(
+            &file,
+            coarse,
+            whole + Duration::from_millis(500),
+            false
+        ));
+        assert!(!watch_file_changed(
+            &file,
+            coarse,
+            whole + Duration::from_millis(1500),
+            false
+        ));
+        assert!(!watch_file_changed(
+            &file,
+            coarse,
+            whole + Duration::from_millis(500),
+            true
+        ));
+        // Written since the observation: a change, known or not.
+        std::fs::write(&path, "2").unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(after)
+            .unwrap();
+        assert!(watch_file_changed(
+            &file,
+            coarse,
+            whole + Duration::from_millis(1500),
+            true
+        ));
+        // The file gone since the observation, or appeared since.
+        std::fs::remove_file(&path).unwrap();
+        assert!(watch_file_changed(&file, coarse, after, true));
+        assert!(
+            !watch_file_changed(&file, None, after, true),
+            "still missing: unchanged"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn intent_queries_split_like_the_loader() {

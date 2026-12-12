@@ -64,7 +64,16 @@ struct Graph {
     recs: HashMap<String, Rec>,
     /// Instances orphaned in the isolate since the last respawn.
     stale: usize,
+    /// The paths of watch batches no record matched, by when the batch came.
+    /// An edit of a load's watch file landing while that load runs reaches
+    /// the watcher before the file is recorded, so its batch bumps nothing
+    /// for it; the load, finding the file changed under it, asks here
+    /// whether such a batch passed (see `take_missed_since`).
+    missed: HashMap<PathBuf, std::time::Instant>,
 }
+
+/// How long an unmatched batch path is remembered: longer than any load.
+const MISS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Default)]
 struct Rec {
@@ -118,11 +127,16 @@ impl VersionGraph {
         specifier(id, graph.versions.get(id).copied().unwrap_or(0))
     }
 
+    /// Records the files a load of `importer` declared with `addWatchFile`,
+    /// at the mtimes the load observed, as the importer's dependencies.
+    /// Answers which of them this importer had recorded at that mtime
+    /// already: a load before this one declared them, and no batch has
+    /// dropped them since.
     pub(crate) fn record_watch_files(
         &self,
         importer: &str,
         files: &HashMap<String, Option<SystemTime>>,
-    ) {
+    ) -> HashSet<String> {
         let mut graph = self.graph.lock().unwrap();
         // The importer gets a record if it has none yet (the entry, imported
         // with no edge): a watch file changed during its load must find an
@@ -134,17 +148,42 @@ impl VersionGraph {
                 mtime: mtime_of(importer),
                 importers: HashSet::new(),
             });
+        let mut known = HashSet::new();
         for (file, mtime) in files {
-            graph
-                .recs
-                .entry(file.clone())
-                .or_insert_with(|| Rec {
-                    mtime: *mtime,
-                    importers: HashSet::new(),
-                })
-                .importers
-                .insert(importer.to_string());
+            let rec = graph.recs.entry(file.clone()).or_insert_with(|| Rec {
+                mtime: *mtime,
+                importers: HashSet::new(),
+            });
+            if !rec.importers.insert(importer.to_string()) && rec.mtime == *mtime {
+                known.insert(file.clone());
+            }
         }
+        known
+    }
+
+    /// The paths of `files` a batch named since `since` while no record
+    /// matched them (each taken once). A load that finds a watch file changed
+    /// under it learns here whether the watcher already passed the edit by,
+    /// in which case the reload the batch owed is still to be sent.
+    pub(crate) fn take_missed_since(
+        &self,
+        files: &[PathBuf],
+        since: std::time::Instant,
+    ) -> Vec<PathBuf> {
+        let mut graph = self.graph.lock().unwrap();
+        if graph.missed.is_empty() {
+            return Vec::new();
+        }
+        files
+            .iter()
+            .filter(|file| {
+                spellings(file)
+                    .iter()
+                    .filter_map(|p| graph.missed.remove(p))
+                    .fold(false, |hit, at| hit || at >= since)
+            })
+            .cloned()
+            .collect()
     }
 
     /// Records the module's on-disk mtime at load time.
@@ -180,7 +219,7 @@ impl VersionGraph {
     /// re-imports fresh instances along the chain. Removing a record as it is
     /// visited IS the visited set: a re-pushed id finds no record and stops.
     pub(crate) fn invalidate(&self) -> usize {
-        self.invalidate_seeded(&HashSet::new()).0
+        self.invalidate_seeded(&[]).0
     }
 
     /// [`invalidate`](Self::invalidate), answering also whether a changed
@@ -193,12 +232,9 @@ impl VersionGraph {
     /// moved: a module whose `import.meta.glob` gained or lost a member is
     /// changed with its file untouched, and the batch names it for that.
     pub(crate) fn invalidate_for(&self, changed: &[PathBuf]) -> (usize, bool) {
-        let spelled: HashSet<PathBuf> = changed
-            .iter()
-            .flat_map(|p| [Some(p.clone()), std::fs::canonicalize(p).ok()])
-            .flatten()
-            .collect();
-        let (dropped, seeds) = self.invalidate_seeded(&spelled);
+        let named: Vec<Vec<PathBuf>> = changed.iter().map(|p| spellings(p)).collect();
+        let spelled: HashSet<PathBuf> = named.iter().flatten().cloned().collect();
+        let (dropped, seeds) = self.invalidate_seeded(&named);
         let hit = seeds.iter().any(|id| {
             let file = Path::new(id.split('?').next().unwrap_or(id));
             spelled.contains(file)
@@ -209,27 +245,48 @@ impl VersionGraph {
 
     /// The walk behind both: how many records it dropped, and the ids of the
     /// changed files it started from: every record whose file's mtime moved,
-    /// and every record of a file in `named`.
-    fn invalidate_seeded(&self, named: &HashSet<PathBuf>) -> (usize, Vec<String>) {
+    /// and every record of a file in `named` (a batch's paths, each with its
+    /// spellings). A named path with no record under any spelling is noted
+    /// as missed, under the lock the records were read under: a load
+    /// recording that file next finds the note, a load that recorded it
+    /// first is found by this walk.
+    fn invalidate_seeded(&self, named: &[Vec<PathBuf>]) -> (usize, Vec<String>) {
         // The seed scan stats every recorded file; do that OUTSIDE the lock,
         // so resolves never queue behind hundreds of filesystem calls. A
         // module that loads between snapshot and walk is caught by the next
         // watcher tick, like any change that lands mid-scan.
         let recorded: Vec<(String, Option<SystemTime>)> = {
-            let graph = self.graph.lock().unwrap();
+            let mut graph = self.graph.lock().unwrap();
+            if !named.is_empty() {
+                let files: HashSet<&Path> = graph.recs.keys().map(|id| file_of(id)).collect();
+                let missed: Vec<PathBuf> = named
+                    .iter()
+                    .filter(|group| !group.iter().any(|p| files.contains(p.as_path())))
+                    .flatten()
+                    .cloned()
+                    .collect();
+                if !missed.is_empty() {
+                    let now = std::time::Instant::now();
+                    graph
+                        .missed
+                        .retain(|_, at| now.duration_since(*at) < MISS_TTL);
+                    graph.missed.extend(missed.into_iter().map(|p| (p, now)));
+                }
+            }
             graph
                 .recs
                 .iter()
                 .map(|(id, rec)| (id.clone(), rec.mtime))
                 .collect()
         };
+        let flat: HashSet<&Path> = named.iter().flatten().map(PathBuf::as_path).collect();
         let is_named = |id: &str| {
-            if named.is_empty() {
+            if flat.is_empty() {
                 return false;
             }
-            let file = Path::new(id.split('?').next().unwrap_or(id));
-            named.contains(file)
-                || std::fs::canonicalize(file).is_ok_and(|real| named.contains(&real))
+            let file = file_of(id);
+            flat.contains(file)
+                || std::fs::canonicalize(file).is_ok_and(|real| flat.contains(real.as_path()))
         };
         let seeds: Vec<String> = recorded
             .into_iter()
@@ -263,6 +320,22 @@ impl VersionGraph {
         graph.recs.clear();
         graph.stale = 0;
     }
+}
+
+/// The file behind a module id, without its query.
+fn file_of(id: &str) -> &Path {
+    Path::new(id.split('?').next().unwrap_or(id))
+}
+
+/// A path as a batch may spell it: as given, and resolved through symlinks.
+fn spellings(p: &Path) -> Vec<PathBuf> {
+    let mut all = vec![p.to_path_buf()];
+    if let Ok(real) = std::fs::canonicalize(p) {
+        if real != p {
+            all.push(real);
+        }
+    }
+    all
 }
 
 pub struct SsrHost {
@@ -720,6 +793,84 @@ mod tests {
         assert!(
             graph.version_of(entry) > before,
             "the importer kept its version"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A watch file is known to its importer at an mtime once a load recorded
+    // it there: the importer's next load under the same mtime hears so;
+    // another importer's first load, a load under another mtime, and a load
+    // after a batch dropped the record do not.
+    #[test]
+    fn a_watch_file_is_known_once_recorded_at_its_mtime() {
+        let dir = std::env::temp_dir().join(format!("oj-vgraph-known-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("label.txt");
+        std::fs::write(&file, "1").unwrap();
+        let graph = VersionGraph::default();
+        let watch = file.display().to_string();
+        let files = HashMap::from([(watch.clone(), mtime_of(&watch))]);
+        assert!(graph.record_watch_files("/app/a.ts", &files).is_empty());
+        assert_eq!(
+            graph.record_watch_files("/app/a.ts", &files),
+            HashSet::from([watch.clone()])
+        );
+        assert!(graph.record_watch_files("/app/b.ts", &files).is_empty());
+        let other = HashMap::from([(watch.clone(), None)]);
+        assert!(
+            graph.record_watch_files("/app/a.ts", &other).is_empty(),
+            "a different mtime is not the known one"
+        );
+        graph.invalidate_for(std::slice::from_ref(&file));
+        assert!(graph.record_watch_files("/app/a.ts", &files).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A batch path no record matched is remembered for the load that records
+    // the file next, taken once, and only from when that load began; one a
+    // record matched is no miss.
+    #[test]
+    fn a_batch_path_without_a_record_is_a_miss_the_next_load_takes() {
+        let dir = std::env::temp_dir().join(format!("oj-vgraph-missed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("label.txt");
+        std::fs::write(&file, "1").unwrap();
+        let graph = VersionGraph::default();
+        let began = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        graph.invalidate_for(std::slice::from_ref(&file));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let later = std::time::Instant::now();
+        assert!(
+            graph
+                .take_missed_since(std::slice::from_ref(&file), later)
+                .is_empty(),
+            "a batch before the load began is not the load's miss"
+        );
+        graph.invalidate_for(std::slice::from_ref(&file));
+        assert_eq!(
+            graph.take_missed_since(std::slice::from_ref(&file), began),
+            vec![file.clone()]
+        );
+        assert!(
+            graph
+                .take_missed_since(std::slice::from_ref(&file), began)
+                .is_empty(),
+            "a miss is taken once"
+        );
+        let watch = file.display().to_string();
+        graph.record_watch_files(
+            "/app/a.ts",
+            &HashMap::from([(watch.clone(), mtime_of(&watch))]),
+        );
+        graph.invalidate_for(std::slice::from_ref(&file));
+        assert!(
+            graph
+                .take_missed_since(std::slice::from_ref(&file), began)
+                .is_empty(),
+            "a batch that found the record is no miss"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

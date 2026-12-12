@@ -2899,7 +2899,8 @@ function pluginContext(c) {
       const bucket = transformWatchStore.getStore();
       if (bucket) bucket.add(file);
       const load = loadWatchStore.getStore();
-      if (load && !load.has(file)) load.set(file, JSON.parse(ojEngineRpc("watchFile", JSON.stringify([file]))));
+      if (load && ojEngineRpc && !load.has(file))
+        load.set(file, JSON.parse(ojEngineRpc("watchFile", JSON.stringify([file]))));
     },
     getModuleIds() {
       const graph = bundleRpc("bundleModuleIds", [c.id]);
@@ -7529,7 +7530,11 @@ async function load(c, id, phase) {
   return r == null ? null : r.code;
 }
 async function loadWithWatchFiles(c, id, phase) {
-  const started = JSON.parse(ojEngineRpc("loadStart", "[]"));
+  // The engine's clock, as it stamps the watch files; off the engine, this one's.
+  const now = Date.now();
+  const started = ojEngineRpc
+    ? JSON.parse(ojEngineRpc("loadStart", "[]"))
+    : { secs_since_epoch: Math.floor(now / 1000), nanos_since_epoch: (now % 1000) * 1e6 };
   const watched = new Map();
   return loadWatchStore.run(watched, async () => {
     const result = await loadFull(c, id, phase);

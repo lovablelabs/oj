@@ -442,9 +442,12 @@ fn new_host_engine(
                         watched_dirs.lock().unwrap().insert(dir);
                     }
                 }
+                // An mtime from before 1970 (a tarball's zeroed stamps) has
+                // no JSON form: unknown, as a missing file's.
                 return Ok(serde_json::json!(std::fs::metadata(file)
                     .and_then(|m| m.modified())
-                    .ok()));
+                    .ok()
+                    .filter(|at| at.duration_since(std::time::UNIX_EPOCH).is_ok())));
             }
             bundle_rpc(method, args, &bundles)
                 .or_else(|| preseeds.rpc(method, args, &root))
