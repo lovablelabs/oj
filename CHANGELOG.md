@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The Rust reader of a TanStack Start config package's config (0.5.6) takes `@lovable.dev/vite-tanstack-config` 2.31.0 beside 2.28.0 to 2.30.1. 2.31.0 minifies the server of a build when the build env sets `LOVABLE_SERVER_MINIFY=1` and adds nothing to a serve, so the reader reads it as 2.30.1. Any other version is still declined, with the accepted versions in the reason.
 ### Fixed
 
 - `oj dev` runs `configureServer` for a plugin whose `applyToEnvironment` leaves it out of the client environment, as Vite does (it runs the hook over the top-level plugins, before any environment picks its own), so a server plugin applied to `ssr` only, such as Astro's `astro:server`, registers its middleware.
