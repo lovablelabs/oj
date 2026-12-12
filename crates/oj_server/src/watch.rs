@@ -776,9 +776,51 @@ pub(crate) enum WatchMsg {
 pub struct WatchFeed {
     pub(crate) raw: Arc<Mutex<Vec<std::sync::mpsc::Sender<notify::Event>>>>,
     settled: Arc<Mutex<Vec<std::sync::mpsc::Sender<notify::Event>>>>,
+    /// The watcher thread is scanning, or has events in hand (its debounce,
+    /// its rescans): false only while it waits on an empty inbox.
+    in_hand: Arc<std::sync::atomic::AtomicBool>,
+    /// Batches handed to the plugin hooks and the invalidation that have
+    /// not reached the settled subscribers yet.
+    unsettled: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Marks the watcher thread's events as settled when the thread ends,
+/// however it ends.
+struct InHandWhileRunning<'a>(&'a WatchFeed);
+
+impl Drop for InHandWhileRunning<'_> {
+    fn drop(&mut self) {
+        self.0.thread_in_hand(false);
+    }
 }
 
 impl WatchFeed {
+    /// Whether an event that reached the watcher thread has yet to settle:
+    /// the thread is scanning the root or holds a batch, or a batch is at
+    /// the plugin hooks. A consumer of the settled feed asking whether it
+    /// has seen every change so far (the boot's revalidation, deciding
+    /// whether a run of its own covers a reload) is not caught up while
+    /// this holds, however empty its feed is.
+    pub fn is_settling(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.in_hand.load(SeqCst) || self.unsettled.load(SeqCst) > 0
+    }
+
+    pub(crate) fn thread_in_hand(&self, in_hand: bool) {
+        self.in_hand
+            .store(in_hand, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn unsettled_batch(&self) {
+        self.unsettled
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn settled_batch(&self) {
+        self.unsettled
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Raw events ahead of debounce and plugin initialization, minus excluded
     /// paths (`server.watch.ignored` and the cache dir). Dropping unsubscribes.
     pub fn subscribe(&self) -> std::sync::mpsc::Receiver<notify::Event> {
@@ -1637,6 +1679,7 @@ fn handle_batch(
         }
     }
     let (state, paths, created) = (Arc::clone(state), paths.to_vec(), created.clone());
+    state.watch_feed.unsettled_batch();
     state.rt.clone().spawn(async move {
         // The watcher's listeners hear the change first (a plugin reloading
         // its tsconfig projects), then the page reloads for a tsconfig.
@@ -1649,6 +1692,7 @@ fn handle_batch(
         run_watch_change(&state, &paths, &created).await;
         invalidate_changed(&state, &paths);
         state.watch_feed.publish_settled(&paths, &created);
+        state.watch_feed.settled_batch();
         if !dispatch {
             return;
         }
@@ -1682,9 +1726,13 @@ pub(crate) fn spawn_watcher(
     rx: std::sync::mpsc::Receiver<WatchMsg>,
     ready: tokio::sync::watch::Sender<bool>,
 ) {
+    // Scanning from before the thread runs: an edit during the scan is one
+    // the thread has yet to settle (`WatchFeed::is_settling`).
+    state.watch_feed.thread_in_hand(true);
     std::thread::spawn(move || {
         use std::sync::mpsc::RecvTimeoutError;
 
+        let _settled_at_exit = InHandWhileRunning(&state.watch_feed);
         let tx = state.watch_tx.clone();
         let feed = state.watch_feed.clone();
         // Canonicalized so a relative or symlinked `OJ_CACHE_DIR` still
@@ -1728,7 +1776,18 @@ pub(crate) fn spawn_watcher(
         let mut seen_paths = boot_snapshot(&state.watch_ignored, &state.root, &cache_base);
         let mut changes = ContentChanges::new();
         loop {
-            let first = match rx.recv() {
+            // Idle only while waiting on an empty inbox, never with a message
+            // in hand (the boot's revalidation asks, through the feed).
+            let next = match rx.try_recv() {
+                Ok(msg) => Ok(msg),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    state.watch_feed.thread_in_hand(false);
+                    rx.recv()
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            };
+            state.watch_feed.thread_in_hand(true);
+            let first = match next {
                 Ok(WatchMsg::Fs(Ok(ev))) => ev,
                 Ok(WatchMsg::Fs(Err(_))) => continue,
                 Ok(WatchMsg::Dir(dir, ack)) => {

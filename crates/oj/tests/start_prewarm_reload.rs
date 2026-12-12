@@ -137,3 +137,63 @@ async fn an_edit_during_the_warm_up_reloads_once_at_the_flush() {
     );
     reloads.socket.abort();
 }
+
+/// A plugin whose `watchChange` takes seconds, ahead of the fixture's own.
+const SLOW_WATCH_CHANGE: &str = r#"  plugins: [
+    {
+      name: "slow-watch-change",
+      async watchChange() {
+        await new Promise((resolve) => setTimeout(resolve, 8000));
+      },
+    },
+"#;
+
+// The edit's event is at the plugin hooks when the revalidation runs: the
+// watcher thread handed the batch on, the Start watcher's feed (the settled
+// one, after the hooks) is still empty, and `watchChange` takes its time.
+// An empty feed is no proof the watcher saw nothing; the revalidation waits
+// for the batch to settle, and leaves the reload to the run it then sees.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_still_at_the_hooks_is_left_to_the_watcher() {
+    let Some(app) = app("prewarm-reload-hooks") else {
+        return;
+    };
+    let root = app.0.clone();
+    let config = root.join("vite.config.ts");
+    let source = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        source.contains("  plugins: [\n"),
+        "the fixture's config changed shape"
+    );
+    std::fs::write(
+        &config,
+        source.replacen("  plugins: [\n", SLOW_WATCH_CHANGE, 1),
+    )
+    .unwrap();
+    let env = [("OJ_START_PREWARM_DELAY_MS", "2000"), ("DEBUG", "oj:boot")];
+    let dev = Server::oj_dev_with(&root, &env);
+    let reloads = listen(&dev).await;
+    let (status, _) = dev.request("GET", "/", &[]);
+    assert_eq!(status, 200, "{}", dev.output());
+    let about = root.join("src/routes/about.tsx");
+    let original = std::fs::read_to_string(&about).unwrap();
+    std::fs::write(&about, format!("{original}\n// edited at the hooks\n")).unwrap();
+
+    assert!(
+        output_has(&dev, LEFT_TO_THE_WATCHER, WAIT),
+        "the revalidation did not find the edit's module stale, or reloaded for it itself while the hooks held the edit\n{}",
+        dev.output()
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while reloads.count.load(SeqCst) == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        reloads.count.load(SeqCst),
+        1,
+        "expected exactly one reload, the watcher run's\n{}",
+        dev.output()
+    );
+    reloads.socket.abort();
+}
