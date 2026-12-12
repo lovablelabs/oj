@@ -124,6 +124,16 @@ impl VersionGraph {
         files: &HashMap<String, Option<SystemTime>>,
     ) {
         let mut graph = self.graph.lock().unwrap();
+        // The importer gets a record if it has none yet (the entry, imported
+        // with no edge): a watch file changed during its load must find an
+        // id to bump, as Vite's graph holds the importer's node before its load.
+        graph
+            .recs
+            .entry(importer.to_string())
+            .or_insert_with(|| Rec {
+                mtime: mtime_of(importer),
+                importers: HashSet::new(),
+            });
         for (file, mtime) in files {
             graph
                 .recs
@@ -690,6 +700,28 @@ mod tests {
         // Specifiers the host did not mint are not claimed.
         assert_eq!(versioned_id("file:///plain/file.mjs"), None);
         assert_eq!(versioned_id("node:path"), None);
+    }
+
+    // A watch file changed during the load of a module with no record yet
+    // (the entry): the change bumps the module all the same.
+    #[test]
+    fn a_watch_file_change_bumps_an_importer_with_no_record() {
+        let dir = std::env::temp_dir().join(format!("oj-vgraph-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("label.txt");
+        std::fs::write(&file, "1").unwrap();
+        let graph = VersionGraph::default();
+        let entry = "/app/src/ssr-entry.ts";
+        let before = graph.version_of(entry);
+        let watch = file.display().to_string();
+        graph.record_watch_files(entry, &HashMap::from([(watch.clone(), mtime_of(&watch))]));
+        graph.invalidate_for(&[file.clone()]);
+        assert!(
+            graph.version_of(entry) > before,
+            "the importer kept its version"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // A `noExternal` dependency the pipeline served must not hand its own

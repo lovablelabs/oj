@@ -880,21 +880,28 @@ pub(crate) fn ensure_watched_file(state: &ServerState, file: &Path) {
     }
 }
 
+/// Puts the directory of a plugin's watch file outside the root on the
+/// watcher before the load reads the file, and waits for the watcher thread
+/// to take it up, so the file's next change is an event. Nothing to do inside
+/// the root (watched whole) or under node_modules (never watched). A watcher
+/// thread that is gone (a root watch that failed to start) costs the file its
+/// watch, as `ensure_watched_file`'s unanswered send does, never the load.
+/// Answers the directory once it is watched, for the caller to skip next time.
 pub(crate) fn watch_file_before_load(
     root: &Path,
     tx: &std::sync::mpsc::Sender<WatchMsg>,
     file: &Path,
-) -> Result<(), String> {
+) -> Option<PathBuf> {
     if file.starts_with(root) || file.components().any(|c| c.as_os_str() == "node_modules") {
-        return Ok(());
+        return None;
     }
-    if let Some(dir) = file.parent() {
-        let (ack, ready) = std::sync::mpsc::channel();
-        tx.send(WatchMsg::Dir(dir.to_path_buf(), Some(ack)))
-            .map_err(|e| e.to_string())?;
-        ready.recv().map_err(|e| e.to_string())?;
+    let dir = file.parent()?.to_path_buf();
+    let (ack, ready) = std::sync::mpsc::channel();
+    if tx.send(WatchMsg::Dir(dir.clone(), Some(ack))).is_err() {
+        return None;
     }
-    Ok(())
+    let _ = ready.recv();
+    dir.is_dir().then_some(dir)
 }
 
 /// Recorded only on success, so a directory that does not exist yet (a plugin

@@ -424,14 +424,23 @@ fn new_host_engine(
     };
     let rpc_handler: oj_js::RpcHandler = {
         let root = root.clone();
+        // The directories outside the root a load's watch files put on the
+        // watcher: one round trip to the watcher thread each, not one per load.
+        let watched_dirs =
+            std::sync::Mutex::new(std::collections::HashSet::<std::path::PathBuf>::new());
         Box::new(move |method, args| {
             if method == "loadStart" {
                 return Ok(serde_json::json!(std::time::SystemTime::now()));
             }
             if method == "watchFile" {
                 let file = Path::new(args.first().and_then(|v| v.as_str()).unwrap_or(""));
-                if let Some(tx) = watcher.get() {
-                    crate::watch::watch_file_before_load(&root, tx, file)?;
+                let known = file
+                    .parent()
+                    .is_some_and(|dir| watched_dirs.lock().unwrap().contains(dir));
+                if let Some(tx) = watcher.get().filter(|_| !known) {
+                    if let Some(dir) = crate::watch::watch_file_before_load(&root, tx, file) {
+                        watched_dirs.lock().unwrap().insert(dir);
+                    }
                 }
                 return Ok(serde_json::json!(std::fs::metadata(file)
                     .and_then(|m| m.modified())
@@ -3787,7 +3796,11 @@ fn hook_subject<'a>(hook: &str, args: &[&'a str]) -> (Option<&'a str>, Option<&'
     match hook {
         "transform" => (args.get(1).copied(), None),
         "transformPhase" => (args.get(1).copied(), args.get(3).copied()),
-        "loadPhase" | "loadWithWatchFiles" => (args.first().copied(), args.get(1).copied()),
+        // loadWithWatchFiles sends "" for no phase.
+        "loadPhase" | "loadWithWatchFiles" => (
+            args.first().copied(),
+            args.get(1).copied().filter(|phase| !phase.is_empty()),
+        ),
         "load" | "resolveId" | "resolveIdPhase" | "scanResolveId" => (args.first().copied(), None),
         _ => (None, None),
     }
@@ -4050,6 +4063,29 @@ fn package_side_effects(field: &serde_json::Value, relative: &str) -> Option<boo
             Some(patterns.iter().filter_map(|p| p.as_str()).any(covers))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod hook_subject_tests {
+    use super::hook_subject;
+
+    // A phaseless loadWithWatchFiles is sent with an empty phase: a load
+    // with no phase, as loadPhase's subject reads, not one of phase "".
+    #[test]
+    fn an_empty_phase_is_no_phase() {
+        assert_eq!(
+            hook_subject("loadWithWatchFiles", &["/a.ts", ""]),
+            (Some("/a.ts"), None)
+        );
+        assert_eq!(
+            hook_subject("loadWithWatchFiles", &["/a.ts", "pre"]),
+            (Some("/a.ts"), Some("pre"))
+        );
+        assert_eq!(
+            hook_subject("loadPhase", &["/a.ts", "pre"]),
+            (Some("/a.ts"), Some("pre"))
+        );
     }
 }
 

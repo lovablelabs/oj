@@ -739,3 +739,45 @@ fn a_renamed_file_is_created_in_the_settled_feed() {
         .iter()
         .any(|ev| ev.kind.is_create() && ev.paths == [target.clone()]));
 }
+
+// A load's watch file outside the root: its directory goes to the watcher
+// thread and is answered once taken up; inside the root nothing is sent; a
+// watcher thread that is gone leaves the file unwatched, never the load failed.
+#[test]
+fn a_watch_file_before_a_load_registers_its_directory_or_nothing() {
+    let (_tmp, root) = tree(["src".to_string()]);
+    let (_elsewhere, outside) = tree(["dep".to_string()]);
+    let file = outside.join("dep/label.txt");
+    std::fs::write(&file, "1").unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<WatchMsg>();
+    assert_eq!(
+        watch_file_before_load(&root, &tx, &root.join("src/a.ts")),
+        None
+    );
+    assert_eq!(
+        watch_file_before_load(&root, &tx, &outside.join("node_modules/pkg/a.js")),
+        None
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "inside the root or node_modules, nothing is sent"
+    );
+
+    let worker = std::thread::spawn(move || match rx.recv() {
+        Ok(WatchMsg::Dir(dir, Some(ack))) => {
+            ack.send(()).unwrap();
+            dir
+        }
+        _ => panic!("the watcher thread heard no directory with an ack"),
+    });
+    assert_eq!(
+        watch_file_before_load(&root, &tx, &file),
+        Some(outside.join("dep"))
+    );
+    assert_eq!(worker.join().unwrap(), outside.join("dep"));
+
+    let (tx, rx) = std::sync::mpsc::channel::<WatchMsg>();
+    drop(rx);
+    assert_eq!(watch_file_before_load(&root, &tx, &file), None);
+}

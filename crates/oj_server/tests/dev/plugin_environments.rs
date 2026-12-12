@@ -8,6 +8,7 @@
 //! plugins on the client environment only (Vite's
 //! perEnvironmentStartEndDuringDev opts a plugin into the others).
 
+use crate::plugin_middleware::middleware_ready;
 use crate::App;
 
 const INDEX_HTML: &str = r#"<!doctype html><html><head></head><body><script type="module" src="/src/main.js"></script></body></html>"#;
@@ -429,6 +430,60 @@ export default [{
     assert!(
         ssr.contains(r#"{"same":true,"known":true}"#),
         "server.environments.ssr is the ssr environment:\n{ssr}"
+    );
+}
+
+// Vite runs configureServer over the top-level plugins (config.plugins), before
+// any environment picks its own: a plugin applied to the ssr environment only
+// still sets the server up, as Astro's `astro:server` does to install its page
+// handler, while a plugin an applyToEnvironment returns has its
+// configureServer ignored (plugin.ts resolveEnvironmentPlugins).
+#[tokio::test(flavor = "multi_thread")]
+async fn configure_server_runs_for_an_ssr_only_plugin_but_not_a_returned_one() {
+    let plugins = r#"const answers = (server, path, body) =>
+  server.middlewares.use((req, res, next) => {
+    if (req.url !== path) return next();
+    res.setHeader("content-type", "text/plain");
+    res.end(body);
+  });
+export default [
+  {
+    name: "shared",
+    configureServer(server) { answers(server, "/__shared", "shared-mw"); },
+  },
+  {
+    name: "ssr-only",
+    applyToEnvironment: (environment) => environment.name === "ssr",
+    configureServer(server) { answers(server, "/__ssr_only", "ssr-only-mw"); },
+  },
+  {
+    name: "spawns",
+    applyToEnvironment: () => ({
+      name: "returned",
+      configureServer(server) { answers(server, "/__returned", "returned-mw"); },
+    }),
+  },
+];
+"#;
+    let app = App::new(&[
+        (
+            "package.json",
+            r#"{"name":"plugin-environments-configure-server","private":true,"type":"module"}"#,
+        ),
+        ("index.html", INDEX_HTML),
+        ("src/main.js", "window.__ok = 1;\n"),
+        ("oj.plugins.mjs", plugins),
+    ]);
+    let server = app.serve().await;
+    middleware_ready(&server).await;
+    assert_eq!(server.text("/__shared").await, "shared-mw");
+    assert_eq!(server.text("/__ssr_only").await, "ssr-only-mw");
+    let returned = server.get("/__returned").await;
+    assert!(
+        !returned.body.contains("returned-mw"),
+        "a plugin applyToEnvironment returned set the server up: {} {}",
+        returned.status,
+        returned.body
     );
 }
 

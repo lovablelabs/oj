@@ -241,6 +241,8 @@ test("tailwind v4 engine scans every @source from the sheet's dir and reports wh
       { base: "/ui/src", pattern: "**/*", negated: false },
     ]);
     assert.deepEqual(out.deps, ["/ui/theme.css", "/ui/src/Button.tsx"]);
+    // The root's own files (`*` on the base) are a scanned directory too:
+    // a file created there is scanned on the next compile.
     assert.deepEqual(out.dirDeps, [
       { dir: root, glob: "*" },
       { dir: "/ui/src", glob: "**/*" },
