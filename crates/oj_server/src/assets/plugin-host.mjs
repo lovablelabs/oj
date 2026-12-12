@@ -5433,10 +5433,13 @@ async function createProxyMiddleware(proxyConfig, appRoot) {
 
 // Vite runs the server-level setup once per dev server (server/index.ts:
 // configureServer hooks, the proxy, the environments), on plugin instances
-// every environment shares; a per-environment plugin's configureServer is
-// ignored (plugin.ts resolveEnvironmentPlugins). The dev server's host is
-// the client's, and its other environments are containers on it, so the
-// setup runs once, there; a host of the ssr environment (a build's) runs none.
+// every environment shares, over the top-level plugins (config.plugins,
+// before applyToEnvironment): a plugin applied to the ssr environment only
+// still sets the server up, while a plugin an applyToEnvironment returns has
+// its configureServer ignored (plugin.ts resolveEnvironmentPlugins). The dev
+// server's host is the client's, and its other environments are containers
+// on it, so the setup runs once, there; a host of the ssr environment (a
+// build's) runs none.
 const ownsServer = hostEnvName === "client";
 
 // Vite's `server.ssrLoadModule` (ssr/ssrModuleLoader.ts) runs the url in a
@@ -5930,7 +5933,7 @@ async function setupConfigureServer() {
   }
   devServer = server;
   const post = [];
-  for (const { p, fn } of ownsServer ? pluginsWithHook(main, "configureServer") : []) {
+  for (const { p, fn } of ownsServer ? hooksOf(main.topLevelPlugins, "configureServer") : []) {
     let r;
     initStage(`configureServer:${p.name ?? "?"}`);
     try {
