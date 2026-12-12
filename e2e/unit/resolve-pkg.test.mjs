@@ -241,7 +241,10 @@ test("tailwind v4 engine scans every @source from the sheet's dir and reports wh
       { base: "/ui/src", pattern: "**/*", negated: false },
     ]);
     assert.deepEqual(out.deps, ["/ui/theme.css", "/ui/src/Button.tsx"]);
-    assert.deepEqual(out.dirDeps, [{ dir: "/ui/src", glob: "**/*" }]);
+    assert.deepEqual(out.dirDeps, [
+      { dir: root, glob: "*" },
+      { dir: "/ui/src", glob: "**/*" },
+    ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -763,7 +763,7 @@ fn new_watcher<F: notify::EventHandler>(handler: F) -> notify::Result<notify::Re
 /// channel, so the thread owns the watcher outright with no lock.
 pub(crate) enum WatchMsg {
     Fs(notify::Result<notify::Event>),
-    Dir(PathBuf),
+    Dir(PathBuf, Option<std::sync::mpsc::Sender<()>>),
     /// Stop watching (Vite's `server.close()` closes its watcher); acked once
     /// the watcher is dropped, so no event can follow.
     Close(std::sync::mpsc::Sender<()>),
@@ -853,8 +853,25 @@ pub(crate) fn ensure_watched_file(state: &ServerState, file: &Path) {
         return;
     }
     if let Some(dir) = file.parent() {
-        let _ = state.watch_tx.send(WatchMsg::Dir(dir.to_path_buf()));
+        let _ = state.watch_tx.send(WatchMsg::Dir(dir.to_path_buf(), None));
     }
+}
+
+pub(crate) fn watch_file_before_load(
+    root: &Path,
+    tx: &std::sync::mpsc::Sender<WatchMsg>,
+    file: &Path,
+) -> Result<(), String> {
+    if file.starts_with(root) || file.components().any(|c| c.as_os_str() == "node_modules") {
+        return Ok(());
+    }
+    if let Some(dir) = file.parent() {
+        let (ack, ready) = std::sync::mpsc::channel();
+        tx.send(WatchMsg::Dir(dir.to_path_buf(), Some(ack)))
+            .map_err(|e| e.to_string())?;
+        ready.recv().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Recorded only on success, so a directory that does not exist yet (a plugin
@@ -1665,8 +1682,11 @@ pub(crate) fn spawn_watcher(
             let first = match rx.recv() {
                 Ok(WatchMsg::Fs(Ok(ev))) => ev,
                 Ok(WatchMsg::Fs(Err(_))) => continue,
-                Ok(WatchMsg::Dir(dir)) => {
+                Ok(WatchMsg::Dir(dir, ack)) => {
                     watch_served_dir(&mut watchers, &mut served_dirs, dir);
+                    if let Some(ack) = ack {
+                        let _ = ack.send(());
+                    }
                     continue;
                 }
                 Ok(WatchMsg::Close(ack)) => {
@@ -1708,8 +1728,11 @@ pub(crate) fn spawn_watcher(
                         }
                     }
                     Ok(WatchMsg::Fs(Err(_))) => {}
-                    Ok(WatchMsg::Dir(dir)) => {
-                        watch_served_dir(&mut watchers, &mut served_dirs, dir)
+                    Ok(WatchMsg::Dir(dir, ack)) => {
+                        watch_served_dir(&mut watchers, &mut served_dirs, dir);
+                        if let Some(ack) = ack {
+                            let _ = ack.send(());
+                        }
                     }
                     Ok(WatchMsg::Close(ack)) => {
                         drop(watchers);

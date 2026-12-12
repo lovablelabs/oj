@@ -40,7 +40,7 @@ use oj_server::SsrBridge;
 use oj_server::StartResolution;
 
 use crate::ssr_dev::normalize_path;
-use crate::ssr_host::{importer_id, versioned_id, VersionGraph};
+use crate::ssr_host::{importer_id, mtime_of, versioned_id, VersionGraph};
 
 const START_BOOTSTRAP_JS: &str = include_str!("assets/start-bootstrap.mjs");
 
@@ -1029,8 +1029,9 @@ impl StartHost {
         };
         self.ensure_plugins_started().await;
 
+        let version = self.graph.version_of(&id);
         let module = self.load_id(&id).await?;
-        self.graph.record_loaded(&id);
+        self.graph.record_loaded_if_current(&id, version);
         Ok(Some(module))
     }
 
@@ -1108,6 +1109,30 @@ impl StartHost {
         }))
     }
 
+    async fn load_plugin(
+        &self,
+        host: &oj_server::plugins::PluginHost,
+        id: &str,
+        importer: &str,
+        phase: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let loaded = host.load_with_watch_files(id, phase).await?;
+        self.graph.record_watch_files(importer, &loaded.watch_files);
+        let changed: Vec<_> = loaded
+            .watch_files
+            .iter()
+            .filter(|(file, observed)| {
+                mtime_of(file) != **observed
+                    || observed.is_some_and(|mtime| mtime >= loaded.started)
+            })
+            .map(|(file, _)| PathBuf::from(file))
+            .collect();
+        if !changed.is_empty() {
+            self.graph.invalidate_for(&changed);
+        }
+        Ok(loaded.code)
+    }
+
     async fn load_id(&self, id: &str) -> Result<HostModule, String> {
         let js = |code: String| HostModule {
             code,
@@ -1152,7 +1177,7 @@ impl StartHost {
             };
             let loaded = match self.bridge.plugin_host().await {
                 Some(host) if host.hook_wants_load(&plugin_id) => {
-                    host.load(&plugin_id).await.ok().flatten()
+                    self.load_plugin(&host, &plugin_id, id, None).await?
                 }
                 _ => None,
             };
@@ -1171,7 +1196,7 @@ impl StartHost {
         }
 
         if let Some(kind) = intent {
-            let code = self.asset_module(&clean, kind).await?;
+            let code = self.asset_module(id, kind).await?;
             return Ok(js(self.asset_transform(&clean, kind, code).await?));
         }
 
@@ -1180,9 +1205,10 @@ impl StartHost {
         // full id; unclaimed, it is the file's served URL, as vite:asset's.
         if is_path && query.is_some() && oj_server::is_importable_asset(&self.root, &clean) {
             let loaded = match self.bridge.plugin_host().await {
-                Some(host) if host.hook_wants_load(id) => {
-                    host.load_pre(id).await.map_err(|e| format!("{id}: {e}"))?
-                }
+                Some(host) if host.hook_wants_load(id) => self
+                    .load_plugin(&host, id, id, Some("pre"))
+                    .await
+                    .map_err(|e| format!("{id}: {e}"))?,
                 _ => None,
             };
             return match loaded {
@@ -1197,8 +1223,18 @@ impl StartHost {
         }
 
         if !is_path {
-            // A plugin virtual id: the pipeline's load() consults the plugin
-            // host and compiles the result.
+            if let Some(host) = self.bridge.plugin_host().await {
+                if host.hook_wants_load(id) {
+                    if let Some(code) = self.load_plugin(&host, id, id, None).await? {
+                        return self
+                            .bridge
+                            .transform_loaded_module(id, code)
+                            .await
+                            .map(js)
+                            .map_err(|e| e.to_string());
+                    }
+                }
+            }
             return self
                 .bridge
                 .load_module(id)
@@ -1247,13 +1283,17 @@ impl StartHost {
         // on its own query (`?tsr-split=...`); then the file.
         let plugin_loaded = match self.bridge.plugin_host().await {
             Some(host) if query.is_some() && host.hook_wants_load(id) => {
-                match host.load(id).await.ok().flatten() {
+                match self.load_plugin(&host, id, id, None).await? {
                     Some(code) => Some(code),
-                    None if host.hook_wants_load(&clean) => host.load(&clean).await.ok().flatten(),
+                    None if host.hook_wants_load(&clean) => {
+                        self.load_plugin(&host, &clean, id, None).await?
+                    }
                     None => None,
                 }
             }
-            Some(host) if host.hook_wants_load(&clean) => host.load(&clean).await.ok().flatten(),
+            Some(host) if host.hook_wants_load(&clean) => {
+                self.load_plugin(&host, &clean, id, None).await?
+            }
             Some(_) => {
                 if oj_server::plugins::hook_gate_debug() {
                     eprintln!("oj: hook gate skipped start load for {clean}");
@@ -1378,35 +1418,51 @@ impl StartHost {
         }
     }
 
-    async fn asset_module(&self, path: &str, kind: &str) -> Result<String, String> {
+    async fn asset_module(&self, id: &str, kind: &str) -> Result<String, String> {
+        let path = id.split('?').next().unwrap_or(id);
         match kind {
             "raw" => {
                 let text =
                     std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
                 Ok(format!("export default {};", json_str(&text)))
             }
-            "inline" => {
-                let ext = ext_of(path).to_ascii_lowercase();
-                if oj_server::is_style_ext(&ext) {
-                    // Vite's `?inline` sheet: compiled, as the client bundle
-                    // inlines it.
-                    self.bridge.start_dev_inline_style(Path::new(path)).await
+            "css" | "inline" if oj_server::is_style_ext(&ext_of(path).to_ascii_lowercase()) => {
+                if kind == "css" && !self.bridge.module_allowed(Path::new(path)) {
+                    return Err("oj: module not allow-listed".into());
+                }
+                let plugin_id = if kind == "inline" {
+                    format!("{path}?inline")
                 } else {
-                    // Vite's `assetToDataURL`: an svg as `svgToDataURL` writes
-                    // it, any other file base64; the client bundle, plain dev
-                    // and the build write the same.
-                    let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
-                    let url = oj_server::asset_data_url(Path::new(path), &bytes);
-                    Ok(format!("export default {};", json_str(&url)))
+                    path.to_string()
+                };
+                let loaded = match self.bridge.plugin_host().await {
+                    Some(host) if host.hook_wants_load(&plugin_id) => {
+                        self.load_plugin(&host, &plugin_id, id, None).await?
+                    }
+                    _ => None,
+                };
+                let source = match loaded {
+                    Some(source) => source,
+                    None => oj_server::read_style_source(None, Path::new(path)).await?,
+                };
+                if kind == "inline" {
+                    self.bridge
+                        .start_dev_inline_style(Path::new(path), source)
+                        .await
+                } else {
+                    self.bridge
+                        .transform_loaded_module(&plugin_id, source)
+                        .await
+                        .map_err(|e| e.to_string())
                 }
             }
-            "css" => {
-                // The pipeline serves css modules with the client's exact
-                // scoped names (oj_css) and plain css as an empty module.
-                self.bridge
-                    .load_module(path)
-                    .await
-                    .map_err(|e| e.to_string())
+            "inline" => {
+                // Vite's `assetToDataURL`: an svg as `svgToDataURL` writes
+                // it, any other file base64; the client bundle, plain dev
+                // and the build write the same.
+                let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+                let url = oj_server::asset_data_url(Path::new(path), &bytes);
+                Ok(format!("export default {};", json_str(&url)))
             }
             // Vite's unbundled worker load: the worker file's dev URL with
             // `worker_file&type=<type>` (its type `module`, or the one the

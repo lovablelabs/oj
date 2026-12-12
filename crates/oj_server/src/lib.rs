@@ -1853,6 +1853,7 @@ fn spawn_state_tasks(
     watch_ready: tokio::sync::watch::Sender<bool>,
 ) {
     if let Some(host) = &state.plugins {
+        host.set_watcher(state.watch_tx.clone());
         host.set_ws_sender(state.reload_tx.clone());
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
         host.set_server_events_sender(ev_tx);
