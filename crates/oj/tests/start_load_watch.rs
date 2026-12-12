@@ -551,3 +551,195 @@ fn a_load_hook_error_is_not_swallowed() {
         );
     }
 }
+
+/// `GET /label` until it answers `want`, or the deadline.
+fn serves(server: &Server, want: &str) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (status, body) = server.request("GET", "/label", &[]);
+        if status == 200 && body == want {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "load output stayed stale: {status} {body:?}, wanted {want:?}\n{}",
+            server.output()
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+// A generator writes its output during the load and declares it. Vite sees
+// that write through the watcher once the load is done (`_addedImports` puts
+// the file in the graph, chokidar's event invalidates the importer), so the
+// importer is re-imported once and a generator that writes once is stable
+// from there. The load-time check must read the write the same way: one
+// reload at most, never one per request.
+#[test]
+fn a_load_hook_that_generates_its_watch_file_settles_after_one_reload() {
+    let Some(app) = app("generated-load-watch") else {
+        return;
+    };
+    let watched = app.0.join("src/generated.txt");
+    write_app(
+        &app.0,
+        &watched,
+        "virtual:label",
+        "console.log('load-watch-call');",
+    );
+    std::fs::remove_file(&watched).unwrap();
+    let config = app.0.join("vite.config.ts");
+    let source = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        source
+            .replace(
+                "import { existsSync } from \"node:fs\";",
+                "import { existsSync, writeFileSync } from \"node:fs\";",
+            )
+            .replace(
+                "this.addWatchFile(file);",
+                "if (!existsSync(file)) writeFileSync(file, \"generated-once\");\n        this.addWatchFile(file);",
+            ),
+    )
+    .unwrap();
+    let server = Server::oj_dev(&app.0);
+    assert_eq!(
+        server.request("GET", "/label", &[]),
+        (200, "generated-once".into()),
+        "{}",
+        server.output()
+    );
+    // The watcher's own event for the write, if it is still to come.
+    let _ = server.logs("no rebundle");
+    assert_eq!(
+        server.request("GET", "/label", &[]),
+        (200, "generated-once".into()),
+        "{}",
+        server.output()
+    );
+    let settled = server.output().matches("load-watch-call").count();
+    assert!(
+        settled <= 2,
+        "the generator ran {settled} times for two requests\n{}",
+        server.output()
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            server.request("GET", "/label", &[]),
+            (200, "generated-once".into()),
+            "{}",
+            server.output()
+        );
+    }
+    assert_eq!(
+        server.output().matches("load-watch-call").count(),
+        settled,
+        "a request after the generator settled ran it again\n{}",
+        server.output()
+    );
+}
+
+// One watch file, two importers (a virtual module and a `?view` module, as
+// Vite's graph keeps `importers` per file): an edit refreshes both.
+#[test]
+fn a_watch_file_shared_by_two_modules_refreshes_both() {
+    let Some(app) = app("shared-load-watch") else {
+        return;
+    };
+    let watched = app.0.join("src/label.txt");
+    write_app(&app.0, &watched, "virtual:label", "");
+    std::fs::write(
+        app.0.join("src/ssr-entry.ts"),
+        "export default { async fetch(request) { if (new URL(request.url).pathname === '/') return new Response('ready'); const [{ default: a }, { default: b }] = await Promise.all([import('virtual:label'), import('./generated.ts?view')]); return new Response(a + '|' + b); } };",
+    )
+    .unwrap();
+    let server = Server::oj_dev(&app.0);
+    for value in ["first-load", "second-load", "third-load"] {
+        std::fs::write(&watched, value).unwrap();
+        serves(&server, &format!("{value}|{value}"));
+    }
+}
+
+// A watch file that disappears is a change (Vite's `unlink` invalidates the
+// importer): the next load runs and fails as the plugin fails, and the file's
+// return is a change again, inside and outside the root.
+#[test]
+fn a_deleted_watch_file_invalidates_its_importer_and_its_return_refreshes() {
+    for external in [false, true] {
+        let Some(app) = app(if external {
+            "deleted-external-load-watch"
+        } else {
+            "deleted-load-watch"
+        }) else {
+            return;
+        };
+        let outside = tempfile::tempdir().unwrap();
+        let watched = if external {
+            outside.path().canonicalize().unwrap().join("label.txt")
+        } else {
+            app.0.join("src/label.txt")
+        };
+        write_app(
+            &app.0,
+            &watched,
+            "virtual:label",
+            "console.log('load-watch-call');",
+        );
+        let server = Server::oj_dev(&app.0);
+        serves(&server, "first-load");
+        std::fs::remove_file(&watched).unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let (status, body) = server.request("GET", "/label", &[]);
+            if status == 500 {
+                assert!(body.contains("ENOENT"), "{body}\n{}", server.output());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the deleted watch file's importer stayed current: {status} {body:?}\n{}",
+                server.output()
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        std::fs::write(&watched, "second-load").unwrap();
+        serves(&server, "second-load");
+        // The load that found no file threw at its read, before its log line.
+        assert_eq!(
+            server.output().matches("load-watch-call").count(),
+            2,
+            "the load ran other than once per state of the file\n{}",
+            server.output()
+        );
+    }
+}
+
+// A relative watch path resolves against the root, which the plugin's `this`
+// knows, not the process's cwd (Vite's `ensureWatchedFile` resolves it against
+// the cwd; the root is the contract here, and `oj dev <root>` from elsewhere
+// is where the two part).
+#[test]
+fn a_relative_watch_file_resolves_against_the_root_when_the_cwd_differs() {
+    let Some(app) = app("cwd-relative-load-watch") else {
+        return;
+    };
+    let watched = app.0.join("src/label.txt");
+    write_app(&app.0, &watched, "virtual:label", "");
+    let config = app.0.join("vite.config.ts");
+    let source = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        source.replace(
+            "this.addWatchFile(file);",
+            "this.addWatchFile('src/label.txt');",
+        ),
+    )
+    .unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let server = Server::oj_dev_in(cwd.path(), &[app.0.to_str().unwrap()]);
+    for value in ["first-load", "second-load", "third-load"] {
+        std::fs::write(&watched, value).unwrap();
+        serves(&server, value);
+    }
+}
