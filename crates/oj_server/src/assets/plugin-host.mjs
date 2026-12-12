@@ -8679,7 +8679,9 @@ function hookSubject(hook, args) {
 }
 function hookPhase(hook, args) {
   if (hook === "transformPhase" && typeof args[3] === "string") return args[3];
-  if ((hook === "loadPhase" || hook === "loadWithWatchFiles") && typeof args[1] === "string") return args[1];
+  if (hook === "loadPhase" && typeof args[1] === "string") return args[1];
+  // loadWithWatchFiles sends "" for no phase.
+  if (hook === "loadWithWatchFiles" && typeof args[1] === "string" && args[1] !== "") return args[1];
   return null;
 }
 // Marks the current hook as awaiting `plugin`'s handler and hands back what
