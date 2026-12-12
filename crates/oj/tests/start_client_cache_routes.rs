@@ -191,6 +191,28 @@ fn a_route_added_between_boots_is_in_the_restored_client_bundle() {
     assert!(bundle.contains("\"/extra\""), "{log}");
 }
 
+/// A cache warmed at one path serves the app at another: a project made
+/// from a template whose cache was filled where the template lived, a
+/// checkout cloned elsewhere. The route tree's key names the app's files by
+/// their path from the root, so it restores at the new path. (The client
+/// bundle's store still keys and stores absolute paths; it rebuilds.)
+#[test]
+fn a_cache_warmed_at_one_path_restores_the_route_tree_at_another() {
+    let Some(app) = file_routed("client-cache-moved") else {
+        return;
+    };
+    let (_, log) = boot(&app.0);
+    assert!(log.contains("route tree cache miss"), "{log}");
+
+    let moved = app.moved_copy("client-cache-moved");
+    let (bundle, log) = boot(&moved.0);
+    assert!(
+        log.contains("route tree restored from cache"),
+        "the route tree cached at the old path missed at the new one\n{log}"
+    );
+    assert!(bundle.contains("home page"), "{log}");
+}
+
 /// The home route renders what the client sees of the env and the config.
 const ENV_INDEX: &str = r#"import { createFileRoute } from "@tanstack/react-router";
 

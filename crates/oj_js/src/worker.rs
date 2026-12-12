@@ -68,7 +68,7 @@ fn engine_loaders(
 ) -> Result<EngineLoaders, EngineError> {
     let sys = Sys::default();
 
-    let code_cache = code_cache_dir.map(|dir| Arc::new(FsCodeCache::new(dir)));
+    let code_cache = code_cache_dir.map(|dir| Arc::new(FsCodeCache::for_root(dir, root)));
 
     let workspace_factory = Arc::new(WorkspaceFactory::new(
         sys.clone(),

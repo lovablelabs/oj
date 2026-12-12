@@ -26,6 +26,17 @@ impl Drop for App {
     }
 }
 
+impl App {
+    /// The app as it is now, its cache and generated files included, at
+    /// another root: a project copied or moved wholesale. `node_modules`
+    /// stays the link to the fixture's install.
+    pub fn moved_copy(&self, name: &str) -> App {
+        let root = fresh_root("oj-start-moved", name);
+        copy_tree(&self.0, &root);
+        App(root)
+    }
+}
+
 /// The installed fixture, or None (after saying why) when it is not.
 fn installed_fixture() -> Option<PathBuf> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -140,6 +151,23 @@ fn copy_sources(from: &Path, to: &Path) {
             copy_sources(&path, &to.join(&name));
         } else {
             std::fs::copy(&path, to.join(&name)).unwrap();
+        }
+    }
+}
+
+/// Every entry under `from` at `to`; a symlink is recreated, not followed.
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let path = entry.path();
+        let dest = to.join(entry.file_name());
+        let kind = entry.file_type().unwrap();
+        if kind.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(&path).unwrap(), dest).unwrap();
+        } else if kind.is_dir() {
+            copy_tree(&path, &dest);
+        } else {
+            std::fs::copy(&path, dest).unwrap();
         }
     }
 }

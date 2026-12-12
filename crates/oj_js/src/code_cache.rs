@@ -10,8 +10,10 @@
 //! (`get_code_cache`) — plus deno_resolver's [`NodeAnalysisCache`], whose swc
 //! CJS-export analysis is a repeat cost of its own.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::Hasher;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -28,6 +30,10 @@ pub struct FsCodeCache {
     dir: PathBuf,
     /// False in a process another one waits on (see [`consume_only`]).
     produce: bool,
+    /// The app root as file URLs with their trailing slash (as given and
+    /// through its symlinks), when the cache keys modules under it by their
+    /// path from it (see [`Self::for_root`]).
+    root_urls: Vec<String>,
 }
 
 /// Node's compile cache, which Vite's CLI enables, keeps entries in memory
@@ -170,8 +176,37 @@ impl FsCodeCache {
         Self::with_produce(dir, PRODUCE.load(Ordering::Relaxed))
     }
 
+    /// A cache whose entries for the modules under `root` are keyed by the
+    /// module's path from the root, not its absolute URL: the cache
+    /// directory moves with the app (a checkout cloned somewhere else, a
+    /// project made from a template whose cache was warmed at another path)
+    /// and every unedited module still hits. A module outside the root (a
+    /// hoisted workspace dependency, a package manager's store) keys by its
+    /// absolute URL as before. Modules are matched under the root as given
+    /// and under its real path: the loader spells a specifier either way,
+    /// by how it was reached.
+    pub fn for_root(dir: PathBuf, root: &Path) -> Self {
+        let mut cache = Self::new(dir);
+        let mut roots = vec![root.to_path_buf()];
+        if let Ok(real) = std::fs::canonicalize(root) {
+            if real != root {
+                roots.push(real);
+            }
+        }
+        cache.root_urls = roots
+            .iter()
+            .filter_map(|root| Url::from_directory_path(root).ok())
+            .map(String::from)
+            .collect();
+        cache
+    }
+
     fn with_produce(dir: PathBuf, produce: bool) -> Self {
-        Self { dir, produce }
+        Self {
+            dir,
+            produce,
+            root_urls: Vec::new(),
+        }
     }
 
     /// The engine-side hash for sources it caches itself (the ESM and
@@ -185,10 +220,11 @@ impl FsCodeCache {
     /// on long-lived checkouts). An edit overwrites in place — the embedded
     /// source hash guards staleness — and an unedited module hits across
     /// restarts. Intent params (`?url`, `?raw`) stay: their compiled forms
-    /// differ.
-    fn entry_key(specifier: &Url) -> u64 {
+    /// differ. Under a root (see [`Self::for_root`]) a module inside it is
+    /// keyed by its path from the root.
+    fn entry_key(&self, specifier: &Url) -> u64 {
         if specifier.query().is_none() && specifier.fragment().is_none() {
-            return hash64(stable_specifier(specifier.as_str()).as_bytes());
+            return hash64(self.key_string(specifier.as_str()).as_bytes());
         }
         let kept: Vec<&str> = specifier
             .query()
@@ -206,7 +242,23 @@ impl FsCodeCache {
         } else {
             base.set_query(Some(&kept.join("&")));
         }
-        hash64(stable_specifier(base.as_str()).as_bytes())
+        hash64(self.key_string(base.as_str()).as_bytes())
+    }
+
+    /// The specifier as the key hashes it: volatile name parts dropped
+    /// ([`stable_specifier`]), and the root's prefix replaced by a marker no
+    /// URL starts with, so a module under the root keys the same wherever
+    /// the root is.
+    fn key_string<'a>(&self, specifier: &'a str) -> Cow<'a, str> {
+        let stable = stable_specifier(specifier);
+        match self
+            .root_urls
+            .iter()
+            .find(|root| stable.starts_with(root.as_str()))
+        {
+            Some(root) => Cow::Owned(format!("root:/{}", &stable[root.len()..])),
+            None => stable,
+        }
     }
 
     fn entry_path(&self, specifier: &Url, suffix: &str) -> PathBuf {
@@ -222,7 +274,7 @@ impl FsCodeCache {
         if needs_separator {
             name.push(std::path::MAIN_SEPARATOR_STR);
         }
-        let _ = write!(name, "{:016x}-{suffix}.bin", Self::entry_key(specifier));
+        let _ = write!(name, "{:016x}-{suffix}.bin", self.entry_key(specifier));
         path
     }
 
@@ -682,6 +734,62 @@ mod hygiene_tests {
     // `.timestamp-<ms>-<hash>.mjs` name on every load, and oj's fallback
     // loader under `oj-vite-config-<pid>-<rand>.tmp.mjs`: raw-URL keying
     // wrote one permanently unreachable entry per dev-server boot (observed
+    // A cache warmed at one root serves the same app at another: a project
+    // made from a template whose cache was filled where the template lives,
+    // a checkout cloned elsewhere. Modules outside the root keep absolute keys.
+    #[test]
+    fn a_rooted_cache_keys_the_apps_modules_by_their_path_from_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let at_one = FsCodeCache::for_root(dir.path().to_path_buf(), Path::new("/apps/one"));
+        let at_two = FsCodeCache::for_root(dir.path().to_path_buf(), Path::new("/apps/two"));
+        let module = "node_modules/react/index.js";
+        at_one.put(
+            &url(&format!("file:///apps/one/{module}")),
+            CodeCacheType::Script,
+            7,
+            b"react-bytecode",
+        );
+        at_one.put(
+            &url("file:///pnpm-store/v3/lodash/index.js"),
+            CodeCacheType::Script,
+            8,
+            b"lodash-bytecode",
+        );
+        flush_at_exit();
+        assert_eq!(
+            at_two
+                .get(
+                    &url(&format!("file:///apps/two/{module}")),
+                    CodeCacheType::Script,
+                    7
+                )
+                .as_deref(),
+            Some(&b"react-bytecode"[..]),
+            "the module under the other root must hit the entry the first root wrote"
+        );
+        assert_eq!(
+            at_two
+                .get(
+                    &url("file:///pnpm-store/v3/lodash/index.js"),
+                    CodeCacheType::Script,
+                    8
+                )
+                .as_deref(),
+            Some(&b"lodash-bytecode"[..]),
+            "a module outside both roots keys by its absolute URL for both"
+        );
+        assert!(
+            FsCodeCache::new(dir.path().to_path_buf())
+                .get(
+                    &url(&format!("file:///apps/one/{module}")),
+                    CodeCacheType::Script,
+                    7
+                )
+                .is_none(),
+            "an unrooted cache keys the same module by its absolute URL"
+        );
+    }
+
     // growing a cache by tens of GB). Each shape must collapse to one entry
     // that an unchanged config hits across boots.
     #[test]

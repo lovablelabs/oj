@@ -3076,18 +3076,24 @@ fn codegen_store(
     let mut extra = script
         .and_then(|s| std::fs::read(cache.join(s)).ok())
         .unwrap_or_default();
+    // The key names the app's files by their path from the root, never by
+    // where the root is: a cache warmed at one path (a template's, a
+    // checkout's) hits once the app lives at another. The scripts still
+    // receive the absolute paths.
+    let root_str = root.to_string_lossy();
+    let from_root = |value: &str| value.replace(root_str.as_ref(), "<root>");
     // The route tree's footer names the start entry, so which file (if any)
     // resolves keys the output; its content does not.
     if kind == "route-tree" {
         if let Some(entry) = crate::start_host::app_start_entry(root) {
-            extra.extend_from_slice(entry.to_string_lossy().as_bytes());
+            extra.extend_from_slice(from_root(&entry.to_string_lossy()).as_bytes());
         }
         extra.push(0);
     }
     let mut env: Vec<&(String, String)> = env.iter().collect();
     env.sort();
     for (k, v) in env {
-        for part in [k, v] {
+        for part in [k.as_str(), &from_root(v)] {
             extra.extend_from_slice(part.as_bytes());
             extra.push(0);
         }
