@@ -2884,10 +2884,15 @@ impl HostCore {
         } else if msg.get("ojResyncDone").is_some() {
             // An enqueued resync actually ran; see resync_done.
             self.resync_done.send_modify(|c| *c += 1);
-        } else if msg.get("ojInitProgress").is_some() {
+        } else if let Some(stage) = msg.get("ojInitProgress") {
             // Real init milestone: wedge evidence is stale, the stall monitor re-arms.
             self.init_progress_seen.send_modify(|c| *c += 1);
             let _ = self.init_failed.send_replace(false);
+            // The host's boot step by step, among the dev server's phase
+            // lines: which import or which plugin's hook a slow boot sat in.
+            if let Some(stage) = stage.as_str() {
+                crate::boot_phase(&format!("plugin host init: {stage}"));
+            }
         } else if let Some(ev) = msg.get("ojServer") {
             if matches!(
                 ev.get("action").and_then(|a| a.as_str()),
