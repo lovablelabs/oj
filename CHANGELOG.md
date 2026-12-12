@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `oj dev` runs `configureServer` for a plugin whose `applyToEnvironment` leaves it out of the client environment, as Vite does (it runs the hook over the top-level plugins, before any environment picks its own), so a server plugin applied to `ssr` only, such as Astro's `astro:server`, registers its middleware. A plugin that an `applyToEnvironment` returns still has its `configureServer` ignored.
+- `oj dev` runs `configureServer` for a plugin whose `applyToEnvironment` leaves it out of the client environment, as Vite does (it runs the hook over the top-level plugins, before any environment picks its own), so a server plugin applied to `ssr` only, such as Astro's `astro:server`, registers its middleware.
+- `oj dev` no longer runs `configureServer` on a plugin an `applyToEnvironment` returns. Vite never does (such a plugin is in an environment's list, not the top-level one, and Vite warns that the hook is ignored); oj printed the same warning and ran the hook anyway.
 
 ## [0.5.13] - 2026-12-11
 
