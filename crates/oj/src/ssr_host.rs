@@ -716,7 +716,7 @@ mod tests {
         let before = graph.version_of(entry);
         let watch = file.display().to_string();
         graph.record_watch_files(entry, &HashMap::from([(watch.clone(), mtime_of(&watch))]));
-        graph.invalidate_for(&[file.clone()]);
+        graph.invalidate_for(std::slice::from_ref(&file));
         assert!(
             graph.version_of(entry) > before,
             "the importer kept its version"
