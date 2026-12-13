@@ -60,6 +60,12 @@ pub(crate) struct StartConfig {
     /// Tag every JSX element of an app module with its source in the dev
     /// client bundle (see `oj_compiler::source_tags`).
     pub source_tags: Option<std::sync::Arc<oj_compiler::source_tags::SourceTags>>,
+    /// Start's import protection where a dev server checks the imports
+    /// itself (`oj_server::import_protection`): what a dev bundle on no
+    /// plugin host checks with, the same object as the server render's (one
+    /// on the dev server's host shares the host's). None for a build, whose
+    /// host runs Start's plugin.
+    pub import_protection: Option<std::sync::Arc<oj_server::import_protection::ImportProtection>>,
     /// The runtime the bundles run on (see `oj_server::rolldown_runtime`).
     pub rolldown: tokio::runtime::Handle,
 }

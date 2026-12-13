@@ -2264,6 +2264,17 @@ async function hasEditorHmrGate(raw) {
   }
 }
 
+// Whether the config lists @vitejs/plugin-react (its refresh plugin): a Start
+// dev bundle on no plugin host wires Fast Refresh itself.
+async function hasReactRefresh(raw) {
+  if (!raw) return false;
+  try {
+    return (await flattenPlugins(raw.plugins)).some((p) => p?.name === "vite:react-refresh");
+  } catch {
+    return false;
+  }
+}
+
 // What the config's source-tags plugin (native-plugins.mjs) ignores, in a
 // development serve (its `apply`): whether a file that uses react-three-fiber
 // is left alone, asked by running its transform on such a file (an editor's
@@ -2607,6 +2618,7 @@ async function extractValues(input) {
         stylex: await stylexPlugin(raw),
         editorHmrGate: await hasEditorHmrGate(raw),
         sourceTags: await sourceTagsOf(raw),
+        reactRefresh: await hasReactRefresh(raw),
       };
     };
     const out = await valuesOf(c);

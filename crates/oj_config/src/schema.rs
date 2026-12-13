@@ -97,6 +97,11 @@ pub struct OjConfig {
     /// (oj_compiler's source_tags).
     #[serde(skip)]
     pub vite_source_tags: Option<SourceTagsFact>,
+    /// The config lists `@vitejs/plugin-react` (its `vite:react-refresh`
+    /// plugin), from extraction (not a config key): a Start dev bundle on
+    /// no plugin host wires React Fast Refresh on its own.
+    #[serde(skip)]
+    pub vite_react_refresh: bool,
 }
 
 /// What a config's source-tags plugin was asked (native-plugins.mjs

@@ -837,6 +837,18 @@ impl DevBundler {
     /// The client environment's plugin host, spawned here when no bundle ran
     /// yet (one restored from cache): a page's `<link>` still goes through
     /// the client plugins.
+    /// The facts the bundle reads off its host, or off the config oj read
+    /// when it runs on none.
+    fn facts_of<'a>(
+        &self,
+        host: Option<&'a BundleHost>,
+    ) -> std::borrow::Cow<'a, super::facts::Facts> {
+        match host {
+            Some(h) => std::borrow::Cow::Borrowed(&h.facts),
+            None => std::borrow::Cow::Owned(super::facts::Facts::native(&self.start.config)),
+        }
+    }
+
     pub(crate) async fn plugin_host(&self) -> Option<Arc<oj_server::plugins::PluginHost>> {
         self.host()
             .await
@@ -972,7 +984,7 @@ impl DevBundler {
         let Ok(host) = self.host().await else {
             return false;
         };
-        let hot = self.hot_bundle() && host.is_none_or(|h| h.facts.server_hmr);
+        let hot = self.hot_bundle() && self.facts_of(host).server_hmr;
         let host_engine = match host {
             // A host found dead is respawned by the run, not by this
             // question, and its engine is then another.
@@ -1000,7 +1012,8 @@ impl DevBundler {
         // client (`NODE_ENV=production oj dev`) or `server.hmr: false`, nor
         // under the editor's full-reload HMR gate (every edit reloads there,
         // so pages never take a patch). A granular gate stays hot.
-        let hot = self.hot_bundle() && host.is_none_or(|h| h.facts.server_hmr);
+        let facts = self.facts_of(host);
+        let hot = self.hot_bundle() && facts.server_hmr;
         let epoch = self.style_epoch();
         // A style input moved: CSS modules and preprocessor sheets the
         // engine compiled predate the epoch, and a partial is no module of
@@ -1080,9 +1093,7 @@ impl DevBundler {
                 &start.root,
                 &start.rolldown,
                 runtime,
-                host.map_or(Some(&serde_json::Value::Null), |h| {
-                    h.facts.server_watch.as_ref()
-                }),
+                facts.server_watch.as_ref(),
                 epoch,
                 Arc::clone(&self.hot),
                 declared,
@@ -1189,11 +1200,12 @@ impl DevBundler {
     /// refresh transform and the wrapper (see `refresh`).
     fn parts(&self, host: Option<&BundleHost>, hot: bool) -> Result<SessionParts, BundleError> {
         let start = &self.start;
+        let facts = self.facts_of(host);
         let emit = Arc::new(EmitState::new(start.root.clone()));
         let css_urls = Arc::new(Mutex::new(super::assets::LinkedSheets::default()));
         let glob_scopes = Arc::new(Mutex::new(Vec::new()));
         let styles = Arc::new(DevStyleState::default());
-        let refresh = hot && host.is_some_and(|h| h.facts.react_refresh);
+        let refresh = hot && facts.react_refresh;
         let entry = start.cache.join("client-entry.tsx");
         // First, so each module's file is noted before anything reads it; a
         // bundle that starts over loads every module again.
@@ -1219,18 +1231,22 @@ impl DevBundler {
         plugins.push(Pluginable::new_shared(
             super::route_tree::ClientRouteTree::new(start),
         ));
+        if !facts.alias.is_empty() {
+            plugins.push(Pluginable::new_shared(AppAliasPlugin {
+                entries: facts.alias.clone(),
+            }));
+        }
+        // Start's import protection: the dev host's, else the dev server's
+        // own for a bundle on no host.
+        if let Some(ip) = host
+            .and_then(|h| h.host.import_protection())
+            .or_else(|| start.import_protection.clone())
+        {
+            plugins.push(Pluginable::new_shared(
+                super::import_protection::ImportProtectionPlugin(ip),
+            ));
+        }
         if let Some(h) = host {
-            if !h.facts.alias.is_empty() {
-                plugins.push(Pluginable::new_shared(AppAliasPlugin {
-                    entries: h.facts.alias.clone(),
-                }));
-            }
-
-            if let Some(ip) = h.host.import_protection() {
-                plugins.push(Pluginable::new_shared(
-                    super::import_protection::ImportProtectionPlugin(ip),
-                ));
-            }
             let host_plugin = StartHostPlugin::new(
                 Arc::clone(&h.host),
                 h.ctx.clone(),
@@ -1290,7 +1306,7 @@ impl DevBundler {
             StartCodePlugin::new(&start.root, CodeTarget::Client)
                 .with_route_tree(start.route_tree())
                 .with_groupings(start.split_groupings())
-                .with_alias(host.map(|h| h.facts.alias.clone()).unwrap_or_default())
+                .with_alias(facts.alias.clone())
                 .compiled_in_host(host.is_some())
                 .recording_globs(Arc::clone(&glob_scopes)),
         ));
@@ -2050,6 +2066,7 @@ pub(crate) mod tests {
             base: "/".into(),
             stylex: None,
             source_tags: None,
+            import_protection: None,
             rolldown: test_runtime(),
         }
     }

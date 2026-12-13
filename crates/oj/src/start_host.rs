@@ -640,6 +640,10 @@ pub struct StartHost {
     /// The splitter's configured groupings (`codeSplittingOptions.
     /// defaultBehavior`); None for its default.
     groupings: Option<oj_compiler::route_split::Groupings>,
+    /// Start's import protection for a dev server on no plugin host (the
+    /// client bundle's too, see `StartConfig::import_protection`); one with
+    /// a host checks with the host's.
+    import_protection: Option<Arc<ImportProtection>>,
 }
 
 impl StartHost {
@@ -654,9 +658,11 @@ impl StartHost {
         entries: &crate::start_bundle::StartEntries,
         route_tree: PathBuf,
         groupings: Option<oj_compiler::route_split::Groupings>,
+        import_protection: Option<Arc<ImportProtection>>,
     ) -> Arc<StartHost> {
         let aliases = framework_aliases(cache, entries);
         Arc::new(StartHost {
+            import_protection,
             bridge,
             root,
             public_dir,
@@ -694,9 +700,13 @@ impl StartHost {
     }
 
     /// Start's import protection, where oj checks imports itself: the one
-    /// the dev server's plugin host carries, which the client bundle shares.
+    /// the dev server's plugin host carries, or the dev server's own on no
+    /// host; the client bundle shares either.
     async fn import_protection(&self) -> Option<Arc<ImportProtection>> {
-        self.bridge.plugin_host().await?.import_protection()
+        match self.bridge.plugin_host().await {
+            Some(host) => host.import_protection(),
+            None => self.import_protection.clone(),
+        }
     }
 
     /// Import protection forgets what it learned about each changed file,
@@ -1675,6 +1685,7 @@ impl StartEngine {
         entries: &crate::start_bundle::StartEntries,
         route_tree: PathBuf,
         groupings: Option<oj_compiler::route_split::Groupings>,
+        import_protection: Option<Arc<ImportProtection>>,
     ) -> anyhow::Result<StartEngine> {
         let bootstrap = cache.join("start-bootstrap.mjs");
         std::fs::write(&bootstrap, START_BOOTSTRAP_JS)?;
@@ -1688,6 +1699,7 @@ impl StartEngine {
             entries,
             route_tree,
             groupings,
+            import_protection,
         );
         let engine = spawn_engine(&root, &host)?;
         Ok(StartEngine {

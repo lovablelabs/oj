@@ -97,6 +97,9 @@ pub struct ViteValues {
     /// lovable-tagger's), and what it ignores (`sourceTags`): oj tags the
     /// elements itself in a serve.
     pub source_tags: Option<oj_config::SourceTagsFact>,
+    /// The config lists `@vitejs/plugin-react` (`reactRefresh`): a Start dev
+    /// bundle on no plugin host wires Fast Refresh itself.
+    pub react_refresh: bool,
     /// The routes directory, route tree and options TanStack Start's router
     /// generator ran with (`startRouter`).
     pub start_router: Option<oj_config::StartRouterPaths>,
@@ -1394,6 +1397,10 @@ pub(crate) fn parse_vite_values(json: &serde_json::Value) -> ViteValues {
             .get("sourceTags")
             .filter(|v| v.is_object())
             .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        react_refresh: json
+            .get("reactRefresh")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         start_router: json.get("startRouter").and_then(|v| {
             Some(oj_config::StartRouterPaths {
                 routes_directory: v.get("routesDirectory")?.as_str()?.into(),
@@ -1526,6 +1533,7 @@ pub(crate) fn merge_vite_values(config: &mut oj_config::OjConfig, v: ViteValues)
     }
     config.vite_stylex = v.stylex;
     config.vite_source_tags = v.source_tags;
+    config.vite_react_refresh = v.react_refresh;
     config.vite_start_router = v.start_router;
     config.vite_start_import_protection = v.start_import_protection;
     if config.base.is_none() {

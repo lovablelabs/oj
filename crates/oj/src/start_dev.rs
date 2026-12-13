@@ -489,8 +489,14 @@ pub async fn start_dev(
     };
     resolver.await??;
     oj_server::boot_phase("resolver ready");
+    // Start's import protection where oj checks the imports itself: one
+    // object for the client bundle and the server render, as the plugin
+    // host's is when one runs (a dev server on no host has only this one).
+    let import_protection;
     let bundler = {
         let inputs = script_inputs(oj_env::get(), &root, config_file.as_deref(), "serve", &mode)?;
+        import_protection =
+            oj_server::import_protection::ImportProtection::for_dev(&root, &inputs.config);
         let start = crate::start_bundle::StartConfig {
             base: crate::start_bundle::normalize_base(inputs.config.base.as_deref()),
             root: root.clone(),
@@ -512,6 +518,7 @@ pub async fn start_dev(
                     .is_some_and(|fact| fact.ignore_react_three);
                 Arc::new(tags)
             }),
+            import_protection: import_protection.clone(),
             config: inputs.config,
             app_env: inputs.app_env,
             rolldown,
@@ -642,6 +649,7 @@ pub async fn start_dev(
             &crate::start_bundle::StartEntries::resolve(&config, &root),
             oj_config::start_route_tree(&config, &root),
             crate::start_bundle::route_tree::configured_groupings(&config),
+            import_protection,
         )?);
         (engine, public_dir, oj_config::html_csp_nonce(&config))
     };
@@ -3007,6 +3015,7 @@ pub async fn start_build(
         stylex: oj_server::stylex::plugin_for(&root, &config, "build")
             .map_err(|e| anyhow::anyhow!(e))?,
         source_tags: None,
+        import_protection: None,
         config,
         app_env,
         rolldown,

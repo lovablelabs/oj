@@ -5,8 +5,10 @@
 //! package's `defineConfig()` (oj_server's static_start_config) instead of
 //! evaluating it with Vite on a JS engine. Its output must equal the
 //! engine's, field for field, or a boot without an engine serves a different
-//! config. Runs against e2e/fixtures/start-config-package's install (`npm
-//! ci` there); skips without it unless `OJ_REQUIRE_FIXTURES` is set.
+//! config; but for what the reader knows of the pinned packages and the
+//! engine cannot ([`reader_facts`]). Runs against
+//! e2e/fixtures/start-config-package's install (`npm ci` there); skips
+//! without it unless `OJ_REQUIRE_FIXTURES` is set.
 //!
 //! The env the config reads (the sandbox flags, the Supabase vars, a shell
 //! `VITE_` var) is a process-wide snapshot to oj, so each shape runs in a
@@ -160,6 +162,53 @@ fn both(root: &Path, vite: &Path) -> (Option<serde_json::Value>, serde_json::Val
     )
 }
 
+/// What the reader says that the engine's evaluation cannot: that a dev
+/// server does every listed plugin's work itself (`activePlugins` 0, where
+/// the engine counts the plugins a host would run), and a sandbox's Supabase
+/// values as the ssr environment's define (the engine lists the plugin that
+/// rewrites the reads). Taken off the reader's output, so the rest compares
+/// field for field, and returned to be checked on their own: the reader's
+/// count and define.
+fn reader_facts(
+    read: &mut serde_json::Value,
+    evaluated: &serde_json::Value,
+) -> (u64, serde_json::Value) {
+    let active = read["activePlugins"]
+        .as_u64()
+        .expect("the reader counts the plugins");
+    read["activePlugins"] = evaluated["activePlugins"].clone();
+    let define = read["environments"]["ssr"]
+        .as_object_mut()
+        .and_then(|ssr| ssr.remove("define"))
+        .unwrap_or(serde_json::Value::Null);
+    (active, define)
+}
+
+/// The ssr define the reader writes for the Supabase values this process's
+/// env sets (a sandbox's), as JSON text each.
+fn supabase_define(sandbox: bool) -> serde_json::Value {
+    let mut define = serde_json::Map::new();
+    if sandbox {
+        for (browser, server) in [
+            ("VITE_SUPABASE_URL", "SUPABASE_URL"),
+            ("VITE_SUPABASE_PUBLISHABLE_KEY", "SUPABASE_PUBLISHABLE_KEY"),
+            ("VITE_SUPABASE_ANON_KEY", "SUPABASE_ANON_KEY"),
+        ] {
+            if let Some(value) = std::env::var(server).ok().filter(|v| !v.is_empty()) {
+                define.insert(
+                    format!("import.meta.env.{browser}"),
+                    serde_json::Value::String(serde_json::to_string(&value).unwrap()),
+                );
+            }
+        }
+    }
+    if define.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::Value::Object(define)
+    }
+}
+
 /// The engine's output without what it records for the cache.
 fn strip(mut evaluated: serde_json::Value) -> serde_json::Value {
     let fields = evaluated.as_object_mut().unwrap();
@@ -182,7 +231,7 @@ fn the_fixture_app_read_in_rust_equals_the_engine_evaluation() {
     };
     engine_via_subprocess();
     let (read, evaluated) = both(&fixture, &fixture.join("vite.config.ts"));
-    let read = read.unwrap_or_else(|| {
+    let mut read = read.unwrap_or_else(|| {
         panic!(
             "Rust declines the fixture's config: {}",
             oj_server::plugins::static_extraction_declined(
@@ -192,8 +241,15 @@ fn the_fixture_app_read_in_rust_equals_the_engine_evaluation() {
             .unwrap_or_default()
         )
     });
+    let (active, define) = reader_facts(&mut read, &evaluated);
     assert_eq!(read, evaluated);
     assert_eq!(evaluated["activePlugins"], 42);
+    assert_eq!(active, 0, "the dev server does every plugin's work itself");
+    assert_eq!(define, serde_json::Value::Null);
+    assert_eq!(
+        evaluated["reactRefresh"], true,
+        "the package's plugin-react"
+    );
     assert_eq!(
         evaluated["sourceTags"]["ignoreReactThree"], true,
         "the package's source-tags plugin is oj's, with its react-three ignore"
@@ -489,12 +545,13 @@ fn shape_case() {
         None => ("2.31.0", shape.as_str()),
     };
     let (read, evaluated) = both(&root, &vite);
-    let read = read.unwrap_or_else(|| {
+    let mut read = read.unwrap_or_else(|| {
         panic!(
             "Rust declines the config: {}",
             oj_server::plugins::static_extraction_declined(&root, &vite).unwrap_or_default()
         )
     });
+    let (active, define) = reader_facts(&mut read, &evaluated);
     assert_eq!(read, evaluated, "shape {shape}");
     let plugins = match (version, env) {
         // No marker: the same under every version.
@@ -527,6 +584,16 @@ fn shape_case() {
     };
     let sandbox = env.starts_with("sandbox");
     assert_eq!(evaluated["activePlugins"], plugins, "shape {shape}");
+    // The reader: no host at all, unless a sandbox's dev-server bridge is
+    // still the package's (the env does not say the dev server carries it).
+    let bridge_native = std::env::var("LOVABLE_DEV_SERVER_BRIDGE").as_deref() == Ok("native");
+    let host_kept = sandbox && !bridge_native;
+    assert_eq!(
+        active,
+        if host_kept { plugins } else { 0 },
+        "the reader's count, shape {shape}"
+    );
+    assert_eq!(define, supabase_define(sandbox), "shape {shape}");
     assert_eq!(evaluated["editorHmrGate"], sandbox, "shape {shape}");
     assert_eq!(
         evaluated["serverFlags"]["strictPort"], sandbox,
@@ -572,13 +639,15 @@ fn the_entry_files_present_decide_the_aliases_like_start() {
     // A directory of an entry's name is passed over, as Node's resolution refuses it.
     std::fs::create_dir(root.join("src/router")).unwrap();
     let (read, evaluated) = both(&root, &vite);
-    let read = read.unwrap_or_else(|| {
+    let mut read = read.unwrap_or_else(|| {
         panic!(
             "Rust declines the config: {}",
             oj_server::plugins::static_extraction_declined(&root, &vite).unwrap_or_default()
         )
     });
+    let (active, define) = reader_facts(&mut read, &evaluated);
     assert_eq!(read, evaluated);
+    assert_eq!((active, define), (0, serde_json::Value::Null));
     let alias = &evaluated["alias"];
     assert_eq!(
         alias["virtual:tanstack-start-client-entry"],

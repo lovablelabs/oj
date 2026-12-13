@@ -2226,14 +2226,22 @@ impl DevServer {
                 .and_then(|b| b.assets_inline_limit_envs.as_ref())
                 .and_then(|e| e.as_object())
                 .is_some_and(|e| e.values().any(|v| v == "fn"));
+        // TanStack Start owns its module graph and SSR; oj runs the plugin host only
+        // for configureServer middleware, in start mode so lifecycle hooks are tolerated.
+        let is_start = is_tanstack_start_app(&root);
+        let import_protection = is_start
+            .then(|| import_protection::ImportProtection::for_dev(&root, &config))
+            .flatten();
         // Every plugin the config declares is one oj does natively (its
-        // React plugin, say): no host, and the prewarmed engine goes.
+        // React plugin, say; a Start app's whole list, once oj checks its
+        // imports itself): no host, and the prewarmed engine goes.
         let (plugin_file, prewarm) = match plugin_file {
             Some(f)
                 if f.format == PluginsFormat::Vite
                     && config.vite_active_plugins == Some(0)
                     && !proxy_needs_host
-                    && !inline_limit_fn =>
+                    && !inline_limit_fn
+                    && (!is_start || import_protection.is_some()) =>
             {
                 println!("  plugins: {} (none active; served natively)", f.label);
                 (None, None)
@@ -2267,12 +2275,6 @@ impl DevServer {
         let host = resolve_host(self.host.as_deref().or(server_cfg.host.as_deref()));
         let proxy = proxy_table(&server_cfg);
 
-        // TanStack Start owns its module graph and SSR; oj runs the plugin host only
-        // for configureServer middleware, in start mode so lifecycle hooks are tolerated.
-        let is_start = is_tanstack_start_app(&root);
-        let import_protection = is_start
-            .then(|| import_protection::ImportProtection::for_dev(&root, &config))
-            .flatten();
         let payload = plugin_host_payload(
             &root,
             &config,

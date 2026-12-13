@@ -3,7 +3,10 @@
 
 //! A Start dev server's plugin host loads Start's plugins by name, not the
 //! package: with the config package fixture (e2e/fixtures/start-config-package,
-//! read in Rust, its import protection checked by oj), the host stands in for
+//! read in Rust, its import protection checked by oj) and a host to run (the
+//! app depends on a devtools client package, whose modules the config's
+//! devtools plugins transform; without one the server boots with no host at
+//! all, see start_without_host), the host stands in for
 //! `@tanstack/react-start/plugin/vite`, still lists Start's plugins by name
 //! (its compile phases and its environment containers go by them), and the
 //! app serves, renders and splits its routes as before. Skips without the
@@ -19,6 +22,13 @@ fn the_host_stands_in_for_the_start_plugin_package_and_the_app_serves() {
     let Some(root) = config_package_app("stand-in") else {
         return;
     };
+    // The devtools client package among the dependencies keeps the host
+    // (the package need not be installed: nothing imports it).
+    let package = root.join("package.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&package).unwrap()).unwrap();
+    manifest["dependencies"]["@tanstack/react-devtools"] = "0.9.0".into();
+    std::fs::write(&package, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
     let server = Server::oj_dev_with(&root, &[("DEBUG", "oj:boot")]);
     let (status, html) = server.request("GET", "/", &[]);
     assert_eq!(status, 200, "{html}\n{}", server.output());

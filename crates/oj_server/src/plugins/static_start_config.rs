@@ -118,14 +118,15 @@ struct LeavesOut {
     assets_proxy: bool,
 }
 
-/// The plugins the config lists that oj runs on a host (vite-extract.mjs
+/// The plugins the config lists that a host would run (vite-extract.mjs
 /// `activePluginCount`: the flattened list less oj's native stand-ins, the
 /// devtools source-tags plugin among them), outside a sandbox, the assets
 /// proxy among them, and the two the sandbox adds (its linked-dependencies
 /// and dev-server-bridge plugins; its HMR gate is oj's native one). The
 /// sandbox's Supabase env plugin is one more; the assets proxy and the
-/// bridge are each one fewer when the package leaves it out
-/// ([`plugin_count`]).
+/// bridge are each one fewer when the package leaves it out. What a host
+/// runs when one runs at all: a dev server does the work of every one of
+/// them itself where it can ([`plugin_count`], [`all_native`]).
 const ACTIVE_PLUGINS: u64 = 42;
 const SANDBOX_PLUGINS: u64 = 2;
 
@@ -334,19 +335,25 @@ pub(crate) fn read_source(
         .ok_or_else(malformed)?
         .insert("version".into(), Value::String(START_PLUGIN_CORE.into()));
 
-    let supabase = sandbox
-        && [
-            "SUPABASE_URL",
-            "SUPABASE_PUBLISHABLE_KEY",
-            "SUPABASE_ANON_KEY",
-        ]
-        .into_iter()
-        .any(|key| env.var(key).is_some_and(|v| !v.is_empty()));
+    // The sandbox's Supabase plugin, as the ssr environment's define.
+    let supabase = supabase_ssr_define(sandbox, |key| env.var(key));
+    if !supabase.is_empty() {
+        fields
+            .get_mut("environments")
+            .and_then(|environments| environments.get_mut("ssr"))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(malformed)?
+            .insert("define".into(), Value::Object(supabase.clone()));
+    }
     fields.insert(
         "activePlugins".into(),
-        Value::from(plugin_count(sandbox, supabase, leaves_out, |key| {
-            env.var(key)
-        })),
+        Value::from(plugin_count(
+            sandbox,
+            !supabase.is_empty(),
+            leaves_out,
+            devtools_dependency(root),
+            |key| env.var(key),
+        )),
     );
     // The package's `/devtools-vite` injectSource is oj's own tagging
     // (vite-extract.mjs `sourceTagsOf`); its ignore reads each file for react-three.
@@ -354,6 +361,8 @@ pub(crate) fn read_source(
         "sourceTags".into(),
         serde_json::json!({ "ignoreReactThree": true }),
     );
+    // The package's plugin-react.
+    fields.insert("reactRefresh".into(), Value::Bool(true));
     fields.insert("editorHmrGate".into(), Value::Bool(sandbox));
     let ignored = || strings(SANDBOX_WATCH_IGNORED);
     fields.insert(
@@ -414,16 +423,21 @@ fn is_sandbox<'a>(var: impl Fn(&str) -> Option<&'a str>) -> bool {
         || var("DEV_SERVER__PROJECT_PATH").is_some_and(|v| !v.is_empty())
 }
 
-/// How many of the config's plugins the host runs: the list's, less the
-/// assets proxy and (in a sandbox) the dev-server bridge when the package
-/// leaves each out for a dev server that carries it, plus the sandbox's two
-/// and its Supabase plugin.
+/// How many of the config's plugins the host runs: none when the dev
+/// server does every plugin's work itself ([`all_native`]); else the
+/// list's, less the assets proxy and (in a sandbox) the dev-server bridge
+/// when the package leaves each out for a dev server that carries it, plus
+/// the sandbox's two and its Supabase plugin.
 fn plugin_count<'a>(
     sandbox: bool,
     supabase: bool,
     leaves_out: LeavesOut,
+    devtools: bool,
     var: impl Fn(&str) -> Option<&'a str>,
 ) -> u64 {
+    if all_native(sandbox, devtools, &var) {
+        return 0;
+    }
     let carried = |key| var(key) == Some("native");
     let mut plugins = ACTIVE_PLUGINS;
     if leaves_out.assets_proxy && carried("LOVABLE_ASSETS_PROXY") {
@@ -439,6 +453,88 @@ fn plugin_count<'a>(
         plugins += 1;
     }
     plugins
+}
+
+/// Whether a dev server over this config does every listed plugin's work
+/// itself, so that no plugin host starts. Start's plugins: oj checks the
+/// imports (`startImportProtection`), splits the routes, generates the
+/// route tree, bundles the client and renders the documents itself.
+/// plugin-react, Tailwind, tsconfig paths and the devtools' source tags
+/// (`sourceTags`): native. The devtools' other plugins do nothing with the
+/// event bus off, but for the transform that writes the bus's address into
+/// the devtools client packages: an app that depends on one keeps its host
+/// (`devtools`, [`devtools_dependency`]). The package's two error loggers
+/// patch a server-fn handler line this Start no longer has and wrap a
+/// middleware oj's own SSR responses never pass. The assets proxy is oj's
+/// preview assets (`LOVABLE_PREVIEW_HOST`). A sandbox's linked dependencies
+/// are in `server.fs.allow` ([`linked_dependencies`]), its HMR gate is
+/// native (`editorHmrGate`), its Supabase values are the ssr environment's
+/// define ([`supabase_ssr_define`]), and its dev-server bridge is the dev
+/// server's own when the env says so, as the package reads it.
+fn all_native<'a>(sandbox: bool, devtools: bool, var: &impl Fn(&str) -> Option<&'a str>) -> bool {
+    !devtools && (!sandbox || var("LOVABLE_DEV_SERVER_BRIDGE") == Some("native"))
+}
+
+/// The `SUPABASE_*` values a sandbox sets, under the `VITE_SUPABASE_*` key
+/// a server module reads each by (the package's serverSupabaseEnv).
+const SUPABASE_ENV: [(&str, &str); 3] = [
+    ("VITE_SUPABASE_URL", "SUPABASE_URL"),
+    ("VITE_SUPABASE_PUBLISHABLE_KEY", "SUPABASE_PUBLISHABLE_KEY"),
+    ("VITE_SUPABASE_ANON_KEY", "SUPABASE_ANON_KEY"),
+];
+
+/// The sandbox's Supabase env plugin as the ssr environment's `define`:
+/// `import.meta.env.VITE_SUPABASE_URL` in a server module is the sandbox's
+/// `SUPABASE_URL`, and so on for each value set. The plugin rewrites those
+/// reads in the server consumer's app modules by a transform; the define
+/// reaches the same reads in every SSR compile, with no host to run it.
+/// Empty outside a sandbox and with no value set, when the package lists no
+/// such plugin.
+fn supabase_ssr_define<'a>(
+    sandbox: bool,
+    var: impl Fn(&str) -> Option<&'a str>,
+) -> Map<String, Value> {
+    let mut define = Map::new();
+    if !sandbox {
+        return define;
+    }
+    for (browser, server) in SUPABASE_ENV {
+        if let Some(value) = var(server).filter(|v| !v.is_empty()) {
+            define.insert(
+                format!("import.meta.env.{browser}"),
+                Value::String(json_text(value)),
+            );
+        }
+    }
+    define
+}
+
+/// Whether the app depends on a TanStack devtools client package: the
+/// config package's devtools plugins write the event bus's address into
+/// those packages' modules by a transform, which takes a host. The
+/// package's own `@tanstack/devtools-vite` and its bundler core are the
+/// plugin's side, not the app's.
+fn devtools_dependency(root: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(root.join("package.json")) else {
+        return false;
+    };
+    let Ok(json) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    ["dependencies", "devDependencies", "optionalDependencies"]
+        .into_iter()
+        .filter_map(|field| json.get(field)?.as_object())
+        .flat_map(|dependencies| dependencies.keys())
+        .any(|name| devtools_client_package(name))
+}
+
+/// See [`devtools_dependency`].
+fn devtools_client_package(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("@tanstack/") else {
+        return false;
+    };
+    rest == "event-bus"
+        || rest.contains("devtools") && !matches!(rest, "devtools-vite" | "devtools-bundler-core")
 }
 
 /// `JSON.stringify` of a string, as the config writes each define.
@@ -837,9 +933,10 @@ fn entry_name(name: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        applies, escape_glob_path, is_sandbox, plugin_count, read_config, LeavesOut, Packages,
-        CONFIG_PACKAGE, CONFIG_PACKAGE_VERSIONS, DEVTOOLS_VITE, PLUGIN_REACT, REACT_START,
-        ROUTER_GENERATOR, ROUTER_PLUGIN, START_PLUGIN_CORE, TAILWIND_VITE, TSCONFIG_PATHS, VITE,
+        applies, devtools_client_package, devtools_dependency, escape_glob_path, is_sandbox,
+        plugin_count, read_config, supabase_ssr_define, LeavesOut, Packages, CONFIG_PACKAGE,
+        CONFIG_PACKAGE_VERSIONS, DEVTOOLS_VITE, PLUGIN_REACT, REACT_START, ROUTER_GENERATOR,
+        ROUTER_PLUGIN, START_PLUGIN_CORE, TAILWIND_VITE, TSCONFIG_PATHS, VITE,
     };
     use std::path::Path;
 
@@ -1015,6 +1112,8 @@ mod tests {
     }
 
     #[test]
+    /// The count a host runs, for an app that keeps one (a devtools client
+    /// package among its dependencies).
     fn the_plugin_count_follows_what_the_package_leaves_out() {
         let vars = |set: &'static [(&'static str, &'static str)]| {
             move |key: &str| set.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
@@ -1037,29 +1136,30 @@ mod tests {
         ];
 
         // Without the markers every version lists the same plugins.
-        assert_eq!(plugin_count(false, false, none, vars(&[])), 42);
-        assert_eq!(plugin_count(false, false, both, vars(&[])), 42);
-        assert_eq!(plugin_count(true, false, both, vars(&[])), 44);
-        assert_eq!(plugin_count(true, true, both, vars(&[])), 45);
+        assert_eq!(plugin_count(false, false, none, true, vars(&[])), 42);
+        assert_eq!(plugin_count(false, false, both, true, vars(&[])), 42);
+        assert_eq!(plugin_count(true, false, both, true, vars(&[])), 44);
+        assert_eq!(plugin_count(true, true, both, true, vars(&[])), 45);
 
         // A version before the markers lists the plugins whatever they say.
-        assert_eq!(plugin_count(true, false, none, vars(native)), 44);
+        assert_eq!(plugin_count(true, false, none, true, vars(native)), 44);
         // 2.29.0 leaves the bridge out, the assets proxy stays.
         assert_eq!(
-            plugin_count(true, false, version("2.29.0"), vars(native)),
+            plugin_count(true, false, version("2.29.0"), true, vars(native)),
             43
         );
         // 2.30.0 leaves both out; the bridge is a sandbox plugin, the assets
         // proxy is listed in every serve.
-        assert_eq!(plugin_count(true, false, both, vars(native)), 42);
-        assert_eq!(plugin_count(true, true, both, vars(native)), 43);
-        assert_eq!(plugin_count(false, false, both, vars(native)), 41);
+        assert_eq!(plugin_count(true, false, both, true, vars(native)), 42);
+        assert_eq!(plugin_count(true, true, both, true, vars(native)), 43);
+        assert_eq!(plugin_count(false, false, both, true, vars(native)), 41);
         // The assets proxy alone, inside a sandbox: the bridge stays.
         assert_eq!(
             plugin_count(
                 true,
                 false,
                 both,
+                true,
                 vars(&[("LOVABLE_ASSETS_PROXY", "native")])
             ),
             43
@@ -1067,7 +1167,7 @@ mod tests {
         // 2.29.0 outside a sandbox: no bridge to leave out, the assets
         // proxy not yet.
         assert_eq!(
-            plugin_count(false, false, version("2.29.0"), vars(native)),
+            plugin_count(false, false, version("2.29.0"), true, vars(native)),
             42
         );
         assert_eq!(
@@ -1075,6 +1175,7 @@ mod tests {
                 true,
                 false,
                 both,
+                true,
                 vars(&[("LOVABLE_DEV_SERVER_BRIDGE", "native")])
             ),
             43
@@ -1085,10 +1186,132 @@ mod tests {
                 true,
                 false,
                 both,
+                true,
                 vars(&[("LOVABLE_DEV_SERVER_BRIDGE", "1")])
             ),
             44
         );
+    }
+
+    #[test]
+    fn no_plugin_runs_on_a_host_when_the_dev_server_does_every_plugins_work() {
+        let vars = |set: &'static [(&'static str, &'static str)]| {
+            move |key: &str| set.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+        };
+        let (none, both) = (leaves_out("2.28.0"), leaves_out("2.30.0"));
+        let native = &[
+            ("LOVABLE_DEV_SERVER_BRIDGE", "native"),
+            ("LOVABLE_ASSETS_PROXY", "native"),
+        ];
+        // Outside a sandbox, whatever the env and the package version say.
+        assert_eq!(plugin_count(false, false, none, false, vars(&[])), 0);
+        assert_eq!(plugin_count(false, false, both, false, vars(native)), 0);
+        // A sandbox's dev-server bridge is the package's until the env says
+        // the dev server carries it, whatever the package version (the
+        // package of a version before the marker lists its own too, which a
+        // host would run beside the dev server's).
+        assert_eq!(plugin_count(true, false, both, false, vars(&[])), 44);
+        assert_eq!(plugin_count(true, true, both, false, vars(&[])), 45);
+        assert_eq!(
+            plugin_count(
+                true,
+                true,
+                both,
+                false,
+                vars(&[("LOVABLE_ASSETS_PROXY", "native")])
+            ),
+            44
+        );
+        assert_eq!(
+            plugin_count(
+                true,
+                false,
+                both,
+                false,
+                vars(&[("LOVABLE_DEV_SERVER_BRIDGE", "native")])
+            ),
+            0
+        );
+        assert_eq!(plugin_count(true, true, none, false, vars(native)), 0);
+        assert_eq!(
+            plugin_count(
+                true,
+                false,
+                both,
+                false,
+                vars(&[("LOVABLE_DEV_SERVER_BRIDGE", "1")])
+            ),
+            44
+        );
+        // A devtools client package in the app keeps the host.
+        assert_eq!(plugin_count(false, false, none, true, vars(&[])), 42);
+        assert_eq!(plugin_count(true, true, both, true, vars(native)), 43);
+    }
+
+    #[test]
+    fn the_sandboxes_supabase_values_are_the_ssr_environments_define() {
+        let vars = |set: &'static [(&'static str, &'static str)]| {
+            move |key: &str| set.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+        };
+        let set = &[
+            ("SUPABASE_URL", "http://127.0.0.1:54321"),
+            ("SUPABASE_ANON_KEY", "anon \"key\""),
+            ("SUPABASE_PUBLISHABLE_KEY", ""),
+            ("VITE_SUPABASE_URL", "https://client.example"),
+        ];
+        let define = supabase_ssr_define(true, vars(set));
+        assert_eq!(
+            serde_json::Value::Object(define),
+            serde_json::json!({
+                "import.meta.env.VITE_SUPABASE_URL": "\"http://127.0.0.1:54321\"",
+                "import.meta.env.VITE_SUPABASE_ANON_KEY": "\"anon \\\"key\\\"\"",
+            })
+        );
+        // Outside a sandbox the package lists no such plugin; nor with no
+        // value set.
+        assert!(supabase_ssr_define(false, vars(set)).is_empty());
+        assert!(supabase_ssr_define(true, vars(&[("SUPABASE_URL", "")])).is_empty());
+        assert!(supabase_ssr_define(true, vars(&[])).is_empty());
+    }
+
+    #[test]
+    fn a_devtools_client_package_among_the_dependencies_keeps_the_host() {
+        for name in [
+            "@tanstack/react-devtools",
+            "@tanstack/solid-devtools",
+            "@tanstack/devtools",
+            "@tanstack/devtools-event-bus",
+            "@tanstack/devtools-event-client",
+            "@tanstack/react-router-devtools",
+            "@tanstack/event-bus",
+        ] {
+            assert!(devtools_client_package(name), "{name}");
+        }
+        for name in [
+            "@tanstack/devtools-vite",
+            "@tanstack/devtools-bundler-core",
+            "@tanstack/react-start",
+            "@tanstack/react-router",
+            "react-devtools",
+            "@lovable.dev/vite-tanstack-config",
+        ] {
+            assert!(!devtools_client_package(name), "{name}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(!devtools_dependency(root), "no package.json");
+        let write = |json: &str| std::fs::write(root.join("package.json"), json).unwrap();
+        write(
+            r#"{ "dependencies": { "@tanstack/react-start": "1.168.61", "react": "19.2.0" }, "devDependencies": { "@tanstack/devtools-vite": "0.8.3", "vite": "8.1.7" } }"#,
+        );
+        assert!(!devtools_dependency(root), "the plugin's side alone");
+        write(r#"{ "dependencies": { "@tanstack/react-devtools": "0.9.0" } }"#);
+        assert!(devtools_dependency(root));
+        write(r#"{ "devDependencies": { "@tanstack/devtools-event-bus": "0.3.0" } }"#);
+        assert!(devtools_dependency(root));
+        write("not json");
+        assert!(!devtools_dependency(root));
     }
 
     #[test]

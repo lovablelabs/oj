@@ -315,6 +315,7 @@ fn read_source(
             Value::Null
         },
     );
+    fields.insert("reactRefresh".into(), Value::Bool(config.react));
     let _ = super::CONFIG_DEPS.set(vec![vite.to_path_buf()]);
     Ok(out)
 }
