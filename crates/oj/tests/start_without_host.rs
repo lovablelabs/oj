@@ -134,7 +134,8 @@ fn start_import_protection_is_the_dev_servers_own_with_no_host() {
     for needle in [
         "[import-protection] Import denied in client environment",
         "Denied by file pattern: **/server/**",
-        "Importer: src/routes/index.tsx",
+        "Importer: src/routes/index.tsx:",
+        "Import: \"@/server/secret\"",
         "Resolved: src/server/secret.ts",
     ] {
         assert!(

@@ -712,3 +712,64 @@ fn a_mock_edge_exports_the_names_the_importer_takes_from_the_source() {
     assert_eq!(report::imported_names(code, path, "./other"), ["other"]);
     assert!(report::imported_names("import {", path, "./s").is_empty());
 }
+
+#[test]
+fn an_aliased_import_is_found_in_the_importer_by_its_written_form() {
+    // The bundle hands import protection the specifier after the aliases
+    // (`@/server/secret` as the absolute path the `@` entry gives); the
+    // report still finds the import, and its use, in the importer's code.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for (name, code) in [
+        ("src/router.tsx", "import { createRouter } from \"@tanstack/react-router\";\n\nimport { routeTree } from \"@/routeTree.gen\";\n"),
+        ("src/routeTree.gen.ts", ROUTE_TREE),
+        (
+            "src/routes/index.tsx",
+            "import { readSecret } from \"@/server/secret\";\n\nexport function Index() {\n  return (\n    <img\n      alt={readSecret()}\n    />\n  );\n}\n",
+        ),
+        ("src/server/secret.ts", "export const readSecret = () => 1;\n"),
+    ] {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, code).unwrap();
+    }
+    let src = root.join("src").to_string_lossy().into_owned();
+    let mut config: oj_config::OjConfig = serde_json::from_str(&format!(
+        r#"{{ "resolve": {{ "alias": {{ "@/lib/client": "/backend.ts", "@": {} }} }} }}"#,
+        Value::String(src.clone())
+    ))
+    .unwrap();
+    config.vite_start_import_protection = Some(lovable_options());
+    let ip = ImportProtection::for_dev(&root, &config).expect("native import protection");
+    let path = |name: &str| format!("{}/{name}", root.to_string_lossy());
+    let client = Side::Client;
+    // The edges as the bundle records them: the aliased ids.
+    ip.after_resolve(
+        client,
+        &path("src/router.tsx"),
+        &format!("{src}/routeTree.gen"),
+        Some(&path("src/routeTree.gen.ts")),
+    )
+    .unwrap();
+    ip.after_resolve(
+        client,
+        &path("src/routeTree.gen.ts"),
+        "./routes/index",
+        Some(&path("src/routes/index.tsx")),
+    )
+    .unwrap();
+    let denied = ip
+        .after_resolve(
+            client,
+            &path("src/routes/index.tsx"),
+            &format!("{src}/server/secret"),
+            Some(&path("src/server/secret.ts")),
+        )
+        .unwrap_err();
+    assert!(
+        denied.contains(
+            "  Denied by file pattern: **/server/**\n  Importer: src/routes/index.tsx:6:12\n  Import: \"@/server/secret\"\n  Resolved: src/server/secret.ts\n\n  Trace:\n    1. src/router.tsx:3:28 (entry) (import \"@/routeTree.gen\")\n    2. src/routeTree.gen.ts:1:44 (import \"./routes/index\")\n    3. src/routes/index.tsx:6:12 (import \"@/server/secret\")\n\n  Code:\n"
+        ),
+        "{denied}"
+    );
+}

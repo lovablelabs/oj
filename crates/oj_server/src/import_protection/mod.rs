@@ -307,6 +307,10 @@ pub struct ImportProtection {
     max_trace_depth: usize,
     mock_access: MockAccess,
     behavior: Behavior,
+    /// The config's `resolve.alias`, in its order: what an importer wrote
+    /// for the specifier a bundle hands in after the aliases (the report
+    /// finds the import in the importer's code by its written form).
+    aliases: Vec<(String, String)>,
     state: Mutex<State>,
 }
 
@@ -315,7 +319,7 @@ impl ImportProtection {
     /// recorded (`vite_start_import_protection`), when this module can stand
     /// in for Start's plugin. None leaves the plugin in the plugin host.
     pub fn native(root: &Path, options: Option<&Value>) -> Option<Arc<ImportProtection>> {
-        Self::from_options(root, options?)
+        Self::from_options(root, options?).map(Arc::new)
     }
 
     /// [`native`](Self::native) for a dev server over `config`. A server
@@ -326,10 +330,12 @@ impl ImportProtection {
         if oj_config::ssr_runner_backed(config) {
             return None;
         }
-        Self::native(root, config.vite_start_import_protection.as_ref())
+        let mut ip = Self::from_options(root, config.vite_start_import_protection.as_ref()?)?;
+        ip.aliases = oj_config::resolve_alias(config, "client");
+        Some(Arc::new(ip))
     }
 
-    fn from_options(root: &Path, o: &Value) -> Option<Arc<ImportProtection>> {
+    fn from_options(root: &Path, o: &Value) -> Option<ImportProtection> {
         if !o
             .get("version")
             .and_then(Value::as_str)
@@ -395,7 +401,7 @@ impl ImportProtection {
                 }
             }
         }
-        Some(Arc::new(ImportProtection {
+        Some(ImportProtection {
             root,
             src_dir,
             rules: [client, server],
@@ -408,8 +414,9 @@ impl ImportProtection {
                 .map_or(20, |n| n as usize),
             mock_access,
             behavior,
+            aliases: Vec::new(),
             state: Mutex::new(state),
-        }))
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {

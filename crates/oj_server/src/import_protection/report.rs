@@ -82,14 +82,23 @@ const SERVER_SUGGESTIONS: [&str; 3] = [
 pub(super) fn message(ip: &ImportProtection, graph: &Graph, v: &Violation<'_>) -> String {
     let rel = |path: &str| relativize(path, &ip.root).to_string();
     let code = std::fs::read_to_string(v.importer).ok();
-    let loc = code.as_deref().and_then(|code| {
+    // The import as the importer wrote it, where it is: the first candidate
+    // the importer's code imports, or binds a used name from.
+    let found = code.as_deref().and_then(|code| {
         let module = Module::parse(code, Path::new(v.importer))?;
-        candidates(v, &ip.root).iter().find_map(|source| {
+        let mut sources = candidates(v, &ip.root);
+        sources.extend(module.written_as(&sources, &ip.aliases));
+        sources.into_iter().find_map(|source| {
             module
-                .usage(source, v.side)
-                .or_else(|| module.import_of(source))
+                .usage(&source, v.side)
+                .or_else(|| module.import_of(&source))
+                .map(|loc| (source, loc))
         })
     });
+    let loc = found.as_ref().map(|(_, loc)| *loc);
+    let written = found
+        .as_ref()
+        .map_or(v.specifier, |(source, _)| source.as_str());
     let snippet = code
         .as_deref()
         .zip(loc)
@@ -100,13 +109,21 @@ pub(super) fn message(ip: &ImportProtection, graph: &Graph, v: &Violation<'_>) -
         let Some(specifier) = &step.specifier else {
             continue;
         };
-        step.loc = std::fs::read_to_string(&step.file)
-            .ok()
-            .and_then(|code| Module::parse(&code, Path::new(&step.file))?.import_of(specifier));
+        let found = std::fs::read_to_string(&step.file).ok().and_then(|code| {
+            let module = Module::parse(&code, Path::new(&step.file))?;
+            let mut sources = vec![specifier.clone()];
+            sources.extend(module.written_as(&sources, &ip.aliases));
+            sources
+                .into_iter()
+                .find_map(|source| module.import_of(&source).map(|loc| (source, loc)))
+        });
+        if let Some((source, loc)) = found {
+            step.specifier = Some(source);
+            step.loc = Some(loc);
+        }
     }
     if let Some(last) = trace.last_mut() {
-        last.specifier
-            .get_or_insert_with(|| v.specifier.to_string());
+        last.specifier.get_or_insert_with(|| written.to_string());
         last.loc = last.loc.or(loc);
     }
 
@@ -128,7 +145,7 @@ pub(super) fn message(ip: &ImportProtection, graph: &Graph, v: &Violation<'_>) -
         }
     });
     lines.push(format!("  Importer: {}{}", rel(v.importer), at(loc)));
-    lines.push(format!("  Import: \"{}\"", rel(v.specifier)));
+    lines.push(format!("  Import: \"{}\"", rel(written)));
     if let Some(resolved) = v.resolved {
         lines.push(format!("  Resolved: {}", rel(resolved)));
     }
@@ -225,6 +242,16 @@ fn candidates(v: &Violation<'_>, root: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// `source` as the first alias entry matching it rewrites it: the entry's
+/// `find` is the source or its leading path segments. None when no entry
+/// matches.
+fn apply_alias(source: &str, aliases: &[(String, String)]) -> Option<String> {
+    aliases.iter().find_map(|(find, replacement)| {
+        let rest = source.strip_prefix(find.as_str())?;
+        (rest.is_empty() || rest.starts_with('/')).then(|| format!("{replacement}{rest}"))
+    })
 }
 
 fn without_known_extension(id: &str) -> &str {
@@ -360,6 +387,32 @@ impl<'a> Module<'a> {
             .into_scoping();
         let imports = imports(&program);
         read(&program, &scoping, &imports)
+    }
+
+    /// The import sources the module wrote that one of `aliases` (Vite's
+    /// `resolve.alias`, first match wins) turns into one of `candidates`:
+    /// how the importer spelled an import a bundle names by its aliased id.
+    fn written_as(&self, candidates: &[String], aliases: &[(String, String)]) -> Vec<String> {
+        if aliases.is_empty() {
+            return Vec::new();
+        }
+        self.with(|_, _, imports| {
+            let mut out: Vec<String> = Vec::new();
+            for (source, _) in &imports.sources {
+                let Some(replaced) = apply_alias(source, aliases) else {
+                    continue;
+                };
+                let bare = replaced.split('?').next().unwrap_or(&replaced);
+                let matches = candidates.iter().any(|candidate| {
+                    candidate == &replaced
+                        || without_known_extension(candidate) == without_known_extension(bare)
+                });
+                if matches && !out.contains(source) {
+                    out.push(source.clone());
+                }
+            }
+            out
+        })
     }
 
     /// Where the module first imports `source`: its string literal.
