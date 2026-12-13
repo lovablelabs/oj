@@ -707,6 +707,10 @@ pub struct ResolveConfig {
     /// plugin host reports it (None when no host ran).
     #[serde(skip)]
     pub tsconfig_paths_plugin: Option<bool>,
+    /// Whether vite-tsconfig-paths is listed with no plugin host to run it
+    /// (the Rust reader's plain Start config): oj stands in for the plugin.
+    #[serde(skip)]
+    pub tsconfig_paths_stand_in: Option<bool>,
     /// Vite's top-level `tsconfig` option, resolved: the one file its own
     /// resolver reads.
     #[serde(skip)]

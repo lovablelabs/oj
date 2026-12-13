@@ -2044,6 +2044,7 @@ fn merge_resolve_block(
         rc.tsconfig_paths = vr.get("tsconfigPaths").and_then(|b| b.as_bool());
     }
     rc.tsconfig_paths_plugin = vr.get("tsconfigPathsPlugin").and_then(|b| b.as_bool());
+    rc.tsconfig_paths_stand_in = vr.get("tsconfigPathsStandIn").and_then(|b| b.as_bool());
     if rc.tsconfig_file.is_none() {
         rc.tsconfig_file = vr
             .get("tsconfigFile")

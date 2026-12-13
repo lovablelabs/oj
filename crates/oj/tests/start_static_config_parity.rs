@@ -177,6 +177,15 @@ fn reader_facts(
         .as_u64()
         .expect("the reader counts the plugins");
     read["activePlugins"] = evaluated["activePlugins"].clone();
+    // The reader alone says whether the dev server stands in for
+    // vite-tsconfig-paths (no host to run it): the plugin listed and no
+    // plugin active. An engine evaluation always has a host.
+    if let Some(resolve) = read["resolve"].as_object_mut() {
+        if let Some(stand_in) = resolve.remove("tsconfigPathsStandIn") {
+            let listed = evaluated["resolve"]["tsconfigPathsPlugin"] == true;
+            assert_eq!(stand_in, listed && active == 0, "tsconfigPathsStandIn");
+        }
+    }
     let define = read["environments"]["ssr"]
         .as_object_mut()
         .and_then(|ssr| ssr.remove("define"))

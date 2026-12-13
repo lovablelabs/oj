@@ -6696,6 +6696,7 @@ dependencies = [
 name = "oj_resolver"
 version = "0.5.14"
 dependencies = [
+ "globset",
  "oxc_resolver",
  "regress",
  "serde_json",

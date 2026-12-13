@@ -606,14 +606,19 @@ fn fill(
                 .ok_or_else(malformed)?;
             css.insert("transformer".into(), Value::String("postcss".into()));
             css.remove("lightningcss");
-            fields
+            let resolve = fields
                 .get_mut("resolve")
                 .and_then(Value::as_object_mut)
-                .ok_or_else(malformed)?
-                .insert(
-                    "tsconfigPathsPlugin".into(),
-                    Value::Bool(config.tsconfig_paths),
-                );
+                .ok_or_else(malformed)?;
+            resolve.insert(
+                "tsconfigPathsPlugin".into(),
+                Value::Bool(config.tsconfig_paths),
+            );
+            // With no host to run the plugin, the dev server stands in for it.
+            resolve.insert(
+                "tsconfigPathsStandIn".into(),
+                Value::Bool(config.tsconfig_paths && active == 0),
+            );
         }
     }
     fields.insert("reactRefresh".into(), Value::Bool(true));
@@ -1931,6 +1936,7 @@ mod tests {
             serde_json::json!({ "transformer": "postcss", "preprocessorMaxWorkers": true, "devSourcemap": false })
         );
         assert_eq!(out["resolve"]["tsconfigPathsPlugin"], false);
+        assert_eq!(out["resolve"]["tsconfigPathsStandIn"], false);
         assert_eq!(out["alias"].get("@"), None);
         assert!(out["alias"]["#tanstack-router-entry"]
             .as_str()
@@ -2005,6 +2011,10 @@ mod tests {
             ])
         );
         assert_eq!(out["resolve"]["tsconfigPathsPlugin"], true);
+        assert_eq!(
+            out["resolve"]["tsconfigPathsStandIn"], true,
+            "no host runs the plugin: the dev server stands in for it"
+        );
         assert_eq!(out["alias"]["@"], root.join("src").to_str().unwrap());
         assert_eq!(
             out["alias"]["virtual:tanstack-start-server-entry"],

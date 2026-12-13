@@ -41,6 +41,8 @@ pub struct OjResolver {
     native: Resolver,
     /// How the app's Vite applies tsconfig `paths`.
     tsconfig_paths: TsconfigPaths,
+    /// oj standing in for vite-tsconfig-paths ([`TsconfigPaths::PluginStandIn`]).
+    stand_in: tsconfig_paths::StandIn,
     /// `resolve.alias` in the written order, a RegExp find compiled once.
     /// They go before tsconfig `paths`: Vite's alias plugin runs ahead of
     /// every resolver plugin.
@@ -117,6 +119,7 @@ impl OjResolver {
                 .map(|(find, replacement)| alias::Alias::new(find, replacement))
                 .collect(),
             tsconfig_paths: settings.tsconfig_paths,
+            stand_in: tsconfig_paths::StandIn::default(),
             root: root.to_path_buf(),
             root_tsconfig: root.join("tsconfig.json"),
             dedupe: settings.dedupe.into_iter().collect(),
@@ -152,6 +155,7 @@ impl OjResolver {
             native,
             aliases: self.aliases.clone(),
             tsconfig_paths: self.tsconfig_paths,
+            stand_in: tsconfig_paths::StandIn::default(),
             root: self.root.clone(),
             root_tsconfig: self.root_tsconfig.clone(),
             dedupe: self.dedupe.clone(),
@@ -166,6 +170,7 @@ impl OjResolver {
     /// a failed lookup stays unresolvable until this runs.
     pub fn clear_cache(&self) {
         self.inner.clear_cache();
+        self.stand_in.clear();
     }
 
     /// The first `resolve.alias` entry's rewrite of `specifier`, in the
@@ -266,8 +271,41 @@ impl OjResolver {
             // vite:resolve, which applies no `paths` (or Vite's own resolver's,
             // with `resolve.tsconfigPaths` too).
             TsconfigPaths::Plugin | TsconfigPaths::Neither | TsconfigPaths::Off => plain(),
+            // No host runs the plugin: oj maps as it maps, and what it
+            // passes on reaches vite:resolve, which applies no `paths`.
+            TsconfigPaths::PluginStandIn => self
+                .plugin_mapping(importer_dir, importer, specifier)
+                .map_or_else(plain, Ok),
             TsconfigPaths::Native | TsconfigPaths::PluginNative => native(),
         }
+    }
+
+    /// vite-tsconfig-paths' answer for `specifier` as oj stands in for it
+    /// ([`TsconfigPaths::PluginStandIn`]): the file its mapping names for
+    /// the importer, resolved as Vite resolves a path (the plugin's
+    /// `this.resolve`), or None where the plugin passes the specifier on.
+    /// With only a directory, a TypeScript file in it stands in for the
+    /// importer.
+    fn plugin_mapping(
+        &self,
+        importer_dir: &Path,
+        importer: Option<&Path>,
+        specifier: &str,
+    ) -> Option<PathBuf> {
+        let stand_in;
+        let file = match importer {
+            Some(file) => file,
+            None => {
+                stand_in = importer_dir.join("__oj_importer__.ts");
+                &stand_in
+            }
+        };
+        let resolve = |candidate: &Path| {
+            self.resolve_with(&self.no_paths, importer_dir, &candidate.to_string_lossy())
+                .ok()
+        };
+        self.stand_in
+            .map(&self.tsconfigs, file, specifier, &resolve)
     }
 
     /// Vite's own resolver with `resolve.tsconfigPaths`: oxc with the
@@ -342,6 +380,13 @@ impl OjResolver {
             )
         {
             return TsconfigAnswer::Bundler;
+        }
+        // oj standing in for vite-tsconfig-paths answers ahead of this, as
+        // the plugin would in the host.
+        if self.tsconfig_paths == TsconfigPaths::PluginStandIn {
+            if let Some(mapped) = self.plugin_mapping(dir, Some(file), id) {
+                return TsconfigAnswer::File(mapped);
+            }
         }
         let native_hit = || self.native_hit(file, dir, id);
         let plain = || self.resolve_with(&self.no_paths, dir, specifier).ok();
@@ -1781,6 +1826,150 @@ mod tests {
         assert!(
             preserved.to_string_lossy().contains("link"),
             "preserveSymlinks keeps the symlink path: {preserved:?}",
+        );
+    }
+
+    // oj standing in for vite-tsconfig-paths maps as the plugin maps: the
+    // longest text ahead of the `*` first and keys without one last (`@/*`
+    // ahead of `@/x`, where Vite's own resolver takes the exact key), each
+    // target resolved as Vite resolves a path, a declaration file no answer.
+    #[test]
+    fn the_stand_in_maps_in_vite_tsconfig_paths_order() {
+        let (_tmp, root) = tree(EXACT_AND_STAR);
+        let m = root.join("src/m.ts");
+        let src = root.join("src");
+        let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        assert_eq!(stand_in.resolve_from(&m, "@/x").unwrap(), src.join("x.ts"));
+        assert_eq!(
+            stand_in.resolve_from(&m, "@/client").unwrap(),
+            src.join("client.ts"),
+            "`@/*` ahead of the exact key, whose declaration file is no answer"
+        );
+        assert_eq!(
+            stand_in.resolve_from(&m, "events").unwrap(),
+            src.join("events.ts"),
+            "an exact key, after every `*` key"
+        );
+        assert_eq!(
+            stand_in.resolve(&src, "@/x").unwrap(),
+            src.join("x.ts"),
+            "a TypeScript importer stands in for a directory"
+        );
+        assert!(
+            stand_in.resolve_from(&m, "@/missing").is_err(),
+            "a key that maps to no file: passed on, and vite:resolve applies no paths"
+        );
+        use TsconfigAnswer::*;
+        assert_eq!(
+            stand_in.tsconfig_answer(&m, "@/x", false),
+            File(src.join("x.ts"))
+        );
+        assert_eq!(
+            stand_in.tsconfig_answer(&m, "@/x?raw", false),
+            File(src.join("x.ts"))
+        );
+        assert_eq!(stand_in.tsconfig_answer(&m, "react", false), Bundler);
+        assert_eq!(
+            stand_in.tsconfig_answer(&m, "./a", false),
+            Bundler,
+            "a relative import is never the plugin's"
+        );
+    }
+
+    // The plugin applies a tsconfig to the importers it includes, TypeScript
+    // files unless `allowJs` (or a jsconfig) says any module; a project
+    // reference's `include` picks it for its files; the config of a parent
+    // directory is tried after the importer's own directory's.
+    #[test]
+    fn the_stand_in_applies_a_tsconfig_to_the_importers_it_includes() {
+        let (_tmp, root) = tree(&[
+            (
+                "tsconfig.json",
+                r#"{ "files": [], "references": [{ "path": "./tsconfig.node.json" }, { "path": "./tsconfig.app.json" }] }"#,
+            ),
+            ("tsconfig.node.json", r#"{ "include": ["vite.config.ts"] }"#),
+            (
+                "tsconfig.app.json",
+                r#"{ "include": ["src"], "exclude": ["src/generated"], "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }"#,
+            ),
+            (
+                "packages/lib/tsconfig.json",
+                r#"{ "compilerOptions": { "allowJs": true, "baseUrl": ".", "paths": { "~/*": ["./lib/*"] } } }"#,
+            ),
+            ("packages/lib/lib/util.ts", ""),
+            ("packages/lib/entry.js", ""),
+            ("packages/lib/deep/m.ts", ""),
+            ("src/a.ts", ""),
+            ("src/m.ts", ""),
+            ("src/m.js", ""),
+            ("src/generated/g.ts", ""),
+            ("other/m.ts", ""),
+            ("vite.config.ts", ""),
+        ]);
+        let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        let src = root.join("src");
+        assert_eq!(
+            stand_in.resolve_from(&src.join("m.ts"), "@/a").unwrap(),
+            src.join("a.ts"),
+            "the reference whose include holds the importer"
+        );
+        for (importer, why) in [
+            ("src/m.js", "a JavaScript importer without allowJs"),
+            ("src/generated/g.ts", "an excluded importer"),
+            ("other/m.ts", "an importer no project includes"),
+            ("vite.config.ts", "a project without paths or baseUrl"),
+        ] {
+            assert!(
+                stand_in.resolve_from(&root.join(importer), "@/a").is_err(),
+                "{why}"
+            );
+        }
+        let lib = root.join("packages/lib");
+        assert_eq!(
+            stand_in
+                .resolve_from(&lib.join("entry.js"), "~/util")
+                .unwrap(),
+            lib.join("lib/util.ts"),
+            "any module under allowJs"
+        );
+        assert_eq!(
+            stand_in
+                .resolve_from(&lib.join("deep/m.ts"), "lib/util")
+                .unwrap(),
+            lib.join("lib/util.ts"),
+            "baseUrl after the paths, from a parent directory's tsconfig"
+        );
+        assert!(
+            stand_in
+                .resolve_from(&lib.join("deep/m.ts"), "@/a")
+                .is_err(),
+            "the nearest project applies and maps nothing: the search ends"
+        );
+    }
+
+    // `paths` written in an extended config are relative to that config's
+    // directory (TypeScript's rule, which the plugin follows through
+    // tsconfck); `baseUrl`, when set, anchors them instead.
+    #[test]
+    fn the_stand_in_anchors_paths_where_they_are_written() {
+        let (_tmp, root) = tree(&[
+            (
+                "tsconfig.json",
+                r#"{ "extends": "./config/tsconfig.base.json" }"#,
+            ),
+            (
+                "config/tsconfig.base.json",
+                r#"{ "compilerOptions": { "paths": { "@/*": ["../src/*"] } } }"#,
+            ),
+            ("src/a.ts", ""),
+            ("src/m.ts", ""),
+        ]);
+        let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        assert_eq!(
+            stand_in
+                .resolve_from(&root.join("src/m.ts"), "@/a")
+                .unwrap(),
+            root.join("src/a.ts")
         );
     }
 }

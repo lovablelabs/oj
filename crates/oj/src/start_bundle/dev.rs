@@ -1288,6 +1288,7 @@ impl DevBundler {
         if matches!(
             oj_server::tsconfig_paths(&start.config),
             oj_resolver::TsconfigPaths::Plugin
+                | oj_resolver::TsconfigPaths::PluginStandIn
                 | oj_resolver::TsconfigPaths::PluginNative
                 | oj_resolver::TsconfigPaths::Neither
         ) {

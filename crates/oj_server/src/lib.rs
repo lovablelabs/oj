@@ -1628,8 +1628,10 @@ pub fn tsconfig_paths(config: &oj_config::OjConfig) -> oj_resolver::TsconfigPath
     let resolve = config.resolve.as_ref();
     let plugin = resolve.and_then(|r| r.tsconfig_paths_plugin) == Some(true);
     let native = resolve.and_then(|r| r.tsconfig_paths) == Some(true);
+    let stand_in = resolve.and_then(|r| r.tsconfig_paths_stand_in) == Some(true);
     match (plugin, native) {
         (true, true) => oj_resolver::TsconfigPaths::PluginNative,
+        (true, false) if stand_in => oj_resolver::TsconfigPaths::PluginStandIn,
         (true, false) => oj_resolver::TsconfigPaths::Plugin,
         (false, true) => oj_resolver::TsconfigPaths::Native,
         (false, false) => oj_resolver::TsconfigPaths::Neither,

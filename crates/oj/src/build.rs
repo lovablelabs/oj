@@ -5520,7 +5520,9 @@ pub(crate) fn tsconfig_paths_plugin_with(
     // vite-tsconfig-paths never sees it, `resolve.tsconfigPaths` still does.
     if worker {
         mode = match mode {
-            oj_resolver::TsconfigPaths::Plugin => oj_resolver::TsconfigPaths::Neither,
+            oj_resolver::TsconfigPaths::Plugin | oj_resolver::TsconfigPaths::PluginStandIn => {
+                oj_resolver::TsconfigPaths::Neither
+            }
             oj_resolver::TsconfigPaths::PluginNative => oj_resolver::TsconfigPaths::Native,
             other => other,
         };
@@ -5528,6 +5530,7 @@ pub(crate) fn tsconfig_paths_plugin_with(
     if !matches!(
         mode,
         oj_resolver::TsconfigPaths::Plugin
+            | oj_resolver::TsconfigPaths::PluginStandIn
             | oj_resolver::TsconfigPaths::PluginNative
             | oj_resolver::TsconfigPaths::Neither
     ) {
