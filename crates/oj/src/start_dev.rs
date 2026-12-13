@@ -362,6 +362,11 @@ pub async fn start_dev(
     let cache = oj_cache::cache_root(&root).join("start");
     oj_server::prepare_cache_root(&root);
     oj_server::write_start_assets(&cache)?;
+    // The plugin host's router generator reads the routes by file of this
+    // boot's generation (or its restore), which runs beside the host's init:
+    // an earlier boot's file goes before the host can read it, so the host
+    // finds this boot's or none.
+    let _ = std::fs::remove_file(cache.join(crate::start_bundle::ROUTES_BY_FILE));
     oj_server::boot_phase("start_dev begin");
 
     // The dev server's plugin host engine, before the config is first read
@@ -3387,10 +3392,17 @@ fn generate_route_tree(
 ) -> anyhow::Result<()> {
     // The client's pruned tree (generate.mjs), beside the generated one.
     let client = cache.join(crate::start_bundle::CLIENT_ROUTE_TREE);
+    // The routes by file (generate.mjs), beside it: the dev server's plugin
+    // host seeds Start's router generator from them.
+    let by_file = cache.join(crate::start_bundle::ROUTES_BY_FILE);
     let mut script_env = script_env.to_vec();
     script_env.push((
         "OJ_CLIENT_ROUTE_TREE".to_string(),
         client.to_string_lossy().into_owned(),
+    ));
+    script_env.push((
+        "OJ_ROUTES_BY_FILE".to_string(),
+        by_file.to_string_lossy().into_owned(),
     ));
     // Start's paths, passed inline over tsr.config.json as Start passes them.
     for (name, path) in [
@@ -3440,8 +3452,12 @@ fn generate_route_tree(
     let outputs = [
         ("routeTree.gen.ts", dest),
         (crate::start_bundle::CLIENT_ROUTE_TREE, client.as_path()),
+        (crate::start_bundle::ROUTES_BY_FILE, by_file.as_path()),
     ];
     let inputs: Vec<PathBuf> = list_route_files(&routes.dir).into_iter().collect();
+    // Restored with the tree or written by the run; a crawl that fails
+    // leaves none, and the plugin host's generator crawls for itself.
+    let _ = std::fs::remove_file(&by_file);
     if routes.virtual_tree() {
         println!("  oj start: route tree not cached (a virtual route config decides it)");
     } else {

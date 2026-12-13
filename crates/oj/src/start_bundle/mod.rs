@@ -713,6 +713,11 @@ pub(crate) const SERVER_FN_BASE: &str = "/_serverFn/";
 /// The client's route tree generate.mjs writes in the cache dir (see
 /// [`route_tree::ClientRouteTree`]).
 pub(crate) const CLIENT_ROUTE_TREE: &str = "route-tree.client.js";
+/// The routes by file (route file -> route id) of the last generation, under
+/// the Start cache beside the client tree: the plugin host's router
+/// generator takes them in place of a crawl of its own (plugin-host.mjs,
+/// `routesFromOj`, which spells this path).
+pub(crate) const ROUTES_BY_FILE: &str = "routes-by-file.json";
 
 /// What the route generator said about the app's routes, while no
 /// generation of this dev server has made a tree of them: the client bundle

@@ -3091,6 +3091,9 @@ async function generateWithoutWriting() {
     routeGenerators.add(this);
     const error = this.logger?.error ?? console.error;
     this.logger = { log: quiet, debug: quiet, info: quiet, warn: quiet, error };
+    if (!args[0] && !ojInitDone) {
+      return routesFromOj(this).then((seeded) => (seeded ? undefined : run.apply(this, args)));
+    }
     return run.apply(this, args);
   };
   proto.safeFileWrite = async function (opts) {
@@ -3103,6 +3106,38 @@ async function generateWithoutWriting() {
 }
 // The generators the router plugin runs here (one per plugin instance).
 const routeGenerators = new Set();
+// The dev server generated the route tree before this host started and wrote
+// the routes it found by file (start/generate.mjs, `OJ_ROUTES_BY_FILE`):
+// Start's code splitters and HMR plugin read that map off the generator, and
+// nothing else of a crawl here, so the generator's run at boot takes the
+// server's routes in place of a crawl of its own: on the template's routes a
+// tenth of a second of the boot, more with every route. Every later run (a
+// watchChange's: a route file changed, `routesKnow` asking after a route
+// the map did not have) is the generator's own, as before; it reads every
+// route file once, since the seeded entries know no mtimes, and reports what
+// it finds. A cold boot's generation runs on this engine beside the host's
+// init (start/generate.mjs sets `__ojRouteTreeRun`): the generator waits
+// for it rather than crawl the same routes on the same thread. Without the
+// file (a crawl that failed, no Start app) the boot's run crawls too.
+async function routesFromOj(generator) {
+  if (!ojStartMode || command !== "serve" || !process.env.OJ_CACHE_ROOT) return false;
+  const running = globalThis.__ojRouteTreeRun;
+  if (running) {
+    initStage("router generator: waiting for the dev server's route tree");
+    await running;
+  }
+  let entries;
+  try {
+    entries = JSON.parse(readFileSync(join(process.env.OJ_CACHE_ROOT, "start", "routes-by-file.json"), "utf8"));
+    if (!Array.isArray(entries)) return false;
+  } catch {
+    return false;
+  }
+  const root = String(generator.root ?? initial.config?.root ?? process.cwd()).replace(/\\/g, "/");
+  generator.routeNodeCache = new Map(entries.map(([rel, routeId]) => [posix.join(root, rel), { routeId }]));
+  initStage(`router generator: ${entries.length} route(s) from the dev server`);
+  return true;
+}
 // TanStack's `routeFactoryCallCodeFilter`: what the reference compile looks at.
 const ROUTE_FACTORY_CALL = [
   /\bcreateFileRoute\s*\(/,

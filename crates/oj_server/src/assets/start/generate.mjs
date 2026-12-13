@@ -27,6 +27,15 @@ export async function run(env = null, options = {}) {
 
 async function main(vars = process.env, shared = false) {
   const root = vars.OJ_APP_ROOT ?? process.cwd();
+  // On the shared engine the dev server's plugin host inits beside this run:
+  // its router generator waits for the run (plugin-host.mjs, routesFromOj)
+  // and reads the routes by file it wrote, in place of a crawl of its own
+  // on the same thread. Set before the first await, so a host that starts
+  // after this script finds it.
+  let routeTreeRunDone = () => {};
+  if (shared && vars.OJ_ROUTES_BY_FILE) {
+    globalThis.__ojRouteTreeRun = new Promise((resolve) => (routeTreeRunDone = resolve));
+  }
   const _ojTTY = process.stderr.isTTY && !vars.NO_COLOR;
   const OJ = _ojTTY ? "\x1b[48;2;255;255;255m\x1b[1;38;2;42;51;212m oj \x1b[0m" : "oj";
 
@@ -69,6 +78,7 @@ async function main(vars = process.env, shared = false) {
   try {
     await generate(root, vars, shared, skipped);
   } finally {
+    routeTreeRunDone();
     active = false;
     for (const k of Object.keys(origConsole)) if (console[k] === wrapped[k]) console[k] = origConsole[k];
     const addedMeanwhile = process.listeners("warning").filter((l) => l !== onWarning);
@@ -205,6 +215,18 @@ async function generate(root, vars, shared, skipped) {
       if (told && !shared) process.exit(1);
     }
     throw e;
+  }
+  // The routes by file (route file -> route id), as Start's code splitters
+  // read them off the router generator plugin's run: the dev server's plugin
+  // host seeds its generator from this file in place of a crawl of its own
+  // (plugin-host.mjs, routesFromOj). Keys are relative to the root, so a
+  // cache warmed at one path restores the file at another.
+  if (vars.OJ_ROUTES_BY_FILE) {
+    const entries = [...generator.getRoutesByFileMap()].map(([file, { routeId }]) => [
+      pathRelative(root, file).split(sep).join("/"),
+      routeId,
+    ]);
+    writeFileSync(vars.OJ_ROUTES_BY_FILE, JSON.stringify(entries));
   }
   // The client's tree, as Start's `tanstack-start:route-tree-client-plugin`
   // loads it for the client environment: server-only subtrees pruned, no
