@@ -3343,19 +3343,21 @@ fn generate_dev_route_tree(
     result
 }
 
-/// The installed `@tanstack/router-generator`'s version: the copy the Start
-/// plugin loads (resolved down its import chain, react-start to
-/// start-plugin-core to router-plugin), else the hoisted copy the generate
-/// script's resolver would find.
+/// The installed `@tanstack/router-generator`'s version: the copy the
+/// generate script imports when oj's generator declines, which is what the
+/// gate must describe. The script's resolver (resolve-pkg.mjs) takes the
+/// package from the app root's own `node_modules` first and walks the
+/// dependency graph only when the root has none, so the root copy counts
+/// when there is one, and Start's import chain (react-start to
+/// start-plugin-core to router-plugin) otherwise.
 fn installed_router_generator_version(root: &Path) -> Option<String> {
     let version = |dir: PathBuf| {
         let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
         let pkg: serde_json::Value = serde_json::from_str(&text).ok()?;
         pkg.get("version")?.as_str().map(String::from)
     };
-    oj_server::plugins::start_router_generator(root)
-        .and_then(version)
-        .or_else(|| version(root.join("node_modules/@tanstack/router-generator")))
+    version(root.join("node_modules/@tanstack/router-generator"))
+        .or_else(|| oj_server::plugins::start_router_generator(root).and_then(version))
 }
 
 /// The router-generator 1.x minors whose output oj's generator writes: the
@@ -10704,10 +10706,11 @@ mod native_route_tree_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The version that counts is the copy the Start plugin loads, down its
-    /// import chain, not a hoisted copy of another version.
+    /// The version that counts is the copy the generate script would import:
+    /// the app root's own, and down Start's import chain only when the root
+    /// has none (a strict layout).
     #[test]
-    fn the_generator_version_is_read_down_the_start_chain() {
+    fn the_generator_version_is_the_copy_the_generate_script_imports() {
         let root = std::env::temp_dir().join(format!("oj-native-rtv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let pkg = |dir: &Path, name: &str, version: &str| {
@@ -10719,16 +10722,7 @@ mod native_route_tree_tests {
             .unwrap();
         };
         let nm = root.join("node_modules/@tanstack");
-        pkg(
-            &nm.join("router-generator"),
-            "@tanstack/router-generator",
-            "1.165.0",
-        );
-        assert_eq!(
-            installed_router_generator_version(&root).as_deref(),
-            Some("1.165.0"),
-            "the hoisted copy when there is no chain"
-        );
+        assert_eq!(installed_router_generator_version(&root), None);
         let react_start = nm.join("react-start");
         pkg(&react_start, "@tanstack/react-start", "1.168.61");
         let core = react_start.join("node_modules/@tanstack/start-plugin-core");
@@ -10743,7 +10737,17 @@ mod native_route_tree_tests {
         assert_eq!(
             installed_router_generator_version(&root).as_deref(),
             Some("1.168.0"),
-            "the chain's copy over the hoisted one"
+            "the chain's copy when the root has none"
+        );
+        pkg(
+            &nm.join("router-generator"),
+            "@tanstack/router-generator",
+            "1.165.0",
+        );
+        assert_eq!(
+            installed_router_generator_version(&root).as_deref(),
+            Some("1.165.0"),
+            "the root's copy shadows the chain's, as it does for the script"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
