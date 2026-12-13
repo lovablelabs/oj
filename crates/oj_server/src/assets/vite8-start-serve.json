@@ -417,6 +417,7 @@
     "startEntry": null,
     "enabled": true,
     "devBehavior": "error",
+    "log": "once",
     "mockAccess": "error",
     "onViolation": false,
     "include": [],

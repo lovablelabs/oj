@@ -210,6 +210,59 @@ fn start_import_protection_is_the_dev_servers_own_with_no_host() {
 }
 
 #[test]
+fn a_relative_import_of_a_file_denied_to_the_server_fails_the_render_under_error() {
+    let Some(root) = config_package_app("no-host-server-denial") else {
+        return;
+    };
+    // Start denies `**/*.client.*` to the server; under the package's
+    // `behavior: "error"` its resolveId hook throws for the route's import,
+    // relative as it is, so the route's component fails to load and the
+    // router renders the violation in the route's error boundary (where a
+    // silent mock would render the page with the module's exports mocked).
+    std::fs::create_dir_all(root.join("src/lib")).unwrap();
+    std::fs::write(
+        root.join("src/lib/widget.client.ts"),
+        "export const widget = () => \"browser widget\";\n",
+    )
+    .unwrap();
+    index_route(
+        &root,
+        "import { widget } from \"../lib/widget.client\";",
+        "",
+        "return <main id=\"fixture-home\">{widget()}</main>;",
+    );
+    let server = Server::oj_dev_with(&root, &[("DEBUG", "oj:boot")]);
+    let (status, html) = server.request("GET", "/", &[]);
+    assert_eq!(status, 200, "{html}\n{}", server.output());
+    // (The violation's code snippet quotes the route's markup, escaped.)
+    assert!(
+        !html.contains("browser widget") && !html.contains("<main id=\"fixture-home\">"),
+        "the route rendered, with the module mocked or not:\n{html}"
+    );
+    assert_no_host(&server);
+    let page = html
+        .replace("&quot;", "\"")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<");
+    for needle in [
+        "[plugin:tanstack-start-core:import-protection]",
+        "[import-protection] Import denied in server environment",
+        "Denied by file pattern: **/*.client.*",
+        "Importer: src/routes/index.tsx:",
+        "Import: \"../lib/widget.client\"",
+        "Resolved: src/lib/widget.client.ts",
+    ] {
+        assert!(
+            page.contains(needle),
+            "the page lacks {needle:?}:\n{page}\n{}",
+            server.output()
+        );
+    }
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_sandbox_serves_its_supabase_values_to_server_modules_with_no_host() {
     let Some(root) = config_package_app("no-host-sandbox") else {
         return;
@@ -306,36 +359,48 @@ fn a_plain_tanstack_start_config_boots_on_the_rust_reader() {
 
     // Start's default: a denied import in a route is warned about once, as
     // Start's plugin warns, and the page renders with the mock in its place.
+    // A module marked server-only, imported through the alias: the client's
+    // mock exports the names the route takes from it, as written.
     config("");
     std::fs::write(
         root.join("src/lib/secret.server.ts"),
         "export const token = \"s3cret\";\nexport const readToken = () => token;\n",
     )
     .unwrap();
+    std::fs::write(
+        root.join("src/lib/db.ts"),
+        "import \"@tanstack/react-start/server-only\";\nexport const db = () => \"db\";\n",
+    )
+    .unwrap();
     index_route(
         &root,
-        "import { greeting } from \"@/lib/greeting\";\nimport { token, readToken } from \"../lib/secret.server\";\nimport { getRequestHeaders } from \"@tanstack/react-start/server\";\nimport * as server from \"@tanstack/react-start/server\";",
+        "import { greeting } from \"@/lib/greeting\";\nimport { token, readToken } from \"../lib/secret.server\";\nimport { db } from \"@/lib/db\";\nimport { getRequestHeaders } from \"@tanstack/react-start/server\";\nimport * as server from \"@tanstack/react-start/server\";",
         "",
-        "return <main id=\"fixture-home\">{greeting} <span id=\"fixture-probe\">{token} {readToken()} {typeof getRequestHeaders} {typeof server.getRequestHeader}</span></main>;",
+        "return <main id=\"fixture-home\">{greeting} <span id=\"fixture-probe\">{token} {readToken()} {db()} {typeof getRequestHeaders} {typeof server.getRequestHeader}</span></main>;",
     );
     let server = Server::oj_dev_with(&root, &[("DEBUG", "oj:boot")]);
     let (status, html) = server.request("GET", "/", &[]);
     assert_eq!(status, 200, "{html}\n{}", server.output());
     assert!(html.contains("hello through the alias"), "{html}");
-    // The server render imports both as it may.
+    // The server render imports all three as it may.
     assert!(
         html.replace("<!-- -->", "")
-            .contains("<span id=\"fixture-probe\">s3cret s3cret function function</span>"),
+            .contains("<span id=\"fixture-probe\">s3cret s3cret db function function</span>"),
         "{html}"
     );
     assert_no_host(&server);
     let out = server.output();
     let warning =
         "warning: \n[import-protection] Import denied in client environment\n\n  Denied by ";
-    assert_eq!(
-        out.matches(warning).count(),
-        2,
-        "one warning for the file, one for the specifier:\n{out}"
+    // One warning for the file, one for the specifier, and the marked
+    // module's: the client bundle builds beside the first render, so it
+    // reaches `db.ts` before or after the server reads its marker. After,
+    // the route's import is the violation; before, the file's own marker
+    // import is, and Start's retro-marker pass adds the route's.
+    let warned = out.matches(warning).count();
+    assert!(
+        warned == 3 || warned == 4,
+        "{warned} warnings for the file, the specifier and the marker:\n{out}"
     );
     assert!(
         out.contains("  Denied by file pattern: **/*.server.*\n  Importer: src/routes/index.tsx:"),
@@ -346,11 +411,34 @@ fn a_plain_tanstack_start_config_boots_on_the_rust_reader() {
         "{out}"
     );
     assert!(
+        out.contains("  Denied by marker: module is restricted to the opposite environment\n  Importer: src/routes/index.tsx:"),
+        "{out}"
+    );
+    assert!(out.contains("\n  Import: \"@/lib/db\"\n"), "{out}");
+    assert!(
         out.contains("\n  Plugin: tanstack-start-core:import-protection\n"),
         "{out}"
     );
+    // The route edited once the marker is known on both sides: the client's
+    // rebuild resolves its import of the marked module to the mock edge,
+    // which exports the names the route takes from it as written (`db`
+    // through the alias), and the bundle builds.
+    let bundled = || out_count(&server, "oj: client bundled");
+    let builds = bundled();
+    let route = root.join("src/routes/index.tsx");
+    let source = std::fs::read_to_string(&route).unwrap();
+    std::fs::write(&route, format!("{source}// edited\n")).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while bundled() == builds {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the edit was not taken:\n{}",
+            server.output()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     // The client bundle carries the mocks: the file's own exports, and the
-    // names the route takes from the specifier.
+    // names the route takes from the specifier and the marked module.
     let bundle = served_client_bundle(&server);
     // A name the route takes from a mock is bound off the mock's default,
     // however the bundle spells the module (a chunk, or a patch a hot bundle
@@ -364,13 +452,15 @@ fn a_plain_tanstack_start_config_boots_on_the_rust_reader() {
     for name in [
         "token",
         "readToken",
+        "db",
         "getRequestHeader",
         "getRequestHeaders",
     ] {
         assert!(
             bound(name),
-            "{name} is not bound off a mock in the client bundle ({} bytes)",
-            bundle.len()
+            "{name} is not bound off a mock in the client bundle ({} bytes):\n{}",
+            bundle.len(),
+            server.output()
         );
     }
     // The runtime that reports a use of either, with the import it is for.
@@ -387,6 +477,11 @@ fn a_plain_tanstack_start_config_boots_on_the_rust_reader() {
     }
     drop(server);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// How many times the server's output has `needle`.
+fn out_count(dev: &Server, needle: &str) -> usize {
+    dev.output().matches(needle).count()
 }
 
 /// The client bundle the dev server serves: the entry and every chunk it

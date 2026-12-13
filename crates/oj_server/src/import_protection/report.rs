@@ -739,11 +739,42 @@ pub(super) fn named_exports(code: &str, path: &Path) -> Vec<String> {
     names
 }
 
+/// The names a mock edge for the violation exports: what the importer takes
+/// from the denied source, found in its code under the source as the
+/// violation names it, the ways it may have written that (a path relative
+/// to itself, the forms [`candidates`] lists), or an import one of the
+/// config's aliases turns into one of those: a bundle hands import
+/// protection the specifier after the aliases, and the importer wrote the
+/// alias. Start's `resolveExportsForDeniedSpecifier`, which keys the
+/// importer's names by written source and by what each resolves to.
+///
+/// Start reads the importer's transformed code, so an importer only a plugin
+/// makes parse still gives its names; this reads the file, and gives none
+/// for code oxc cannot parse (the edge is the mock's default alone then).
+pub(super) fn mock_exports(ip: &ImportProtection, v: &Violation<'_>) -> Vec<String> {
+    let Ok(code) = std::fs::read_to_string(v.importer) else {
+        return Vec::new();
+    };
+    let path = Path::new(v.importer);
+    let Some(module) = Module::parse(&code, path) else {
+        return Vec::new();
+    };
+    let mut sources = candidates(v, &ip.root);
+    sources.extend(module.written_as(&sources, &ip.aliases));
+    sources
+        .iter()
+        .map(|source| imported_names(&code, path, source))
+        .find(|names| !names.is_empty())
+        .unwrap_or_default()
+}
+
 /// The names `source`'s module must export for the importer's code to link:
 /// those it imports by name, the members it reads off a default or namespace
-/// import of it, and those it re-exports from it, sorted. Start's
+/// import of it, and those it re-exports from it by name, sorted. Start's
 /// `getMockExportNamesBySource`, for one source. Empty for code that does
-/// not parse.
+/// not parse. An `export * from source` names nothing, as it does not to
+/// Start (its analysis records the source's location alone): the mock has
+/// no names for a barrel to pass on.
 pub(super) fn imported_names(code: &str, path: &Path, source: &str) -> Vec<String> {
     let allocator = Allocator::default();
     let parsed = parse(&allocator, code, path);

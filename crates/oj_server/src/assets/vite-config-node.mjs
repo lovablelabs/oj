@@ -128,6 +128,7 @@ export async function recordStartImportProtection(root) {
         startEntry: typeof seen.start?.entry === "string" ? seen.start.entry : null,
         enabled: ip.enabled !== false,
         devBehavior: behavior,
+        log: typeof ip.log === "string" ? ip.log : "once",
         mockAccess: ip.mockAccess ?? "error",
         onViolation: typeof ip.onViolation === "function",
         include: importProtectionPatterns(ip.include) ?? [],

@@ -35,7 +35,7 @@ use oj_js::HostModuleType;
 use oj_js::HostResolved;
 use oj_js::JsEngine;
 use oj_js::ModuleHost;
-use oj_server::import_protection::{self, After, Before, ImportProtection, Side};
+use oj_server::import_protection::{self, After, Before, ImportProtection, Mocked, Side};
 use oj_server::SsrBridge;
 use oj_server::StartResolution;
 
@@ -615,6 +615,43 @@ fn resolved_file(resolved: &HostResolved) -> Option<String> {
     }
 }
 
+/// What the server render does with an import protection violation.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Resolve as usual: the violation is not one Start's plugin would see.
+    Resolve,
+    /// The import fails with the violation.
+    Fail(String),
+    /// The import resolves to the mock, after its warnings are printed.
+    Mock(Mocked),
+}
+
+/// The server render's answer for an import with a violation: `outcome` is
+/// the violation's message under `"error"`, or the mock under `"mock"`. It
+/// stands where Start's plugin, a resolveId hook Vite's import analysis runs
+/// for every import it resolves through the plugins (a relative one as much
+/// as a bare one), would have given it: a throw fails the import, a mock
+/// takes its place. `analyzed` says whether this import is one of those (an
+/// import Vite externalizes ahead of the plugins is not), and is asked only
+/// here. A mock the render drops is withdrawn, so its warnings, recorded
+/// as reported when it was built, are printed the next time they come.
+fn verdict(
+    ip: &ImportProtection,
+    outcome: Result<Mocked, String>,
+    analyzed: impl FnOnce() -> bool,
+) -> Verdict {
+    if analyzed() {
+        return match outcome {
+            Ok(mocked) => Verdict::Mock(mocked),
+            Err(message) => Verdict::Fail(message),
+        };
+    }
+    if let Ok(mocked) = outcome {
+        ip.withdraw(mocked);
+    }
+    Verdict::Resolve
+}
+
 pub struct StartHost {
     bridge: SsrBridge,
     root: PathBuf,
@@ -742,10 +779,11 @@ impl StartHost {
 
     /// [`resolve_unchecked`](Self::resolve_unchecked) under Start's import
     /// protection, on the server side. A marker import is its marker module.
-    /// A denied import fails with the violation where Start's plugin, an
-    /// `enforce: "pre"` resolveId hook, would have seen it: a specifier the
-    /// `pre` hooks get (see `SsrBridge::pre_hooks_see`). Any other resolves as
-    /// before, and a denied file it names loads as its mock (`load_id`).
+    /// A violation is the import's as Start's resolveId hook gives it (see
+    /// [`verdict`]): under `"error"` the import fails with it, a relative
+    /// import of a denied file included; under `"mock"` it is warned about
+    /// and the import resolves to the mock. A denied file an unchecked
+    /// importer names loads as its mock (`load_id`).
     async fn resolve_inner(
         &self,
         importer: &str,
@@ -762,11 +800,9 @@ impl StartHost {
         if let Some(id) = import_protection::resolve_virtual(spec) {
             return own(id);
         }
-        let enforced = self.bridge.pre_hooks_see(&from, spec);
-        // A "mock" verdict stands for every import Vite's import analysis
-        // resolves through the plugins, as Start warns about a relative
-        // import of a denied file; a throw fails only what the pre hooks see.
-        let analyzed = enforced || self.bridge.import_analyzed(&from, spec);
+        // Asked only for an import with a violation: the plain resolution
+        // it takes is work the rest of the imports skip.
+        let analyzed = || self.bridge.import_analyzed(&from, spec);
         // The wording a throwing resolveId hook fails an import with.
         let denied = |message: String| {
             format!(
@@ -775,37 +811,44 @@ impl StartHost {
         };
         let warn = crate::start_bundle::import_protection::warn;
         match ip.before_resolve(Side::Server, &from, spec) {
+            Before::Pass => self.resolve_unchecked(from, spec).await,
             Before::Virtual(id) => own(id),
-            Before::Denied(message) if enforced => Err(denied(message)),
-            Before::Mocked(mocked) if analyzed => {
-                warn(&mocked.warnings);
-                match mocked.id {
-                    Some(id) => own(id),
-                    None => self.resolve_unchecked(from, spec).await,
+            Before::Denied(message) => match verdict(&ip, Err(message), analyzed) {
+                Verdict::Fail(message) => Err(denied(message)),
+                Verdict::Resolve | Verdict::Mock(_) => self.resolve_unchecked(from, spec).await,
+            },
+            Before::Mocked(mocked) => match verdict(&ip, Ok(mocked), analyzed) {
+                Verdict::Mock(mocked) => {
+                    warn(&mocked.warnings);
+                    match mocked.id {
+                        Some(id) => own(id),
+                        None => self.resolve_unchecked(from, spec).await,
+                    }
                 }
-            }
-            Before::Pass | Before::Denied(_) | Before::Mocked(_) => {
-                self.resolve_unchecked(from, spec).await
-            }
+                Verdict::Fail(message) => Err(denied(message)),
+                Verdict::Resolve => self.resolve_unchecked(from, spec).await,
+            },
             Before::Check => {
                 let resolved = self.resolve_unchecked(from.clone(), spec).await;
                 let file = resolved
                     .as_ref()
                     .ok()
                     .and_then(|resolved| resolved.as_ref().and_then(resolved_file));
-                let checked = ip.after_resolve(Side::Server, &from, spec, file.as_deref());
-                match checked {
-                    Ok(After::Keep) => resolved,
-                    Ok(After::Mocked(mocked)) if analyzed => {
+                let checked = match ip.after_resolve(Side::Server, &from, spec, file.as_deref()) {
+                    Ok(After::Keep) => return resolved,
+                    Ok(After::Mocked(mocked)) => Ok(mocked),
+                    Err(message) => Err(message),
+                };
+                match verdict(&ip, checked, analyzed) {
+                    Verdict::Resolve => resolved,
+                    Verdict::Fail(message) => Err(denied(message)),
+                    Verdict::Mock(mocked) => {
                         warn(&mocked.warnings);
                         match mocked.id {
                             Some(id) => own(id),
                             None => resolved,
                         }
                     }
-                    Ok(After::Mocked(_)) => resolved,
-                    Err(message) if enforced => Err(denied(message)),
-                    Err(_) => resolved,
                 }
             }
         }
@@ -2647,5 +2690,75 @@ mod tests {
         );
         assert_eq!(pkg_name_of_path("/a/node_modules/@acme"), None);
         assert_eq!(pkg_name_of_path("/a/src/x.ts"), None);
+    }
+
+    /// Start's defaults with the dev behavior given: `**/*.client.*` is
+    /// denied to the server.
+    fn import_protection(behavior: &str) -> (tempfile::TempDir, Arc<ImportProtection>) {
+        let dir = tempfile::tempdir().unwrap();
+        let options = serde_json::json!({
+            "version": "1.171.50",
+            "srcDirectory": "src",
+            "enabled": true,
+            "devBehavior": behavior,
+            "mockAccess": "error",
+            "onViolation": false,
+            "include": [],
+            "exclude": [],
+            "ignoreImporters": [],
+            "client": { "specifiers": null, "files": null, "excludeFiles": null },
+            "server": { "specifiers": null, "files": null, "excludeFiles": null },
+            "maxTraceDepth": null,
+        });
+        let ip = ImportProtection::native(dir.path(), Some(&options)).expect("native");
+        (dir, ip)
+    }
+
+    #[test]
+    fn a_violation_on_an_analyzed_import_is_the_renders_whatever_the_specifier() {
+        // A relative import of a denied file is one Start's resolveId hook
+        // sees: under "error" the render fails with it; the question whether
+        // the import is analyzed is asked once, for the violation alone.
+        let (dir, ip) = import_protection("error");
+        let root = dir.path().to_string_lossy().into_owned();
+        let a = format!("{root}/src/a.ts");
+        let b = format!("{root}/src/b.client.ts");
+        let message = ip
+            .after_resolve(Side::Server, &a, "./b.client", Some(&b))
+            .unwrap_err();
+        let asked = std::cell::Cell::new(0);
+        let analyzed = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        assert_eq!(
+            verdict(&ip, Err(message.clone()), analyzed),
+            Verdict::Fail(message.clone())
+        );
+        assert_eq!(asked.get(), 1);
+        // An import Vite externalizes ahead of the plugins resolves as usual.
+        assert_eq!(verdict(&ip, Err(message), || false), Verdict::Resolve);
+    }
+
+    #[test]
+    fn a_mock_the_render_drops_is_warned_about_the_next_time() {
+        let (dir, ip) = import_protection("mock");
+        let root = dir.path().to_string_lossy().into_owned();
+        let a = format!("{root}/src/a.ts");
+        let b = format!("{root}/src/b.client.ts");
+        let check = || match ip.after_resolve(Side::Server, &a, "./b.client", Some(&b)) {
+            Ok(After::Mocked(mocked)) => mocked,
+            other => panic!("{other:?}"),
+        };
+        let mocked = check();
+        assert_eq!(mocked.warnings.len(), 1);
+        // Dropped unprinted (the import is not one the plugins analyze):
+        // the violation is not reported yet.
+        assert_eq!(verdict(&ip, Ok(mocked), || false), Verdict::Resolve);
+        let again = check();
+        assert_eq!(again.warnings.len(), 1, "{:?}", again.warnings);
+        // Printed: reported, so the next check is quiet.
+        assert!(matches!(verdict(&ip, Ok(again), || true), Verdict::Mock(_)));
+        assert!(check().warnings.is_empty());
     }
 }

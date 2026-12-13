@@ -30,6 +30,7 @@ mod report;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use oj_compiler::glob::GlobMatcher;
 use serde_json::Value;
@@ -221,11 +222,15 @@ enum Behavior {
 /// A violation under `behavior: "mock"`: the import resolves to `id` (keeps
 /// its own resolution when None), and `warnings` are the messages Start's
 /// plugin warns with, those seen for the first time (a violation is reported
-/// once for its importer, specifier and resolution).
+/// once for its importer, specifier and resolution). The warnings count as
+/// reported from here on: a caller that drops them unprinted hands the
+/// answer back to [`ImportProtection::withdraw`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct Mocked {
     pub id: Option<String>,
     pub warnings: Vec<String>,
+    /// The dedupe keys `warnings` were recorded under.
+    reported: Vec<String>,
 }
 
 /// What [`ImportProtection::before_resolve`] says about an import.
@@ -287,13 +292,30 @@ impl Graph {
     }
 }
 
+/// The marker a file imported, with the file's modification time when it
+/// was read: a change notification for the file clears the marker only
+/// when the file moved on since, so the two sides' notifications for one
+/// edit (the client bundle's `watch_change`, the server render's reload,
+/// at different times) cannot drop what the other side re-read from the
+/// edited file in between. Start clears its `fileMarkerKind` once per
+/// `hotUpdate`, ahead of either environment's re-transform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Marker {
+    side: Side,
+    modified: Option<SystemTime>,
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// The marker each file imported, shared by both sides.
-    markers: HashMap<String, Side>,
+    markers: HashMap<String, Marker>,
     graphs: [Graph; 2],
-    /// The violations reported, by Start's dedupe key.
+    /// The violations reported, by Start's dedupe key under the side: its
+    /// `seenViolations` is per environment.
     seen: HashSet<String>,
+    /// The marked files whose earlier importers were checked, by side:
+    /// Start's `retro-marker` key.
+    retro: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -307,9 +329,13 @@ pub struct ImportProtection {
     max_trace_depth: usize,
     mock_access: MockAccess,
     behavior: Behavior,
+    /// `log: "always"`: every resolve of a violation warns, where `"once"`
+    /// (Start's default) warns once per importer, specifier and resolution.
+    log_always: bool,
     /// The config's `resolve.alias`, in its order: what an importer wrote
     /// for the specifier a bundle hands in after the aliases (the report
-    /// finds the import in the importer's code by its written form).
+    /// finds the import in the importer's code by its written form, and a
+    /// mock edge the names the importer takes from it).
     aliases: Vec<(String, String)>,
     state: Mutex<State>,
 }
@@ -357,6 +383,14 @@ impl ImportProtection {
             "warn" => MockAccess::Warn,
             "off" => MockAccess::Off,
             _ => return None,
+        };
+        // An extraction from before `log` was recorded left it out: Start's
+        // default.
+        let log_always = match o.get("log") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(mode)) if mode == "once" => false,
+            Some(Value::String(mode)) if mode == "always" => true,
+            Some(_) => return None,
         };
         let root = normalize(&root.to_string_lossy());
         let src_dir = normalize(&format!(
@@ -414,6 +448,7 @@ impl ImportProtection {
                 .map_or(20, |n| n as usize),
             mock_access,
             behavior,
+            log_always,
             aliases: Vec::new(),
             state: Mutex::new(state),
         })
@@ -456,13 +491,23 @@ impl ImportProtection {
         let importer = normalize_id(importer);
         if let Some(marker) = marker_kind(source) {
             let mut state = self.state();
-            if state.markers.get(&importer).is_some_and(|m| *m != marker) {
+            if state
+                .markers
+                .get(&importer)
+                .is_some_and(|m| m.side != marker)
+            {
                 return Before::Denied(format!(
                     "[import-protection] File \"{}\" has both server-only and client-only markers. This is not allowed.",
                     self.relative(&importer)
                 ));
             }
-            state.markers.insert(importer.clone(), marker);
+            state.markers.insert(
+                importer.clone(),
+                Marker {
+                    side: marker,
+                    modified: modified(&importer),
+                },
+            );
             let id = format!("\0{MARKER_PREFIX}{}-only", marker.name());
             if marker != side {
                 let violation = report::Violation {
@@ -479,34 +524,37 @@ impl ImportProtection {
                         &violation,
                     ));
                 }
-                let mut warnings = Vec::new();
-                warnings.extend(self.warn(&mut state, &violation));
-                // Start's retro-marker pass: the importers that reached this
-                // file before its marker was read are violations too, with
-                // the file as they resolved it (an importer outside the
-                // rules' scope is not checked).
-                let importers = state.graphs[side.index()]
-                    .reverse
-                    .get(&importer)
-                    .cloned()
-                    .unwrap_or_default();
-                for (file, specifier) in importers {
-                    if specifier.is_empty() || !self.in_scope(&file) {
-                        continue;
-                    }
-                    let violation = report::Violation {
-                        side,
-                        kind: report::Kind::Marker,
-                        importer: &file,
-                        specifier: &specifier,
-                        resolved: Some(&importer),
-                    };
-                    warnings.extend(self.warn(&mut state, &violation));
-                }
-                return Before::Mocked(Mocked {
+                let mut mocked = Mocked {
                     id: Some(id),
-                    warnings,
-                });
+                    warnings: Vec::new(),
+                    reported: Vec::new(),
+                };
+                self.warn(&mut state, &violation, &mut mocked);
+                // Start's retro-marker pass, once per side for the file: the
+                // importers that reached this file before its marker was
+                // read are violations too, with the file as they resolved
+                // it (an importer outside the rules' scope is not checked).
+                if state.retro.insert(format!("{}:{importer}", side.name())) {
+                    let importers = state.graphs[side.index()]
+                        .reverse
+                        .get(&importer)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (file, specifier) in importers {
+                        if specifier.is_empty() || !self.in_scope(&file) {
+                            continue;
+                        }
+                        let violation = report::Violation {
+                            side,
+                            kind: report::Kind::Marker,
+                            importer: &file,
+                            specifier: &specifier,
+                            resolved: Some(&importer),
+                        };
+                        self.warn(&mut state, &violation, &mut mocked);
+                    }
+                }
+                return Before::Mocked(mocked);
             }
             return Before::Virtual(id);
         }
@@ -567,11 +615,13 @@ impl ImportProtection {
                     specifier: source,
                     resolved: resolved.as_deref(),
                 };
-                let warnings = self.warn(&mut state, &violation).into_iter().collect();
-                return Ok(After::Mocked(Mocked {
-                    id: Some(self.edge(side, &importer, source)),
-                    warnings,
-                }));
+                let mut mocked = Mocked {
+                    id: Some(self.edge(&violation)),
+                    warnings: Vec::new(),
+                    reported: Vec::new(),
+                };
+                self.warn(&mut state, &violation, &mut mocked);
+                return Ok(After::Mocked(mocked));
             }
         }
         let Some(resolved) = resolved else {
@@ -585,7 +635,7 @@ impl ImportProtection {
         }
         let kind = match rules.files.iter().find(|p| p.is_match(relative)) {
             Some(pattern) => report::Kind::File(pattern.text()),
-            None if state.markers.get(&resolved).is_some_and(|m| *m != side) => {
+            None if state.markers.get(&resolved).is_some_and(|m| m.side != side) => {
                 report::Kind::Marker
             }
             None => return Ok(After::Keep),
@@ -605,41 +655,66 @@ impl ImportProtection {
                 &violation,
             ));
         }
-        let warnings = self.warn(&mut state, &violation).into_iter().collect();
-        Ok(After::Mocked(Mocked {
-            id: marked.then(|| self.edge(side, &importer, source)),
-            warnings,
-        }))
+        let mut mocked = Mocked {
+            id: marked.then(|| self.edge(&violation)),
+            warnings: Vec::new(),
+            reported: Vec::new(),
+        };
+        self.warn(&mut state, &violation, &mut mocked);
+        Ok(After::Mocked(mocked))
     }
 
-    /// A violation's message, the first time it is seen: Start reports a
-    /// violation once for its importer, specifier and resolution (its
-    /// `log: "once"` default).
-    fn warn(&self, state: &mut State, violation: &report::Violation<'_>) -> Option<String> {
+    /// Adds a violation's message to `mocked` the first time the side sees
+    /// it: Start reports a violation once per environment for its importer,
+    /// specifier and resolution (its `log: "once"` default), and on every
+    /// resolve under `log: "always"`.
+    fn warn(&self, state: &mut State, violation: &report::Violation<'_>, mocked: &mut Mocked) {
         let key = format!(
-            "{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}",
+            violation.side.name(),
             violation.kind.name(),
             violation.importer,
             violation.specifier,
             violation.resolved.unwrap_or("")
         );
-        if state.seen.contains(&key) {
-            return None;
+        if !self.log_always {
+            if state.seen.contains(&key) {
+                return;
+            }
+            state.seen.insert(key.clone());
+            mocked.reported.push(key);
         }
-        let message = report::message(self, &state.graphs[violation.side.index()], violation);
-        state.seen.insert(key);
-        Some(message)
+        mocked.warnings.push(report::message(
+            self,
+            &state.graphs[violation.side.index()],
+            violation,
+        ));
     }
 
-    /// The mock-edge module a denied import of `source` from `importer`
-    /// resolves to under `"mock"`: the mock, exporting the names the
-    /// importer takes from the source (read off the importer's file), so the
-    /// importer links. Start's `resolveExportsForDeniedSpecifier` and
-    /// `makeMockEdgeModuleId`.
-    fn edge(&self, side: Side, importer: &str, source: &str) -> String {
-        let code = std::fs::read_to_string(importer).unwrap_or_default();
-        let names = report::imported_names(&code, Path::new(importer), source);
-        let runtime = mock::runtime_id(side, importer, source, self.mock_access);
+    /// Takes back a `"mock"` answer a caller dropped unprinted: its warnings
+    /// are not reported, so the next check of the same violations warns.
+    pub fn withdraw(&self, mocked: Mocked) {
+        if mocked.reported.is_empty() {
+            return;
+        }
+        let mut state = self.state();
+        for key in &mocked.reported {
+            state.seen.remove(key);
+        }
+    }
+
+    /// The mock-edge module a denied import resolves to under `"mock"`: the
+    /// mock, exporting the names the importer takes from the source (read
+    /// off the importer's file), so the importer links. Start's
+    /// `resolveExportsForDeniedSpecifier` and `makeMockEdgeModuleId`.
+    fn edge(&self, violation: &report::Violation<'_>) -> String {
+        let names = report::mock_exports(self, violation);
+        let runtime = mock::runtime_id(
+            violation.side,
+            violation.importer,
+            violation.specifier,
+            self.mock_access,
+        );
         format!("\0{}", mock::edge_id(&names, &runtime))
     }
 
@@ -672,11 +747,19 @@ impl ImportProtection {
     }
 
     /// Forgets what `side` learned about `file`, which changed and `side`
-    /// reads again.
+    /// reads again. The file's marker goes unless it was read from the file
+    /// as it is now (see [`Marker`]).
     pub fn changed(&self, side: Side, file: &str) {
         let file = normalize_id(file);
         let mut state = self.state();
-        state.markers.remove(&file);
+        let current = modified(&file);
+        if state
+            .markers
+            .get(&file)
+            .is_some_and(|m| m.modified.is_none() || m.modified != current)
+        {
+            state.markers.remove(&file);
+        }
         state.graphs[side.index()].invalidate(&file);
     }
 
@@ -701,6 +784,11 @@ pub fn print_warning(message: &str) {
         "{} warning: {message}\n  Plugin: tanstack-start-core:import-protection",
         crate::ui::oj_brand()
     );
+}
+
+/// When `file` was last written, None for a file that is not there.
+fn modified(file: &str) -> Option<SystemTime> {
+    std::fs::metadata(file).and_then(|m| m.modified()).ok()
 }
 
 /// Start's `resolveEntry`: the file `name` is in `src_dir`, as written or

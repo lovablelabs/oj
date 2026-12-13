@@ -229,6 +229,14 @@ fn a_file_with_both_markers_is_refused() {
     );
 }
 
+/// An edit of `path`: its modification time moves on by a second.
+fn touch(path: &str) {
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    let modified = file.metadata().unwrap().modified().unwrap();
+    file.set_modified(modified + std::time::Duration::from_secs(1))
+        .unwrap();
+}
+
 #[test]
 fn an_edit_forgets_the_files_marker() {
     let app = app(&[("src/a.ts", "import \"./db\";\n"), ("src/db.ts", "")]);
@@ -240,9 +248,183 @@ fn an_edit_forgets_the_files_marker() {
     assert!(app
         .import(Side::Client, "src/a.ts", "./db", "src/db.ts")
         .is_err());
+    // A change notification for the file as it was read keeps the marker.
+    app.ip.changed(Side::Server, &app.path("src/db.ts"));
+    assert!(app
+        .import(Side::Client, "src/a.ts", "./db", "src/db.ts")
+        .is_err());
+    touch(&app.path("src/db.ts"));
     app.ip.changed(Side::Server, &app.path("src/db.ts"));
     app.import(Side::Client, "src/a.ts", "./db", "src/db.ts")
         .unwrap();
+}
+
+#[test]
+fn one_edit_notified_twice_keeps_the_marker_the_other_side_re_read() {
+    // The client bundle and the server render learn of an edit at different
+    // times. The client's notification clears the marker, the client reads
+    // the edited file and records it again; the server's notification for
+    // the same edit must not drop it, or a client bundle in between would
+    // take the server-only module with no violation.
+    let app = mock_app(&[
+        (
+            "src/db.ts",
+            "import \"@tanstack/react-start/server-only\";\nexport const db = () => 1;\n",
+        ),
+        (
+            "src/b.ts",
+            "import { db } from \"./db\";\nexport const n = db();\n",
+        ),
+    ]);
+    let marker = "@tanstack/react-start/server-only";
+    let db = app.path("src/db.ts");
+    let b = app.path("src/b.ts");
+    assert!(matches!(
+        app.ip.before_resolve(Side::Server, &db, marker),
+        Before::Virtual(_)
+    ));
+    touch(&db);
+    app.ip.changed(Side::Client, &db);
+    assert!(matches!(
+        app.ip.before_resolve(Side::Client, &db, marker),
+        Before::Mocked(_)
+    ));
+    app.ip.changed(Side::Server, &db);
+    let After::Mocked(mocked) = app
+        .ip
+        .after_resolve(Side::Client, &b, "./db", Some(&db))
+        .unwrap()
+    else {
+        panic!("the marker was dropped");
+    };
+    assert_eq!(
+        edge_payload(mocked.id.as_deref().unwrap())["exports"],
+        serde_json::json!(["db"])
+    );
+}
+
+#[test]
+fn a_file_denied_on_both_sides_is_warned_about_on_each() {
+    // Start's seenViolations is per environment: the same import is one
+    // violation in the client environment and another in the server's.
+    let mut options = start_defaults();
+    options["client"]["files"] = serde_json::json!([{ "text": "**/legacy/**" }]);
+    let app = app_with(
+        &options,
+        &[
+            (
+                "src/routes/index.tsx",
+                "import { widget } from \"../legacy/widget.client\";\nexport const Index = () => widget();\n",
+            ),
+            ("src/legacy/widget.client.ts", "export const widget = () => 1;\n"),
+        ],
+    );
+    let index = app.path("src/routes/index.tsx");
+    let widget = app.path("src/legacy/widget.client.ts");
+    for (side, denied) in [
+        (
+            Side::Client,
+            "client environment\n\n  Denied by file pattern: **/legacy/**\n",
+        ),
+        (
+            Side::Server,
+            "server environment\n\n  Denied by file pattern: **/*.client.*\n",
+        ),
+    ] {
+        let After::Mocked(mocked) = app
+            .ip
+            .after_resolve(side, &index, "../legacy/widget.client", Some(&widget))
+            .unwrap()
+        else {
+            panic!("not mocked on {side:?}");
+        };
+        assert_eq!(mocked.warnings.len(), 1, "{side:?}: {:?}", mocked.warnings);
+        assert!(
+            mocked.warnings[0].contains(denied),
+            "{}",
+            mocked.warnings[0]
+        );
+    }
+}
+
+#[test]
+fn a_dropped_mock_is_withdrawn_so_the_next_check_warns() {
+    let app = mock_app(&[
+        ("src/a.ts", "import { token } from \"./secret.server\";\n"),
+        (
+            "src/secret.server.ts",
+            "import \"@tanstack/react-start/server-only\";\nexport const token = 1;\n",
+        ),
+    ]);
+    let a = app.path("src/a.ts");
+    let secret = app.path("src/secret.server.ts");
+    let check = || match app
+        .ip
+        .after_resolve(Side::Client, &a, "./secret.server", Some(&secret))
+    {
+        Ok(After::Mocked(mocked)) => mocked,
+        other => panic!("{other:?}"),
+    };
+    let first = check();
+    assert_eq!(first.warnings.len(), 1);
+    assert!(check().warnings.is_empty());
+    // A caller that could not print the warnings hands the answer back.
+    app.ip.withdraw(first);
+    assert_eq!(check().warnings.len(), 1);
+    // The retro-marker warnings of a marker import are withdrawn with it.
+    let Before::Mocked(mocked) =
+        app.ip
+            .before_resolve(Side::Client, &secret, "@tanstack/react-start/server-only")
+    else {
+        panic!("not mocked");
+    };
+    assert_eq!(mocked.warnings.len(), 2, "{:?}", mocked.warnings);
+    app.ip.withdraw(mocked);
+    let Before::Mocked(again) =
+        app.ip
+            .before_resolve(Side::Client, &secret, "@tanstack/react-start/server-only")
+    else {
+        panic!("not mocked");
+    };
+    // The marked file's own violation again; the retro pass ran once.
+    assert_eq!(again.warnings.len(), 1, "{:?}", again.warnings);
+    assert!(again.warnings[0].contains("  Importer: src/secret.server.ts:1:9\n"));
+}
+
+#[test]
+fn under_log_always_every_resolve_warns() {
+    let mut options = start_defaults();
+    options["log"] = "always".into();
+    let app = app_with(
+        &options,
+        &[
+            ("src/a.ts", "import { token } from \"./secret.server\";\n"),
+            ("src/secret.server.ts", "export const token = 1;\n"),
+        ],
+    );
+    let a = app.path("src/a.ts");
+    let secret = app.path("src/secret.server.ts");
+    for _ in 0..2 {
+        let After::Mocked(mocked) = app
+            .ip
+            .after_resolve(Side::Client, &a, "./secret.server", Some(&secret))
+            .unwrap()
+        else {
+            panic!("not mocked");
+        };
+        assert_eq!(mocked.warnings.len(), 1);
+    }
+    // `"once"`, and an extraction from before `log` was recorded, dedupe;
+    // a mode this module does not know stays with Start's plugin.
+    let dir = tempfile::tempdir().unwrap();
+    let native = |log: Value| {
+        let mut options = start_defaults();
+        options["log"] = log;
+        ImportProtection::native(dir.path(), Some(&options)).is_some()
+    };
+    assert!(native("once".into()));
+    assert!(native(Value::Null));
+    assert!(!native("sometimes".into()));
 }
 
 #[test]
@@ -711,6 +893,69 @@ fn a_mock_edge_exports_the_names_the_importer_takes_from_the_source() {
     );
     assert_eq!(report::imported_names(code, path, "./other"), ["other"]);
     assert!(report::imported_names("import {", path, "./s").is_empty());
+    // A barrel's `export *` names nothing, as it names nothing to Start's
+    // analysis: the mock edge it gets has the default export alone.
+    let barrel = "export * from \"./s\";\nexport { a } from \"./s\";\n";
+    assert_eq!(report::imported_names(barrel, path, "./s"), ["a"]);
+    assert!(report::imported_names("export * from \"./s\";\n", path, "./s").is_empty());
+}
+
+#[test]
+fn a_mock_edge_through_an_alias_exports_the_names_the_importer_takes() {
+    // The bundle hands import protection the aliased specifier (`@/lib/db`
+    // as the absolute path); the names come from the import as written.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for (name, code) in [
+        (
+            "src/routes/index.tsx",
+            "import { db } from \"@/lib/db\";\n\nexport const Index = () => <p>{db()}</p>;\n",
+        ),
+        (
+            "src/lib/db.ts",
+            "import \"@tanstack/react-start/server-only\";\nexport const db = () => 1;\n",
+        ),
+    ] {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, code).unwrap();
+    }
+    let src = root.join("src").to_string_lossy().into_owned();
+    let mut config: oj_config::OjConfig = serde_json::from_str(&format!(
+        r#"{{ "resolve": {{ "alias": {{ "@": {} }} }} }}"#,
+        Value::String(src.clone())
+    ))
+    .unwrap();
+    config.vite_start_import_protection = Some(start_defaults());
+    let ip = ImportProtection::for_dev(&root, &config).expect("native import protection");
+    let path = |name: &str| format!("{}/{name}", root.to_string_lossy());
+    let db = path("src/lib/db.ts");
+    assert!(matches!(
+        ip.before_resolve(Side::Server, &db, "@tanstack/react-start/server-only"),
+        Before::Virtual(_)
+    ));
+    let After::Mocked(mocked) = ip
+        .after_resolve(
+            Side::Client,
+            &path("src/routes/index.tsx"),
+            &format!("{src}/lib/db"),
+            Some(&db),
+        )
+        .unwrap()
+    else {
+        panic!("not mocked");
+    };
+    assert_eq!(
+        edge_payload(mocked.id.as_deref().unwrap())["exports"],
+        serde_json::json!(["db"])
+    );
+    assert_eq!(mocked.warnings.len(), 1);
+    assert!(
+        mocked.warnings[0]
+            .contains("  Importer: src/routes/index.tsx:3:32\n  Import: \"@/lib/db\"\n"),
+        "{}",
+        mocked.warnings[0]
+    );
 }
 
 #[test]
