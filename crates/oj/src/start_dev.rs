@@ -96,7 +96,9 @@ struct StartState {
     /// The inner server's handling of a page's custom frames and its count
     /// of pages for `--viewer-bridge`.
     client_events: oj_server::ClientEvents,
-    css_host: Option<Arc<oj_server::css_engine::CssEngine>>,
+    /// The app's Tailwind engine, spawned off the boot's path (see
+    /// [`LazyCssHost`]); None when the app does not use Tailwind.
+    css_host: Option<Arc<LazyCssHost>>,
     /// The files the sheets the pages link read as they were compiled (a
     /// partial a sheet `@import`s): an edit to one changes a sheet a page
     /// shows, although no module of the bundle names it.
@@ -809,13 +811,24 @@ pub async fn start_dev(
             oj_server::boot_phase("revalidate complete");
         });
     }
-    let css_host = if app_uses_tailwind(&root) {
-        oj_server::css_engine::CssEngine::tailwind(&root, Some(built.ssr.engine_registry()))
-            .await
-            .ok()
-    } else {
-        None
-    };
+    // The Tailwind engine spawns from here, off the boot's path: nothing
+    // before serving needs it, and the first page's sheet finds it ready or
+    // spawning. It used to be spawned and awaited here, an isolate's boot
+    // between the bundle and the gate's release.
+    let css_host = app_uses_tailwind(&root).then(|| {
+        Arc::new(LazyCssHost {
+            root: root.clone(),
+            registry: Some(built.ssr.engine_registry()),
+            cell: tokio::sync::OnceCell::new(),
+        })
+    });
+    if let Some(host) = css_host.clone() {
+        tokio::spawn(async move {
+            if host.engine().await.is_some() {
+                oj_server::boot_phase("tailwind engine ready");
+            }
+        });
+    }
     // The resolved gate (the knob or `server.hmrGate`). A full-reload gate
     // reloads on every release, so it drops the boot's engine at the next
     // rebundle; a granular one keeps hot updates and parks them for the
@@ -992,6 +1005,7 @@ pub async fn start_dev(
         })
         .await?
     };
+    oj_server::boot_phase("boot scan done");
     let boot = (!boot.0.is_empty() || !boot.1.is_empty()).then(|| {
         let (tx, rx) = tokio::sync::oneshot::channel();
         hold_documents(&state.deferred_build, rx);
@@ -4338,6 +4352,30 @@ fn app_uses_tailwind(root: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// A CSS engine spawned on first use, or by the boot's warm-up right after
+/// the gate's release, whichever comes first: an isolate's boot that no
+/// request before serving needs, kept off the first page's path as the
+/// generic server keeps its own. A spawn that fails leaves the sheets
+/// uncompiled, as it did when the boot awaited it.
+struct LazyCssHost {
+    root: PathBuf,
+    registry: Option<oj_js::EngineRegistry>,
+    cell: tokio::sync::OnceCell<Option<Arc<oj_server::css_engine::CssEngine>>>,
+}
+
+impl LazyCssHost {
+    async fn engine(&self) -> Option<Arc<oj_server::css_engine::CssEngine>> {
+        self.cell
+            .get_or_init(|| async {
+                oj_server::css_engine::CssEngine::tailwind(&self.root, self.registry.clone())
+                    .await
+                    .ok()
+            })
+            .await
+            .clone()
+    }
+}
+
 async fn compile_css(
     state: &StartState,
     host: &Arc<oj_server::css_engine::CssEngine>,
@@ -5867,7 +5905,10 @@ async fn css_body(state: &StartState, file: &Path) -> Option<Result<String, Stri
         }
     };
     let compiled = match state.css_host.as_ref().filter(|_| needs_css_compile(&src)) {
-        Some(host) => compile_css(state, host, &src, file).await,
+        Some(host) => match host.engine().await {
+            Some(engine) => compile_css(state, &engine, &src, file).await,
+            None => None,
+        },
         None => None,
     };
     if compiled.is_none() && !pipeline && slots.is_none() {
