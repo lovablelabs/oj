@@ -1290,6 +1290,7 @@ impl DevBundler {
             oj_resolver::TsconfigPaths::Plugin
                 | oj_resolver::TsconfigPaths::PluginStandIn
                 | oj_resolver::TsconfigPaths::PluginNative
+                | oj_resolver::TsconfigPaths::PluginStandInNative
                 | oj_resolver::TsconfigPaths::Neither
         ) {
             plugins.push(Pluginable::new_shared(

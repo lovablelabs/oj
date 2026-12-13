@@ -5343,7 +5343,9 @@ fn glob_paths_resolver(
     let mode = oj_server::tsconfig_paths(config);
     if !matches!(
         mode,
-        oj_resolver::TsconfigPaths::Native | oj_resolver::TsconfigPaths::PluginNative
+        oj_resolver::TsconfigPaths::Native
+            | oj_resolver::TsconfigPaths::PluginNative
+            | oj_resolver::TsconfigPaths::PluginStandInNative
     ) {
         return None;
     }
@@ -5523,7 +5525,8 @@ pub(crate) fn tsconfig_paths_plugin_with(
             oj_resolver::TsconfigPaths::Plugin | oj_resolver::TsconfigPaths::PluginStandIn => {
                 oj_resolver::TsconfigPaths::Neither
             }
-            oj_resolver::TsconfigPaths::PluginNative => oj_resolver::TsconfigPaths::Native,
+            oj_resolver::TsconfigPaths::PluginNative
+            | oj_resolver::TsconfigPaths::PluginStandInNative => oj_resolver::TsconfigPaths::Native,
             other => other,
         };
     }
@@ -5532,6 +5535,7 @@ pub(crate) fn tsconfig_paths_plugin_with(
         oj_resolver::TsconfigPaths::Plugin
             | oj_resolver::TsconfigPaths::PluginStandIn
             | oj_resolver::TsconfigPaths::PluginNative
+            | oj_resolver::TsconfigPaths::PluginStandInNative
             | oj_resolver::TsconfigPaths::Neither
     ) {
         return None;
@@ -5581,6 +5585,7 @@ fn build_resolver_with(
             server: env == "ssr",
             tsconfig_paths: mode,
             tsconfig_file: oj_server::tsconfig_file(config),
+            tsconfig_projects: oj_server::tsconfig_projects(config),
         },
     ))
 }

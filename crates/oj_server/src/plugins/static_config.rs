@@ -405,8 +405,11 @@ pub(super) struct LiteralConfig {
     /// `tailwindcss()` (`@tailwindcss/vite`) is listed.
     pub(super) tailwind: bool,
     /// `tsConfigPaths()` (`vite-tsconfig-paths`) is listed, with no
-    /// option or the `projects: ["./tsconfig.json"]` its default amounts to.
+    /// option or a `projects` list alone.
     pub(super) tsconfig_paths: bool,
+    /// The `projects` list `tsConfigPaths()` was given, as written (None
+    /// for the bare call: the plugin's discovery).
+    pub(super) tsconfig_paths_projects: Option<Vec<String>>,
 }
 
 /// The names a function config binds its `ConfigEnv` fields to
@@ -871,10 +874,14 @@ fn read_plugins(
             continue;
         }
         if is_binding(&call.callee, &bindings.tsconfig_paths) {
-            if config.tsconfig_paths || !tsconfig_paths_default(call.arguments.as_slice()) {
+            let projects = tsconfig_paths_projects(call.arguments.as_slice())?;
+            if config.tsconfig_paths {
                 return None;
             }
-            config.tsconfig_paths = listed;
+            if listed {
+                config.tsconfig_paths = true;
+                config.tsconfig_paths_projects = projects;
+            }
             continue;
         }
         let Expression::StaticMemberExpression(member) = &call.callee else {
@@ -898,30 +905,29 @@ fn read_plugins(
     Some(())
 }
 
-/// `tsConfigPaths()`'s arguments when they amount to its default: none, or
-/// `{ projects: ["./tsconfig.json"] }` alone (the root's tsconfig, which the
-/// plugin finds on its own).
-fn tsconfig_paths_default(arguments: &[Argument]) -> bool {
+/// `tsConfigPaths()`'s arguments the reader reads: none (Some(None): the
+/// plugin discovers its projects), or `{ projects: [...] }` alone with
+/// string literals (the projects, as written, which replace the plugin's
+/// discovery). Any other option: None.
+fn tsconfig_paths_projects(arguments: &[Argument]) -> Option<Option<Vec<String>>> {
     match arguments {
-        [] => true,
+        [] => Some(None),
         [Argument::ObjectExpression(obj)] => {
-            let Some(props) = properties(obj) else {
-                return false;
-            };
+            let props = properties(obj)?;
             match props.as_slice() {
-                [(key, Expression::ArrayExpression(projects))] if key == "projects" => {
-                    matches!(
-                        projects.elements.as_slice(),
-                        [element] if matches!(
-                            element.as_expression(),
-                            Some(Expression::StringLiteral(s)) if s.value.as_str() == Some("./tsconfig.json")
-                        )
-                    )
-                }
-                _ => false,
+                [(key, Expression::ArrayExpression(projects))] if key == "projects" => projects
+                    .elements
+                    .iter()
+                    .map(|element| match element.as_expression() {
+                        Some(Expression::StringLiteral(s)) => s.value.as_str().map(str::to_string),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<String>>>()
+                    .map(Some),
+                _ => None,
             }
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -1668,6 +1674,7 @@ export default defineConfig(({ mode }) => ({
             "tanstackStart({ importProtection: { behavior: \"error\", client: { files: [\"**/server/**\"], specifiers: [\"server-only\"] } } }), react()",
             "tsConfigPaths(), tailwindcss(), tanstackStart(), react()",
             "tsConfigPaths({ projects: [\"./tsconfig.json\"] }), tanstackStart(), react()",
+            "tsConfigPaths({ projects: [\"./tsconfig.app.json\", \"./packages/lib\"] }), tanstackStart(), react()",
         ] {
             assert_eq!(
                 read(&format!(
@@ -1696,7 +1703,8 @@ export default defineConfig(({ mode }) => ({
             "tanstackStart({ server: { entry: \"../server\" } }), react()",
             "tanstackStart(options), react()",
             "tanstackStart(), tanstackStart(), react()",
-            "tsConfigPaths({ projects: [\"./tsconfig.app.json\"] }), tanstackStart(), react()",
+            "tsConfigPaths({ projects: [tsconfig] }), tanstackStart(), react()",
+            "tsConfigPaths({ projects: [\"./tsconfig.json\"], loose: true }), tanstackStart(), react()",
             "tsConfigPaths({ root: \".\" }), tanstackStart(), react()",
             "tailwindcss({}), tanstackStart(), react()",
         ] {

@@ -711,6 +711,11 @@ pub struct ResolveConfig {
     /// (the Rust reader's plain Start config): oj stands in for the plugin.
     #[serde(skip)]
     pub tsconfig_paths_stand_in: Option<bool>,
+    /// vite-tsconfig-paths' `projects` option as the config lists it, each
+    /// relative to the root (the Rust reader's; None for the plugin's
+    /// discovery).
+    #[serde(skip)]
+    pub tsconfig_paths_projects: Option<Vec<String>>,
     /// Vite's top-level `tsconfig` option, resolved: the one file its own
     /// resolver reads.
     #[serde(skip)]

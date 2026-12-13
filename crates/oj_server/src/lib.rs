@@ -1630,6 +1630,7 @@ pub fn tsconfig_paths(config: &oj_config::OjConfig) -> oj_resolver::TsconfigPath
     let native = resolve.and_then(|r| r.tsconfig_paths) == Some(true);
     let stand_in = resolve.and_then(|r| r.tsconfig_paths_stand_in) == Some(true);
     match (plugin, native) {
+        (true, true) if stand_in => oj_resolver::TsconfigPaths::PluginStandInNative,
         (true, true) => oj_resolver::TsconfigPaths::PluginNative,
         (true, false) if stand_in => oj_resolver::TsconfigPaths::PluginStandIn,
         (true, false) => oj_resolver::TsconfigPaths::Plugin,
@@ -1647,6 +1648,16 @@ pub fn tsconfig_file(config: &oj_config::OjConfig) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// vite-tsconfig-paths' `projects` option, as the config lists it, each
+/// relative to the root (for oj standing in for the plugin).
+pub fn tsconfig_projects(config: &oj_config::OjConfig) -> Option<Vec<PathBuf>> {
+    config
+        .resolve
+        .as_ref()
+        .and_then(|r| r.tsconfig_paths_projects.as_ref())
+        .map(|projects| projects.iter().map(PathBuf::from).collect())
+}
+
 /// The client environment's resolver, as the dev server builds it.
 pub fn client_resolver(root: &Path, config: &oj_config::OjConfig) -> OjResolver {
     OjResolver::with_settings(
@@ -1661,6 +1672,7 @@ pub fn client_resolver(root: &Path, config: &oj_config::OjConfig) -> OjResolver 
             server: false,
             tsconfig_paths: tsconfig_paths(config),
             tsconfig_file: tsconfig_file(config),
+            tsconfig_projects: tsconfig_projects(config),
         },
     )
 }
@@ -1709,6 +1721,7 @@ pub(crate) fn environment_resolver(
             server,
             tsconfig_paths: tsconfig_paths(config),
             tsconfig_file: tsconfig_file(config),
+            tsconfig_projects: tsconfig_projects(config),
         },
     )
 }
@@ -1738,6 +1751,7 @@ pub fn ssr_resolver(root: &Path, config: &oj_config::OjConfig) -> OjResolver {
             server: true,
             tsconfig_paths: tsconfig_paths(config),
             tsconfig_file: tsconfig_file(config),
+            tsconfig_projects: tsconfig_projects(config),
         },
     )
 }
@@ -1762,6 +1776,7 @@ pub fn ssr_external_resolver(root: &Path, config: &oj_config::OjConfig) -> OjRes
             server: true,
             tsconfig_paths: oj_resolver::TsconfigPaths::Off,
             tsconfig_file: None,
+            tsconfig_projects: None,
         },
     )
 }
@@ -1847,6 +1862,7 @@ fn optimized_deps(
             needs_interop: oj_config::optimize_deps_needs_interop(config),
             tsconfig_paths: tsconfig_paths(config),
             tsconfig_file: tsconfig_file(config),
+            tsconfig_projects: tsconfig_projects(config),
         },
         host,
         rolldown,

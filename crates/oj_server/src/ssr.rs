@@ -311,8 +311,9 @@ async fn ssr_resolve_raw(
             return Ok(claimed);
         }
     }
-    let importer_dir = Path::new(importer).parent().unwrap_or(&state.root);
-    let err = match state.ssr_resolver.resolve(importer_dir, spec) {
+    // From the importer file, as Vite's resolvers see it (vite-tsconfig-paths
+    // filters importers by extension and the tsconfig's `include`).
+    let err = match state.ssr_resolver.resolve_from(Path::new(importer), spec) {
         Ok(p) => return Ok(RawResolution::Path(p)),
         Err(e) => e,
     };

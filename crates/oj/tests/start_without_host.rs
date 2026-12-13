@@ -102,6 +102,67 @@ fn the_config_package_app_boots_with_no_plugin_host() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The config package lists vite-tsconfig-paths over the root tsconfig; with
+/// no host to run it, the dev server stands in for it. A `paths` key the
+/// package's `@` alias does not cover (the fixture's `~/*`) resolves in the
+/// server render and the client bundle alike, and both judge the importer
+/// file as the plugin does: under an `include` of `.tsx` files alone, the
+/// `.tsx` route still maps (the render resolved from the route's directory,
+/// where a `.ts` file stood in for the importer).
+#[test]
+fn tsconfig_paths_resolve_with_no_host_as_the_plugin_resolves_them() {
+    let Some(root) = config_package_app("no-host-paths") else {
+        return;
+    };
+    std::fs::create_dir_all(root.join("src/lib")).unwrap();
+    std::fs::write(
+        root.join("src/lib/tilde.ts"),
+        "export const tilde = \"hello through tsconfig paths\";\n",
+    )
+    .unwrap();
+    index_route(
+        &root,
+        "import { tilde } from \"~/lib/tilde\";",
+        "",
+        "return <main id=\"fixture-home\">{tilde}</main>;",
+    );
+    let tsconfig = std::fs::read_to_string(root.join("tsconfig.json")).unwrap();
+    assert!(
+        tsconfig.contains("\"~/*\""),
+        "the fixture's tsconfig maps ~/*"
+    );
+    let check = |name: &str| {
+        let server = Server::oj_dev_with(&root, &[("DEBUG", "oj:boot")]);
+        let (status, html) = server.request("GET", "/", &[]);
+        assert_eq!(status, 200, "{name}: {html}\n{}", server.output());
+        assert!(
+            html.contains("hello through tsconfig paths"),
+            "{name}: the server render resolved ~/lib/tilde:\n{html}\n{}",
+            server.output()
+        );
+        assert_no_host(&server);
+        let bundle = served_client_bundle(&server);
+        assert!(
+            bundle.contains("hello through tsconfig paths"),
+            "{name}: the client bundle resolved ~/lib/tilde ({} bytes)",
+            bundle.len()
+        );
+    };
+    check("the fixture's include");
+    // The `.tsx` route is the importer, not a `.ts` file in its directory.
+    let include_tsx = tsconfig.replace(
+        "\"src/**/*.ts\",\n    \"src/**/*.tsx\",",
+        "\"src/**/*.tsx\",",
+    );
+    assert_ne!(
+        include_tsx, tsconfig,
+        "the fixture's include lists .ts and .tsx files"
+    );
+    std::fs::write(root.join("tsconfig.json"), include_tsx).unwrap();
+    check("an include of .tsx files alone");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn start_import_protection_is_the_dev_servers_own_with_no_host() {
     let Some(root) = config_package_app("no-host-protection") else {

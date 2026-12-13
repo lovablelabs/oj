@@ -71,8 +71,8 @@ fn the_tsconfig_paths_mode_follows_the_extracted_config() {
     let both_stand_in = serde_json::json!({ "tsconfigPathsPlugin": true, "tsconfigPaths": true, "tsconfigPathsStandIn": true });
     assert_eq!(
         mode(both_stand_in),
-        PluginNative,
-        "Vite's own resolver maps what the plugin passes on"
+        PluginStandInNative,
+        "no host: oj stands in for the plugin first, Vite's own resolver maps what it passes on"
     );
     let native = serde_json::json!({ "tsconfigPathsPlugin": false, "tsconfigPaths": true });
     assert_eq!(mode(native), Native);

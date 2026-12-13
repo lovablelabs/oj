@@ -545,6 +545,23 @@ fn fill(
                 "sourceTags".into(),
                 serde_json::json!({ "ignoreReactThree": true }),
             );
+            // The package lists vite-tsconfig-paths with
+            // `projects: ["./tsconfig.json"]` (the template's
+            // `tsconfigPathsPlugin`); with no host to run it, the dev
+            // server stands in for it over those projects.
+            let active = fields
+                .get("activePlugins")
+                .and_then(Value::as_u64)
+                .ok_or_else(malformed)?;
+            let resolve = fields
+                .get_mut("resolve")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(malformed)?;
+            resolve.insert("tsconfigPathsStandIn".into(), Value::Bool(active == 0));
+            resolve.insert(
+                "tsconfigPathsProjects".into(),
+                serde_json::json!(["./tsconfig.json"]),
+            );
         }
         Shape::Plain(config) => {
             // Every plugin the config lists is work the dev server does
@@ -615,10 +632,19 @@ fn fill(
                 "tsconfigPathsPlugin".into(),
                 Value::Bool(config.tsconfig_paths),
             );
-            // With no host to run the plugin, the dev server stands in for it.
+            // With no host to run the plugin, the dev server stands in for
+            // it, over the `projects` the config gives it (none: the
+            // plugin's discovery).
             resolve.insert(
                 "tsconfigPathsStandIn".into(),
                 Value::Bool(config.tsconfig_paths && active == 0),
+            );
+            resolve.insert(
+                "tsconfigPathsProjects".into(),
+                match &config.tsconfig_paths_projects {
+                    Some(projects) if config.tsconfig_paths => serde_json::json!(projects),
+                    _ => Value::Null,
+                },
             );
         }
     }
@@ -1970,6 +1996,10 @@ mod tests {
         );
         assert_eq!(out["resolve"]["tsconfigPathsPlugin"], false);
         assert_eq!(out["resolve"]["tsconfigPathsStandIn"], false);
+        assert_eq!(
+            out["resolve"]["tsconfigPathsProjects"],
+            serde_json::Value::Null
+        );
         assert_eq!(out["alias"].get("@"), None);
         assert!(out["alias"]["#tanstack-router-entry"]
             .as_str()
@@ -2048,6 +2078,11 @@ mod tests {
             out["resolve"]["tsconfigPathsStandIn"], true,
             "no host runs the plugin: the dev server stands in for it"
         );
+        assert_eq!(
+            out["resolve"]["tsconfigPathsProjects"],
+            serde_json::json!(["./tsconfig.json"]),
+            "over the projects the config lists"
+        );
         assert_eq!(out["alias"]["@"], root.join("src").to_str().unwrap());
         assert_eq!(
             out["alias"]["virtual:tanstack-start-server-entry"],
@@ -2064,6 +2099,38 @@ mod tests {
             serde_json::json!([{ "text": "server-only" }])
         );
         assert_eq!(out["activePlugins"], 0);
+    }
+
+    /// The config package lists vite-tsconfig-paths with
+    /// `projects: ["./tsconfig.json"]`: with no host (every plugin's work
+    /// the dev server's own) the dev server stands in for it over that
+    /// project; with a host (a devtools client package keeps one) the
+    /// plugin runs there.
+    #[test]
+    fn the_package_shape_stands_in_for_tsconfig_paths_with_no_host() {
+        let (_dir, root) = plain_root();
+        let config = root.join("vite.config.ts");
+        let source = format!(
+            "import {{ defineConfig }} from \"{CONFIG_PACKAGE}\";\nexport default defineConfig();\n"
+        );
+        std::fs::write(&config, &source).unwrap();
+        let out = super::read_source(&root, &config, &source, "serve", "development").unwrap();
+        assert_eq!(out["activePlugins"], 0);
+        assert_eq!(out["resolve"]["tsconfigPathsPlugin"], true);
+        assert_eq!(out["resolve"]["tsconfigPathsStandIn"], true);
+        assert_eq!(
+            out["resolve"]["tsconfigPathsProjects"],
+            serde_json::json!(["./tsconfig.json"])
+        );
+        std::fs::write(
+            root.join("package.json"),
+            r#"{ "dependencies": { "@tanstack/react-devtools": "0.1.0" } }"#,
+        )
+        .unwrap();
+        let out = super::read_source(&root, &config, &source, "serve", "development").unwrap();
+        assert_ne!(out["activePlugins"], 0);
+        assert_eq!(out["resolve"]["tsconfigPathsPlugin"], true);
+        assert_eq!(out["resolve"]["tsconfigPathsStandIn"], false);
     }
 
     /// The plain shape's pins: each package at one of the versions the

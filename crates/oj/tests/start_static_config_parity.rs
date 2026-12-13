@@ -185,6 +185,15 @@ fn reader_facts(
             let listed = evaluated["resolve"]["tsconfigPathsPlugin"] == true;
             assert_eq!(stand_in, listed && active == 0, "tsconfigPathsStandIn");
         }
+        // The plugin's `projects` option, for the stand-in: a list only
+        // when the plugin is listed with one.
+        if let Some(projects) = resolve.remove("tsconfigPathsProjects") {
+            let listed = evaluated["resolve"]["tsconfigPathsPlugin"] == true;
+            assert!(
+                projects.is_null() || (listed && projects.is_array()),
+                "tsconfigPathsProjects: {projects}"
+            );
+        }
     }
     let define = read["environments"]["ssr"]
         .as_object_mut()

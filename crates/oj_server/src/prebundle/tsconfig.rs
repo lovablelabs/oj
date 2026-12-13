@@ -39,6 +39,7 @@ impl Aliases {
                 server: false,
                 tsconfig_paths: input.tsconfig_paths,
                 tsconfig_file: input.tsconfig_file.clone(),
+                tsconfig_projects: input.tsconfig_projects.clone(),
             },
         );
         Aliases {
