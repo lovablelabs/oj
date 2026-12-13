@@ -131,6 +131,9 @@ impl Plugin for ImportProtectionPlugin {
         _ctx: SharedTransformPluginContext,
         args: &HookTransformArgs<'_>,
     ) -> HookTransformReturn {
+        // The module as the bundle read it, ahead of its imports' resolution:
+        // what a marker import of it is stamped with.
+        self.0.read(Side::Client, args.id, args.code);
         Ok(self
             .0
             .self_denial(Side::Client, args.id, args.code)

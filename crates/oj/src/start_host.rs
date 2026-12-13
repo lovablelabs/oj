@@ -1200,6 +1200,11 @@ impl StartHost {
         }
         self.ensure_plugins_started().await;
         let source = std::fs::read_to_string(&path).map_err(|e| format!("read {path_str}: {e}"))?;
+        // The module as the render read it, ahead of its imports' resolution:
+        // what a marker import of it is stamped with.
+        if let Some(ip) = self.import_protection().await {
+            ip.read(Side::Server, &path_str, &source);
+        }
         let code = self
             .bridge
             .transform_module(&path_str, source, false, true)
@@ -1382,6 +1387,11 @@ impl StartHost {
                 }
             },
         };
+        // The module as the render read it, ahead of its imports' resolution:
+        // what a marker import of it is stamped with.
+        if let Some(ip) = self.import_protection().await {
+            ip.read(Side::Server, &clean, &raw);
+        }
         let (raw, pre_tagged) = if !in_deps {
             let rel = clean
                 .strip_prefix(&format!("{}/", self.root.to_string_lossy()))

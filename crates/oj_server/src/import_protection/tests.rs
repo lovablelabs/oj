@@ -240,23 +240,72 @@ fn touch(path: &str) {
 #[test]
 fn an_edit_forgets_the_files_marker() {
     let app = app(&[("src/a.ts", "import \"./db\";\n"), ("src/db.ts", "")]);
-    app.ip.before_resolve(
-        Side::Server,
-        &app.path("src/db.ts"),
-        "@tanstack/react-start/server-only",
-    );
+    let db = app.path("src/db.ts");
+    app.ip.read(Side::Server, &db, "");
+    app.ip
+        .before_resolve(Side::Server, &db, "@tanstack/react-start/server-only");
     assert!(app
         .import(Side::Client, "src/a.ts", "./db", "src/db.ts")
         .is_err());
-    // A change notification for the file as it was read keeps the marker.
-    app.ip.changed(Side::Server, &app.path("src/db.ts"));
+    // A change notification for the file as it was read keeps the marker,
+    // and so does one for a rewrite of the same text (the modification
+    // time alone moved).
+    app.ip.changed(Side::Server, &db);
     assert!(app
         .import(Side::Client, "src/a.ts", "./db", "src/db.ts")
         .is_err());
-    touch(&app.path("src/db.ts"));
-    app.ip.changed(Side::Server, &app.path("src/db.ts"));
+    touch(&db);
+    app.ip.changed(Side::Server, &db);
+    assert!(app
+        .import(Side::Client, "src/a.ts", "./db", "src/db.ts")
+        .is_err());
+    // An edit drops it.
+    std::fs::write(&db, "export {};\n").unwrap();
+    app.ip.changed(Side::Server, &db);
     app.import(Side::Client, "src/a.ts", "./db", "src/db.ts")
         .unwrap();
+}
+
+#[test]
+fn an_edit_after_a_sides_read_drops_the_marker_whatever_the_modification_time() {
+    // The server read db.ts with its marker; before it resolved the marker
+    // import, an edit took the marker out and left the modification time
+    // as it was (a copy with `cp -p`, two writes in one clock tick). The
+    // notification for that edit drops the marker: the file has none now.
+    let app = mock_app(&[
+        (
+            "src/db.ts",
+            "import \"@tanstack/react-start/server-only\";\nexport const db = () => 1;\n",
+        ),
+        ("src/b.ts", "import { db } from \"./db\";\n"),
+    ]);
+    let marker = "@tanstack/react-start/server-only";
+    let db = app.path("src/db.ts");
+    let b = app.path("src/b.ts");
+    let old = std::fs::read_to_string(&db).unwrap();
+    app.ip.read(Side::Server, &db, &old);
+    let modified = std::fs::metadata(&db).unwrap().modified().unwrap();
+    std::fs::write(&db, "export const db = () => 1;\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&db)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(matches!(
+        app.ip.before_resolve(Side::Server, &db, marker),
+        Before::Virtual(_)
+    ));
+    app.ip.changed(Side::Client, &db);
+    assert!(
+        matches!(
+            app.ip
+                .after_resolve(Side::Client, &b, "./db", Some(&db))
+                .unwrap(),
+            After::Keep
+        ),
+        "the marker outlived the edit"
+    );
 }
 
 #[test]
@@ -279,12 +328,16 @@ fn one_edit_notified_twice_keeps_the_marker_the_other_side_re_read() {
     let marker = "@tanstack/react-start/server-only";
     let db = app.path("src/db.ts");
     let b = app.path("src/b.ts");
+    let text = std::fs::read_to_string(&db).unwrap();
+    app.ip.read(Side::Server, &db, &text);
     assert!(matches!(
         app.ip.before_resolve(Side::Server, &db, marker),
         Before::Virtual(_)
     ));
-    touch(&db);
+    let edited = format!("{text}// edited\n");
+    std::fs::write(&db, &edited).unwrap();
     app.ip.changed(Side::Client, &db);
+    app.ip.read(Side::Client, &db, &edited);
     assert!(matches!(
         app.ip.before_resolve(Side::Client, &db, marker),
         Before::Mocked(_)

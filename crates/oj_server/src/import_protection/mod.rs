@@ -30,7 +30,6 @@ mod report;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
 
 use oj_compiler::glob::GlobMatcher;
 use serde_json::Value;
@@ -292,23 +291,29 @@ impl Graph {
     }
 }
 
-/// The marker a file imported, with the file's modification time when it
-/// was read: a change notification for the file clears the marker only
-/// when the file moved on since, so the two sides' notifications for one
-/// edit (the client bundle's `watch_change`, the server render's reload,
-/// at different times) cannot drop what the other side re-read from the
-/// edited file in between. Start clears its `fileMarkerKind` once per
-/// `hotUpdate`, ahead of either environment's re-transform.
+/// The marker a file imported, with a hash of the file's text as the side
+/// that resolved the marker read it (see [`ImportProtection::read`]): a
+/// change notification for the file clears the marker unless the file still
+/// reads the same, so the two sides' notifications for one edit (the client
+/// bundle's `watch_change`, the server render's reload, at different times)
+/// cannot drop what the other side re-read from the edited file in between,
+/// while an edit that lands after a side read the file and before it
+/// resolved the marker (or one that keeps the modification time: a copy
+/// with `cp -p`, two writes in one clock tick) still clears it. Start clears
+/// its `fileMarkerKind` once per `hotUpdate`, ahead of either environment's
+/// re-transform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Marker {
     side: Side,
-    modified: Option<SystemTime>,
+    content: Option<u64>,
 }
 
 #[derive(Debug, Default)]
 struct State {
     /// The marker each file imported, shared by both sides.
     markers: HashMap<String, Marker>,
+    /// A hash of each file's text as each side last read it.
+    read: [HashMap<String, u64>; 2],
     graphs: [Graph; 2],
     /// The violations reported, by Start's dedupe key under the side: its
     /// `seenViolations` is per environment.
@@ -501,11 +506,12 @@ impl ImportProtection {
                     self.relative(&importer)
                 ));
             }
+            let content = state.read[side.index()].get(&importer).copied();
             state.markers.insert(
                 importer.clone(),
                 Marker {
                     side: marker,
-                    modified: modified(&importer),
+                    content,
                 },
             );
             let id = format!("\0{MARKER_PREFIX}{}-only", marker.name());
@@ -746,20 +752,27 @@ impl ImportProtection {
         Some(mock::self_denial_module(&names, &runtime))
     }
 
+    /// `side` read `file` as `code`, ahead of resolving its imports: what a
+    /// marker import of the file is then stamped with (see [`Marker`]).
+    pub fn read(&self, side: Side, file: &str, code: &str) {
+        self.state().read[side.index()].insert(normalize_id(file), content_hash(code.as_bytes()));
+    }
+
     /// Forgets what `side` learned about `file`, which changed and `side`
-    /// reads again. The file's marker goes unless it was read from the file
-    /// as it is now (see [`Marker`]).
+    /// reads again. The file's marker goes unless the file still reads as
+    /// it did when the marker was resolved (see [`Marker`]).
     pub fn changed(&self, side: Side, file: &str) {
         let file = normalize_id(file);
         let mut state = self.state();
-        let current = modified(&file);
+        let current = std::fs::read(&file).ok().map(|bytes| content_hash(&bytes));
         if state
             .markers
             .get(&file)
-            .is_some_and(|m| m.modified.is_none() || m.modified != current)
+            .is_some_and(|m| m.content.is_none() || m.content != current)
         {
             state.markers.remove(&file);
         }
+        state.read[side.index()].remove(&file);
         state.graphs[side.index()].invalidate(&file);
     }
 
@@ -787,8 +800,11 @@ pub fn print_warning(message: &str) {
 }
 
 /// When `file` was last written, None for a file that is not there.
-fn modified(file: &str) -> Option<SystemTime> {
-    std::fs::metadata(file).and_then(|m| m.modified()).ok()
+fn content_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Start's `resolveEntry`: the file `name` is in `src_dir`, as written or
