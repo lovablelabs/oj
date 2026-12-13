@@ -2331,6 +2331,103 @@ mod tests {
         }
     }
 
+    // tsconfck rebases an inherited `include` or `exclude` onto the
+    // extending config (`../**/*` for a base in the parent directory), and
+    // the plugin matches the importer's path relative to that config
+    // against it: an importer under the child (`./src/m.ts`) matches no
+    // `../` glob, and one outside the child never reaches the project (the
+    // plugin tries the projects of the importer's directory and its
+    // parents), so the project applies to no importer; an inherited
+    // exclusion of node_modules leaves the child's node_modules in.
+    // (TypeScript anchors both at the base; the plugin is what runs.)
+    #[test]
+    fn the_stand_in_rebases_inherited_include_and_exclude_as_tsconfck_does() {
+        let (_tmp, root) = tree(&[
+            ("package.json", "{}"),
+            ("tsconfig.base.json", r#"{ "include": ["**/*"] }"#),
+            (
+                "app/tsconfig.json",
+                r#"{ "extends": "../tsconfig.base.json", "compilerOptions": { "paths": { "~/*": ["./src/*"] } } }"#,
+            ),
+            ("app/src/a.ts", ""),
+            ("app/src/m.ts", ""),
+            ("other/x.ts", ""),
+        ]);
+        let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        assert!(
+            stand_in
+                .resolve_from(&root.join("app/src/m.ts"), "~/a")
+                .is_err(),
+            "an importer under the child matches no `../**/*`"
+        );
+        assert!(
+            stand_in
+                .resolve_from(&root.join("other/x.ts"), "~/a")
+                .is_err(),
+            "an importer outside the child never reaches the project"
+        );
+
+        let (_tmp, root) = tree(&[
+            ("package.json", "{}"),
+            (
+                "tsconfig.base.json",
+                r#"{ "exclude": ["**/node_modules"] }"#,
+            ),
+            (
+                "app/tsconfig.json",
+                r#"{ "extends": "../tsconfig.base.json", "include": ["."], "compilerOptions": { "paths": { "~/*": ["./src/*"] } } }"#,
+            ),
+            ("app/src/a.ts", ""),
+            ("app/node_modules/pkg/m.ts", ""),
+        ]);
+        let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        assert_eq!(
+            stand_in
+                .resolve_from(&root.join("app/node_modules/pkg/m.ts"), "~/a")
+                .unwrap(),
+            root.join("app/src/a.ts"),
+            "the inherited exclude, rebased to `../**/node_modules`, leaves the child's node_modules in"
+        );
+    }
+
+    // `include: []` beside `exclude: []` with no `outDir`: the plugin's
+    // `getIncluder` has no glob to compile and includes every importer. An
+    // `outDir` is an exclusion again, and the empty include includes
+    // nothing.
+    #[test]
+    fn two_empty_lists_include_every_importer() {
+        for (compiler, maps, why) in [
+            ("", true, "no outDir"),
+            (r#""outDir": "dist", "#, false, "an outDir"),
+        ] {
+            let (_tmp, root) = tree(&[
+                ("package.json", "{}"),
+                (
+                    "tsconfig.json",
+                    &format!(
+                        r#"{{ "include": [], "exclude": [], "compilerOptions": {{ {compiler}"paths": {{ "@/*": ["./src/*"] }} }} }}"#
+                    ),
+                ),
+                ("src/a.ts", ""),
+                ("src/m.ts", ""),
+                ("node_modules/pkg/m.ts", ""),
+            ]);
+            let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+            assert_eq!(
+                stand_in.resolve_from(&root.join("src/m.ts"), "@/a").is_ok(),
+                maps,
+                "{why}"
+            );
+            assert_eq!(
+                stand_in
+                    .resolve_from(&root.join("node_modules/pkg/m.ts"), "@/a")
+                    .is_ok(),
+                maps,
+                "{why}, from node_modules"
+            );
+        }
+    }
+
     // A query comes off the id for the mapping and goes back on the file
     // (an exact key too); a key with two `*`s matches as the plugin's
     // regex does, each `*` of the target filled in turn.

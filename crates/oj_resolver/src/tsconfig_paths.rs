@@ -62,9 +62,11 @@ const CONFIG_DIR: &str = "${configDir}";
 /// tries its directory's projects in file name order, then each parent's
 /// up to the file system root. A project applies to an importer by its
 /// extension (TypeScript's; any module's under `allowJs` or a jsconfig)
-/// and by the project's `include`, `exclude` and `outDir`, each anchored
-/// where it is written (an inherited `include` at the base config's
-/// directory, as TypeScript anchors it). It maps a bare specifier through
+/// and by the project's `include`, `exclude` and `outDir`, globs over the
+/// importer's path relative to the project's directory, an inherited entry
+/// rebased onto it as tsconfck rebases it (a base in the parent directory's
+/// `**/*` is `../**/*`, which no importer under the project matches: the
+/// plugin's reading, not TypeScript's). It maps a bare specifier through
 /// its `paths` in the plugin's order (the longest text ahead of the first
 /// `*` first, keys without one last, written order between equals; every
 /// `*` filled from the match), each target resolved as Vite resolves a
@@ -432,13 +434,18 @@ enum Mapped {
 /// One tsconfig as the plugin resolves by it.
 struct Project {
     file: PathBuf,
+    /// The config's directory: the plugin matches `include` and `exclude`
+    /// against an importer's path relative to it.
+    dir: PathBuf,
     /// `allowJs`, or a jsconfig: the plugin maps for any module, not only
     /// a TypeScript one.
     any_module: bool,
-    /// `include` and `exclude` (with `outDir`) over absolute importer
-    /// paths, each entry anchored at the config that writes it.
-    include: globset::GlobSet,
-    exclude: globset::GlobSet,
+    /// `include` and `exclude` (with `outDir`) as the plugin compiles
+    /// them (`getIncluder`): globs over the importer's path relative to the
+    /// config's directory, an inherited entry rebased onto it as tsconfck
+    /// rebases it. `None` where the plugin includes every importer: both
+    /// lists written empty and no `outDir`.
+    globs: Option<(globset::GlobSet, globset::GlobSet)>,
     /// `paths` in the plugin's order.
     mappings: Vec<Mapping>,
     base_url: Option<PathBuf>,
@@ -504,6 +511,9 @@ impl Project {
                 0
             })
         });
+        // `getIncluder(include, exclude, outDir)`: the plugin's defaults
+        // stand in for a list not written, `outDir` joins the exclusions,
+        // and two empty lists include every importer.
         let mut include_globs = Vec::new();
         match include {
             Some((raw, list)) => {
@@ -532,6 +542,8 @@ impl Project {
         if let Some((raw, out_dir)) = option(|c| c.compiler_options.out_dir.as_deref()) {
             exclude_globs.extend(glob_patterns(raw, child, out_dir));
         }
+        let globs = (!include_globs.is_empty() || !exclude_globs.is_empty())
+            .then(|| (glob_set(&include_globs), glob_set(&exclude_globs)));
         let any_module = chain
             .iter()
             .find_map(|raw| raw.config.compiler_options.allow_js)
@@ -542,9 +554,9 @@ impl Project {
                 .is_some_and(|name| name.to_string_lossy().starts_with("jsconfig."));
         Some(Project {
             file: child.file.clone(),
+            dir: child.dir.clone(),
             any_module,
-            include: glob_set(&include_globs),
-            exclude: glob_set(&exclude_globs),
+            globs,
             mappings,
             base_url,
         })
@@ -574,7 +586,21 @@ impl Project {
         ];
         let supported = typescript.iter().any(|ext| name.ends_with(ext))
             || (self.any_module && any.iter().any(|ext| name.ends_with(ext)));
-        supported && self.include.is_match(importer) && !self.exclude.is_match(importer)
+        if !supported {
+            return false;
+        }
+        let Some((include, exclude)) = &self.globs else {
+            return true;
+        };
+        // `relative(configDir, importerFile)`, then `./` ahead of a path
+        // that does not start with `./` or `../`.
+        let relative = relative_posix(&self.dir, importer);
+        let id = if relative == ".." || relative.starts_with("../") {
+            relative
+        } else {
+            format!("./{relative}")
+        };
+        include.is_match(&id) && !exclude.is_match(&id)
     }
 
     fn by_paths(&self, id: &str, resolve: &dyn Fn(&Path) -> Option<PathBuf>) -> Option<PathBuf> {
@@ -665,48 +691,84 @@ fn anchor_at(dir: &Path, child: &Raw, value: &Path) -> PathBuf {
 }
 
 /// The plugin's glob patterns for one `include`, `exclude` or `outDir`
-/// entry (`addCompiledGlob`), over absolute paths: a glob as written, a
-/// path as the directory under it (and the file itself when it has an
-/// extension), anchored as [`anchor_at`] anchors a value written by `raw`.
+/// entry (`addCompiledGlob`), over the importer's path relative to the
+/// config's directory: a glob as written, a path as the directory under it
+/// (and the file itself when it has an extension). The entry gets there as
+/// the plugin reads it: tsconfck rebases a relative entry inherited from
+/// another directory onto the extending config (`posix.join(relative(child,
+/// base), entry)`, normalized: a base in the parent directory makes
+/// `**/*` into `../**/*`, which then matches no importer under the child),
+/// resolves `${configDir}` to the extending config's directory, and the
+/// plugin makes an absolute entry relative to that directory
+/// (`ensureRelative`).
 fn glob_patterns(raw: &Raw, child: &Raw, entry: &Path) -> Vec<String> {
     let text = entry.to_string_lossy();
-    let (mut base, written) = match text.strip_prefix(CONFIG_DIR) {
-        Some(rest) => (child.dir.clone(), rest.to_string()),
-        None if entry.is_absolute() => (PathBuf::from("/"), text.into_owned()),
-        None => (raw.dir.clone(), text.into_owned()),
+    let written = match text.strip_prefix(CONFIG_DIR) {
+        Some(rest) => normalize_posix(rest),
+        None if entry.is_absolute() => relative_posix(&child.dir, entry),
+        None => normalize_posix(&format!("{}/{text}", relative_posix(&child.dir, &raw.dir))),
     };
-    // The literal directories lead, folded into the anchor; the glob tail
-    // follows as written.
-    let segments: Vec<&str> = written
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    let glob_at = segments
-        .iter()
-        .position(|s| s.contains(['*', '?', '[', ']', '{', '}']));
-    for segment in &segments[..glob_at.unwrap_or(segments.len())] {
-        if *segment == ".." {
-            base.pop();
-        } else {
-            base.push(segment);
-        }
-    }
-    let base = globset::escape(&base.to_string_lossy());
-    let pattern = match glob_at {
-        Some(at) => format!("{base}/{}", segments[at..].join("/")),
-        None => base,
+    let relative = if written.is_empty() || written == "." {
+        ".".to_string()
+    } else if written == ".." || written.starts_with("../") {
+        written.clone()
+    } else {
+        format!("./{written}")
     };
-    let last = segments.last().copied().unwrap_or("");
+    let last = written.rsplit('/').next().unwrap_or("");
     if last.contains('*') {
-        return vec![pattern];
+        return vec![relative];
     }
-    let mut patterns = vec![format!("{pattern}/**")];
-    if last.rsplit_once('.').is_some_and(|(stem, ext)| {
-        !stem.is_empty() && !ext.is_empty() && ext.chars().all(|c| c.is_alphanumeric() || c == '_')
+    let mut patterns = vec![format!("{relative}/**")];
+    // `/\.\w+$/`: a file name.
+    if last.rsplit_once('.').is_some_and(|(_, ext)| {
+        !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     }) {
-        patterns.push(pattern);
+        patterns.push(relative);
     }
     patterns
+}
+
+/// `path.posix.normalize` of a relative path: `.` and empty segments go,
+/// `..` takes the segment before it unless that is a `..` too.
+fn normalize_posix(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => match out.last() {
+                Some(&last) if last != ".." => {
+                    out.pop();
+                }
+                _ => out.push(".."),
+            },
+            _ => out.push(segment),
+        }
+    }
+    out.join("/")
+}
+
+/// `path.relative(from, to)` of two absolute paths, in posix form: lexical,
+/// empty for the same path.
+fn relative_posix(from: &Path, to: &Path) -> String {
+    let from: Vec<String> = from
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let to: Vec<String> = to
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let common = from
+        .iter()
+        .zip(to.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut out: Vec<&str> = std::iter::repeat_n("..", from.len() - common).collect();
+    out.extend(to[common..].iter().map(String::as_str));
+    out.join("/")
 }
 
 fn glob_set(patterns: &[String]) -> globset::GlobSet {
