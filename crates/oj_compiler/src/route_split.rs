@@ -2140,7 +2140,95 @@ fn rename(program: &Program<'_>, code: &str, from: &str, to: &str, edits: &mut E
         let text = template.replace("key", from).replace("{}", to);
         edits.replace(span, text);
     }
+    // Babel's Renamer splits the declaration off its export first
+    // (`maybeConvertFromExportDeclaration`, `splitExportDeclaration`): the
+    // declaration stays without `export`, and `export { names }` of every
+    // name it declares follows it, where the renamed one is exported under
+    // its old name (`default` for `export default function name() {}`).
+    if let Some((keyword, end, names, default)) = exported_declaration_of(program, decl) {
+        edits.blank(keyword.start as usize, keyword.end as usize);
+        let exported = if default { "default" } else { from };
+        let specifiers: Vec<String> = names
+            .iter()
+            .map(|name| {
+                if *name == from {
+                    format!("{to} as {exported}")
+                } else {
+                    (*name).to_string()
+                }
+            })
+            .collect();
+        edits.insert(
+            Insert {
+                at: end,
+                prefix: "",
+            },
+            format!("\nexport {{ {} }};", specifiers.join(", ")),
+            0,
+        );
+    }
     let _ = code;
+}
+
+/// The export declaration declaring the binding at `decl`, as Babel's
+/// `splitExportDeclaration` splits it: the span of its `export` (and
+/// `default`) keyword, where the statement ends, the names the declaration
+/// declares in order (`getOuterBindingIdentifiers`), and whether it is the
+/// default export. `export default` of a function or class without a name
+/// is no binding to rename; an `export { a }` list is no declaration.
+fn exported_declaration_of<'a>(
+    program: &'a Program<'a>,
+    decl: Span,
+) -> Option<(Span, usize, Vec<&'a str>, bool)> {
+    let within = |span: Span| span.start <= decl.start && decl.end <= span.end;
+    program.body.iter().find_map(|stmt| match stmt {
+        Statement::ExportDeclaration(e) => {
+            let d = &e.declaration;
+            if !within(d.span()) {
+                return None;
+            }
+            let names: Vec<&str> = match d {
+                Declaration::VariableDeclaration(v) => v
+                    .declarations
+                    .iter()
+                    .flat_map(|d| pattern_names(&d.id))
+                    .collect(),
+                Declaration::FunctionDeclaration(f) => {
+                    f.id.iter().map(|id| id.name.as_str()).collect()
+                }
+                Declaration::ClassDeclaration(c) => {
+                    c.id.iter().map(|id| id.name.as_str()).collect()
+                }
+                _ => return None,
+            };
+            Some((
+                Span::new(e.span.start, d.span().start),
+                e.span.end as usize,
+                names,
+                false,
+            ))
+        }
+        Statement::ExportDefaultDeclaration(e) => {
+            let (span, name) = match &e.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    (f.span, f.id.as_ref()?.name.as_str())
+                }
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    (c.span, c.id.as_ref()?.name.as_str())
+                }
+                _ => return None,
+            };
+            within(span).then(|| {
+                (
+                    Span::new(e.span.start, span.start),
+                    e.span.end as usize,
+                    vec![name],
+                    true,
+                )
+            })
+        }
+        _ => None,
+    })
 }
 
 /// Statements unshifted into the body: the last unshifted first.
@@ -2957,6 +3045,82 @@ export const Route = createFileRoute('/x')({
         );
         assert!(out.contains("const [TSRShellComponent] = list"), "{out}");
         assert!(out.contains("shellComponent: TSRShellComponent,"), "{out}");
+    }
+
+    // A renamed name declared with `export`: Babel's Renamer splits the
+    // declaration off its export (`splitExportDeclaration`) before renaming,
+    // so the module still exports the old name. Checked against the
+    // compiler: `const TSRPendingComponent = ...; export { TSRPendingComponent
+    // as pending };`, every name of a destructuring in the list, `as default`
+    // for a default-exported function.
+    #[test]
+    fn an_exported_declaration_renamed_is_split_off_its_export() {
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+
+export const pending = () => <p/>
+
+export const Route = createFileRoute('/x')({
+  pendingComponent: pending,
+  component: () => <div />,
+})
+"#;
+        let out = reference(code, true).unwrap();
+        parses(&out);
+        assert!(
+            out.contains("\nconst TSRPendingComponent = () => <p/>"),
+            "{out}"
+        );
+        assert!(
+            out.contains("export { TSRPendingComponent as pending };"),
+            "{out}"
+        );
+        assert!(!out.contains("export const TSRPendingComponent"), "{out}");
+        assert!(
+            out.contains("pendingComponent: TSRPendingComponent,"),
+            "{out}"
+        );
+
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+import { indicators } from '../ui'
+
+export const { pending, other } = indicators
+
+export const Route = createFileRoute('/x')({
+  pendingComponent: pending,
+  component: () => <div />,
+})
+"#;
+        let out = reference(code, true).unwrap();
+        parses(&out);
+        assert!(
+            out.contains("\nconst { pending: TSRPendingComponent, other } = indicators"),
+            "{out}"
+        );
+        assert!(
+            out.contains("export { TSRPendingComponent as pending, other };"),
+            "{out}"
+        );
+
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+
+export default function pending() { return <p/> }
+
+export const Route = createFileRoute('/x')({
+  pendingComponent: pending,
+  component: () => <div />,
+})
+"#;
+        let out = reference(code, true).unwrap();
+        parses(&out);
+        assert!(
+            out.contains("\nfunction TSRPendingComponent() { return <p/> }"),
+            "{out}"
+        );
+        assert!(
+            out.contains("export { TSRPendingComponent as default };"),
+            "{out}"
+        );
+        assert!(!out.contains("export default"), "{out}");
     }
 
     // A renamed name is no shared binding any more: its declarator stays
