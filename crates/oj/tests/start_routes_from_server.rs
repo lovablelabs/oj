@@ -166,6 +166,11 @@ fn served(root: &Path) -> Server {
         "the host's generator did not take the server's routes\n{}",
         dev.output()
     );
+    assert!(
+        dev.logs("route files loading ahead (3)"),
+        "the route files were not loaded ahead of the render\n{}",
+        dev.output()
+    );
     dev
 }
 

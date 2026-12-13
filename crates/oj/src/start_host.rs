@@ -21,7 +21,7 @@
 //!   pipeline's own caches and the isolate's module map cover it.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -634,6 +634,16 @@ pub struct StartHost {
     warned_schemes: Mutex<HashSet<String>>,
     /// Memoized CJS detection (package type per dir, ESM sniff per file).
     cjs: CjsCache,
+    /// Modules loaded ahead of the engine's import of them (see
+    /// [`Self::prefetch`]), by id: the module's version and file mtime when
+    /// the load began, and the load.
+    prefetched: Mutex<HashMap<String, Prefetched>>,
+}
+
+struct Prefetched {
+    version: u64,
+    mtime: Option<std::time::SystemTime>,
+    load: tokio::task::JoinHandle<Result<HostModule, String>>,
 }
 
 impl StartHost {
@@ -658,7 +668,57 @@ impl StartHost {
             plugins_started: tokio::sync::OnceCell::new(),
             warned_schemes: Mutex::new(HashSet::new()),
             cjs: CjsCache::default(),
+            prefetched: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Loads `ids` (module ids the first render is bound to import: the
+    /// route files the generated tree imports, every one of them in the
+    /// server's graph) ahead of it, each on a task of its own. Their plugin
+    /// transforms (Start's code splitter on each route file) are the plugin
+    /// host's, one at a time on its isolate, and the render reaches the
+    /// route files only after the framework's modules, which skip the host:
+    /// loaded ahead, they run while the host would stand idle. The import,
+    /// when it comes, takes the load under the module's version and file
+    /// mtime of then; either moved since (the file was edited, a reload
+    /// bumped it) and it loads afresh.
+    pub async fn prefetch(self: &Arc<Self>, ids: Vec<String>) {
+        self.ensure_plugins_started().await;
+        let mut map = self.prefetched.lock().unwrap();
+        for id in ids {
+            let version = self.graph.version_of(&id);
+            let mtime = crate::ssr_host::mtime_of(&id);
+            let host = Arc::clone(self);
+            let loading = id.clone();
+            let load = tokio::spawn(async move { host.load_recorded(&loading).await });
+            map.insert(
+                id,
+                Prefetched {
+                    version,
+                    mtime,
+                    load,
+                },
+            );
+        }
+    }
+
+    /// The module loaded ahead for `id`, if one was and it still stands.
+    async fn prefetched(&self, id: &str) -> Option<Result<HostModule, String>> {
+        let entry = self.prefetched.lock().unwrap().remove(id)?;
+        if entry.version != self.graph.version_of(id)
+            || entry.mtime != crate::ssr_host::mtime_of(id)
+        {
+            entry.load.abort();
+            return None;
+        }
+        entry.load.await.ok()
+    }
+
+    /// [`Self::load_id`], the load recorded in the graph when it succeeds.
+    async fn load_recorded(&self, id: &str) -> Result<HostModule, String> {
+        let module = self.load_id(id).await?;
+        self.graph.record_loaded(id);
+        Ok(module)
     }
 
     pub(crate) fn graph(&self) -> &VersionGraph {
@@ -1028,10 +1088,10 @@ impl StartHost {
             return self.load_unversioned(specifier, requested_json).await;
         };
         self.ensure_plugins_started().await;
-
-        let module = self.load_id(&id).await?;
-        self.graph.record_loaded(&id);
-        Ok(Some(module))
+        if let Some(loaded) = self.prefetched(&id).await {
+            return loaded.map(Some);
+        }
+        self.load_recorded(&id).await.map(Some)
     }
 
     /// A node_modules file the host loads through the transform pipeline
@@ -1796,6 +1856,11 @@ impl StartEngine {
         }
         self.host.graph().bump(&self.entry_id);
         self.maybe_respawn().await;
+    }
+
+    /// [`StartHost::prefetch`]: `ids` loaded ahead of the first render.
+    pub async fn prefetch(&self, ids: Vec<String>) {
+        self.host.prefetch(ids).await;
     }
 
     /// The boot revalidation: re-check the world; reports whether anything

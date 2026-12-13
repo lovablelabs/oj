@@ -606,6 +606,18 @@ pub async fn start_dev(
     };
     let loopback_port = spawn_engine_loopback(Arc::clone(&engine)).await?;
     oj_server::boot_phase("engine ready");
+    // The route files, loaded ahead of the warm render below: the generated
+    // tree imports every one of them, each through Start's code splitter on
+    // the plugin host, where the render arrives only after the framework's
+    // modules (see `StartHost::prefetch`).
+    if !cf_hint {
+        let files = tree_route_files(&cache, &root);
+        if !files.is_empty() {
+            oj_server::boot_phase(&format!("route files loading ahead ({})", files.len()));
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { engine.prefetch(files).await });
+        }
+    }
     // The warm render, while the client bundle builds instead of after it:
     // the first document used to wait for the bundle, then for the whole
     // cold server graph (the entry, the router, every matched route module,
@@ -3325,6 +3337,22 @@ fn routes_as_generated(
     now.iter()
         .filter(|(path, meta)| is_route_file(path) && then.get(*path) == Some(*meta))
         .map(|(path, _)| path.clone())
+        .collect()
+}
+
+/// The route files the generated tree imports, as the last generation wrote
+/// them by file (`routes-by-file.json`, paths from the root), as module ids;
+/// none when no generation wrote the file (a tree the routes could not make).
+fn tree_route_files(cache: &Path, root: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(cache.join(crate::start_bundle::ROUTES_BY_FILE)) else {
+        return Vec::new();
+    };
+    let entries: Vec<(String, String)> = serde_json::from_str(&text).unwrap_or_default();
+    entries
+        .into_iter()
+        .map(|(rel, _)| root.join(rel))
+        .filter(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
         .collect()
 }
 
