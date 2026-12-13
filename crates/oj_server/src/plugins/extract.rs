@@ -251,6 +251,20 @@ type KeptRuns = std::collections::HashMap<PathBuf, KeptRun>;
 static KEPT_RUNS: std::sync::LazyLock<std::sync::Mutex<KeptRuns>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Drops the run the host engine kept for `root` without forgetting what it
+/// stored, for a host that cannot boot on that engine (one that stands in
+/// for the Start plugin package the run evaluated, see
+/// `PluginHost::spawn_dev`): the store keeps the run's values as it keeps a
+/// child extraction's, read with configResolved hidden, and the fresh host
+/// resolves the config itself. Whether there was a run to drop.
+pub fn drop_kept_run(root: &Path) -> bool {
+    KEPT_RUNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(root)
+        .is_some()
+}
+
 /// A run the host engine kept that no host took over (a fresh host ran its
 /// own resolve): the values it stored were read with configResolved hidden,
 /// so they go, and the next start reads the config again.

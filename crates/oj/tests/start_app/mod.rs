@@ -255,7 +255,9 @@ impl Server {
         Server::oj_dev_port(root, port, &[], &[])
     }
 
-    fn oj_dev_port(root: &Path, port: u16, args: &[&str], env: &[(&str, &str)]) -> Server {
+    /// `oj dev <root> --port <port> [args]` with extra environment variables:
+    /// a second boot on the first one's port, with its cached extraction.
+    pub fn oj_dev_port(root: &Path, port: u16, args: &[&str], env: &[(&str, &str)]) -> Server {
         let mut server = Server::spawn_oj_dev(root, port, args, env);
         server.wait_listening(Instant::now() + WAIT);
         server

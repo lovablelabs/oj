@@ -9,8 +9,10 @@
 //! all, see start_without_host), the host stands in for
 //! `@tanstack/react-start/plugin/vite`, still lists Start's plugins by name
 //! (its compile phases and its environment containers go by them), and the
-//! app serves, renders and splits its routes as before. Skips without the
-//! fixture's install unless `OJ_REQUIRE_FIXTURES` is set.
+//! app serves, renders and splits its routes as before. A config the
+//! extractor evaluated on the host's prewarmed engine gets the same
+//! hookless list on a fresh engine, as its cached boot does. Skips without
+//! the fixture's install unless `OJ_REQUIRE_FIXTURES` is set.
 
 #[allow(dead_code)]
 mod start_app;
@@ -57,5 +59,98 @@ fn the_host_stands_in_for_the_start_plugin_package_and_the_app_serves() {
     let (status, _) = server.request("GET", script, &[]);
     assert_eq!(status, 200, "{script}\n{}", server.output());
     drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The host's line listing its plugins by name and enforce.
+fn active_plugins_line(output: &str) -> String {
+    output
+        .lines()
+        .find(|line| line.contains("plugin(s) active for serve:"))
+        .unwrap_or_else(|| panic!("the host listed its plugins:\n{output}"))
+        .to_string()
+}
+
+/// The response's content type, lower-cased.
+fn content_type(headers: &[(String, String)]) -> String {
+    headers
+        .iter()
+        .find(|(name, _)| name == "content-type")
+        .map(|(_, value)| value.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// A config outside the Rust reader's shape goes to the extractor, which
+/// evaluates it on the host's prewarmed engine with Start's real plugins.
+/// The host stands in all the same: it does not take that run over (the
+/// package's instances, hooks and all, are the run's plugins, and the
+/// stand-in cannot replace a module the realm already loaded) and starts on
+/// a fresh engine, so the first boot runs none of Start's hooks, exactly as
+/// the next boot on the cached config does not: the same plugin list, and
+/// Start's dev-server plugin's styles middleware (its configureServer, which
+/// answers `/@tanstack-start/styles.css` with CSS) answers on neither.
+#[test]
+fn the_first_boot_over_an_extracted_config_stands_in_as_the_cached_one_does() {
+    let Some(root) = config_package_app("stand-in-extracted") else {
+        return;
+    };
+    let package = root.join("package.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&package).unwrap()).unwrap();
+    manifest["dependencies"]["@tanstack/react-devtools"] = "0.9.0".into();
+    std::fs::write(&package, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+    // `nitro: false` is the package's own option, one the reader declines.
+    let config = root.join("vite.config.ts");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let outside = text.replace(
+        "export default defineConfig({",
+        "export default defineConfig({\n  nitro: false,",
+    );
+    assert_ne!(outside, text);
+    std::fs::write(&config, outside).unwrap();
+    let mut listed = Vec::new();
+    // One port for both boots: the cached extraction is keyed by it.
+    let port = start_app::free_port();
+    for (boot, extraction, fresh_engine) in [
+        (
+            "the first boot",
+            "vite-extract cache miss (engine ran)",
+            true,
+        ),
+        ("the cached boot", "vite-extract cache hit", false),
+    ] {
+        let server = Server::oj_dev_port(&root, port, &[], &[("DEBUG", "oj:boot")]);
+        let (status, html) = server.request("GET", "/", &[]);
+        assert_eq!(status, 200, "{boot}: {html}\n{}", server.output());
+        assert!(
+            html.contains("fixture-home"),
+            "{boot}: the page rendered:\n{html}"
+        );
+        let output = server.output();
+        assert!(
+            output.contains(extraction),
+            "{boot}: {extraction}:\n{output}"
+        );
+        assert!(
+            output.contains("plugin host stands in for the Start plugin package"),
+            "{boot}: the boot said so:\n{output}"
+        );
+        let (_, headers, _) = server.fetch("GET", "/@tanstack-start/styles.css?routes=", &[]);
+        let content_type = content_type(&headers);
+        assert!(
+            !content_type.starts_with("text/css"),
+            "{boot}: Start's styles middleware answered ({content_type}): a hook of the \
+             package ran\n{output}"
+        );
+        let fresh = "plugin host on a fresh engine: the prewarmed one ran the Start plugin package";
+        assert_eq!(
+            output.contains(fresh),
+            fresh_engine,
+            "{boot}: {fresh:?}:\n{output}"
+        );
+        listed.push(active_plugins_line(&output));
+        drop(server);
+    }
+    assert_eq!(listed[0], listed[1], "the same plugins on both boots");
     let _ = std::fs::remove_dir_all(&root);
 }

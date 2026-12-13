@@ -2022,7 +2022,11 @@ let userConfigDependencies = [];
 // engine for it (see vite-extract.mjs `keepForHost`): the config evaluated,
 // its config and configEnvironment hooks run once and recorded, as the host's
 // own resolve would have. The host takes it over instead of running them
-// again, as Vite's one resolveConfig serves its whole server.
+// again, as Vite's one resolveConfig serves its whole server. A host that
+// stands in for the Start plugin package never finds one: the run's plugins
+// are the package's instances, hooks and all, so such a host boots on a
+// fresh engine instead (host.rs spawn_dev) and resolves the config itself,
+// as it does on a cached one.
 let adoptedRun = null;
 function takeKeptRun() {
   const run = globalThis.__ojConfigRun;

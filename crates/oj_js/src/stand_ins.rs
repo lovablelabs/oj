@@ -25,8 +25,13 @@ pub struct StandIns {
 impl StandIns {
     /// Whether `@tanstack/<framework>-start/plugin/vite` is stood in for
     /// (stand_ins/tanstack-start-plugin.js): Start's Vite plugins by name,
-    /// enforce and environment, with no hooks, for a dev server's plugin host
-    /// that runs none of them.
+    /// enforce, apply and environment, with no hooks, for a dev server's
+    /// plugin host that runs none of them. The list is the one
+    /// `@tanstack/start-plugin-core` 1.171.50 returns, checked against that
+    /// version (oj_js's stand_ins test); the owner switches it on for the
+    /// plugin cores its own import check covers, 1.171.34 to 1.172.x, and
+    /// no other (1.169 names the entry plugin differently and has a
+    /// dev-server plugin more).
     pub fn start_plugin(&self) -> bool {
         self.start_plugin.load(Ordering::Acquire)
     }

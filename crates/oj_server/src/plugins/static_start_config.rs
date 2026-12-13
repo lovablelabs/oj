@@ -781,6 +781,18 @@ const SUPABASE_ENV: [(&str, &str); 3] = [
 /// reaches the same reads in every SSR compile, with no host to run it.
 /// Empty outside a sandbox and with no value set, when the package lists no
 /// such plugin.
+///
+/// The define is broader than the transform it replaces, and knowingly so:
+/// the plugin rewrites `import.meta.env.KEY` and `import.meta.env["KEY"]`
+/// in modules outside node_modules only, while a define reaches every ssr
+/// module, a dependency's included, and a whole-object read of
+/// `import.meta.env` too (the dev server's `import.meta.env` is one object
+/// per environment, with no per-module exclusion in its define machinery).
+/// A dependency reading `import.meta.env.VITE_SUPABASE_URL` on the server
+/// thus sees the sandbox's server value where the plugin left it the
+/// browser's. Narrowing it to the plugin's reach would take a per-module
+/// transform on the SSR compile, which the define machinery does not
+/// offer.
 fn supabase_ssr_define<'a>(
     sandbox: bool,
     var: impl Fn(&str) -> Option<&'a str>,
@@ -800,23 +812,93 @@ fn supabase_ssr_define<'a>(
     define
 }
 
-/// Whether the app depends on a TanStack devtools client package: the
-/// config package's devtools plugins write the event bus's address into
-/// those packages' modules by a transform, which takes a host. The
-/// package's own `@tanstack/devtools-vite` and its bundler core are the
-/// plugin's side, not the app's.
+/// Whether the app's dependencies reach a TanStack devtools client package:
+/// the config package's devtools plugins write the event bus's address into
+/// those packages' modules by a transform (every module whose id has
+/// `@tanstack/devtools` or `@tanstack/event-bus` in it), which takes a host.
+/// The app's package.json names such a package, or a dependency of the
+/// app's does (a workspace package depending on `@tanstack/react-devtools`
+/// puts the devtools client in the browser bundle as surely): the walk
+/// follows each dependency's manifest through node_modules, from the
+/// package's real directory as Node resolves (a pnpm store's siblings, a
+/// workspace's links). Not through the package's own `@tanstack/devtools-vite`
+/// and its bundler core: they are the plugin's side, not the app's, and the
+/// plugin's own dependency on the devtools client hoists it into every
+/// install, where nothing of the app's imports it.
 fn devtools_dependency(root: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(root.join("package.json")) else {
+    /// Manifests read at most: a dependency tree is hundreds of packages
+    /// deep, not thousands, and a boot does not wait on one that is.
+    const MANIFESTS: usize = 4096;
+    let Some(manifest) = read_manifest(&root.join("package.json")) else {
         return false;
     };
-    let Ok(json) = serde_json::from_str::<Value>(&text) else {
-        return false;
-    };
-    ["dependencies", "devDependencies", "optionalDependencies"]
-        .into_iter()
-        .filter_map(|field| json.get(field)?.as_object())
-        .flat_map(|dependencies| dependencies.keys())
-        .any(|name| devtools_client_package(name))
+    let root_dir = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    // The app's own fields, dev ones included; a dependency's runtime ones.
+    let mut pending = vec![(
+        root_dir,
+        dependency_names(
+            &manifest,
+            &["dependencies", "devDependencies", "optionalDependencies"],
+        ),
+    )];
+    let mut seen = std::collections::HashSet::new();
+    while let Some((dir, names)) = pending.pop() {
+        for name in names {
+            if devtools_client_package(&name) {
+                return true;
+            }
+            if matches!(
+                name.as_str(),
+                "@tanstack/devtools-vite" | "@tanstack/devtools-bundler-core"
+            ) || name.starts_with("@types/")
+            {
+                continue;
+            }
+            let Some(package_dir) = resolve_package_dir(&dir, &name) else {
+                continue;
+            };
+            if !seen.insert(package_dir.clone()) {
+                continue;
+            }
+            if seen.len() > MANIFESTS {
+                return false;
+            }
+            if let Some(manifest) = read_manifest(&package_dir.join("package.json")) {
+                let names = dependency_names(&manifest, &["dependencies", "optionalDependencies"]);
+                pending.push((package_dir, names));
+            }
+        }
+    }
+    false
+}
+
+/// A package.json as JSON, when it reads and parses.
+fn read_manifest(path: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// The package names under `fields` of a manifest.
+fn dependency_names(manifest: &Value, fields: &[&str]) -> Vec<String> {
+    fields
+        .iter()
+        .filter_map(|field| manifest.get(field)?.as_object())
+        .flat_map(|dependencies| dependencies.keys().cloned())
+        .collect()
+}
+
+/// Where `name` resolves from a package at `from` (its real directory), as
+/// Node resolves: the first `node_modules/<name>` with a package.json up the
+/// directories, by its real path (a link's target, so a pnpm store's package
+/// resolves its own siblings and a workspace package is one directory
+/// however many links reach it).
+fn resolve_package_dir(from: &Path, name: &str) -> Option<PathBuf> {
+    from.ancestors().find_map(|dir| {
+        let candidate = dir.join("node_modules").join(name);
+        candidate
+            .join("package.json")
+            .is_file()
+            .then(|| candidate.canonicalize().unwrap_or(candidate))
+    })
 }
 
 /// See [`devtools_dependency`].
@@ -1813,6 +1895,148 @@ mod tests {
         assert!(devtools_dependency(root));
         write("not json");
         assert!(!devtools_dependency(root));
+    }
+
+    /// A devtools client package the app reaches through a dependency keeps
+    /// the host too: the devtools transform rewrites the client's modules
+    /// wherever an import brings them into the bundle.
+    #[test]
+    fn a_devtools_client_reached_through_a_dependency_keeps_the_host() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manifest = |dir: &Path, name: &str, fields: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("package.json"),
+                format!("{{ \"name\": \"{name}\", \"version\": \"1.0.0\"{fields} }}"),
+            )
+            .unwrap();
+        };
+        let node_modules = root.join("node_modules");
+
+        // The plugin's own dependency on the devtools client, hoisted as
+        // every install hoists it: the plugin's side, not the app's.
+        manifest(
+            root,
+            "app",
+            concat!(
+                r#", "dependencies": { "@tanstack/react-start": "1.168.61", "ui": "1.0.0" }"#,
+                r#", "devDependencies": { "@tanstack/devtools-vite": "0.8.3" }"#
+            ),
+        );
+        manifest(
+            &node_modules.join("@tanstack/devtools-vite"),
+            "@tanstack/devtools-vite",
+            concat!(
+                r#", "dependencies": { "@tanstack/devtools-client": "0.0.8""#,
+                r#", "@tanstack/devtools-event-bus": "0.4.2" }"#
+            ),
+        );
+        manifest(
+            &node_modules.join("@tanstack/devtools-client"),
+            "@tanstack/devtools-client",
+            "",
+        );
+        manifest(
+            &node_modules.join("@tanstack/devtools-event-bus"),
+            "@tanstack/devtools-event-bus",
+            "",
+        );
+        manifest(
+            &node_modules.join("@tanstack/react-start"),
+            "@tanstack/react-start",
+            concat!(
+                r#", "dependencies": { "@tanstack/react-router": "1.170.42" }"#,
+                r#", "peerDependencies": { "@tanstack/react-router-devtools": ">=1.0.0" }"#
+            ),
+        );
+        manifest(
+            &node_modules.join("@tanstack/react-router"),
+            "@tanstack/react-router",
+            "",
+        );
+        // A workspace package, linked in as npm links it, with no devtools.
+        manifest(
+            &root.join("packages/ui"),
+            "ui",
+            r#", "dependencies": { "kit": "1.0.0" }"#,
+        );
+        symlink(root.join("packages/ui"), node_modules.join("ui")).unwrap();
+        manifest(&node_modules.join("kit"), "kit", "");
+        assert!(
+            !devtools_dependency(root),
+            "the installed client alone, the plugin's dependency, is no reason for a host"
+        );
+
+        // The workspace package depends on the devtools (not installed:
+        // the manifest names it, and nothing imports it before a host runs).
+        manifest(
+            &root.join("packages/ui"),
+            "ui",
+            r#", "dependencies": { "kit": "1.0.0", "@tanstack/react-devtools": "0.9.0" }"#,
+        );
+        assert!(devtools_dependency(root), "through the workspace package");
+
+        // Through a regular dependency's dependency, in a pnpm store: the
+        // app's link leads into the store, where the package's own
+        // dependencies are its siblings, not the root's.
+        manifest(
+            &root.join("packages/ui"),
+            "ui",
+            r#", "dependencies": { "kit": "1.0.0" }"#,
+        );
+        let store = node_modules.join(".pnpm");
+        std::fs::remove_dir_all(node_modules.join("kit")).unwrap();
+        manifest(
+            &store.join("kit@1.0.0/node_modules/kit"),
+            "kit",
+            r#", "dependencies": { "widgets": "2.0.0" }"#,
+        );
+        symlink(
+            store.join("kit@1.0.0/node_modules/kit"),
+            node_modules.join("kit"),
+        )
+        .unwrap();
+        manifest(
+            &store.join("widgets@2.0.0/node_modules/widgets"),
+            "widgets",
+            r#", "optionalDependencies": { "@tanstack/devtools": "0.10.0" }"#,
+        );
+        symlink(
+            store.join("widgets@2.0.0/node_modules/widgets"),
+            store.join("kit@1.0.0/node_modules/widgets"),
+        )
+        .unwrap();
+        assert!(devtools_dependency(root), "through the pnpm store");
+
+        // A dependency cycle ends the walk; a peer dependency is not followed.
+        manifest(
+            &store.join("widgets@2.0.0/node_modules/widgets"),
+            "widgets",
+            concat!(
+                r#", "dependencies": { "kit": "1.0.0" }"#,
+                r#", "peerDependencies": { "@tanstack/devtools": "0.10.0" }"#
+            ),
+        );
+        symlink(
+            store.join("kit@1.0.0/node_modules/kit"),
+            store.join("widgets@2.0.0/node_modules/kit"),
+        )
+        .unwrap();
+        assert!(!devtools_dependency(root));
+
+        // The config package fixture, when installed: the devtools client
+        // sits in its node_modules as the plugin's dependency, and its app
+        // depends on no devtools, so no host runs for it (start_without_host).
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e/fixtures/start-config-package");
+        if fixture
+            .join("node_modules/@tanstack/devtools-client")
+            .is_dir()
+        {
+            assert!(!devtools_dependency(&fixture), "the fixture keeps no host");
+        }
     }
 
     #[test]

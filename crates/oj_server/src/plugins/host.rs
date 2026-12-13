@@ -1143,8 +1143,13 @@ impl PluginHost {
     /// `@tanstack/<framework>-start/plugin/vite` (see [`oj_js::StandIns`]):
     /// a Start dev server whose boot runs none of Start's plugin hooks (oj
     /// checks the imports itself) loads Start's plugins by name only, not the
-    /// package. Set after the config extraction ran, so an extraction on a
-    /// prewarmed engine evaluated the real plugins.
+    /// package. The verdict comes after the config extraction, which may
+    /// have run on the prewarmed engine and evaluated the real package
+    /// there: the stand-in replaces a module as the realm first loads it,
+    /// never one it holds, so such a host does not take that run over (its
+    /// plugins are the package's instances, hooks and all) and starts on a
+    /// fresh engine instead, as a boot on the cached config does, so every
+    /// boot runs the same hookless list.
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_dev(
         root: &Path,
@@ -1263,6 +1268,17 @@ impl PluginHost {
         boot_preseed: Option<tokio::sync::watch::Receiver<bool>>,
         start_plugin_stand_in: bool,
     ) -> anyhow::Result<std::sync::Arc<PluginHost>> {
+        // An engine whose extraction evaluated the Start plugin package holds
+        // the package's module and the run's plugins, hooks and all: no host
+        // that stands in for the package boots on it. A fresh engine, with
+        // the run's stored values kept as a child extraction's are (a host of
+        // its own resolve reads them again on the next start, cached).
+        if start_plugin_stand_in && prewarm.is_some() && super::extract::drop_kept_run(root) {
+            prewarm = None;
+            crate::boot_phase(
+                "plugin host on a fresh engine: the prewarmed one ran the Start plugin package",
+            );
+        }
         // A prewarmed engine's switches are its own; the host sets them before
         // its first generation boots (the engine imported nothing but vite).
         let stand_ins = prewarm

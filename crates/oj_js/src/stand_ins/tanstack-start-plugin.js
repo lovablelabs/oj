@@ -13,20 +13,35 @@
 // Start's plugins out of its environment containers by name. Importing the
 // real package costs the host most of its start (start-plugin-core pulls in
 // Babel and the router generator), so the host loads this instead: the same
-// names, enforce and environments, and no hooks. Which module this stands
-// in for, and when, is oj_js's stand_ins.rs.
+// names, enforce, apply and environments, and no hooks. Which module this
+// stands in for, and when, is oj_js's stand_ins.rs.
 const FRAMEWORK = "__OJ_FRAMEWORK__";
 const only = (environment) => (env) => env.name === environment;
-function plugin(name, enforce, applyToEnvironment) {
+const clientOrSsr = (env) => env.name === "client" || env.name === "ssr";
+function plugin(name, enforce, applyToEnvironment, apply) {
   const p = { name };
   if (enforce) p.enforce = enforce;
+  // `apply: "serve"` as the package writes it: a dev server's host keeps a
+  // plugin whose `apply` is its command, as Vite does.
+  if (apply) p.apply = apply;
   if (applyToEnvironment) p.applyToEnvironment = applyToEnvironment;
   return p;
 }
-// The plugins as the package lists them (`<framework>-start`'s
-// plugin/vite.ts over start-plugin-core's vite/plugin.ts, 1.168 to 1.171),
-// a serve's set: the compiler's plugins per environment, the router plugins
-// of the client, the manifest's two, the dev server's.
+// The code splitter's three plugins, one set per environment: the package
+// lists a client set and an ssr set (start-router-plugin's two
+// tanStackRouterCodeSplitter calls), each plugin applying to its set's
+// environment.
+const splitter = (environment) => [
+  plugin("tanstack-router:code-splitter:compile-reference-file", "pre", only(environment)),
+  plugin("tanstack-router:code-splitter:compile-virtual-file", "pre", only(environment)),
+  plugin("tanstack-router:code-splitter:compile-shared-file", "pre", only(environment)),
+];
+// The plugins as `tanstackStart()` of `@tanstack/react-start` 1.168.61
+// over `@tanstack/start-plugin-core` 1.171.50 lists them, evaluated (the
+// list flattened, its `null` for the RSC plugin that an `rsc` option off
+// leaves out dropped, as Vite drops it): the framework's config plugin,
+// then start-plugin-core's, in its order. `enforce`, `apply` and the
+// environments each applies to are the package's; the hooks are not here.
 export function tanstackStart() {
   return [
     plugin(`tanstack-${FRAMEWORK}-start:config`),
@@ -34,17 +49,16 @@ export function tanstackStart() {
     plugin("tanstack-start-core:post-build", "post"),
     plugin("tanstack-start-core::server-fn:client", "pre", only("client")),
     plugin("tanstack-start-core::server-fn:ssr", "pre", only("ssr")),
-    plugin("tanstack-start-core:capture-server-fn-module-lookup"),
+    plugin("tanstack-start-core:capture-server-fn-module-lookup", null, clientOrSsr, "serve"),
     plugin("tanstack-start-core:compiler-virtual-module", "pre"),
-    plugin("tanstack-start-core:validate-server-fn-id"),
+    plugin("tanstack-start-core:validate-server-fn-id", null, null, "serve"),
     plugin("tanstack-start-core:server-fn-resolver", "pre", only("ssr")),
-    plugin("tanstack-start-core:import-protection", "pre"),
-    plugin("tanstack-start-core:import-protection-transform-cache"),
-    plugin("tanstack:router-generator", "pre"),
-    plugin("tanstack-router:code-splitter:compile-reference-file", "pre"),
-    plugin("tanstack-router:code-splitter:compile-virtual-file", "pre"),
-    plugin("tanstack-router:code-splitter:compile-shared-file", "pre"),
+    plugin("tanstack-start-core:import-protection", "pre", clientOrSsr),
+    plugin("tanstack-start-core:import-protection-transform-cache", null, clientOrSsr),
     plugin("tanstack-start:route-tree-client-plugin", "pre", only("client")),
+    plugin("tanstack:router-generator", "pre"),
+    ...splitter("client"),
+    ...splitter("ssr"),
     plugin("tanstack-start-core:load-env", "pre"),
     plugin("tanstack-start-core:dev-client-entry", "pre"),
     plugin("tanstack-start:start-manifest-capture-client-build", "post", only("client")),
