@@ -216,15 +216,16 @@ fn start_import_protection_is_the_dev_servers_own_with_no_host() {
 }
 
 #[test]
-fn a_relative_import_of_a_file_denied_to_the_server_fails_the_render_under_error() {
+fn a_relative_import_of_a_file_denied_to_the_server_is_the_mock_under_error() {
     let Some(root) = config_package_app("no-host-server-denial") else {
         return;
     };
-    // Start denies `**/*.client.*` to the server; under the package's
-    // `behavior: "error"` its resolveId hook throws for the route's import,
-    // relative as it is, so the route's component fails to load and the
-    // router renders the violation in the route's error boundary (where a
-    // silent mock would render the page with the module's exports mocked).
+    // Start denies `**/*.client.*` to the server. Under the package's
+    // `behavior: "error"` a relative import of such a file is not failed:
+    // it resolves, and the file loads as its mock (Start's self-denial
+    // transform), as it does with Start's own plugin on a host. The render
+    // goes through with the mock in the module's place and nothing is
+    // reported.
     std::fs::create_dir_all(root.join("src/lib")).unwrap();
     std::fs::write(
         root.join("src/lib/widget.client.ts"),
@@ -235,35 +236,29 @@ fn a_relative_import_of_a_file_denied_to_the_server_fails_the_render_under_error
         &root,
         "import { widget } from \"../lib/widget.client\";",
         "",
-        "return <main id=\"fixture-home\">{widget()}</main>;",
+        "return <main id=\"fixture-home\">{String(widget)}</main>;",
     );
     let server = Server::oj_dev_with(&root, &[("DEBUG", "oj:boot")]);
     let (status, html) = server.request("GET", "/", &[]);
     assert_eq!(status, 200, "{html}\n{}", server.output());
-    // (The violation's code snippet quotes the route's markup, escaped.)
+    let main = html
+        .split("id=\"fixture-home\"")
+        .nth(1)
+        .and_then(|rest| rest.split("</main>").next())
+        .unwrap_or_else(|| panic!("the route rendered:\n{html}"));
     assert!(
-        !html.contains("browser widget") && !html.contains("<main id=\"fixture-home\">"),
-        "the route rendered, with the module mocked or not:\n{html}"
+        main.ends_with(">[import-protection mock]"),
+        "the route rendered with the mock in the module's place:\n{main}\n{html}"
     );
+    assert!(!html.contains("browser widget"), "{html}");
     assert_no_host(&server);
-    let page = html
-        .replace("&quot;", "\"")
-        .replace("&gt;", ">")
-        .replace("&lt;", "<");
-    for needle in [
-        "[plugin:tanstack-start-core:import-protection]",
-        "[import-protection] Import denied in server environment",
-        "Denied by file pattern: **/*.client.*",
-        "Importer: src/routes/index.tsx:",
-        "Import: \"../lib/widget.client\"",
-        "Resolved: src/lib/widget.client.ts",
-    ] {
-        assert!(
-            page.contains(needle),
-            "the page lacks {needle:?}:\n{page}\n{}",
-            server.output()
-        );
-    }
+    assert!(
+        !server
+            .output()
+            .contains("Import denied in server environment"),
+        "the relative import was denied:\n{}",
+        server.output()
+    );
     drop(server);
     let _ = std::fs::remove_dir_all(&root);
 }
