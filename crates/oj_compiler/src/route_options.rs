@@ -164,7 +164,7 @@ pub fn delete_route_options(code: &str, path: &str, deleted: &[&str]) -> Option<
 
 /// The spans to delete for `options`' `deleted` keys: each property with
 /// the comma after it (or, for the last one, the comma before it).
-fn deleted_property_spans(
+pub(crate) fn deleted_property_spans(
     options: &ObjectExpression<'_>,
     code: &str,
     deleted: &[&str],

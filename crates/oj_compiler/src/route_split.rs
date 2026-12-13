@@ -1,0 +1,2842 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Raphael Amorim
+
+//! TanStack Router's route code splitter, as its Vite plugins run it in a
+//! dev server (`tanstack-router:code-splitter:compile-reference-file`,
+//! `compile-virtual-file`, `compile-shared-file`, @tanstack/router-plugin
+//! 1.168): a route module's `component` (and the other options of its
+//! groupings) leaves the module for a split module the route imports lazily,
+//! `route.tsx?tsr-split=component`, so a page loads a route's component only
+//! when it renders it. What the split and the kept options both use goes to
+//! a third module, `route.tsx?tsr-shared=1`, so it initializes once.
+//!
+//! The three compiles edit the module's text in place (every edit keeps its
+//! lines, as the compiler's other passes do, so a line map is the source
+//! map) and end with the dead-code pass the plugin runs, with the
+//! identifiers referenced before the edits as its candidates
+//! ([`crate::dce`]). The reference compile of the client adds the plugin's
+//! React Fast Refresh pieces: a stable split component across hot updates,
+//! the ignored `Route` export, a refresh anchor and the route's own
+//! `import.meta.hot.accept` that patches the live route.
+
+use std::collections::{HashMap, HashSet};
+
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{
+    Argument, BindingPattern, Class, Declaration, ExportDefaultDeclarationKind, Expression,
+    Function, IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier, ModuleExportName,
+    ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey, Statement,
+    VariableDeclaration, VariableDeclarator,
+};
+use oxc_ast::AstKind;
+use oxc_ast_visit::{walk, Visit};
+use oxc_parser::Parser;
+use oxc_semantic::SemanticBuilder;
+use oxc_span::{GetSpan, SourceType, Span};
+
+use crate::dce::{EditMap, Replaced};
+
+/// The query of a split module: `?tsr-split=<ident>`.
+pub const SPLIT_QUERY: &str = "tsr-split";
+/// The query of the shared module: `?tsr-shared=1`.
+pub const SHARED_QUERY: &str = "tsr-shared";
+/// The router package of the React framework (`getFrameworkOptions`).
+pub const PACKAGE: &str = "@tanstack/react-router";
+
+/// The route options the splitter can move out (`splitRouteIdentNodes`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub enum SplitNode {
+    Loader,
+    Component,
+    PendingComponent,
+    ErrorComponent,
+    NotFoundComponent,
+}
+
+impl SplitNode {
+    pub const ALL: [SplitNode; 5] = [
+        SplitNode::Loader,
+        SplitNode::Component,
+        SplitNode::PendingComponent,
+        SplitNode::ErrorComponent,
+        SplitNode::NotFoundComponent,
+    ];
+
+    /// The route option's key.
+    pub fn key(self) -> &'static str {
+        match self {
+            SplitNode::Loader => "loader",
+            SplitNode::Component => "component",
+            SplitNode::PendingComponent => "pendingComponent",
+            SplitNode::ErrorComponent => "errorComponent",
+            SplitNode::NotFoundComponent => "notFoundComponent",
+        }
+    }
+
+    pub fn parse(key: &str) -> Option<Self> {
+        SplitNode::ALL.into_iter().find(|n| n.key() == key)
+    }
+
+    /// `SPLIT_NODES_CONFIG.localImporterIdent`.
+    fn importer(self) -> &'static str {
+        match self {
+            SplitNode::Loader => "$$splitLoaderImporter",
+            SplitNode::Component => "$$splitComponentImporter",
+            SplitNode::PendingComponent => "$$splitPendingComponentImporter",
+            SplitNode::ErrorComponent => "$$splitErrorComponentImporter",
+            SplitNode::NotFoundComponent => "$$splitNotFoundComponentImporter",
+        }
+    }
+
+    /// `SPLIT_NODES_CONFIG.localExporterIdent`.
+    fn local(self) -> &'static str {
+        match self {
+            SplitNode::Loader => "SplitLoader",
+            SplitNode::Component => "SplitComponent",
+            SplitNode::PendingComponent => "SplitPendingComponent",
+            SplitNode::ErrorComponent => "SplitErrorComponent",
+            SplitNode::NotFoundComponent => "SplitNotFoundComponent",
+        }
+    }
+
+    /// The `lazyRouteComponent` strategy (the loader's is `lazyFn`).
+    fn is_component(self) -> bool {
+        !matches!(self, SplitNode::Loader)
+    }
+}
+
+/// Which options split together, each group one split module.
+pub type Groupings = Vec<Vec<SplitNode>>;
+
+/// `defaultCodeSplitGroupings`: the component, the error component and the
+/// not-found component each on their own; the loader and the pending
+/// component stay.
+pub fn default_groupings() -> Groupings {
+    vec![
+        vec![SplitNode::Component],
+        vec![SplitNode::ErrorComponent],
+        vec![SplitNode::NotFoundComponent],
+    ]
+}
+
+/// A group's name in the split module's query (router-utils'
+/// `createIdentifier`: sorted, joined with `---`; the keys hold no character
+/// it escapes).
+pub fn split_ident(group: &[SplitNode]) -> String {
+    let mut keys: Vec<&str> = group.iter().map(|n| n.key()).collect();
+    keys.sort_unstable();
+    keys.join("---")
+}
+
+/// The group a split module's query names (`decodeIdentifier`, then the
+/// plugin's filter to the known options, each once).
+pub fn decode_split_ident(ident: &str) -> Vec<SplitNode> {
+    let mut out = Vec::new();
+    for part in ident.split("---") {
+        if let Some(node) = SplitNode::parse(part) {
+            if !out.contains(&node) {
+                out.push(node);
+            }
+        }
+    }
+    out
+}
+
+/// The `tsr-split` value of a module id's query, when it has one.
+pub fn split_query_of(id: &str) -> Option<&str> {
+    let query = id.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        pair.strip_prefix(SPLIT_QUERY)
+            .and_then(|v| v.strip_prefix('='))
+    })
+}
+
+/// Whether a module id is the shared module (`?tsr-shared=1`).
+pub fn is_shared_id(id: &str) -> bool {
+    id.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|pair| pair == SHARED_QUERY || pair.starts_with("tsr-shared="))
+    })
+}
+
+/// The split module's id for `file` (no query) and a group.
+pub fn split_id(file: &str, group: &[SplitNode]) -> String {
+    format!("{file}?{SPLIT_QUERY}={}", split_ident(group))
+}
+
+/// The shared module's id for `file` (no query).
+pub fn shared_id(file: &str) -> String {
+    format!("{file}?{SHARED_QUERY}=1")
+}
+
+/// The groupings a route names in its own options
+/// (`detectCodeSplitGroupingsFromRoute`: a `codeSplitGroupings` key of a
+/// `createFileRoute` or `createRoute` options object, an array of arrays of
+/// string literals), checked as the plugin's schema does. Ok(None) when the
+/// route names none, or the module does not parse.
+pub fn groupings_of(code: &str, path: &str) -> Result<Option<Groupings>, String> {
+    if !code.contains("codeSplitGroupings") {
+        return Ok(None);
+    }
+    let allocator = Allocator::default();
+    let Some(program) = parse(&allocator, code, path) else {
+        return Ok(None);
+    };
+    let bindings = Bindings::of(&program);
+    let mut found: Option<&Expression> = None;
+    for route in RouteCalls::find(&program, &["createRoute", "createFileRoute"]) {
+        let Some(options) = bindings.resolve_object(route.arg) else {
+            continue;
+        };
+        for prop in object_properties(options) {
+            if prop_key(prop) == Some("codeSplitGroupings") {
+                found = Some(&prop.value);
+            }
+        }
+    }
+    let Some(value) = found else {
+        return Ok(None);
+    };
+    let Expression::ArrayExpression(groups) = value else {
+        return Err("You must provide an array of arrays for the codeSplitGroupings.".into());
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for group in &groups.elements {
+        let Some(Expression::ArrayExpression(items)) = group.as_expression() else {
+            return Err("You must provide arrays with codeSplitGroupings options.".into());
+        };
+        let mut nodes = Vec::new();
+        for item in &items.elements {
+            let Some(Expression::StringLiteral(lit)) = item.as_expression() else {
+                return Err("You must provide a string literal for the codeSplitGroupings".into());
+            };
+            let key = crate::lit_str(lit.value);
+            let Some(node) = SplitNode::parse(key) else {
+                return Err(format!(
+                    "The groupings for the route are invalid: \"{key}\" is not one of {}",
+                    SplitNode::ALL
+                        .iter()
+                        .map(|n| n.key())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            };
+            if !seen.insert(node) {
+                return Err(format!(
+                    "The groupings for the route are invalid: \"{key}\" appears more than once"
+                ));
+            }
+            nodes.push(node);
+        }
+        out.push(nodes);
+    }
+    Ok(Some(out))
+}
+
+/// What the client's reference compile adds for React Fast Refresh.
+#[derive(Clone, Copy, Debug)]
+pub struct Hmr<'o> {
+    /// The module's id, under which the route's `Route` export is ignored
+    /// by refresh (`opts.id`).
+    pub module_id: &'o str,
+    /// The route's id in the router (`hmrRouteId`, the generator's), or
+    /// None for `Route.id` at run time. `/__root` reads as `__root__`.
+    pub route_id: Option<&'o str>,
+}
+
+/// The reference compile's options.
+#[derive(Clone, Copy, Debug)]
+pub struct Reference<'o> {
+    pub groupings: &'o [Vec<SplitNode>],
+    /// Route options deleted outright (the client's `ssr`, `server`,
+    /// `headers`).
+    pub delete: &'o [&'o str],
+    /// The client's refresh pieces; None for the server (and a build).
+    pub hmr: Option<Hmr<'o>>,
+    /// The module's shared bindings ([`compute_shared_bindings`]), moved to
+    /// the shared module.
+    pub shared: &'o [String],
+    /// A production build: the warning about exported components that
+    /// cannot split is not written into the code.
+    pub production: bool,
+}
+
+/// `computeSharedBindings`: the module-level bindings (not imports, never
+/// `Route`) that two or more of the route's option groups use, a kept
+/// option counting as a group of its own, transitively through what they
+/// reference, a destructuring declarator as one unit, and none that depends
+/// on `Route`. In the plugin's order (a JS Set's), which its imports keep.
+pub fn compute_shared_bindings(
+    code: &str,
+    path: &str,
+    groupings: &[Vec<SplitNode>],
+) -> Vec<String> {
+    if !crate::route_options::names_a_route_factory(code) {
+        return Vec::new();
+    }
+    let allocator = Allocator::default();
+    let Some(program) = parse(&allocator, code, path) else {
+        return Vec::new();
+    };
+    let bindings = Bindings::of(&program);
+    let mut local: Vec<&str> = bindings.declared_names();
+    local.retain(|n| *n != "Route");
+    if local.is_empty() {
+        return Vec::new();
+    }
+    let local_set: HashSet<&str> = local.iter().copied().collect();
+    let Some(options) = RouteCalls::find(&program, &["createFileRoute"])
+        .into_iter()
+        .filter_map(|r| bindings.resolve_object(r.arg))
+        .last()
+    else {
+        return Vec::new();
+    };
+    let group_of = |key: &str| -> i32 {
+        SplitNode::parse(key)
+            .and_then(|n| groupings.iter().position(|g| g.contains(&n)))
+            .map_or(-1, |i| i as i32)
+    };
+    // The fast path: fewer than two groups among the options, nothing shared.
+    let mut present = HashSet::new();
+    let mut has_kept = false;
+    for prop in object_properties(options) {
+        let Some(key) = prop_key(prop) else { continue };
+        if key == "codeSplitGroupings" || is_undefined(&prop.value) {
+            continue;
+        }
+        match group_of(key) {
+            -1 => has_kept = true,
+            g => {
+                present.insert(g);
+            }
+        }
+    }
+    if !has_kept && present.len() < 2 {
+        return Vec::new();
+    }
+    let refs = References::of(&program, code);
+    let graph = bindings.dependency_graph(&refs, &local_set);
+    let mut with_route = local_set.clone();
+    with_route.insert("Route");
+    let full_graph = bindings.dependency_graph(&refs, &with_route);
+
+    // name -> the groups that reach it, in first-seen order.
+    let mut by_group: Vec<(&str, Vec<i32>)> = Vec::new();
+    for prop in object_properties(options) {
+        let Some(key) = prop_key(prop) else { continue };
+        if key == "codeSplitGroupings" {
+            continue;
+        }
+        let group = group_of(key);
+        let mut all: Vec<&str> = refs.module_refs_in(prop.value.span(), &local_set);
+        expand_transitively(&mut all, &graph);
+        for name in all {
+            match by_group.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, groups)) => {
+                    if !groups.contains(&group) {
+                        groups.push(group);
+                    }
+                }
+                None => by_group.push((name, vec![group])),
+            }
+        }
+    }
+    let mut shared: Vec<&str> = by_group
+        .iter()
+        .filter(|(_, groups)| groups.len() >= 2)
+        .map(|(n, _)| *n)
+        .collect();
+    // A destructuring declarator initializes once: names of one used by
+    // different groups make it shared whole.
+    for names in bindings.destructured_declarators() {
+        let mut groups: Vec<i32> = Vec::new();
+        for name in &names {
+            if let Some((_, g)) = by_group.iter().find(|(n, _)| n == name) {
+                for g in g {
+                    if !groups.contains(g) {
+                        groups.push(*g);
+                    }
+                }
+            }
+        }
+        if groups.len() >= 2 {
+            for name in names {
+                if !shared.contains(&name) {
+                    shared.push(name);
+                }
+            }
+        }
+    }
+    if shared.is_empty() {
+        return Vec::new();
+    }
+    for names in bindings.destructured_declarators() {
+        if names.iter().any(|n| shared.contains(n)) {
+            for name in names {
+                if !shared.contains(&name) {
+                    shared.push(name);
+                }
+            }
+        }
+    }
+    // What depends on `Route` stays with it.
+    let dependent = depending_on(&full_graph, "Route");
+    shared.retain(|n| !dependent.contains(n));
+    shared.into_iter().map(str::to_string).collect()
+}
+
+/// `compileCodeSplitReferenceRoute`: the route module with its split options
+/// replaced by lazy imports of the split modules, their bindings gone, the
+/// shared bindings imported from the shared module, and (`hmr`) the client's
+/// refresh pieces. None when nothing changed, or the module does not parse.
+pub fn compile_reference(code: &str, path: &str, opts: Reference<'_>) -> Option<String> {
+    if !crate::route_options::names_a_route_factory(code) {
+        return None;
+    }
+    let allocator = Allocator::default();
+    let program = parse(&allocator, code, path)?;
+    let bindings = Bindings::of(&program);
+    let names = Names::of(&program);
+    let file = path.split('?').next().unwrap_or(path);
+    let route = RouteCalls::find(
+        &program,
+        &[
+            "createFileRoute",
+            "createRootRoute",
+            "createRootRouteWithContext",
+        ],
+    )
+    .into_iter()
+    .next()?;
+    let options = bindings.resolve_object(route.arg)?;
+    let mut edits = Edits::default();
+    let mut head = Head::default();
+    let mut before: Vec<String> = Vec::new();
+    let mut tail: Vec<String> = Vec::new();
+    let mut modified = false;
+    let mut removed_stmts: HashSet<usize> = HashSet::new();
+    let mut introduced: HashSet<String> = HashSet::new();
+    let bound =
+        |name: &str, introduced: &HashSet<String>| bindings.has(name) || introduced.contains(name);
+
+    // deleteNodes.
+    let deleted: HashSet<&str> = opts.delete.iter().copied().collect();
+    for (start, end) in crate::route_options::deleted_property_spans(options, code, opts.delete) {
+        edits.blank(start, end);
+        modified = true;
+    }
+
+    let splittable = route.name == "createFileRoute";
+    let group_of = |key: &str| -> Option<&[SplitNode]> {
+        let node = SplitNode::parse(key)?;
+        opts.groupings
+            .iter()
+            .find(|g| g.contains(&node))
+            .map(Vec::as_slice)
+    };
+    // Whether a property splits in this compile (its value leaves): the
+    // refresh plugin's hoisting leaves such a property alone in the end
+    // (hoisted, then removed with the hoist when the loop reaches it).
+    let splits = |prop: &ObjectProperty<'_>| -> bool {
+        let Some(key) = prop_key(prop) else {
+            return false;
+        };
+        splittable
+            && !deleted.contains(key)
+            && group_of(key).is_some()
+            && !is_fallback_value(&prop.value)
+            && !matches!(&prop.value, Expression::Identifier(id) if bindings.has_export(id.name.as_str()))
+    };
+
+    let mut hmr_added = false;
+    let mut unique = names.unique();
+    let add_route_hmr = |edits: &mut Edits,
+                         before: &mut Vec<String>,
+                         tail: &mut Vec<String>,
+                         modified: &mut bool,
+                         hmr_added: &mut bool,
+                         unique: &mut Unique| {
+        let Some(hmr) = opts.hmr else { return };
+        if *hmr_added {
+            return;
+        }
+        *hmr_added = true;
+        *modified = true;
+        // react-refresh-ignored-route-exports: the module's `Route` export
+        // is no component, and an anchor keeps the module a refresh boundary.
+        let anchor = unique.take("TSRFastRefreshAnchor");
+        tail.push(ignored_exports_block(hmr.module_id, &anchor));
+        // react-refresh-route-components: an inline component of a kept
+        // option is hoisted under a stable name, a lowercase local one
+        // renamed, so refresh sees components.
+        for prop in object_properties(options) {
+            let Some(key) = prop_key(prop) else { continue };
+            if !STABLE_ROUTE_OPTION_KEYS.contains(&key) || deleted.contains(key) || splits(prop) {
+                continue;
+            }
+            let stable = format!("TSR{}{}", key[..1].to_uppercase(), &key[1..]);
+            match &prop.value {
+                Expression::Identifier(id) => {
+                    let name = id.name.as_str();
+                    if name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        continue;
+                    }
+                    if !bindings.is_local_declaration(name) {
+                        continue;
+                    }
+                    let to = unique.take(&stable);
+                    rename(&program, code, name, &to, edits);
+                    *modified = true;
+                }
+                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                    let to = unique.take(&stable);
+                    before.push(format!(
+                        "const {to} = {};",
+                        code_of(code, prop.value.span())
+                    ));
+                    edits.replace_value(code, prop, &to);
+                    *modified = true;
+                }
+                _ => {}
+            }
+        }
+        let route_id = match hmr.route_id {
+            Some("/__root") => Some("__root__"),
+            other => other,
+        };
+        tail.push(route_hmr_block(route_id));
+    };
+
+    if !splittable {
+        add_route_hmr(
+            &mut edits,
+            &mut before,
+            &mut tail,
+            &mut modified,
+            &mut hmr_added,
+            &mut unique,
+        );
+        return finish_reference(
+            code,
+            path,
+            edits,
+            head,
+            before,
+            tail,
+            removed_stmts,
+            modified,
+        );
+    }
+
+    let mut removable_import_paths: Vec<&str> = Vec::new();
+    let mut known_exported: Vec<&str> = Vec::new();
+    for prop in object_properties(options) {
+        let Some(key) = prop_key(prop) else { continue };
+        if deleted.contains(key) {
+            continue;
+        }
+        let Some(group) = group_of(key) else { continue };
+        let node = SplitNode::parse(key).expect("a grouped key is a split node");
+        if is_fallback_value(&prop.value) {
+            continue;
+        }
+        let url = split_id(file, group);
+        if let Expression::Identifier(id) = &prop.value {
+            let name = id.name.as_str();
+            if let Some(Binding::Import { decl, .. }) = bindings.get(name) {
+                let source = crate::lit_str(decl.source.value);
+                if !removable_import_paths.contains(&source) {
+                    removable_import_paths.push(source);
+                }
+            }
+            if bindings.has_export(name) {
+                if !known_exported.contains(&name) {
+                    known_exported.push(name);
+                }
+                continue;
+            }
+            bindings.remove_binding(name, code, &program, &mut edits, &mut removed_stmts);
+        }
+        modified = true;
+        let lazy = if node.is_component() {
+            "lazyRouteComponent"
+        } else {
+            "lazyFn"
+        };
+        if !bound(lazy, &introduced) {
+            head.unshift(format!("import {{ {lazy} }} from '{PACKAGE}';"));
+            introduced.insert(lazy.to_string());
+        }
+        if !bound(node.importer(), &introduced) {
+            head.unshift(format!(
+                "const {} = () => import('{url}');",
+                node.importer()
+            ));
+            introduced.insert(node.importer().to_string());
+        }
+        let call = format!("{lazy}({}, '{key}')", node.importer());
+        let value = if node.is_component() && opts.hmr.is_some() {
+            // react-stable-hmr-split-route-components: the lazy component
+            // survives a hot update of the route module in its hot data.
+            let stable = unique.take(&format!("TSRSplit{}{}", key[..1].to_uppercase(), &key[1..]));
+            let data_key = format!("tsr-split-component:{key}");
+            before.push(format!(
+                "const {stable} = (() => {{ const hot = import.meta.hot; const hotData = hot ? (hot.data ??= {{}}) : undefined; return hotData?.['{data_key}'] ?? {call} }})(); if (import.meta.hot) {{ ((import.meta.hot).data ??= {{}})['{data_key}'] = {stable} }}"
+            ));
+            stable
+        } else {
+            call
+        };
+        edits.replace_value(code, prop, &value);
+        if node.is_component() {
+            add_route_hmr(
+                &mut edits,
+                &mut before,
+                &mut tail,
+                &mut modified,
+                &mut hmr_added,
+                &mut unique,
+            );
+        }
+    }
+    add_route_hmr(
+        &mut edits,
+        &mut before,
+        &mut tail,
+        &mut modified,
+        &mut hmr_added,
+        &mut unique,
+    );
+
+    // A bare import of a split component's module is no longer needed.
+    if !removable_import_paths.is_empty() {
+        modified = true;
+        for (i, stmt) in program.body.iter().enumerate() {
+            if let Statement::ImportDeclaration(import) = stmt {
+                let bare = import.specifiers.as_ref().is_none_or(|s| s.is_empty());
+                if bare && removable_import_paths.contains(&crate::lit_str(import.source.value)) {
+                    removed_stmts.insert(i);
+                }
+            }
+        }
+    }
+
+    if !opts.shared.is_empty() {
+        let shared: HashSet<&str> = opts.shared.iter().map(String::as_str).collect();
+        let exported = bindings.exported_among(&shared);
+        bindings.remove_shared_declarations(
+            &shared,
+            code,
+            &program,
+            &mut edits,
+            &mut removed_stmts,
+        );
+        let url = shared_id(file);
+        head.unshift(format!(
+            "import {{ {} }} from '{url}';",
+            opts.shared.join(", ")
+        ));
+        if !exported.is_empty() {
+            tail.push(format!(
+                "export {{ {} }} from '{url}';",
+                exported.join(", ")
+            ));
+        }
+    }
+
+    if !known_exported.is_empty() && !opts.production {
+        let message = not_exportable_message(file, &known_exported);
+        head.unshift(format!("console.warn({});", crate::json_string(&message)));
+    }
+
+    finish_reference(
+        code,
+        path,
+        edits,
+        head,
+        before,
+        tail,
+        removed_stmts,
+        modified,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_reference(
+    code: &str,
+    path: &str,
+    mut edits: Edits,
+    head: Head,
+    before: Vec<String>,
+    tail: Vec<String>,
+    removed_stmts: HashSet<usize>,
+    modified: bool,
+) -> Option<String> {
+    if !modified {
+        return None;
+    }
+    let allocator = Allocator::default();
+    let program = parse(&allocator, code, path)?;
+    edits.remove_statements(code, &program, &removed_stmts);
+    if !head.parts.is_empty() {
+        edits.insert(head_at(code, &program), head.parts.concat(), 0);
+    }
+    if !before.is_empty() {
+        let (at, text) = statement_start(code, &program, &edits);
+        let _ = at;
+        edits.insert(text, before.concat(), 1);
+    }
+    if !tail.is_empty() {
+        edits.append(code, tail.join("\n"));
+    }
+    let (out, map) = edits.apply(code);
+    Some(crate::dce::drop_dead_bindings(code, out, path, &map))
+}
+
+/// `compileCodeSplitVirtualRoute`: the split module for `targets`, cut from
+/// the route module: the targets' values exported under the router's names,
+/// the route's exports imported back from it, the shared bindings imported
+/// from the shared module, everything else dead. `rename_components`
+/// (client dev) renames a lowercase function component so refresh sees a
+/// component. None when the module does not parse.
+pub fn compile_virtual(
+    code: &str,
+    path: &str,
+    targets: &[SplitNode],
+    shared: &[String],
+    rename_components: bool,
+) -> Option<String> {
+    let allocator = Allocator::default();
+    let program = parse(&allocator, code, path)?;
+    let bindings = Bindings::of(&program);
+    let names = Names::of(&program);
+    let mut unique = names.unique();
+    let file = path.split('?').next().unwrap_or(path);
+
+    let mut edits = Edits::default();
+    let mut removed_stmts: HashSet<usize> = HashSet::new();
+    let mut tail: Vec<String> = Vec::new();
+    let mut head = Head::default();
+
+    let shared_set: HashSet<&str> = shared.iter().map(String::as_str).collect();
+    if !shared_set.is_empty() {
+        bindings.remove_shared_declarations(
+            &shared_set,
+            code,
+            &program,
+            &mut edits,
+            &mut removed_stmts,
+        );
+    }
+
+    let route = RouteCalls::find(&program, &["createFileRoute"])
+        .into_iter()
+        .next();
+    let options = route.as_ref().and_then(|r| bindings.resolve_object(r.arg));
+
+    // A declarator the shared removal took out whole.
+    let shared_gone = |d: &VariableDeclarator<'_>| {
+        let names = pattern_names(&d.id);
+        !shared_set.is_empty() && !names.is_empty() && names.iter().all(|n| shared_set.contains(n))
+    };
+
+    // The exports left become imports from the route module.
+    let mut route_stmt_import: Option<String> = None;
+    for (i, stmt) in program.body.iter().enumerate() {
+        if removed_stmts.contains(&i) {
+            continue;
+        }
+        let Statement::ExportDeclaration(export) = stmt else {
+            continue;
+        };
+        let Declaration::VariableDeclaration(var) = &export.declaration else {
+            continue;
+        };
+        let mut names: Vec<&str> = Vec::new();
+        for d in var.declarations.iter().filter(|d| !shared_gone(d)) {
+            names.extend(pattern_names(&d.id));
+        }
+        let import = (!names.is_empty())
+            .then(|| format!("import {{ {} }} from '{file}';", names.join(", ")));
+        if route.as_ref().is_some_and(|r| r.stmt == i) {
+            route_stmt_import = import;
+        } else {
+            match import {
+                Some(text) => edits.replace(stmt.span(), text),
+                None => {
+                    removed_stmts.insert(i);
+                }
+            }
+        }
+    }
+
+    if let (Some(route), Some(options)) = (&route, options) {
+        // Which targets' values the split module exports.
+        let mut tracked: Vec<(SplitNode, &ObjectProperty)> = Vec::new();
+        for prop in object_properties(options) {
+            let Some(key) = prop_key(prop) else { continue };
+            let Some(node) = SplitNode::parse(key) else {
+                continue;
+            };
+            if is_undefined(&prop.value) {
+                continue;
+            }
+            if let Expression::Identifier(id) = &prop.value {
+                let name = id.name.as_str();
+                // Exported, unless the shared removal already took the
+                // declaration: kept in the route module, so its export goes
+                // from this one.
+                let still_exported = bindings.has_export(name)
+                    && !matches!(bindings.get(name), Some(Binding::Var { declarator, .. }) if shared_gone(declarator))
+                    && !matches!(bindings.get(name), Some(Binding::Function { stmt, .. } | Binding::Class { stmt, .. }) if removed_stmts.contains(stmt));
+                if still_exported {
+                    for i in bindings.export_statements_of(&program, name) {
+                        removed_stmts.insert(i);
+                    }
+                    continue;
+                }
+            }
+            tracked.retain(|(n, _)| *n != node);
+            tracked.push((node, prop));
+        }
+        // Each target: a local name (a declaration kept, or a `const` of the
+        // value in place) exported as the router's.
+        struct Keep<'p, 'a> {
+            prop: &'p ObjectProperty<'a>,
+            local: String,
+        }
+        let mut keeps: Vec<Keep> = Vec::new();
+        let mut exports: Vec<String> = Vec::new();
+        for &target in targets {
+            let Some((_, prop)) = tracked.iter().find(|(n, _)| *n == target) else {
+                continue;
+            };
+            let value: &Expression = &prop.value;
+            let mut original_ident: Option<&str> = None;
+            let mut local: Option<String> = None;
+            let mut keep_in_place = true;
+            // Through the bindings: `component: Comp`.
+            loop {
+                let Expression::Identifier(id) = value else {
+                    break;
+                };
+                let name = id.name.as_str();
+                if original_ident.is_none() {
+                    original_ident = Some(name);
+                }
+                match bindings.get(name) {
+                    Some(Binding::Function { func, .. }) => {
+                        let mut fn_name = name.to_string();
+                        if rename_components
+                            && target.is_component()
+                            && !name.starts_with(|c: char| c.is_ascii_uppercase())
+                        {
+                            fn_name = unique.take(target.local());
+                            rename(&program, code, name, &fn_name, &mut edits);
+                        }
+                        let _ = func;
+                        local = Some(fn_name);
+                        keep_in_place = false;
+                        break;
+                    }
+                    Some(Binding::Class { .. }) => {
+                        local = Some(name.to_string());
+                        keep_in_place = false;
+                        break;
+                    }
+                    Some(Binding::Var { declarator, .. }) => {
+                        match &declarator.id {
+                            BindingPattern::BindingIdentifier(_) => {
+                                local = Some(name.to_string());
+                            }
+                            _ => {
+                                local = Some(original_ident.unwrap_or(name).to_string());
+                            }
+                        }
+                        keep_in_place = false;
+                        break;
+                    }
+                    Some(Binding::Import { .. }) | None => {
+                        // An import's local, or a name from the shared
+                        // module: `const SplitX = Comp`.
+                        break;
+                    }
+                }
+            }
+            if keep_in_place {
+                match value {
+                    Expression::BooleanLiteral(_) | Expression::NullLiteral(_) => continue,
+                    _ => {}
+                }
+                keeps.push(Keep {
+                    prop,
+                    local: target.local().to_string(),
+                });
+                local = Some(target.local().to_string());
+            }
+            let local = local.expect("a local name");
+            exports.push(if local == target.key() {
+                format!("export {{ {local} }};")
+            } else {
+                format!("export {{ {local} as {} }};", target.key())
+            });
+        }
+        keeps.sort_by_key(|k| k.prop.span.start);
+        let stmt = &program.body[route.stmt];
+        edits.rewrite_route_statement(
+            code,
+            stmt.span(),
+            options.span,
+            route_stmt_import.as_deref(),
+            keeps
+                .iter()
+                .map(|k| (value_span(code, k.prop), k.local.as_str())),
+        );
+        tail.extend(exports);
+    } else if let Some(text) = route_stmt_import {
+        let stmt = &program.body[route.as_ref().unwrap().stmt];
+        edits.replace(stmt.span(), text);
+    }
+
+    if !shared.is_empty() {
+        head.unshift(format!(
+            "import {{ {} }} from '{}';",
+            shared.join(", "),
+            shared_id(file)
+        ));
+    }
+
+    edits.remove_statements(code, &program, &removed_stmts);
+    if !head.parts.is_empty() {
+        edits.insert(head_at(code, &program), head.parts.concat(), 0);
+    }
+    if !tail.is_empty() {
+        edits.append(code, tail.join("\n"));
+    }
+    let (out, map) = edits.apply(code);
+    let out = crate::dce::drop_dead_bindings(code, out, path, &map);
+    Some(strip_unreferenced_expression_statements(&out, path))
+}
+
+/// `compileCodeSplitSharedRoute`: the shared module, holding the shared
+/// bindings and what they depend on, exported under their names. None when
+/// the module does not parse.
+pub fn compile_shared(code: &str, path: &str, shared: &[String]) -> Option<String> {
+    let allocator = Allocator::default();
+    let program = parse(&allocator, code, path)?;
+    let bindings = Bindings::of(&program);
+    let refs = References::of(&program, code);
+    let mut local: HashSet<&str> = bindings.declared_names().into_iter().collect();
+    local.remove("Route");
+    let graph = bindings.dependency_graph(&refs, &local);
+    let mut keep: Vec<&str> = shared
+        .iter()
+        .map(String::as_str)
+        .filter(|n| *n != "Route")
+        .collect();
+    expand_transitively(&mut keep, &graph);
+    let keep: HashSet<&str> = keep.into_iter().collect();
+
+    let mut edits = Edits::default();
+    let mut removed_stmts: HashSet<usize> = HashSet::new();
+    for (i, stmt) in program.body.iter().enumerate() {
+        let (decl, export_prefix): (Option<&Declaration>, Option<Span>) = match stmt {
+            Statement::ImportDeclaration(_) => continue,
+            Statement::ExportDeclaration(e) => (
+                Some(&e.declaration),
+                Some(Span::new(e.span.start, e.declaration.span().start)),
+            ),
+            Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) if f.id.is_some() => {
+                    let name = f.id.as_ref().unwrap().name.as_str();
+                    if keep.contains(name) {
+                        edits.blank(e.span.start as usize, f.span.start as usize);
+                    } else {
+                        removed_stmts.insert(i);
+                    }
+                    continue;
+                }
+                ExportDefaultDeclarationKind::ClassDeclaration(c) if c.id.is_some() => {
+                    let name = c.id.as_ref().unwrap().name.as_str();
+                    if keep.contains(name) {
+                        edits.blank(e.span.start as usize, c.span.start as usize);
+                    } else {
+                        removed_stmts.insert(i);
+                    }
+                    continue;
+                }
+                _ => (None, None),
+            },
+            Statement::VariableDeclaration(_)
+            | Statement::FunctionDeclaration(_)
+            | Statement::ClassDeclaration(_) => (stmt.as_declaration(), None),
+            _ => (None, None),
+        };
+        let Some(decl) = decl else {
+            removed_stmts.insert(i);
+            continue;
+        };
+        let kept = match decl {
+            Declaration::VariableDeclaration(var) => {
+                let kept: Vec<bool> = var
+                    .declarations
+                    .iter()
+                    .map(|d| pattern_names(&d.id).iter().any(|n| keep.contains(n)))
+                    .collect();
+                if kept.iter().any(|k| *k) {
+                    for (j, k) in kept.iter().enumerate() {
+                        if !k {
+                            edits.remove_declarator(code, &**var, j);
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            Declaration::FunctionDeclaration(f) => {
+                f.body.is_some()
+                    && f.id
+                        .as_ref()
+                        .is_some_and(|id| keep.contains(id.name.as_str()))
+            }
+            Declaration::ClassDeclaration(c) => {
+                c.id.as_ref()
+                    .is_some_and(|id| keep.contains(id.name.as_str()))
+            }
+            _ => false,
+        };
+        if !kept {
+            removed_stmts.insert(i);
+        } else if let Some(prefix) = export_prefix {
+            edits.blank(prefix.start as usize, prefix.end as usize);
+        }
+    }
+    edits.remove_statements(code, &program, &removed_stmts);
+    let mut names: Vec<&str> = shared.iter().map(String::as_str).collect();
+    names.sort_by(|a, b| locale_order(a, b));
+    if !names.is_empty() {
+        edits.append(code, format!("export {{ {} }};", names.join(", ")));
+    }
+    let (out, map) = edits.apply(code);
+    let out = crate::dce::drop_dead_bindings(code, out, path, &map);
+    Some(strip_directives_of_empty(&out, path))
+}
+
+/// The keys of the options refresh keeps stable across a route update
+/// (`REACT_REFRESH_ROUTE_COMPONENT_IDENTS`).
+const STABLE_ROUTE_OPTION_KEYS: [&str; 5] = [
+    "component",
+    "shellComponent",
+    "pendingComponent",
+    "errorComponent",
+    "notFoundComponent",
+];
+
+fn ignored_exports_block(module_id: &str, anchor: &str) -> String {
+    let id = crate::json_string(module_id);
+    format!(
+        "const hot = import.meta.hot\nif (hot && typeof window !== 'undefined') {{\n  hot.data ??= {{}}\n  const tsrReactRefresh = window.__TSR_REACT_REFRESH__ ??= (() => {{\n    const ignoredExportsById = new Map()\n    const previousGetIgnoredExports = window.__getReactRefreshIgnoredExports\n    window.__getReactRefreshIgnoredExports = (ctx) => {{\n      const ignoredExports = previousGetIgnoredExports?.(ctx) ?? []\n      const moduleIgnored = ignoredExportsById.get(ctx.id) ?? []\n      return [...ignoredExports, ...moduleIgnored]\n    }}\n    return {{\n      ignoredExportsById,\n    }}\n  }})()\n  tsrReactRefresh.ignoredExportsById.set({id}, ['Route'])\n}}\nexport function {anchor}() {{ return null }}"
+    )
+}
+
+/// `handleRouteUpdate` as the plugin's build stringifies it, with the stable
+/// keys in place of `__TSR_COMPONENT_TYPES__`.
+const HANDLE_ROUTE_UPDATE: &str = r#"function handleRouteUpdate(routeId, newRoute) {
+    const router = window.__TSR_ROUTER__;
+    const oldRoute = router.routesById[routeId];
+    if (!oldRoute) return;
+    const generatedRouteOptionKeys = new Set(["id", "path", "getParentRoute"]);
+    const generatedRouteOptions = {};
+    generatedRouteOptionKeys.forEach((key) => {
+      if (key in oldRoute.options) generatedRouteOptions[key] = oldRoute.options[key];
+    });
+    const preserveComponentIdentity = "shellComponent" in oldRoute.options === "shellComponent" in newRoute.options;
+    const componentKeys = ["component", "shellComponent", "pendingComponent", "errorComponent", "notFoundComponent"];
+    if (preserveComponentIdentity) componentKeys.forEach((key) => {
+      if (key in oldRoute.options && key in newRoute.options) newRoute.options[key] = oldRoute.options[key];
+    });
+    const nextOptions = { ...newRoute.options, ...generatedRouteOptions };
+    oldRoute.options = nextOptions;
+    oldRoute.update(nextOptions);
+    router._replaceRouteChunk(oldRoute, newRoute.lazyFn);
+    router.setRoutes(router.buildRouteTree());
+    syncHotRouteExport(oldRoute);
+    router.resolvePathCache.clear();
+    router._refreshRoute?.();
+    function syncHotRouteExport(liveRoute) {
+      newRoute.options = liveRoute.options;
+      newRoute.parentRoute = liveRoute.parentRoute;
+      newRoute._path = liveRoute._path;
+      newRoute._id = liveRoute._id;
+      newRoute._fullPath = liveRoute._fullPath;
+      newRoute._to = liveRoute._to;
+    }
+  }"#;
+
+/// The route's hot accept (`createViteHmrStatement`).
+fn route_hmr_block(route_id: Option<&str>) -> String {
+    let fallback = match route_id {
+        Some(id) => crate::json_string(id),
+        None => "Route.id".to_string(),
+    };
+    format!(
+        "if (import.meta.hot) {{\n  const hot = import.meta.hot\n  const hotData = hot.data ??= {{}}\n  const handleRouteUpdate = {HANDLE_ROUTE_UPDATE}\n  const initialRouteId = {fallback} ?? hotData['tsr-route-id']\n  if (initialRouteId) {{\n    hotData['tsr-route-id'] = initialRouteId\n  }}\n  const existingRoute =\n    typeof window !== 'undefined' && initialRouteId\n      ? window.__TSR_ROUTER__?.routesById?.[initialRouteId]\n      : undefined\n  if (initialRouteId && existingRoute && existingRoute !== Route) {{\n    handleRouteUpdate(initialRouteId, Route)\n    hotData['tsr-route-update-handled'] = Route\n  }}\n  hot.accept((newModule) => {{\n    if (Route && newModule && newModule.Route) {{\n      const routeId = hotData['tsr-route-id'] ?? {fallback}\n      if (routeId) {{\n        hotData['tsr-route-id'] = routeId\n      }}\n      if (hotData['tsr-route-update-handled'] === newModule.Route) {{\n        delete hotData['tsr-route-update-handled']\n        return\n      }}\n      handleRouteUpdate(routeId, newModule.Route)\n    }}\n  }})\n}}"
+    )
+}
+
+fn not_exportable_message(file: &str, idents: &[&str]) -> String {
+    let mut lines = vec![format!(
+        "[tanstack-router] These exports from \"{file}\" will not be code-split and will increase your bundle size:"
+    )];
+    lines.extend(idents.iter().map(|d| format!("- {d}")));
+    lines.push("For the best optimization, these items should either have their export statements removed, or be imported from another location that is not a route file.".to_string());
+    lines.join("\n")
+}
+
+// ---- The module's shape ----------------------------------------------------
+
+fn parse<'a>(allocator: &'a Allocator, code: &'a str, path: &str) -> Option<Program<'a>> {
+    let source_type = SourceType::from_path(path.split('?').next().unwrap_or(path))
+        .unwrap_or_else(|_| SourceType::tsx());
+    let parsed = Parser::new(allocator, code, source_type).parse();
+    (!parsed.fatal_error).then_some(parsed.program)
+}
+
+fn code_of(code: &str, span: Span) -> &str {
+    &code[span.start as usize..span.end as usize]
+}
+
+fn object_properties<'p, 'a>(
+    options: &'p ObjectExpression<'a>,
+) -> impl Iterator<Item = &'p ObjectProperty<'a>> {
+    options.properties.iter().filter_map(|p| match p {
+        ObjectPropertyKind::ObjectProperty(p) => Some(&**p),
+        _ => None,
+    })
+}
+
+/// `getObjectPropertyKeyName`.
+fn prop_key<'p>(prop: &'p ObjectProperty<'_>) -> Option<&'p str> {
+    if prop.computed {
+        return None;
+    }
+    match &prop.key {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+        PropertyKey::StringLiteral(lit) => Some(crate::lit_str(lit.value)),
+        _ => None,
+    }
+}
+
+fn is_undefined(value: &Expression<'_>) -> bool {
+    matches!(value, Expression::Identifier(id) if id.name == "undefined")
+}
+
+/// A value meaning "none, fall back to the parent's": not split.
+fn is_fallback_value(value: &Expression<'_>) -> bool {
+    matches!(
+        value,
+        Expression::BooleanLiteral(_) | Expression::NullLiteral(_)
+    ) || is_undefined(value)
+}
+
+/// The span a property's value occupies in the text: a shorthand
+/// property's is its whole span (key and value are one identifier).
+fn value_span(_code: &str, prop: &ObjectProperty<'_>) -> Span {
+    if prop.shorthand {
+        prop.span
+    } else {
+        prop.value.span()
+    }
+}
+
+/// The names a binding pattern declares.
+fn pattern_names<'p>(pattern: &'p BindingPattern<'_>) -> Vec<&'p str> {
+    fn walk_p<'p>(p: &'p BindingPattern<'_>, out: &mut Vec<&'p str>) {
+        match p {
+            BindingPattern::BindingIdentifier(id) => out.push(id.name.as_str()),
+            BindingPattern::ObjectPattern(o) => {
+                for prop in &o.properties {
+                    walk_p(&prop.value, out);
+                }
+                if let Some(rest) = &o.rest {
+                    walk_p(&rest.argument, out);
+                }
+            }
+            BindingPattern::ArrayPattern(a) => {
+                for el in a.elements.iter().flatten() {
+                    walk_p(el, out);
+                }
+                if let Some(rest) = &a.rest {
+                    walk_p(&rest.argument, out);
+                }
+            }
+            BindingPattern::AssignmentPattern(a) => walk_p(&a.left, out),
+        }
+    }
+    let mut out = Vec::new();
+    walk_p(pattern, &mut out);
+    out
+}
+
+/// A module-level binding (Babel's program scope): what `scope.getBinding`
+/// finds for a name at the top level.
+enum Binding<'a> {
+    Var {
+        stmt: usize,
+        decl: &'a VariableDeclaration<'a>,
+        declarator: &'a VariableDeclarator<'a>,
+        exported: bool,
+    },
+    Function {
+        stmt: usize,
+        func: &'a Function<'a>,
+        exported: bool,
+    },
+    Class {
+        stmt: usize,
+        #[allow(dead_code)]
+        class: &'a Class<'a>,
+        exported: bool,
+    },
+    Import {
+        stmt: usize,
+        decl: &'a ImportDeclaration<'a>,
+        specifier: &'a ImportDeclarationSpecifier<'a>,
+    },
+}
+
+struct Bindings<'a> {
+    by_name: HashMap<&'a str, Binding<'a>>,
+    /// Names `export default <name>` exports.
+    default_exported: HashSet<&'a str>,
+    /// Statement indexes of `export default <name>` / `export default
+    /// function name`, by name.
+    default_export_stmts: HashMap<&'a str, usize>,
+}
+
+impl<'a> Bindings<'a> {
+    fn of(program: &'a Program<'a>) -> Self {
+        let mut by_name = HashMap::new();
+        let mut default_exported = HashSet::new();
+        let mut default_export_stmts = HashMap::new();
+        fn add_decl<'a>(
+            by_name: &mut HashMap<&'a str, Binding<'a>>,
+            stmt: usize,
+            decl: &'a Declaration<'a>,
+            exported: bool,
+        ) {
+            match decl {
+                Declaration::VariableDeclaration(var) => {
+                    for declarator in &var.declarations {
+                        for name in pattern_names(&declarator.id) {
+                            by_name.insert(
+                                name,
+                                Binding::Var {
+                                    stmt,
+                                    decl: var,
+                                    declarator,
+                                    exported,
+                                },
+                            );
+                        }
+                    }
+                }
+                Declaration::FunctionDeclaration(func) => {
+                    // A TS overload signature declares nothing.
+                    if let (Some(id), true) = (&func.id, func.body.is_some()) {
+                        by_name.insert(
+                            id.name.as_str(),
+                            Binding::Function {
+                                stmt,
+                                func,
+                                exported,
+                            },
+                        );
+                    }
+                }
+                Declaration::ClassDeclaration(class) => {
+                    if let Some(id) = &class.id {
+                        by_name.insert(
+                            id.name.as_str(),
+                            Binding::Class {
+                                stmt,
+                                class,
+                                exported,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (i, stmt) in program.body.iter().enumerate() {
+            match stmt {
+                Statement::VariableDeclaration(_)
+                | Statement::FunctionDeclaration(_)
+                | Statement::ClassDeclaration(_) => {
+                    if let Some(decl) = stmt.as_declaration() {
+                        add_decl(&mut by_name, i, decl, false);
+                    }
+                }
+                Statement::ExportDeclaration(e) => add_decl(&mut by_name, i, &e.declaration, true),
+                Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
+                        if let Some(id) = &func.id {
+                            by_name.insert(
+                                id.name.as_str(),
+                                Binding::Function {
+                                    stmt: i,
+                                    func,
+                                    exported: true,
+                                },
+                            );
+                            default_export_stmts.insert(id.name.as_str(), i);
+                        }
+                    }
+                    ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                        if let Some(id) = &class.id {
+                            by_name.insert(
+                                id.name.as_str(),
+                                Binding::Class {
+                                    stmt: i,
+                                    class,
+                                    exported: true,
+                                },
+                            );
+                            default_export_stmts.insert(id.name.as_str(), i);
+                        }
+                    }
+                    other => {
+                        if let Some(Expression::Identifier(id)) = other.as_expression() {
+                            default_exported.insert(id.name.as_str());
+                            default_export_stmts.insert(id.name.as_str(), i);
+                        }
+                    }
+                },
+                Statement::ImportDeclaration(import) => {
+                    for specifier in import.specifiers.iter().flatten() {
+                        by_name.insert(
+                            specifier.local().name.as_str(),
+                            Binding::Import {
+                                stmt: i,
+                                decl: import,
+                                specifier,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        Bindings {
+            by_name,
+            default_exported,
+            default_export_stmts,
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&Binding<'a>> {
+        self.by_name.get(name)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
+    /// A function, class or variable declared in the module (not imported).
+    fn is_local_declaration(&self, name: &str) -> bool {
+        matches!(
+            self.by_name.get(name),
+            Some(Binding::Var { .. } | Binding::Function { .. } | Binding::Class { .. })
+        )
+    }
+
+    /// `collectLocalBindingsFromStatement` over the body: the declared
+    /// names, in order.
+    fn declared_names(&self) -> Vec<&'a str> {
+        let mut names: Vec<(&usize, &&'a str)> = self
+            .by_name
+            .iter()
+            .filter_map(|(name, b)| match b {
+                Binding::Var { stmt, .. }
+                | Binding::Function { stmt, .. }
+                | Binding::Class { stmt, .. } => Some((stmt, name)),
+                Binding::Import { .. } => None,
+            })
+            .collect();
+        names.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+        names.into_iter().map(|(_, n)| *n).collect()
+    }
+
+    /// `hasExport`: declared with `export`, or `export default`.
+    fn has_export(&self, name: &str) -> bool {
+        self.default_exported.contains(name)
+            || matches!(
+                self.by_name.get(name),
+                Some(
+                    Binding::Var { exported: true, .. } | Binding::Function { exported: true, .. }
+                )
+            )
+    }
+
+    /// The statements `removeExports(name)` removes.
+    fn export_statements_of(&self, _program: &Program<'a>, name: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        match self.by_name.get(name) {
+            Some(Binding::Var {
+                stmt,
+                exported: true,
+                ..
+            })
+            | Some(Binding::Function {
+                stmt,
+                exported: true,
+                ..
+            }) => out.push(*stmt),
+            _ => {}
+        }
+        if let Some(i) = self.default_export_stmts.get(name) {
+            if !out.contains(i) {
+                out.push(*i);
+            }
+        }
+        out
+    }
+
+    /// The shared names the module exports by declaration
+    /// (`findExportedSharedBindings`).
+    fn exported_among(&self, shared: &HashSet<&str>) -> Vec<&'a str> {
+        let mut out: Vec<(usize, &'a str)> = self
+            .by_name
+            .iter()
+            .filter(|(name, _)| shared.contains(**name))
+            .filter_map(|(name, b)| match b {
+                Binding::Var {
+                    stmt,
+                    exported: true,
+                    ..
+                }
+                | Binding::Function {
+                    stmt,
+                    exported: true,
+                    ..
+                }
+                | Binding::Class {
+                    stmt,
+                    exported: true,
+                    ..
+                } => Some((*stmt, *name)),
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out.into_iter().map(|(_, n)| n).collect()
+    }
+
+    /// The names of each destructuring declarator, in order.
+    fn destructured_declarators(&self) -> Vec<Vec<&'a str>> {
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut out: Vec<(u32, Vec<&'a str>)> = Vec::new();
+        for b in self.by_name.values() {
+            if let Binding::Var { declarator, .. } = b {
+                if matches!(
+                    declarator.id,
+                    BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_)
+                ) && seen.insert(declarator.span.start)
+                {
+                    out.push((declarator.span.start, pattern_names(&declarator.id)));
+                }
+            }
+        }
+        out.sort_by_key(|(at, _)| *at);
+        out.into_iter().map(|(_, names)| names).collect()
+    }
+
+    /// `buildDependencyGraph` over `buildDeclarationMap`: each declared name
+    /// in `local` to the other local names its declaration references.
+    fn dependency_graph(
+        &self,
+        refs: &References<'_>,
+        local: &HashSet<&str>,
+    ) -> HashMap<&'a str, Vec<&'a str>> {
+        let mut graph = HashMap::new();
+        for (name, b) in &self.by_name {
+            if !local.contains(name) {
+                continue;
+            }
+            let span = match b {
+                Binding::Var { declarator, .. } => declarator.span,
+                Binding::Function { func, .. } => func.span,
+                Binding::Class { class, .. } => class.span,
+                Binding::Import { .. } => continue,
+            };
+            let deps: Vec<&'a str> = refs
+                .module_refs_in(span, local)
+                .into_iter()
+                .filter(|d| d != name)
+                .filter_map(|d| self.by_name.get_key_value(d).map(|(k, _)| *k))
+                .collect();
+            graph.insert(*name, deps);
+        }
+        graph
+    }
+
+    /// `removeIdentifierLiteral`: the binding's declaration goes (a
+    /// destructured name's property alone, an import's specifier alone).
+    fn remove_binding(
+        &self,
+        name: &str,
+        code: &str,
+        program: &Program<'a>,
+        edits: &mut Edits,
+        removed_stmts: &mut HashSet<usize>,
+    ) {
+        match self.by_name.get(name) {
+            Some(Binding::Var {
+                stmt,
+                decl,
+                declarator,
+                ..
+            }) => match &declarator.id {
+                BindingPattern::ObjectPattern(pattern) => {
+                    let props: Vec<Span> = pattern.properties.iter().map(|p| p.span).collect();
+                    let at = pattern.properties.iter().position(|p| {
+                        pattern_names(&p.value).contains(&name)
+                            && pattern_names(&p.value).len() == 1
+                    });
+                    match at {
+                        Some(i) if props.len() > 1 || pattern.rest.is_some() => {
+                            let end = pattern
+                                .rest
+                                .as_ref()
+                                .map_or(pattern.span.end - 1, |r| r.span.start);
+                            edits.remove_list_item(code, &props, i, pattern.span.start + 1, end);
+                        }
+                        _ => self.remove_declarator(
+                            code,
+                            program,
+                            *stmt,
+                            decl,
+                            declarator,
+                            edits,
+                            removed_stmts,
+                        ),
+                    }
+                }
+                _ => self.remove_declarator(
+                    code,
+                    program,
+                    *stmt,
+                    decl,
+                    declarator,
+                    edits,
+                    removed_stmts,
+                ),
+            },
+            Some(Binding::Function { stmt, .. }) | Some(Binding::Class { stmt, .. }) => {
+                removed_stmts.insert(*stmt);
+            }
+            Some(Binding::Import {
+                stmt,
+                decl,
+                specifier,
+            }) => {
+                let count = decl.specifiers.as_ref().map_or(0, |s| s.len());
+                if count <= 1 {
+                    removed_stmts.insert(*stmt);
+                } else {
+                    edits.remove_import_specifier(code, decl, specifier);
+                }
+            }
+            None => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remove_declarator(
+        &self,
+        code: &str,
+        _program: &Program<'a>,
+        stmt: usize,
+        decl: &VariableDeclaration<'a>,
+        declarator: &VariableDeclarator<'a>,
+        edits: &mut Edits,
+        removed_stmts: &mut HashSet<usize>,
+    ) {
+        if decl.declarations.len() <= 1 {
+            removed_stmts.insert(stmt);
+        } else if let Some(j) = decl
+            .declarations
+            .iter()
+            .position(|d| d.span.start == declarator.span.start)
+        {
+            edits.remove_declarator(code, decl, j);
+        }
+    }
+
+    /// `removeSharedDeclarations`: a declarator all of whose names are
+    /// shared, a shared function or class, goes (with its `export`).
+    fn remove_shared_declarations(
+        &self,
+        shared: &HashSet<&str>,
+        code: &str,
+        program: &Program<'a>,
+        edits: &mut Edits,
+        removed_stmts: &mut HashSet<usize>,
+    ) {
+        for (i, stmt) in program.body.iter().enumerate() {
+            let decl = match stmt {
+                Statement::ExportDeclaration(e) => Some(&e.declaration),
+                _ => stmt.as_declaration(),
+            };
+            match decl {
+                Some(Declaration::VariableDeclaration(var)) => {
+                    let gone: Vec<bool> = var
+                        .declarations
+                        .iter()
+                        .map(|d| {
+                            let names = pattern_names(&d.id);
+                            !names.is_empty() && names.iter().all(|n| shared.contains(n))
+                        })
+                        .collect();
+                    if gone.iter().all(|g| *g) {
+                        removed_stmts.insert(i);
+                    } else {
+                        for (j, g) in gone.iter().enumerate() {
+                            if *g {
+                                edits.remove_declarator(code, &**var, j);
+                            }
+                        }
+                    }
+                }
+                Some(Declaration::FunctionDeclaration(f)) => {
+                    if f.body.is_some()
+                        && f.id
+                            .as_ref()
+                            .is_some_and(|id| shared.contains(id.name.as_str()))
+                    {
+                        removed_stmts.insert(i);
+                    }
+                }
+                Some(Declaration::ClassDeclaration(c)) => {
+                    if c.id
+                        .as_ref()
+                        .is_some_and(|id| shared.contains(id.name.as_str()))
+                    {
+                        removed_stmts.insert(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `resolveIdentifier` to an object: the literal itself, or a
+    /// module-level declarator's object initializer.
+    fn resolve_object(&self, arg: Option<&'a Argument<'a>>) -> Option<&'a ObjectExpression<'a>> {
+        match arg {
+            Some(Argument::ObjectExpression(o)) => Some(o),
+            Some(Argument::Identifier(id)) => match self.by_name.get(id.name.as_str()) {
+                Some(Binding::Var { declarator, .. }) => match &declarator.init {
+                    Some(Expression::ObjectExpression(o)) => Some(o),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// A route factory call and the statement it sits in.
+struct RouteCall<'a> {
+    name: &'a str,
+    /// The options argument: the outer call's first for
+    /// `createFileRoute(id)(options)`, the call's own for
+    /// `const Route = createRootRoute(options)`.
+    arg: Option<&'a Argument<'a>>,
+    stmt: usize,
+}
+
+struct RouteCalls;
+
+impl RouteCalls {
+    /// The factory calls among `factories`, in source order, whose parent is
+    /// a call (`createFileRoute(id)(options)`) or a declarator
+    /// (`const Route = createRootRoute(options)`).
+    fn find<'a>(program: &'a Program<'a>, factories: &[&str]) -> Vec<RouteCall<'a>> {
+        let semantic = SemanticBuilder::new()
+            .with_build_nodes(true)
+            .build(program)
+            .semantic;
+        let nodes = semantic.nodes();
+        let mut out = Vec::new();
+        for node in nodes.iter() {
+            let AstKind::CallExpression(call) = node.kind() else {
+                continue;
+            };
+            let Expression::Identifier(callee) = &call.callee else {
+                continue;
+            };
+            if !factories.contains(&callee.name.as_str()) {
+                continue;
+            }
+            let arg = match nodes.parent_kind(node.id()) {
+                AstKind::CallExpression(outer) if outer.callee.span() == call.span => {
+                    outer.arguments.first()
+                }
+                AstKind::VariableDeclarator(d)
+                    if d.init.as_ref().is_some_and(|i| i.span() == call.span) =>
+                {
+                    call.arguments.first()
+                }
+                _ => continue,
+            };
+            let Some(stmt) = program
+                .body
+                .iter()
+                .position(|s| s.span().start <= call.span.start && call.span.end <= s.span().end)
+            else {
+                continue;
+            };
+            out.push(RouteCall {
+                name: callee.name.as_str(),
+                arg,
+                stmt,
+            });
+        }
+        out.sort_by_key(|r| r.stmt);
+        out
+    }
+}
+
+/// Every identifier reference of the module, with the module-level symbol
+/// it resolves to.
+struct References<'a> {
+    /// (span, the module-level name it reads), in source order.
+    refs: Vec<(Span, Option<&'a str>)>,
+}
+
+impl<'a> References<'a> {
+    fn of(program: &'a Program<'a>, code: &'a str) -> Self {
+        let semantic = SemanticBuilder::new().build(program).semantic;
+        let scoping = semantic.scoping();
+        let root = scoping.root_scope_id();
+        struct Spans(Vec<(Span, Option<oxc_syntax::reference::ReferenceId>)>);
+        impl<'a> Visit<'a> for Spans {
+            fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+                self.0.push((it.span, it.reference_id.get()));
+            }
+        }
+        let mut spans = Spans(Vec::new());
+        spans.visit_program(program);
+        let mut refs: Vec<(Span, Option<&'a str>)> = spans
+            .0
+            .into_iter()
+            .map(|(span, rid)| {
+                let name = rid
+                    .and_then(|rid| scoping.get_reference(rid).symbol_id())
+                    .filter(|&s| scoping.symbol_scope_id(s) == root)
+                    .map(|_| code_of(code, span));
+                (span, name)
+            })
+            .collect();
+        refs.sort_by_key(|(span, _)| span.start);
+        References { refs }
+    }
+
+    /// `collectModuleLevelRefsFromNode`: the names in `local` the code in
+    /// `span` reads from the module scope, in order, each once.
+    fn module_refs_in(&self, span: Span, local: &HashSet<&str>) -> Vec<&'a str> {
+        let mut out: Vec<&'a str> = Vec::new();
+        let start = self.refs.partition_point(|(s, _)| s.start < span.start);
+        for (s, name) in &self.refs[start..] {
+            if s.start >= span.end {
+                break;
+            }
+            if let Some(name) = name {
+                if local.contains(name) && !out.contains(name) {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// `String.prototype.localeCompare` on identifiers, as the shared module's
+/// export list is ordered: letters case-insensitively, lowercase first on a
+/// tie, digits before letters, `$` and `_` before digits.
+fn locale_order(a: &str, b: &str) -> std::cmp::Ordering {
+    fn class(c: char) -> (u8, char, u8) {
+        if c.is_ascii_alphabetic() {
+            (2, c.to_ascii_lowercase(), u8::from(c.is_ascii_uppercase()))
+        } else if c.is_ascii_digit() {
+            (1, c, 0)
+        } else {
+            (0, c, 0)
+        }
+    }
+    let primary = |s: &str| {
+        s.chars()
+            .map(|c| (class(c).0, class(c).1))
+            .collect::<Vec<_>>()
+    };
+    primary(a).cmp(&primary(b)).then_with(|| {
+        a.chars()
+            .map(|c| class(c).2)
+            .cmp(b.chars().map(|c| class(c).2))
+    })
+}
+
+/// `expandTransitively`.
+fn expand_transitively<'p>(names: &mut Vec<&'p str>, graph: &HashMap<&'p str, Vec<&'p str>>) {
+    let mut queue: Vec<&'p str> = names.clone();
+    let mut visited: HashSet<&'p str> = HashSet::new();
+    while let Some(name) = queue.pop() {
+        if !visited.insert(name) {
+            continue;
+        }
+        if let Some(deps) = graph.get(name) {
+            for dep in deps {
+                if !names.contains(dep) {
+                    names.push(dep);
+                    queue.push(dep);
+                }
+            }
+        }
+    }
+}
+
+/// The names that depend on `root`, transitively
+/// (`removeBindingsTransitivelyDependingOn`'s visited set).
+fn depending_on<'p>(graph: &HashMap<&'p str, Vec<&'p str>>, root: &str) -> HashSet<&'p str> {
+    let mut reverse: HashMap<&'p str, Vec<&'p str>> = HashMap::new();
+    for (name, deps) in graph {
+        for dep in deps {
+            reverse.entry(dep).or_default().push(name);
+        }
+    }
+    let mut visited: HashSet<&'p str> = HashSet::new();
+    let mut queue: Vec<&'p str> = graph
+        .keys()
+        .copied()
+        .chain(reverse.keys().copied())
+        .filter(|n| *n == root)
+        .collect();
+    while let Some(current) = queue.pop() {
+        if !visited.insert(current) {
+            continue;
+        }
+        if let Some(parents) = reverse.get(current) {
+            for p in parents {
+                if !visited.contains(p) {
+                    queue.push(p);
+                }
+            }
+        }
+    }
+    visited
+}
+
+/// Every identifier name in the module: what `getUniqueProgramIdentifier`
+/// avoids (bindings, references, globals).
+struct Names(HashSet<String>);
+
+impl Names {
+    fn of(program: &Program<'_>) -> Self {
+        struct All(HashSet<String>);
+        impl<'a> Visit<'a> for All {
+            fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+                self.0.insert(it.name.to_string());
+            }
+            fn visit_binding_identifier(&mut self, it: &oxc_ast::ast::BindingIdentifier<'a>) {
+                self.0.insert(it.name.to_string());
+            }
+        }
+        let mut all = All(HashSet::new());
+        all.visit_program(program);
+        Names(all.0)
+    }
+
+    fn unique(&self) -> Unique {
+        Unique {
+            taken: self.0.clone(),
+        }
+    }
+}
+
+struct Unique {
+    taken: HashSet<String>,
+}
+
+impl Unique {
+    /// `getUniqueProgramIdentifier`: `base`, else `base2`, `base3`...
+    fn take(&mut self, base: &str) -> String {
+        let mut name = base.to_string();
+        let mut suffix = 2;
+        while self.taken.contains(&name) {
+            name = format!("{base}{suffix}");
+            suffix += 1;
+        }
+        self.taken.insert(name.clone());
+        name
+    }
+}
+
+/// `scope.rename(from, to)` for a module-level binding: its declaration
+/// and every reference, a shorthand property or export written out.
+fn rename(program: &Program<'_>, code: &str, from: &str, to: &str, edits: &mut Edits) {
+    let semantic = SemanticBuilder::new().build(program).semantic;
+    let scoping = semantic.scoping();
+    let root = scoping.root_scope_id();
+    let Some(symbol) = scoping
+        .get_bindings(root)
+        .iter()
+        .find(|(name, _)| name.as_str() == from)
+        .map(|(_, s)| *s)
+    else {
+        return;
+    };
+    let decl = scoping.symbol_span(symbol);
+    let ids: HashSet<_> = scoping
+        .get_resolved_reference_ids(symbol)
+        .iter()
+        .copied()
+        .collect();
+    struct Sites {
+        ids: HashSet<oxc_syntax::reference::ReferenceId>,
+        /// (span to replace, text template with `{}` for the new name).
+        sites: Vec<(Span, &'static str)>,
+    }
+    impl<'a> Visit<'a> for Sites {
+        fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+            if it.shorthand {
+                if let Expression::Identifier(id) = &it.value {
+                    if id.reference_id.get().is_some_and(|r| self.ids.contains(&r)) {
+                        self.sites.push((it.span, "key: {}"));
+                        return;
+                    }
+                }
+            }
+            walk::walk_object_property(self, it);
+        }
+        fn visit_export_specifier(&mut self, it: &oxc_ast::ast::ExportSpecifier<'a>) {
+            if let ModuleExportName::IdentifierReference(id) = &it.local {
+                if id.reference_id.get().is_some_and(|r| self.ids.contains(&r)) {
+                    if it.local.span() == it.exported.span() {
+                        self.sites.push((it.span, "{} as key"));
+                    } else {
+                        self.sites.push((id.span, "{}"));
+                    }
+                    return;
+                }
+            }
+            walk::walk_export_specifier(self, it);
+        }
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            if it.reference_id.get().is_some_and(|r| self.ids.contains(&r)) {
+                self.sites.push((it.span, "{}"));
+            }
+        }
+    }
+    let mut sites = Sites {
+        ids,
+        sites: Vec::new(),
+    };
+    sites.visit_program(program);
+    edits.replace(decl, to.to_string());
+    for (span, template) in sites.sites {
+        let text = template.replace("key", from).replace("{}", to);
+        edits.replace(span, text);
+    }
+    let _ = code;
+}
+
+/// Statements unshifted into the body: the last unshifted first.
+#[derive(Default)]
+struct Head {
+    parts: Vec<String>,
+}
+
+impl Head {
+    fn unshift(&mut self, text: String) {
+        self.parts.insert(0, text);
+    }
+}
+
+/// Where an unshifted statement goes: after the hashbang and the directive
+/// prologue (a `;` closes an unterminated directive first).
+fn head_at(code: &str, program: &Program<'_>) -> Insert {
+    if let Some(d) = program.directives.last() {
+        let end = d.span.end as usize;
+        let terminated =
+            code[..end].trim_end().ends_with(';') || code[end..].trim_start().starts_with(';');
+        return Insert {
+            at: end,
+            prefix: if terminated { "" } else { ";" },
+        };
+    }
+    Insert {
+        at: program.hashbang.as_ref().map_or(0, |h| h.span.end as usize),
+        prefix: "",
+    }
+}
+
+/// The route statement's start: what `insertionPath.insertBefore` puts
+/// before it goes there, on its line.
+fn statement_start(code: &str, program: &Program<'_>, edits: &Edits) -> (usize, Insert) {
+    // The reference compile's route statement: the first one holding a
+    // route factory call.
+    let route = RouteCalls::find(
+        program,
+        &[
+            "createFileRoute",
+            "createRootRoute",
+            "createRootRouteWithContext",
+        ],
+    );
+    let at = route
+        .first()
+        .map(|r| program.body[r.stmt].span().start as usize)
+        .unwrap_or(0);
+    let _ = (code, edits);
+    (at, Insert { at, prefix: "" })
+}
+
+#[derive(Clone, Copy)]
+struct Insert {
+    at: usize,
+    prefix: &'static str,
+}
+
+/// One text replacement, with the stretches of the old code it keeps.
+struct Edit {
+    start: usize,
+    end: usize,
+    text: String,
+    moved: Vec<(usize, usize, usize)>,
+    /// Pure insertions at one position apply in rank order.
+    rank: u8,
+}
+
+#[derive(Default)]
+struct Edits {
+    list: Vec<Edit>,
+}
+
+impl Edits {
+    fn replace(&mut self, span: Span, text: String) {
+        self.list.push(Edit {
+            start: span.start as usize,
+            end: span.end as usize,
+            text,
+            moved: Vec::new(),
+            rank: 0,
+        });
+    }
+
+    /// `start..end` goes, its lines kept.
+    fn blank(&mut self, start: usize, end: usize) {
+        self.list.push(Edit {
+            start,
+            end,
+            text: String::new(),
+            moved: Vec::new(),
+            rank: 0,
+        });
+    }
+
+    fn insert(&mut self, at: Insert, text: String, rank: u8) {
+        self.list.push(Edit {
+            start: at.at,
+            end: at.at,
+            text: format!("{}{text}", at.prefix),
+            moved: Vec::new(),
+            rank,
+        });
+    }
+
+    /// `text` after the module's last statement, on lines of its own.
+    fn append(&mut self, code: &str, text: String) {
+        let at = code.len();
+        let lead = if code.ends_with('\n') || code.is_empty() {
+            ""
+        } else {
+            "\n"
+        };
+        self.list.push(Edit {
+            start: at,
+            end: at,
+            text: format!("{lead}{text}\n"),
+            moved: Vec::new(),
+            rank: 9,
+        });
+    }
+
+    /// A property's value becomes `text` (`key: text` for a shorthand).
+    fn replace_value(&mut self, code: &str, prop: &ObjectProperty<'_>, text: &str) {
+        if prop.shorthand {
+            let key = code_of(code, prop.key.span());
+            self.replace(prop.span, format!("{key}: {text}"));
+        } else {
+            self.replace(prop.value.span(), text.to_string());
+        }
+    }
+
+    /// Item `i` of a comma-separated list between `open` and `close` goes
+    /// with its comma.
+    fn remove_list_item(&mut self, code: &str, items: &[Span], i: usize, open: u32, close: u32) {
+        let item = items[i];
+        let (start, end) = match items.get(i + 1) {
+            Some(next) => (item.start, next.start),
+            None => match i.checked_sub(1).and_then(|p| items.get(p)) {
+                Some(prev) => (prev.end, item.end),
+                None => (open, close),
+            },
+        };
+        let _ = code;
+        self.blank(start as usize, end as usize);
+    }
+
+    /// Declarator `j` of `decl` goes with its comma (never the last one
+    /// standing: the caller removes the statement then).
+    fn remove_declarator(&mut self, code: &str, decl: &VariableDeclaration<'_>, j: usize) {
+        let items: Vec<Span> = decl.declarations.iter().map(|d| d.span).collect();
+        self.remove_list_item(code, &items, j, decl.span.start, decl.span.end);
+    }
+
+    /// One specifier of an import with others goes, with its comma and,
+    /// for the last named one, its braces.
+    fn remove_import_specifier(
+        &mut self,
+        code: &str,
+        decl: &ImportDeclaration<'_>,
+        specifier: &ImportDeclarationSpecifier<'_>,
+    ) {
+        let specifiers: &[ImportDeclarationSpecifier<'_>] =
+            decl.specifiers.as_ref().map_or(&[], |s| s.as_slice());
+        let named: Vec<Span> = specifiers
+            .iter()
+            .filter(|s| matches!(s, ImportDeclarationSpecifier::ImportSpecifier(_)))
+            .map(|s| s.span())
+            .collect();
+        let others: Vec<&ImportDeclarationSpecifier<'_>> = specifiers
+            .iter()
+            .filter(|s| !matches!(s, ImportDeclarationSpecifier::ImportSpecifier(_)))
+            .collect();
+        let span = specifier.span();
+        let text = &code[decl.span.start as usize..decl.span.end as usize];
+        let rel = |at: usize| at - decl.span.start as usize;
+        match specifier {
+            ImportDeclarationSpecifier::ImportSpecifier(_) => {
+                if named.len() > 1 {
+                    let open = text[..rel(named[0].start as usize)].rfind('{').unwrap_or(0) + 1;
+                    let close = text[rel(named.last().unwrap().end as usize)..]
+                        .find('}')
+                        .map_or(text.len(), |c| rel(named.last().unwrap().end as usize) + c);
+                    self.remove_list_item(
+                        code,
+                        &named,
+                        named.iter().position(|s| s.start == span.start).unwrap(),
+                        (decl.span.start as usize + open) as u32,
+                        (decl.span.start as usize + close) as u32,
+                    );
+                } else {
+                    // `import A, { x } from` -> `import A from`: from after
+                    // A to the closing brace.
+                    let from = others.last().map(|o| o.span().end).unwrap_or(span.start);
+                    let close = text[rel(span.end as usize)..].find('}').unwrap_or(0);
+                    self.blank(from as usize, span.end as usize + close + 1);
+                }
+            }
+            _ => {
+                // The default or namespace: to the next specifier's brace or
+                // name.
+                let after = rel(span.end as usize);
+                let next = text[after..]
+                    .find(['{', '*'])
+                    .or_else(|| {
+                        text[after..].find(|c: char| c.is_alphabetic() || c == '_' || c == '$')
+                    })
+                    .map_or(after, |n| after + n);
+                self.blank(span.start as usize, decl.span.start as usize + next);
+            }
+        }
+    }
+
+    /// Statements by index go, each leaving what keeps its neighbours apart
+    /// (a `;` where they would otherwise meet).
+    fn remove_statements(&mut self, code: &str, program: &Program<'_>, removed: &HashSet<usize>) {
+        if removed.is_empty() {
+            return;
+        }
+        let edges = crate::dce::stmt_edges(code, &program.body);
+        let starts: HashSet<u32> = removed
+            .iter()
+            .map(|&i| program.body[i].span().start)
+            .collect();
+        let leading_safe = crate::dce::directives_end_safe(code, &program.directives);
+        let mut by_index: Vec<usize> = removed.iter().copied().collect();
+        by_index.sort_unstable();
+        for i in by_index {
+            let span = program.body[i].span();
+            let text = crate::dce::removed_statement_text(&edges, i, &starts, leading_safe);
+            self.list.push(Edit {
+                start: span.start as usize,
+                end: span.end as usize,
+                text: text.to_string(),
+                moved: Vec::new(),
+                rank: 0,
+            });
+        }
+    }
+
+    /// The route statement of a split module: `import` in place of its
+    /// exports, each kept value a `const` under its local name, where it
+    /// was (its lines kept), the rest of the statement gone.
+    fn rewrite_route_statement<'k>(
+        &mut self,
+        code: &str,
+        stmt: Span,
+        options: Span,
+        import: Option<&str>,
+        keeps: impl Iterator<Item = (Span, &'k str)>,
+    ) {
+        let start = stmt.start as usize;
+        let mut text = String::new();
+        let mut moved = Vec::new();
+        let mut cursor = start;
+        let mut first = true;
+        match import {
+            Some(import) => text.push_str(import),
+            None => {
+                // No export to turn around: the statement stays, its options
+                // emptied, the kept values after it.
+                let prefix = &code[start..options.start as usize];
+                moved.push((start, options.start as usize, text.len()));
+                text.push_str(prefix);
+                text.push_str("{}");
+                let after = &code[options.end as usize..stmt.end as usize];
+                moved.push((options.end as usize, stmt.end as usize, text.len()));
+                text.push_str(after);
+                text.push(';');
+                cursor = options.start as usize;
+            }
+        }
+        for (span, local) in keeps {
+            let (s, e) = (span.start as usize, span.end as usize);
+            let gap = if s > cursor { &code[cursor..s] } else { "" };
+            let lines = gap.matches('\n').count();
+            if !first {
+                text.push(';');
+            }
+            text.push_str(&"\n".repeat(lines));
+            text.push_str("const ");
+            text.push_str(local);
+            text.push_str(" = ");
+            moved.push((s, e, text.len()));
+            text.push_str(&code[s..e]);
+            cursor = e;
+            first = false;
+        }
+        if !first {
+            text.push(';');
+        }
+        self.list.push(Edit {
+            start,
+            end: stmt.end as usize,
+            text,
+            moved,
+            rank: 0,
+        });
+    }
+
+    /// The edits applied to `code`, each keeping its lines, and the map
+    /// from the old offsets.
+    fn apply(mut self, code: &str) -> (String, EditMap) {
+        // Overlapping edits: an inner one (inside a statement that goes
+        // whole) is dropped.
+        self.list.sort_by(|a, b| {
+            a.start
+                .cmp(&b.start)
+                .then_with(|| b.end.cmp(&a.end))
+                .then_with(|| a.rank.cmp(&b.rank))
+        });
+        let mut kept: Vec<Edit> = Vec::with_capacity(self.list.len());
+        let mut covered_until = 0usize;
+        for e in self.list {
+            let insertion = e.start == e.end;
+            if !insertion && e.start < covered_until {
+                continue;
+            }
+            if insertion
+                && kept
+                    .last()
+                    .is_some_and(|k| k.start < e.start && e.start < k.end)
+            {
+                continue;
+            }
+            if !insertion {
+                covered_until = e.end;
+            }
+            kept.push(e);
+        }
+        let mut out = String::with_capacity(code.len() + 256);
+        let mut step: Vec<Replaced> = Vec::with_capacity(kept.len());
+        let mut last = 0;
+        for e in kept {
+            out.push_str(&code[last..e.start]);
+            let removed_lines = code[e.start..e.end].matches('\n').count();
+            let text_lines = e.text.matches('\n').count();
+            let mut text = e.text;
+            if text_lines < removed_lines {
+                text.push_str(&"\n".repeat(removed_lines - text_lines));
+            }
+            step.push(Replaced {
+                start: e.start,
+                end: e.end,
+                len: text.len(),
+                moved: e.moved,
+            });
+            out.push_str(&text);
+            last = e.end;
+        }
+        out.push_str(&code[last..]);
+        let mut map = EditMap::default();
+        map.push(step);
+        (out, map)
+    }
+}
+
+/// `stripUnreferencedTopLevelExpressionStatements`, then the directives of
+/// an emptied module.
+fn strip_unreferenced_expression_statements(code: &str, path: &str) -> String {
+    let allocator = Allocator::default();
+    let Some(program) = parse(&allocator, code, path) else {
+        return code.to_string();
+    };
+    let bindings = Bindings::of(&program);
+    let local: HashSet<&str> = bindings.declared_names().into_iter().collect();
+    let mut removed = HashSet::new();
+    for (i, stmt) in program.body.iter().enumerate() {
+        let Statement::ExpressionStatement(expr) = stmt else {
+            continue;
+        };
+        struct Idents(Vec<String>);
+        impl<'a> Visit<'a> for Idents {
+            fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+                self.0.push(it.name.to_string());
+            }
+        }
+        let mut idents = Idents(Vec::new());
+        idents.visit_expression(&expr.expression);
+        if !idents.0.iter().any(|n| local.contains(n.as_str())) {
+            removed.insert(i);
+        }
+    }
+    if removed.is_empty() {
+        return strip_directives_of_empty(code, path);
+    }
+    let mut edits = Edits::default();
+    edits.remove_statements(code, &program, &removed);
+    let (out, _) = edits.apply(code);
+    strip_directives_of_empty(&out, path)
+}
+
+/// A module with no statement left loses its directives too.
+fn strip_directives_of_empty(code: &str, path: &str) -> String {
+    let allocator = Allocator::default();
+    let Some(program) = parse(&allocator, code, path) else {
+        return code.to_string();
+    };
+    if !program.body.is_empty() || program.directives.is_empty() {
+        return code.to_string();
+    }
+    let mut edits = Edits::default();
+    for d in &program.directives {
+        let end = d.span.end as usize;
+        let semi = code[end..].starts_with(';') as usize;
+        edits.blank(d.span.start as usize, end + semi);
+    }
+    edits.apply(code).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference(code: &str, hmr: bool) -> Option<String> {
+        let groupings = default_groupings();
+        let shared = compute_shared_bindings(code, "route.tsx", &groupings);
+        compile_reference(
+            code,
+            "route.tsx",
+            Reference {
+                groupings: &groupings,
+                delete: &[],
+                hmr: hmr.then_some(Hmr {
+                    module_id: "route.tsx",
+                    route_id: Some("/"),
+                }),
+                shared: &shared,
+                production: false,
+            },
+        )
+    }
+
+    fn parses(code: &str) {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, code, SourceType::tsx()).parse();
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "does not parse: {:?}\n{code}",
+            parsed.diagnostics
+        );
+    }
+
+    #[test]
+    fn the_split_ident_sorts_and_joins_the_group() {
+        assert_eq!(split_ident(&[SplitNode::Component]), "component");
+        assert_eq!(
+            split_ident(&[SplitNode::NotFoundComponent, SplitNode::Component]),
+            "component---notFoundComponent"
+        );
+        assert_eq!(
+            decode_split_ident("component---notFoundComponent---component---bogus"),
+            [SplitNode::Component, SplitNode::NotFoundComponent]
+        );
+        assert_eq!(
+            split_query_of("/app/src/routes/a.tsx?tsr-split=component"),
+            Some("component")
+        );
+        assert!(is_shared_id("/app/a.tsx?tsr-shared=1"));
+        assert!(!is_shared_id("/app/a.tsx?tsr-split=component"));
+    }
+
+    #[test]
+    fn an_inline_component_leaves_the_route_for_its_split_module() {
+        let code = r#"import * as React from 'react'
+import { createFileRoute } from '@tanstack/react-router'
+import { TEST_DATA } from '../test.const'
+
+const Button = (props: { children: any }) => <button>{props.children}</button>
+
+export const Route = createFileRoute('/')({
+  component: () => (
+    <div className="p-2">
+      <h3>{TEST_DATA.welcome}</h3>
+      <Button>Click me</Button>
+    </div>
+  ),
+})
+
+export const test = 'test'
+"#;
+        let out = reference(code, false).expect("split");
+        parses(&out);
+        assert_eq!(out.lines().count(), code.lines().count(), "{out}");
+        assert!(out.starts_with("const $$splitComponentImporter = () => import('route.tsx?tsr-split=component');import { lazyRouteComponent } from '@tanstack/react-router';import * as React"), "{out}");
+        assert!(
+            out.contains("component: lazyRouteComponent($$splitComponentImporter, 'component')"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("TEST_DATA"),
+            "the component's import went: {out}"
+        );
+        assert!(!out.contains("const Button"), "{out}");
+        assert!(out.contains("export const test = 'test'"), "{out}");
+
+        let split = compile_virtual(
+            code,
+            "route.tsx?tsr-split=component",
+            &[SplitNode::Component],
+            &[],
+            false,
+        )
+        .unwrap();
+        parses(&split);
+        assert!(
+            split.contains("import { TEST_DATA } from '../test.const'"),
+            "{split}"
+        );
+        assert!(split.contains("const Button"), "{split}");
+        assert!(split.contains("const SplitComponent = () => ("), "{split}");
+        assert!(
+            split.contains("export { SplitComponent as component };"),
+            "{split}"
+        );
+        assert!(!split.contains("createFileRoute"), "{split}");
+        assert!(!split.contains("export const test"), "{split}");
+
+        let error = compile_virtual(
+            code,
+            "route.tsx?tsr-split=errorComponent",
+            &[SplitNode::ErrorComponent],
+            &[],
+            false,
+        )
+        .unwrap();
+        parses(&error);
+        assert!(
+            !error.contains("Button") && !error.contains("TEST_DATA"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn what_the_loader_and_the_component_share_moves_to_the_shared_module() {
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+
+const collection = { name: 'todos', preload: async () => {} }
+
+export const Route = createFileRoute('/todos')({
+  loader: async () => {
+    await collection.preload()
+    return { data: 'loaded' }
+  },
+  component: () => <div>{collection.name}</div>,
+})
+"#;
+        let groupings = default_groupings();
+        let shared = compute_shared_bindings(code, "route.tsx", &groupings);
+        assert_eq!(shared, ["collection"]);
+        let out = reference(code, false).unwrap();
+        parses(&out);
+        assert!(out.starts_with("import { collection } from 'route.tsx?tsr-shared=1';const $$splitComponentImporter"), "{out}");
+        assert!(!out.contains("const collection ="), "{out}");
+        let split = compile_virtual(
+            code,
+            "route.tsx?tsr-split=component",
+            &[SplitNode::Component],
+            &shared,
+            false,
+        )
+        .unwrap();
+        parses(&split);
+        assert!(
+            split.contains("import { collection } from 'route.tsx?tsr-shared=1'"),
+            "{split}"
+        );
+        assert!(!split.contains("const collection ="), "{split}");
+        let module = compile_shared(code, "route.tsx?tsr-shared=1", &shared).unwrap();
+        parses(&module);
+        assert!(module.contains("const collection ="), "{module}");
+        assert!(module.contains("export { collection };"), "{module}");
+        assert!(
+            !module.contains("createFileRoute") && !module.contains("Route"),
+            "{module}"
+        );
+    }
+
+    #[test]
+    fn the_clients_route_gets_the_refresh_pieces() {
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+import { fetchPosts } from '../posts'
+
+export const Route = createFileRoute('/posts')({
+  loader: fetchPosts,
+  component: PostsComponent,
+  pendingComponent: () => <p>wait</p>,
+})
+
+const PostsComponent = () => <div>posts</div>
+"#;
+        let out = reference(code, true).unwrap();
+        parses(&out);
+        assert!(out.contains("const TSRSplitComponent = (() => {"), "{out}");
+        assert!(out.contains("component: TSRSplitComponent"), "{out}");
+        assert!(
+            out.contains("const TSRPendingComponent = () => <p>wait</p>;"),
+            "{out}"
+        );
+        assert!(
+            out.contains("pendingComponent: TSRPendingComponent"),
+            "{out}"
+        );
+        assert!(
+            out.contains("ignoredExportsById.set(\"route.tsx\", ['Route'])"),
+            "{out}"
+        );
+        assert!(
+            out.contains("export function TSRFastRefreshAnchor() { return null }"),
+            "{out}"
+        );
+        assert!(
+            out.contains("const initialRouteId = \"/\" ?? hotData['tsr-route-id']"),
+            "{out}"
+        );
+        assert!(!out.contains("const PostsComponent"), "{out}");
+    }
+
+    #[test]
+    fn a_root_route_only_gets_the_refresh_pieces() {
+        let code = r#"import { createRootRoute, Outlet } from '@tanstack/react-router'
+
+export const Route = createRootRoute({
+  component: () => <Outlet />,
+})
+"#;
+        assert_eq!(reference(code, false), None);
+        let groupings = default_groupings();
+        let out = compile_reference(
+            code,
+            "route.tsx",
+            Reference {
+                groupings: &groupings,
+                delete: &[],
+                hmr: Some(Hmr {
+                    module_id: "route.tsx",
+                    route_id: None,
+                }),
+                shared: &[],
+                production: false,
+            },
+        )
+        .unwrap();
+        parses(&out);
+        assert!(
+            out.contains("const TSRComponent = () => <Outlet />;"),
+            "{out}"
+        );
+        assert!(
+            out.contains("const initialRouteId = Route.id ?? hotData['tsr-route-id']"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn route_groupings_come_from_the_routes_own_options() {
+        let code = "export const Route = createFileRoute('/')({ codeSplitGroupings: [['component', 'loader']], component: C })";
+        assert_eq!(
+            groupings_of(code, "r.tsx").unwrap(),
+            Some(vec![vec![SplitNode::Component, SplitNode::Loader]])
+        );
+        let dup = "export const Route = createFileRoute('/')({ codeSplitGroupings: [['component'], ['component']] })";
+        assert!(groupings_of(dup, "r.tsx").is_err());
+    }
+
+    // ---- Parity with TanStack's own fixtures ---------------------------------
+    //
+    // `OJ_TANSTACK_ROUTER_TESTS=<router repo>/packages/router-plugin/tests`
+    // runs the splitter over the plugin's fixtures and compares each output
+    // with its snapshot statement by statement (printed by oxc on both
+    // sides, so formatting is no difference; order is none either, oj keeps
+    // a value on its line where the plugin moves it to the end).
+
+    fn fixtures_dir() -> Option<std::path::PathBuf> {
+        std::env::var_os("OJ_TANSTACK_ROUTER_TESTS").map(std::path::PathBuf::from)
+    }
+
+    /// The statements of `code`, each printed by oxc, sorted; the refresh
+    /// blocks (whose text differs by construction) counted apart.
+    fn statements(code: &str, path: &str) -> (Vec<String>, usize) {
+        let allocator = Allocator::default();
+        let program =
+            parse(&allocator, code, path).unwrap_or_else(|| panic!("parse {path}:\n{code}"));
+        let printed = oxc_codegen::Codegen::new().build(&program).code;
+        let allocator2 = Allocator::default();
+        let program2 = parse(&allocator2, &printed, path).expect("printed parses");
+        let mut out = Vec::new();
+        let mut refresh = 0;
+        for stmt in &program2.body {
+            if matches!(stmt, Statement::EmptyStatement(_)) {
+                continue;
+            }
+            let text = code_of(&printed, stmt.span());
+            if text.contains("__TSR_REACT_REFRESH__")
+                || text.contains("TSRFastRefreshAnchor")
+                || text.contains("handleRouteUpdate")
+                || text.contains("tsr-split-component:")
+            {
+                refresh += 1;
+                continue;
+            }
+            let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            out.push(normalized);
+        }
+        out.sort();
+        (out, refresh)
+    }
+
+    /// The one snapshot oj differs from on purpose. In
+    /// `retain-exports-destructured`, `component` and `loader` are both
+    /// exported by one destructured declaration, in one split group with no
+    /// shared module. TanStack removes the whole export for `component`,
+    /// which leaves `loader` looking unexported; its binding is gone, so the
+    /// split module ends as `export { SplitLoader as loader }` with no
+    /// `SplitLoader` declared. Nothing imports that module (the route module
+    /// keeps both values in place), and oj exports nothing from it.
+    fn known_divergence(
+        group: &str,
+        stem: &str,
+        ident: &str,
+        expected: &str,
+        actual: &str,
+    ) -> bool {
+        group == "3-all-combined-errorComponent-separate"
+            && stem == "retain-exports-destructured"
+            && ident == "component---loader---notFoundComponent---pendingComponent"
+            && expected.trim() == "export { SplitLoader as loader };"
+            && actual.trim().is_empty()
+    }
+
+    fn same(expected: &str, actual: &str, path: &str) -> Result<(), String> {
+        let (e, er) = statements(expected, path);
+        let (a, ar) = statements(actual, path);
+        if e == a && er == ar {
+            return Ok(());
+        }
+        let missing: Vec<&String> = e.iter().filter(|s| !a.contains(s)).collect();
+        let extra: Vec<&String> = a.iter().filter(|s| !e.contains(s)).collect();
+        Err(format!(
+            "expected but missing: {missing:#?}\nextra: {extra:#?}\nrefresh blocks {er} vs {ar}\n--- expected\n{expected}\n--- actual\n{actual}"
+        ))
+    }
+
+    #[test]
+    fn the_splitter_matches_tanstacks_fixtures() {
+        let Some(dir) = fixtures_dir() else {
+            eprintln!("OJ_TANSTACK_ROUTER_TESTS unset: fixture parity skipped");
+            return;
+        };
+        let groups: [(&str, Groupings); 3] = [
+            ("1-default", default_groupings()),
+            (
+                "2-components-combined-loader-separate",
+                vec![
+                    vec![SplitNode::Loader],
+                    vec![
+                        SplitNode::Component,
+                        SplitNode::PendingComponent,
+                        SplitNode::ErrorComponent,
+                        SplitNode::NotFoundComponent,
+                    ],
+                ],
+            ),
+            (
+                "3-all-combined-errorComponent-separate",
+                vec![
+                    vec![
+                        SplitNode::Loader,
+                        SplitNode::Component,
+                        SplitNode::PendingComponent,
+                        SplitNode::NotFoundComponent,
+                    ],
+                    vec![SplitNode::ErrorComponent],
+                ],
+            ),
+        ];
+        let files = dir.join("code-splitter/test-files/react");
+        let mut names: Vec<String> = std::fs::read_dir(&files)
+            .expect("fixtures")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let mut failures: Vec<String> = Vec::new();
+        let mut checked = 0;
+        for (group_name, groupings) in &groups {
+            let snapshots = dir.join("code-splitter/snapshots/react").join(group_name);
+            for name in &names {
+                let code = std::fs::read_to_string(files.join(name)).unwrap();
+                let shared = compute_shared_bindings(&code, name, groupings);
+                let expected = std::fs::read_to_string(snapshots.join(name)).unwrap();
+                let actual = compile_reference(
+                    &code,
+                    name,
+                    Reference {
+                        groupings,
+                        delete: &[],
+                        hmr: None,
+                        shared: &shared,
+                        production: false,
+                    },
+                )
+                .unwrap_or_else(|| code.clone());
+                checked += 1;
+                if let Err(e) = same(&expected, &actual, name) {
+                    failures.push(format!("{group_name}/{name} (reference): {e}"));
+                }
+                let stem = name.trim_end_matches(".tsx");
+                for targets in groupings {
+                    let ident = split_ident(targets);
+                    let snapshot = snapshots.join(format!("{stem}@{ident}.tsx"));
+                    let expected = std::fs::read_to_string(&snapshot).unwrap();
+                    let actual =
+                        compile_virtual(&code, &format!("{name}?{ident}"), targets, &shared, false)
+                            .unwrap();
+                    checked += 1;
+                    if let Err(e) = same(&expected, &actual, name) {
+                        if known_divergence(group_name, stem, &ident, &expected, &actual) {
+                            continue;
+                        }
+                        failures.push(format!("{group_name}/{stem}@{ident} (virtual): {e}"));
+                    }
+                }
+                let snapshot = snapshots.join(format!("{stem}@shared.tsx"));
+                if let Ok(expected) = std::fs::read_to_string(&snapshot) {
+                    let actual = if shared.is_empty() {
+                        String::new()
+                    } else {
+                        compile_shared(&code, &format!("{name}?tsr-shared=1"), &shared).unwrap()
+                    };
+                    checked += 1;
+                    if let Err(e) = same(&expected, &actual, name) {
+                        failures.push(format!("{group_name}/{stem}@shared (shared): {e}"));
+                    }
+                }
+            }
+        }
+        // add-hmr: the client's refresh pieces.
+        let hmr_files = dir.join("add-hmr/test-files/react");
+        let hmr_snapshots = dir.join("add-hmr/snapshots/react");
+        let mut hmr_names: Vec<String> = std::fs::read_dir(&hmr_files)
+            .expect("hmr fixtures")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        hmr_names.sort();
+        let groupings = default_groupings();
+        for name in &hmr_names {
+            let code = std::fs::read_to_string(hmr_files.join(name)).unwrap();
+            let stem = name.trim_end_matches(".tsx");
+            for (suffix, hmr) in [("true", true), ("false", false)] {
+                let expected =
+                    std::fs::read_to_string(hmr_snapshots.join(format!("{stem}@{suffix}.tsx")))
+                        .unwrap();
+                let actual = compile_reference(
+                    &code,
+                    name,
+                    Reference {
+                        groupings: &groupings,
+                        delete: &[],
+                        hmr: hmr.then_some(Hmr {
+                            module_id: name,
+                            route_id: None,
+                        }),
+                        shared: &[],
+                        production: false,
+                    },
+                )
+                .unwrap_or_else(|| code.clone());
+                checked += 1;
+                if let Err(e) = same(&expected, &actual, name) {
+                    failures.push(format!("add-hmr/{stem}@{suffix}: {e}"));
+                }
+            }
+        }
+        eprintln!("{checked} outputs checked, {} differ", failures.len());
+        for f in &failures {
+            eprintln!("\n==== {f}");
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {checked} outputs differ from TanStack's snapshots",
+            failures.len()
+        );
+    }
+}
