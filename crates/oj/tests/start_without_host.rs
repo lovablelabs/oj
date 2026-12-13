@@ -193,3 +193,74 @@ fn a_sandbox_serves_its_supabase_values_to_server_modules_with_no_host() {
     drop(server);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A plain `tanstackStart()` config on the same install: the Rust reader
+/// reads it too, so no engine evaluates the config. With Start's import
+/// protection hardened as the package hardens it (`behavior: "error"`) the
+/// dev server boots with no plugin host; under Start's default (`"mock"`,
+/// a behavior only Start's plugin has) the host loads Start's plugin
+/// package for its import protection, as before.
+#[test]
+fn a_plain_tanstack_start_config_boots_on_the_rust_reader() {
+    let Some(root) = config_package_app("no-host-plain") else {
+        return;
+    };
+    std::fs::create_dir_all(root.join("src/lib")).unwrap();
+    std::fs::write(
+        root.join("src/lib/greeting.ts"),
+        "export const greeting = \"hello through the alias\";\n",
+    )
+    .unwrap();
+    index_route(
+        &root,
+        "import { greeting } from \"@/lib/greeting\";",
+        "",
+        "return <main id=\"fixture-home\">{greeting}</main>;",
+    );
+    let config = |start: &str| {
+        std::fs::write(
+            root.join("vite.config.ts"),
+            format!(
+                "import path from \"node:path\";\n\
+                 import {{ tanstackStart }} from \"@tanstack/react-start/plugin/vite\";\n\
+                 import react from \"@vitejs/plugin-react\";\n\
+                 import {{ defineConfig }} from \"vite\";\n\n\
+                 export default defineConfig({{\n  \
+                 plugins: [tanstackStart({start}), react()],\n  \
+                 resolve: {{ alias: {{ \"@\": path.resolve(__dirname, \"./src\") }} }},\n}});\n"
+            ),
+        )
+        .unwrap();
+    };
+    config("{ importProtection: { behavior: \"error\", client: { files: [\"**/server/**\"] } } }");
+    let server = Server::oj_dev_with(&root, &[("DEBUG", "oj:boot")]);
+    let (status, html) = server.request("GET", "/", &[]);
+    assert_eq!(status, 200, "{html}\n{}", server.output());
+    assert!(
+        html.contains("hello through the alias"),
+        "the alias of the config:\n{html}"
+    );
+    assert_no_host(&server);
+    drop(server);
+
+    config("");
+    let server = Server::oj_dev_with(&root, &[("DEBUG", "oj:boot")]);
+    let (status, html) = server.request("GET", "/", &[]);
+    assert_eq!(status, 200, "{html}\n{}", server.output());
+    assert!(html.contains("hello through the alias"), "{html}");
+    let out = server.output();
+    assert!(
+        out.contains("vite-extract static (no engine)"),
+        "the config was not read in Rust:\n{out}"
+    );
+    assert!(
+        out.contains("tanstack-start-core:import-protection[pre]"),
+        "the host runs Start's import protection under \"mock\":\n{out}"
+    );
+    assert!(
+        !out.contains("none active; served natively"),
+        "a host is needed under \"mock\":\n{out}"
+    );
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}
