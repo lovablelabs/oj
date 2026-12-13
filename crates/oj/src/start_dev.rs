@@ -2235,7 +2235,18 @@ async fn rebundle_worker(
                 // and anything under the directory did (the fix need change
                 // neither the set of routes nor a shape).
                 if shape_flipped || stale {
-                    let _ = generate_dev_route_tree(&dev_tree, &r, &routes, &c, &env, None);
+                    // The generator's verdict on the routes, as the router
+                    // plugin logs it under Vite: the tree of the last
+                    // generation serves until the route files change.
+                    if let Err(e) = generate_dev_route_tree(&dev_tree, &r, &routes, &c, &env, None)
+                    {
+                        let brand = oj_server::oj_brand();
+                        if e.is::<RouteTreeError>() {
+                            eprintln!("{brand}: {e}\n{brand}: serving with the route tree of the last generation until the route files change");
+                        } else {
+                            eprintln!("{brand}: route tree generation failed: {e:#}");
+                        }
+                    }
                 }
                 let client_tree_changed = std::fs::read(&client_tree).ok() != client_tree_before;
                 let mut inputs = inputs;

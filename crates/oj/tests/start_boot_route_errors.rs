@@ -86,12 +86,17 @@ const CLIENT_ENTRY: &str = "/@oj-start/client-entry.js";
 /// A file-routed app with `/`, `/about` and a route with only `server`
 /// options, which the client's tree leaves out.
 fn routed_app(name: &str) -> Option<start_app::App> {
+    routed_app_with(name, CONFIG)
+}
+
+/// [`routed_app`] under `config`.
+fn routed_app_with(name: &str, config: &str) -> Option<start_app::App> {
     app_from(
         name,
         &[
             ("package.json", PACKAGE.to_string()),
             ("tsconfig.json", TSCONFIG.to_string()),
-            ("vite.config.ts", CONFIG.to_string()),
+            ("vite.config.ts", config.to_string()),
             ("src/router.tsx", ROUTER.to_string()),
             ("src/routes/__root.tsx", ROOT.to_string()),
             ("src/routes/index.tsx", route("/", "home-marker")),
@@ -470,6 +475,57 @@ fn routes_that_break_while_the_server_runs_leave_the_client_as_it_is() {
         server_only_chunks(root),
         Vec::<String>::new(),
         "oj dev: the server-only route reached the client bundle"
+    );
+}
+
+// On no plugin host (the hardened import protection, the Rust reader's
+// config), the generator's verdict on routes that break while the server
+// runs is the server's own to print: under a host the router plugin logged
+// it, and the dev server dropped its own generator's on a rebuild.
+#[test]
+fn routes_that_break_while_the_server_runs_are_reported_with_no_plugin_host() {
+    let config = CONFIG.replace(
+        "tanstackStart()",
+        "tanstackStart({ importProtection: { behavior: \"error\" } })",
+    );
+    let Some(app) = routed_app_with("in-session-no-host", &config) else {
+        return;
+    };
+    let root = &app.0;
+    let said = "Conflicting configuration paths were found";
+    let dev = Server::oj_dev(root);
+    assert!(renders(&dev, "/about", "about-marker"), "{}", dev.output());
+    assert!(
+        dev.logs("(none active; served natively)"),
+        "a plugin host ran:\n{}",
+        dev.output()
+    );
+    add_conflict(root);
+    // Added again until the generator has spoken: a server answers before
+    // its watcher is armed.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !dev.output().contains(said) {
+        assert!(
+            Instant::now() < deadline,
+            "oj dev never reported the conflict\n{}",
+            dev.output()
+        );
+        let _ = std::fs::remove_dir_all(root.join("src/routes/_auth"));
+        std::thread::sleep(Duration::from_millis(500));
+        add_conflict(root);
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    assert!(
+        dev.logs("serving with the route tree of the last generation"),
+        "{}",
+        dev.output()
+    );
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(
+        dev.request("GET", "/about", &[]).0,
+        200,
+        "oj dev: the page over routes that broke while it ran\n{}",
+        dev.output()
     );
 }
 
