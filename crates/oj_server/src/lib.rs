@@ -2357,14 +2357,26 @@ impl DevServer {
         // serves from (resolveConfig), so their edits reach everything below.
         // A run the host took over read the values before them: read again.
         let reread = match &plugin_host {
-            Some(host) => match host.resolved_values().await {
-                Some(values) => plugins::store_resolved_values(&root, &values),
-                // A host of its own resolve: what a kept run stored goes.
-                None => {
-                    plugins::forget_kept_run(&root);
-                    false
+            Some(host) => {
+                let values = match host.resolved_values().await {
+                    // A host of its own resolve over a run its engine kept
+                    // (it stands in for the Start plugin package): its
+                    // hooks' edits, read into values on that engine.
+                    Some(values) => match values.get("__edits") {
+                        Some(edits) => plugins::kept_run_values_after_config_resolved(&root, edits),
+                        None => Some(values),
+                    },
+                    None => None,
+                };
+                match values {
+                    Some(values) => plugins::store_resolved_values(&root, &values),
+                    // A host of its own resolve: what a kept run stored goes.
+                    None => {
+                        plugins::forget_kept_run(&root);
+                        false
+                    }
                 }
-            },
+            }
             None => false,
         };
         let config = if reread {

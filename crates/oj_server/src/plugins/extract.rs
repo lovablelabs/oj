@@ -251,24 +251,70 @@ type KeptRuns = std::collections::HashMap<PathBuf, KeptRun>;
 static KEPT_RUNS: std::sync::LazyLock<std::sync::Mutex<KeptRuns>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Drops the run the host engine kept for `root` without forgetting what it
-/// stored, for a host that cannot boot on that engine (one that stands in
-/// for the Start plugin package the run evaluated, see
-/// `PluginHost::spawn_dev`): the store keeps the run's values as it keeps a
-/// child extraction's, read with configResolved hidden, and the fresh host
-/// resolves the config itself. Whether there was a run to drop.
-pub fn drop_kept_run(root: &Path) -> bool {
-    KEPT_RUNS
+/// The engines whose kept run no host took over, by root (see
+/// [`park_kept_run_engine`]).
+static PARKED_ENGINES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<oj_js::JsEngine>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Parks the engine whose kept run for `root` its host cannot take over
+/// (a host that stands in for the Start plugin package the run evaluated
+/// boots on a fresh engine, see `PluginHost::spawn_dev`). The run stays
+/// kept: its stored values were read with the configResolved hooks hidden,
+/// and the host of its own resolve, which runs them, hands their edits back
+/// for [`kept_run_values_after_config_resolved`] to read the values again
+/// on this engine. Whether there was a run to park.
+pub fn park_kept_run_engine(root: &Path, engine: std::sync::Arc<oj_js::JsEngine>) -> bool {
+    if !KEPT_RUNS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(root)
-        .is_some()
+        .contains_key(root)
+    {
+        return false;
+    }
+    PARKED_ENGINES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(root.to_path_buf(), engine);
+    true
+}
+
+/// The kept run's values read again after the configResolved hooks, which a
+/// host of its own resolve ran: `edits`, what those hooks changed on the
+/// resolved config (the host's `resolvedValues`), applied to the run's
+/// resolved config on the parked engine, and the values read off that
+/// (`keptRunValues` in vite-extract.mjs). None when no engine is parked for
+/// `root` or the read fails: the caller forgets the run.
+pub fn kept_run_values_after_config_resolved(
+    root: &Path,
+    edits: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let engine = PARKED_ENGINES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(root)?;
+    let script = materialize_extract_script(&oj_cache::cache_root(root))?;
+    let values = run_on_engine(
+        &engine,
+        &script,
+        "keptRunValues",
+        serde_json::json!({ "edits": edits }),
+        Some(std::time::Duration::from_secs(60)),
+    )
+    .ok()
+    .filter(|v| v.is_object())?;
+    crate::boot_phase("vite config values read again on the kept run's engine");
+    Some(values)
 }
 
 /// A run the host engine kept that no host took over (a fresh host ran its
 /// own resolve): the values it stored were read with configResolved hidden,
 /// so they go, and the next start reads the config again.
 pub fn forget_kept_run(root: &Path) {
+    PARKED_ENGINES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(root);
     let Some(run) = KEPT_RUNS
         .lock()
         .unwrap_or_else(|e| e.into_inner())

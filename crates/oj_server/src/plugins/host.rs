@@ -1270,10 +1270,16 @@ impl PluginHost {
     ) -> anyhow::Result<std::sync::Arc<PluginHost>> {
         // An engine whose extraction evaluated the Start plugin package holds
         // the package's module and the run's plugins, hooks and all: no host
-        // that stands in for the package boots on it. A fresh engine, with
-        // the run's stored values kept as a child extraction's are (a host of
-        // its own resolve reads them again on the next start, cached).
-        if start_plugin_stand_in && prewarm.is_some() && super::extract::drop_kept_run(root) {
+        // that stands in for the package boots on it. A fresh engine; the
+        // run's engine is parked, with the run's values read with the
+        // configResolved hooks hidden, for the fresh host (which runs those
+        // hooks on its own resolve) to hand their edits back and have the
+        // values read again there (`resolvedValues`, `keptRunValues`).
+        if start_plugin_stand_in
+            && prewarm
+                .as_ref()
+                .is_some_and(|p| super::extract::park_kept_run_engine(root, p.engine()))
+        {
             prewarm = None;
             crate::boot_phase(
                 "plugin host on a fresh engine: the prewarmed one ran the Start plugin package",

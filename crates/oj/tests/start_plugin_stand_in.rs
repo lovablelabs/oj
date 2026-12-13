@@ -89,6 +89,12 @@ fn content_type(headers: &[(String, String)]) -> String {
 /// the next boot on the cached config does not: the same plugin list, and
 /// Start's dev-server plugin's styles middleware (its configureServer, which
 /// answers `/@tanstack-start/styles.css` with CSS) answers on neither.
+///
+/// The extraction read the config's values with the configResolved hooks
+/// hidden (the host that takes a run over runs them); the fresh host runs
+/// them on its own resolve, and what they change reaches the values all the
+/// same, on the first boot and the cached one: a plugin's configResolved
+/// adds a define, and the render has it.
 #[test]
 fn the_first_boot_over_an_extracted_config_stands_in_as_the_cached_one_does() {
     let Some(root) = config_package_app("stand-in-extracted") else {
@@ -104,10 +110,22 @@ fn the_first_boot_over_an_extracted_config_stands_in_as_the_cached_one_does() {
     let text = std::fs::read_to_string(&config).unwrap();
     let outside = text.replace(
         "export default defineConfig({",
-        "export default defineConfig({\n  nitro: false,",
+        "export default defineConfig({\n  nitro: false,\n  vite: {\n    plugins: [\n      {\n        name: \"test:config-resolved\",\n        configResolved(config) {\n          config.define.__OJ_FROM_CONFIG_RESOLVED__ = JSON.stringify(\"from configResolved\");\n        },\n      },\n    ],\n  },",
     );
     assert_ne!(outside, text);
     std::fs::write(&config, outside).unwrap();
+    let index = root.join("src/routes/index.tsx");
+    let text = std::fs::read_to_string(&index).unwrap();
+    let defined = text.replace(
+        "start config package fixture</main>",
+        "start config package fixture <span id=\"from-config-resolved\">{typeof __OJ_FROM_CONFIG_RESOLVED__ === \"string\" ? __OJ_FROM_CONFIG_RESOLVED__ : \"unset\"}</span></main>",
+    );
+    assert_ne!(defined, text);
+    std::fs::write(
+        &index,
+        format!("declare const __OJ_FROM_CONFIG_RESOLVED__: string;\n{defined}"),
+    )
+    .unwrap();
     let mut listed = Vec::new();
     // One port for both boots: the cached extraction is keyed by it.
     let port = start_app::free_port();
@@ -126,7 +144,18 @@ fn the_first_boot_over_an_extracted_config_stands_in_as_the_cached_one_does() {
             html.contains("fixture-home"),
             "{boot}: the page rendered:\n{html}"
         );
+        assert!(
+            html.contains("from configResolved"),
+            "{boot}: the define a configResolved hook added did not reach the render:\n{html}"
+        );
         let output = server.output();
+        // The first boot read them on the run's engine; the cached boot
+        // reads them from the store.
+        assert_eq!(
+            output.contains("vite config values read again on the kept run's engine"),
+            fresh_engine,
+            "{boot}: the values read again:\n{output}"
+        );
         assert!(
             output.contains(extraction),
             "{boot}: {extraction}:\n{output}"

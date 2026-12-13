@@ -8462,11 +8462,27 @@ async function run(hook, args, c) {
     // values before them: those edits land on a copy of its resolved config
     // taken before the hooks, and the values are read off that again.
     const run = adoptedRun;
-    if (!run?.valuesOf || !run.pristine || !configResolvedBase) return null;
+    if (!configResolvedBase) return null;
     const now = main.resolvedConfig;
     const edits = editsOf(configResolvedBase, now).filter(([path]) =>
       readAfterConfigResolved(path, (key) => now[key] !== configResolvedRefs[key]),
     );
+    if (!run?.valuesOf || !run.pristine) {
+      // A host of its own resolve: the run its engine kept, if any, was not
+      // taken over (this host stands in for the Start plugin package the
+      // run evaluated and boots on a fresh engine). The edits go back to
+      // that engine, which applies them to the run's resolved config and
+      // reads the values again (`keptRunValues` in vite-extract.mjs); a
+      // removed key travels as `{ __deleted: true }`, an array edit as the
+      // whole array.
+      const valueAt = (path) => path.reduce((at, key) => (at == null ? undefined : at[key]), now);
+      return JSON.stringify({
+        __edits: edits.map(([path, value]) => [
+          path,
+          value === DELETED ? { __deleted: true } : value instanceof Wrapped ? plainCopy(valueAt(path)) : value,
+        ]),
+      });
+    }
     const values = await run.valuesOf(applyEdits(plainCopy(run.pristine), edits), { quiet: true });
     // An env variable set in place (`config.env.X`): Vite's define plugin
     // reads config.env as it starts, so it is `import.meta.env.X`.
