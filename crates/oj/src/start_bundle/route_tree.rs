@@ -98,7 +98,11 @@ impl RouteFiles {
 }
 
 /// The files a generated route tree imports (`import { Route as X } from
-/// "./routes/x"`), extensionless and absolute.
+/// "./routes/x"`, or from `/app/src/routes/x` under
+/// `importRoutesUsingAbsolutePaths`), extensionless and absolute, with no
+/// `..` or `.` left in them (a tree outside the routes directory imports
+/// `./../routes/x`; the bundler's ids carry none), so a route file's id
+/// matches. A package import is no route.
 fn route_tree_imports(tree: &Path, text: &str) -> HashSet<PathBuf> {
     let dir = tree.parent().unwrap_or(tree);
     text.lines()
@@ -109,8 +113,14 @@ fn route_tree_imports(tree: &Path, text: &str) -> HashSet<PathBuf> {
             }
             let (_, rest) = line.rsplit_once(" from ")?;
             let spec = rest.trim().trim_end_matches(';').trim_matches(['\'', '"']);
-            let rel = spec.strip_prefix("./")?;
-            let path = dir.join(rel);
+            let path = if spec.starts_with("./") || spec.starts_with("../") {
+                dir.join(spec)
+            } else if Path::new(spec).is_absolute() {
+                PathBuf::from(spec)
+            } else {
+                return None;
+            };
+            let path = normalize(&path);
             // An import naming its extension (`./routes/x.tsx`).
             let stem = match path.extension().and_then(|e| e.to_str()) {
                 Some("ts" | "tsx" | "js" | "jsx" | "mjs") => path.with_extension(""),
@@ -119,6 +129,21 @@ fn route_tree_imports(tree: &Path, text: &str) -> HashSet<PathBuf> {
             Some(stem)
         })
         .collect()
+}
+
+/// `path` with its `..` and `.` components resolved lexically.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// The groupings `tanstackStart({ router: { codeSplittingOptions: {
@@ -206,6 +231,11 @@ mod tests {
             "import { Route as ApiHookRouteImport } from './routes/api/public/hook'",
             "import { Route as ConsentRouteImport } from './routes/[.]well-known.consent'",
             "import type { getRouter } from './router.tsx'",
+            // importRoutesUsingAbsolutePaths, and a tree outside the routes
+            // directory (`./../`): what the bundler ids are, nothing more.
+            "import { Route as AbsRouteImport } from '/app/src/routes/abs'",
+            "import { Route as UpRouteImport } from './../src/routes/up'",
+            "import { Route as DotRouteImport } from '././routes/./dot'",
             "import { createStart } from \"@tanstack/react-start\";",
             "const x = 1",
         ]
@@ -216,10 +246,13 @@ mod tests {
             "/app/src/routes/api/public/hook",
             "/app/src/routes/[.]well-known.consent",
             "/app/src/router",
+            "/app/src/routes/abs",
+            "/app/src/routes/up",
+            "/app/src/routes/dot",
         ] {
             assert!(files.contains(Path::new(want)), "{want}: {files:?}");
         }
-        assert_eq!(files.len(), 4, "{files:?}");
+        assert_eq!(files.len(), 7, "{files:?}");
     }
 
     // A route file is one the tree on disk imports, re-read when the tree

@@ -175,6 +175,11 @@ pub(crate) fn deleted_property_spans(
         let ObjectPropertyKind::ObjectProperty(p) = prop else {
             continue;
         };
+        // t.isObjectProperty: a method or accessor form (`headers() {}`)
+        // is an ObjectMethod to Babel, never deleted.
+        if !crate::route_split::is_value_property(p) {
+            continue;
+        }
         // getObjectPropertyKeyName: a non-computed identifier or string key.
         let name = match &p.key {
             _ if p.computed => None,

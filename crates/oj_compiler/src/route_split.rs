@@ -23,10 +23,10 @@ use std::collections::{HashMap, HashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, BindingPattern, Class, Declaration, ExportDefaultDeclarationKind, Expression,
-    Function, IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier, ModuleExportName,
-    ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey, Statement,
-    VariableDeclaration, VariableDeclarator,
+    Argument, BindingPattern, BindingProperty, Class, Declaration, ExportDefaultDeclarationKind,
+    Expression, Function, IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier,
+    ModuleExportName, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey,
+    PropertyKind, Statement, VariableDeclaration, VariableDeclarator,
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
@@ -334,7 +334,7 @@ pub fn split_module(code: &str, id: &str, module: Module<'_>) -> Result<Option<S
     }
     let groupings = groupings(code)?;
     let shared = compute_shared_bindings(code, path, &groupings);
-    let route_id = route_id_of(code);
+    let route_id = route_id_of(code, path);
     let hmr = (module.side == Side::Client && module.dev).then_some(Hmr {
         module_id: path,
         route_id: route_id.as_deref(),
@@ -343,7 +343,7 @@ pub fn split_module(code: &str, id: &str, module: Module<'_>) -> Result<Option<S
         Side::Client => crate::route_options::CLIENT_DELETED_ROUTE_OPTIONS,
         Side::Server => &[],
     };
-    Ok(compile_reference(
+    compile_reference(
         code,
         path,
         Reference {
@@ -353,25 +353,34 @@ pub fn split_module(code: &str, id: &str, module: Module<'_>) -> Result<Option<S
             shared: &shared,
             production: !module.dev,
         },
-    ))
+    )
 }
 
 /// The route's id as the generator knows it (`hmrRouteId`): the literal
 /// the generator writes into `createFileRoute('/about')`, `__root__` for a
-/// root route, None when the file names neither.
-pub fn route_id_of(code: &str) -> Option<String> {
-    if let Some(at) = code.find("createFileRoute(") {
-        let rest = code[at + "createFileRoute(".len()..].trim_start();
-        let quote = rest
-            .chars()
-            .next()
-            .filter(|c| matches!(c, '\'' | '"' | '`'))?;
-        let body = &rest[1..];
-        let end = body.find(quote)?;
-        return Some(body[..end].to_string());
+/// root route, read off the module's first route factory call (a comment
+/// or string naming another route ahead of it is no call). None when the
+/// file names neither, or does not parse.
+pub fn route_id_of(code: &str, path: &str) -> Option<String> {
+    if !crate::route_options::names_a_route_factory(code) {
+        return None;
     }
-    (code.contains("createRootRoute(") || code.contains("createRootRouteWithContext"))
-        .then(|| "__root__".to_string())
+    let allocator = Allocator::default();
+    let program = parse(&allocator, code, path)?;
+    let route = RouteCalls::find(
+        &program,
+        &[
+            "createFileRoute",
+            "createRootRoute",
+            "createRootRouteWithContext",
+        ],
+    )
+    .into_iter()
+    .next()?;
+    match route.name {
+        "createFileRoute" => route.id.map(str::to_string),
+        _ => Some("__root__".to_string()),
+    }
 }
 
 /// `computeSharedBindings`: the module-level bindings (not imports, never
@@ -503,16 +512,22 @@ pub fn compute_shared_bindings(
 /// replaced by lazy imports of the split modules, their bindings gone, the
 /// shared bindings imported from the shared module, and (`hmr`) the client's
 /// refresh pieces. None when nothing changed, or the module does not parse.
-pub fn compile_reference(code: &str, path: &str, opts: Reference<'_>) -> Option<String> {
+pub fn compile_reference(
+    code: &str,
+    path: &str,
+    opts: Reference<'_>,
+) -> Result<Option<String>, String> {
     if !crate::route_options::names_a_route_factory(code) {
-        return None;
+        return Ok(None);
     }
     let allocator = Allocator::default();
-    let program = parse(&allocator, code, path)?;
+    let Some(program) = parse(&allocator, code, path) else {
+        return Ok(None);
+    };
     let bindings = Bindings::of(&program);
     let names = Names::of(&program);
     let file = path.split('?').next().unwrap_or(path);
-    let route = RouteCalls::find(
+    let Some(route) = RouteCalls::find(
         &program,
         &[
             "createFileRoute",
@@ -521,8 +536,12 @@ pub fn compile_reference(code: &str, path: &str, opts: Reference<'_>) -> Option<
         ],
     )
     .into_iter()
-    .next()?;
-    let options = bindings.resolve_object(route.arg)?;
+    .next() else {
+        return Ok(None);
+    };
+    let Some(options) = bindings.resolve_object(route.arg) else {
+        return Ok(None);
+    };
     let mut edits = Edits::default();
     let mut head = Head::default();
     let mut before: Vec<String> = Vec::new();
@@ -564,6 +583,9 @@ pub fn compile_reference(code: &str, path: &str, opts: Reference<'_>) -> Option<
 
     let mut hmr_added = false;
     let mut unique = names.unique();
+    // The local names the refresh plugin renamed: `scope.rename` moves the
+    // binding, so the shared removal after it no longer finds them.
+    let renamed: std::cell::RefCell<Vec<String>> = Default::default();
     let add_route_hmr = |edits: &mut Edits,
                          before: &mut Vec<String>,
                          tail: &mut Vec<String>,
@@ -600,6 +622,7 @@ pub fn compile_reference(code: &str, path: &str, opts: Reference<'_>) -> Option<
                     }
                     let to = unique.take(&stable);
                     rename(&program, code, name, &to, edits);
+                    renamed.borrow_mut().push(name.to_string());
                     *modified = true;
                 }
                 Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
@@ -630,7 +653,7 @@ pub fn compile_reference(code: &str, path: &str, opts: Reference<'_>) -> Option<
             &mut hmr_added,
             &mut unique,
         );
-        return finish_reference(
+        return Ok(finish_reference(
             code,
             path,
             edits,
@@ -639,7 +662,7 @@ pub fn compile_reference(code: &str, path: &str, opts: Reference<'_>) -> Option<
             tail,
             removed_stmts,
             modified,
-        );
+        ));
     }
 
     let mut removable_import_paths: Vec<&str> = Vec::new();
@@ -736,7 +759,19 @@ pub fn compile_reference(code: &str, path: &str, opts: Reference<'_>) -> Option<
     }
 
     if !opts.shared.is_empty() {
-        let shared: HashSet<&str> = opts.shared.iter().map(String::as_str).collect();
+        let renamed = renamed.borrow();
+        let shared: HashSet<&str> = opts
+            .shared
+            .iter()
+            .map(String::as_str)
+            .filter(|n| !renamed.iter().any(|r| r == n))
+            .collect();
+        // A declarator kept for a renamed name (`const { pending:
+        // TSRPendingComponent, other } = x`) still declares what the shared
+        // import brings in: Babel's scope throws registering the import.
+        if let Some(name) = bindings.declared_beside_renamed(&shared) {
+            return Err(format!("Duplicate declaration \"{name}\""));
+        }
         let exported = bindings.exported_among(&shared);
         bindings.remove_shared_declarations(
             &shared,
@@ -763,7 +798,7 @@ pub fn compile_reference(code: &str, path: &str, opts: Reference<'_>) -> Option<
         head.unshift(format!("console.warn({});", crate::json_string(&message)));
     }
 
-    finish_reference(
+    Ok(finish_reference(
         code,
         path,
         edits,
@@ -772,7 +807,7 @@ pub fn compile_reference(code: &str, path: &str, opts: Reference<'_>) -> Option<
         tail,
         removed_stmts,
         modified,
-    )
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1199,18 +1234,27 @@ fn code_of(code: &str, span: Span) -> &str {
     &code[span.start as usize..span.end as usize]
 }
 
+/// The options object's value properties: what Babel parses as an
+/// ObjectProperty, which every site of the plugin checks for. A method
+/// (`component() {}`, `async loader() {}`) and an accessor (`get
+/// errorComponent() {}`) are ObjectMethods to it, left alone.
 fn object_properties<'p, 'a>(
     options: &'p ObjectExpression<'a>,
 ) -> impl Iterator<Item = &'p ObjectProperty<'a>> {
     options.properties.iter().filter_map(|p| match p {
-        ObjectPropertyKind::ObjectProperty(p) => Some(&**p),
+        ObjectPropertyKind::ObjectProperty(p) if is_value_property(p) => Some(&**p),
         _ => None,
     })
 }
 
+/// Whether oxc's property is Babel's ObjectProperty (not an ObjectMethod).
+pub(crate) fn is_value_property(prop: &ObjectProperty<'_>) -> bool {
+    !prop.method && prop.kind == PropertyKind::Init
+}
+
 /// `getObjectPropertyKeyName`.
 fn prop_key<'p>(prop: &'p ObjectProperty<'_>) -> Option<&'p str> {
-    if prop.computed {
+    if prop.computed || !is_value_property(prop) {
         return None;
     }
     match &prop.key {
@@ -1667,6 +1711,24 @@ impl<'a> Bindings<'a> {
         }
     }
 
+    /// A shared name a declarator keeps because another of its names is
+    /// not shared any more (renamed): the shared import would declare it
+    /// twice.
+    fn declared_beside_renamed(&self, shared: &HashSet<&str>) -> Option<&'a str> {
+        self.by_name
+            .iter()
+            .filter_map(|(name, binding)| {
+                let Binding::Var { declarator, .. } = binding else {
+                    return None;
+                };
+                let names = pattern_names(&declarator.id);
+                let kept = !names.iter().all(|n| shared.contains(n));
+                (shared.contains(name) && kept).then_some((declarator.span.start, *name))
+            })
+            .min()
+            .map(|(_, name)| name)
+    }
+
     /// `removeSharedDeclarations`: a declarator all of whose names are
     /// shared, a shared function or class, goes (with its `export`).
     fn remove_shared_declarations(
@@ -1746,6 +1808,8 @@ struct RouteCall<'a> {
     /// `createFileRoute(id)(options)`, the call's own for
     /// `const Route = createRootRoute(options)`.
     arg: Option<&'a Argument<'a>>,
+    /// The id literal of `createFileRoute(id)(options)`.
+    id: Option<&'a str>,
     stmt: usize,
 }
 
@@ -1772,14 +1836,21 @@ impl RouteCalls {
             if !factories.contains(&callee.name.as_str()) {
                 continue;
             }
-            let arg = match nodes.parent_kind(node.id()) {
+            let (arg, id) = match nodes.parent_kind(node.id()) {
                 AstKind::CallExpression(outer) if outer.callee.span() == call.span => {
-                    outer.arguments.first()
+                    let id = match call.arguments.first().and_then(|a| a.as_expression()) {
+                        Some(Expression::StringLiteral(lit)) => Some(crate::lit_str(lit.value)),
+                        Some(Expression::TemplateLiteral(t)) => {
+                            t.single_quasi().map(crate::lit_str)
+                        }
+                        _ => None,
+                    };
+                    (outer.arguments.first(), id)
                 }
                 AstKind::VariableDeclarator(d)
                     if d.init.as_ref().is_some_and(|i| i.span() == call.span) =>
                 {
-                    call.arguments.first()
+                    (call.arguments.first(), None)
                 }
                 _ => continue,
             };
@@ -1793,6 +1864,7 @@ impl RouteCalls {
             out.push(RouteCall {
                 name: callee.name.as_str(),
                 arg,
+                id,
                 stmt,
             });
         }
@@ -1997,10 +2069,34 @@ fn rename(program: &Program<'_>, code: &str, from: &str, to: &str, edits: &mut E
         .collect();
     struct Sites {
         ids: HashSet<oxc_syntax::reference::ReferenceId>,
+        /// The declaration's span: a shorthand pattern property declaring
+        /// it is written out as `key: {}` (what Babel's `scope.rename` does
+        /// to `const { key } = x`) instead of renamed in place.
+        decl: Span,
         /// (span to replace, text template with `{}` for the new name).
         sites: Vec<(Span, &'static str)>,
     }
     impl<'a> Visit<'a> for Sites {
+        fn visit_binding_property(&mut self, it: &BindingProperty<'a>) {
+            if it.shorthand {
+                // `{ key }` or `{ key = fallback }`.
+                let id = match &it.value {
+                    BindingPattern::BindingIdentifier(id) => Some(id),
+                    BindingPattern::AssignmentPattern(a) => match &a.left {
+                        BindingPattern::BindingIdentifier(id) => Some(id),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(id) = id {
+                    if id.span == self.decl {
+                        self.sites.push((id.span, "key: {}"));
+                        return;
+                    }
+                }
+            }
+            walk::walk_binding_property(self, it);
+        }
         fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
             if it.shorthand {
                 if let Expression::Identifier(id) = &it.value {
@@ -2033,10 +2129,13 @@ fn rename(program: &Program<'_>, code: &str, from: &str, to: &str, edits: &mut E
     }
     let mut sites = Sites {
         ids,
+        decl,
         sites: Vec::new(),
     };
     sites.visit_program(program);
-    edits.replace(decl, to.to_string());
+    if !sites.sites.iter().any(|(span, _)| *span == decl) {
+        edits.replace(decl, to.to_string());
+    }
     for (span, template) in sites.sites {
         let text = template.replace("key", from).replace("{}", to);
         edits.replace(span, text);
@@ -2447,6 +2546,10 @@ mod tests {
     use super::*;
 
     fn reference(code: &str, hmr: bool) -> Option<String> {
+        try_reference(code, hmr).unwrap()
+    }
+
+    fn try_reference(code: &str, hmr: bool) -> Result<Option<String>, String> {
         let groupings = default_groupings();
         let shared = compute_shared_bindings(code, "route.tsx", &groupings);
         compile_reference(
@@ -2674,6 +2777,7 @@ export const Route = createRootRoute({
                 production: false,
             },
         )
+        .unwrap()
         .unwrap();
         parses(&out);
         assert!(
@@ -2709,6 +2813,258 @@ export const Route = createRootRoute({
         assert!(groupings_from_keys(&[vec!["loader"], vec!["loader"]])
             .unwrap_err()
             .contains("appears more than once"));
+    }
+
+    // The plugin checks `t.isObjectProperty` at every site: a method or an
+    // accessor option is an ObjectMethod to Babel, neither split, deleted,
+    // hoisted nor renamed.
+    #[test]
+    fn method_and_accessor_options_stay_in_place() {
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+import { fetchPosts } from '../posts'
+
+export const Route = createFileRoute('/x')({
+  async loader({ params }) {
+    return fetchPosts(params)
+  },
+  component() {
+    return <div>posts</div>
+  },
+  get errorComponent() { return ErrorView },
+})
+
+function ErrorView() { return <p>err</p> }
+"#;
+        assert_eq!(reference(code, false), None, "the server's compile");
+        let out = reference(code, true).unwrap();
+        parses(&out);
+        for kept in [
+            "  async loader({ params }) {\n    return fetchPosts(params)\n  },",
+            "  component() {\n    return <div>posts</div>\n  },",
+            "  get errorComponent() { return ErrorView },",
+            "import { fetchPosts } from '../posts'",
+            "function ErrorView() { return <p>err</p> }",
+        ] {
+            assert!(out.contains(kept), "{kept:?} in\n{out}");
+        }
+        assert!(!out.contains("TSRSplit"), "{out}");
+        assert!(!out.contains("lazyRouteComponent"), "{out}");
+        assert!(
+            out.contains("export function TSRFastRefreshAnchor() { return null }"),
+            "{out}"
+        );
+        let targets = [SplitNode::Component];
+        let split = compile_virtual(code, "route.tsx?tsr-split=component", &targets, &[], true)
+            .unwrap_or_default();
+        assert!(
+            !split.contains("SplitComponent"),
+            "nothing to split:\n{split}"
+        );
+        assert!(!split.contains("export"), "nothing to split:\n{split}");
+    }
+
+    // deleteNodes: the client's `headers() {...}` in method form is no
+    // ObjectProperty either, so it and what it imports stay.
+    #[test]
+    fn a_method_form_headers_option_stays_in_the_client() {
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+import { secret } from '../server-only'
+
+export const Route = createFileRoute('/x')({
+  headers() { return { 'x-s': secret } },
+  server: { handlers: {} },
+  component: () => <div />,
+})
+"#;
+        let groupings = default_groupings();
+        let out = compile_reference(
+            code,
+            "route.tsx",
+            Reference {
+                groupings: &groupings,
+                delete: crate::route_options::CLIENT_DELETED_ROUTE_OPTIONS,
+                hmr: None,
+                shared: &[],
+                production: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        parses(&out);
+        assert!(
+            out.contains("  headers() { return { 'x-s': secret } },"),
+            "{out}"
+        );
+        assert!(
+            out.contains("import { secret } from '../server-only'"),
+            "{out}"
+        );
+        assert!(!out.contains("server: { handlers: {} }"), "{out}");
+        assert!(
+            out.contains("component: lazyRouteComponent($$splitComponentImporter, 'component')"),
+            "{out}"
+        );
+    }
+
+    // scope.rename of a name a destructuring pattern declares: a shorthand
+    // property is written out (`{ pending: TSRPendingComponent }`, with its
+    // default kept), an array element renamed in place.
+    #[test]
+    fn a_renamed_shorthand_pattern_property_is_written_out() {
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+import { indicators } from '../ui'
+
+const { pending } = indicators
+export { pending }
+
+export const Route = createFileRoute('/x')({
+  pendingComponent: pending,
+  component: () => <div />,
+})
+"#;
+        let out = reference(code, true).unwrap();
+        parses(&out);
+        assert!(
+            out.contains("const { pending: TSRPendingComponent } = indicators"),
+            "{out}"
+        );
+        assert!(
+            out.contains("export { TSRPendingComponent as pending }"),
+            "{out}"
+        );
+        assert!(
+            out.contains("pendingComponent: TSRPendingComponent,"),
+            "{out}"
+        );
+
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+import { indicators, fallback, list } from '../ui'
+
+const { pending = fallback } = indicators
+const [shell] = list
+
+export const Route = createFileRoute('/x')({
+  pendingComponent: pending,
+  shellComponent: shell,
+  component: () => <div />,
+})
+"#;
+        let out = reference(code, true).unwrap();
+        parses(&out);
+        assert!(
+            out.contains("const { pending: TSRPendingComponent = fallback } = indicators"),
+            "{out}"
+        );
+        assert!(out.contains("const [TSRShellComponent] = list"), "{out}");
+        assert!(out.contains("shellComponent: TSRShellComponent,"), "{out}");
+    }
+
+    // A renamed name is no shared binding any more: its declarator stays
+    // (renamed), and the shared import of the old name is dead.
+    #[test]
+    fn a_renamed_shared_name_keeps_its_declaration() {
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+import { indicators } from '../ui'
+
+const { pending } = indicators
+
+export const Route = createFileRoute('/x')({
+  pendingComponent: pending,
+  component: () => <div>{pending}</div>,
+})
+"#;
+        let groupings = default_groupings();
+        assert_eq!(
+            compute_shared_bindings(code, "route.tsx", &groupings),
+            ["pending"]
+        );
+        let out = reference(code, true).unwrap();
+        parses(&out);
+        assert!(
+            out.contains("const { pending: TSRPendingComponent } = indicators"),
+            "{out}"
+        );
+        assert!(out.contains("import { indicators } from '../ui'"), "{out}");
+        assert!(!out.contains("tsr-shared"), "{out}");
+    }
+
+    // A declarator kept for its renamed name while another of its names is
+    // shared would declare that name twice (the shared import brings it
+    // back): the compile fails as the plugin's does, instead of a module
+    // that throws when it evaluates.
+    #[test]
+    fn a_shared_declarator_beside_a_renamed_name_fails_the_compile() {
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+import { indicators } from '../ui'
+
+const { pending, other } = indicators
+
+export const Route = createFileRoute('/x')({
+  pendingComponent: pending,
+  component: () => <div>{other}</div>,
+})
+"#;
+        let groupings = default_groupings();
+        assert_eq!(
+            compute_shared_bindings(code, "route.tsx", &groupings),
+            ["pending", "other"]
+        );
+        assert_eq!(
+            try_reference(code, true),
+            Err("Duplicate declaration \"other\"".to_string())
+        );
+        // The server's compile renames nothing: the declarator goes whole.
+        let out = reference(code, false).unwrap();
+        parses(&out);
+        assert!(!out.contains("= indicators"), "{out}");
+        assert!(
+            out.contains("import { pending } from 'route.tsx?tsr-shared=1';"),
+            "{out}"
+        );
+    }
+
+    // The HMR route id is the first factory call's literal, not the first
+    // mention of `createFileRoute(` in the text.
+    #[test]
+    fn the_route_id_is_the_calls_not_a_comments() {
+        let code = r#"// Like createFileRoute('/other') but for this route.
+import { createFileRoute } from '@tanstack/react-router'
+const note = "createFileRoute('/nor-this')"
+export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> })
+"#;
+        assert_eq!(route_id_of(code, "route.tsx").as_deref(), Some("/x"));
+        let module = Module {
+            side: Side::Client,
+            dev: true,
+            is_route: true,
+            groupings: None,
+        };
+        let out = split_module(code, "route.tsx", module).unwrap().unwrap();
+        assert!(
+            out.contains("const initialRouteId = \"/x\" ?? hotData['tsr-route-id']"),
+            "{out}"
+        );
+        assert_eq!(
+            route_id_of("export const Route = createFileRoute(`/t`)({})", "r.tsx").as_deref(),
+            Some("/t")
+        );
+        assert_eq!(
+            route_id_of(
+                "// createFileRoute('/x')\nexport const Route = createRootRoute({})",
+                "r.tsx"
+            )
+            .as_deref(),
+            Some("__root__")
+        );
+        assert_eq!(
+            route_id_of(
+                "export const Route = createRootRouteWithContext<C>()({})",
+                "r.tsx"
+            )
+            .as_deref(),
+            Some("__root__")
+        );
+        assert_eq!(route_id_of("const x = createFileRoute", "r.tsx"), None);
     }
 
     // ---- Parity with TanStack's own fixtures ---------------------------------
@@ -2845,6 +3201,7 @@ export const Route = createRootRoute({
                         production: false,
                     },
                 )
+                .unwrap()
                 .unwrap_or_else(|| code.clone());
                 checked += 1;
                 if let Err(e) = same(&expected, &actual, name) {
@@ -2910,6 +3267,7 @@ export const Route = createRootRoute({
                         production: false,
                     },
                 )
+                .unwrap()
                 .unwrap_or_else(|| code.clone());
                 checked += 1;
                 if let Err(e) = same(&expected, &actual, name) {
