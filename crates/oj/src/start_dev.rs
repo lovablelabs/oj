@@ -3031,6 +3031,10 @@ pub async fn start_build(
 /// What the server-fn resolver oj writes looks like; bumped with it.
 const SERVER_FN_RESOLVER_SHAPE: &str = "providers:tss-serverfn-split;ids:sha256(file--name)";
 
+/// What oj's own route tree generator writes (`oj_route_tree`), which the
+/// generate script's output is one with; bumped when either changes shape.
+const ROUTE_TREE_GENERATOR_SHAPE: &str = "oj_route_tree:router-generator-1.168";
+
 fn codegen_store(
     root: &Path,
     cache: &Path,
@@ -3048,6 +3052,8 @@ fn codegen_store(
         if let Some(entry) = crate::start_host::app_start_entry(root) {
             extra.extend_from_slice(entry.to_string_lossy().as_bytes());
         }
+        extra.push(0);
+        extra.extend_from_slice(ROUTE_TREE_GENERATOR_SHAPE.as_bytes());
         extra.push(0);
     }
     let mut env: Vec<&(String, String)> = env.iter().collect();
@@ -3317,6 +3323,175 @@ fn generate_dev_route_tree(
     result
 }
 
+/// The installed `@tanstack/router-generator`'s version, found where the
+/// generate script's resolver finds the package: hoisted, or beside the
+/// router or start package that depends on it (pnpm's layout).
+fn installed_router_generator_version(root: &Path) -> Option<String> {
+    let mut candidates = vec![root.join("node_modules/@tanstack/router-generator")];
+    for parent in ["@tanstack/react-router", "@tanstack/react-start"] {
+        if let Ok(real) = std::fs::canonicalize(root.join("node_modules").join(parent)) {
+            candidates.push(real.join("../router-generator"));
+            candidates.push(real.join("node_modules/@tanstack/router-generator"));
+        }
+    }
+    candidates.into_iter().find_map(|dir| {
+        let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
+        let pkg: serde_json::Value = serde_json::from_str(&text).ok()?;
+        pkg.get("version")?.as_str().map(String::from)
+    })
+}
+
+/// Whether oj's generator writes what this router-generator version's
+/// would: its output is the package's from 1.167 on.
+fn native_route_tree_version(version: &str) -> bool {
+    let mut parts = version.split(['.', '-']).map(|p| p.parse::<u64>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= (1, 167),
+        _ => false,
+    }
+}
+
+/// The footer Start's plugin appends to the tree (start-plugin-core's
+/// route-tree-footer): a `declare module` block naming the router entry and,
+/// when the app has one, the start entry, with imports relative to the tree.
+fn route_tree_module_declaration(root: &Path, routes: &RoutePaths) -> String {
+    let tree_dir = routes
+        .tree
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.to_path_buf());
+    let import_path = |entry: &Path| {
+        let rel = crate::start_bundle::code::relative_to(&tree_dir, &root.join(entry));
+        if rel.starts_with('.') {
+            rel
+        } else {
+            format!("./{rel}")
+        }
+    };
+    let start = routes.entries.start.as_deref();
+    let mut lines = vec![format!(
+        "import type {{ getRouter }} from '{}'",
+        import_path(&routes.entries.router)
+    )];
+    lines.push(match start {
+        Some(start) => format!(
+            "import type {{ startInstance }} from '{}'",
+            import_path(start)
+        ),
+        None => "import type { createStart } from '@tanstack/react-start'".to_string(),
+    });
+    lines.extend(
+        [
+            "declare module '@tanstack/react-start' {",
+            "  interface Register {",
+            "    ssr: true",
+            "    router: Awaited<ReturnType<typeof getRouter>>",
+        ]
+        .map(String::from),
+    );
+    if start.is_some() {
+        lines.push("    config: Awaited<ReturnType<typeof startInstance.getOptions>>".to_string());
+    }
+    lines.push("  }".to_string());
+    lines.push("}".to_string());
+    lines.join("\n")
+}
+
+/// The generator config for oj's own generator, as the generate script
+/// builds the package's: Start's paths inline (over tsr.config.json, as
+/// Start passes them), the options Start's generator ran with, and oj's
+/// footer (the declare-module block, then the app's own). `None` when the
+/// package's generator is to run: an installed version oj's does not
+/// follow, or a config it does not cover (said on the console).
+fn native_route_tree_config(root: &Path, routes: &RoutePaths) -> Option<oj_route_tree::Config> {
+    use serde_json::{Map, Value};
+    let Some(version) = installed_router_generator_version(root) else {
+        println!("  oj start: route tree by @tanstack/router-generator (version unknown)");
+        return None;
+    };
+    if !native_route_tree_version(&version) {
+        println!(
+            "  oj start: route tree by @tanstack/router-generator {version} (oj's generator follows 1.167 and later)"
+        );
+        return None;
+    }
+    let mut inline = Map::new();
+    let mut app_footer: Vec<Value> = Vec::new();
+    let options = routes
+        .options
+        .as_deref()
+        .and_then(|o| serde_json::from_str::<Value>(o).ok());
+    if let Some(Value::Object(options)) = options {
+        for (key, value) in options {
+            match key.as_str() {
+                "routeTreeFileFooter" => app_footer = value.as_array().cloned().unwrap_or_default(),
+                // The code splitter's, read by oj's.
+                "codeSplittingOptions" => {}
+                _ => {
+                    inline.insert(key, value);
+                }
+            }
+        }
+    }
+    let path = |p: &Path| Value::String(p.to_string_lossy().into_owned());
+    inline.insert("routesDirectory".to_string(), path(&routes.dir));
+    inline.insert("generatedRouteTree".to_string(), path(&routes.tree));
+    inline.insert("target".to_string(), Value::String("react".to_string()));
+    let mut footer = vec![Value::String(route_tree_module_declaration(root, routes))];
+    footer.extend(app_footer);
+    inline.insert("routeTreeFileFooter".to_string(), Value::Array(footer));
+    match oj_route_tree::Config::load(&inline, &root.to_string_lossy()) {
+        Ok(config) => Some(config),
+        Err(e) => {
+            println!("  oj start: route tree by @tanstack/router-generator ({e})");
+            None
+        }
+    }
+}
+
+/// Runs oj's generator and writes what the generate script would: the route
+/// files whose `createFileRoute` call it brought in line, the tree (when it
+/// changed), the client's pruned tree and the routes manifest. The
+/// generator's own errors come back as `oj_route_tree::Error`.
+fn write_native_route_tree(
+    root: &Path,
+    config: &oj_route_tree::Config,
+    client: &Path,
+    manifest: &Path,
+) -> anyhow::Result<()> {
+    let output = oj_route_tree::generate(&root.to_string_lossy(), config)?;
+    let client_tree = output.client_tree()?;
+    let write = |path: &Path, text: &str| -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, text)
+            .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))
+    };
+    for (path, text) in &output.route_files {
+        write(Path::new(path), text)?;
+    }
+    let tree = Path::new(&config.generated_route_tree);
+    if std::fs::read_to_string(tree).ok().as_deref() != Some(output.route_tree.as_str()) {
+        write(tree, &output.route_tree)?;
+    }
+    write(manifest, &output.manifest().to_string())?;
+    write(client, &client_tree)?;
+    for warning in &output.warnings {
+        eprintln!("{warning}");
+    }
+    let skipped = output.skipped_no_route.len();
+    if skipped > 0 {
+        eprintln!(
+            "{}: route tree generated ({skipped} file(s) under src/routes export no Route, skipped)",
+            oj_server::oj_brand()
+        );
+    } else {
+        eprintln!("{}: route tree generated", oj_server::oj_brand());
+    }
+    Ok(())
+}
+
 /// Generates the route tree and the client's. `keep_client_tree`: a failed
 /// generation leaves the client tree as it is (the dev server's, once a
 /// generation of its own has written one).
@@ -3417,7 +3592,7 @@ fn generate_route_tree(
     }
     let script = cache.join("generate.mjs");
     let what = "route tree generation";
-    let ran = match engine {
+    let run_script = || match engine {
         Some(engine) => run_script_on_engine(engine, &script, script_env, what).or_else(|e| {
             // The generator's verdict on the routes stands wherever it ran;
             // anything else about the shared engine (closed under it, out
@@ -3431,6 +3606,29 @@ fn generate_route_tree(
             run_script_process(root, &script, script_env, what)
         }),
         None => run_script_process(root, &script, script_env, what),
+    };
+    // oj's own generator first; the package's for what it does not cover.
+    let ran = match native_route_tree_config(root, routes) {
+        Some(config) => match write_native_route_tree(root, &config, &client, &manifest) {
+            Ok(()) => {
+                let inputs: Vec<PathBuf> = list_route_files(&routes.dir).into_iter().collect();
+                if !routes.virtual_tree() {
+                    store.persist(&inputs, &outputs);
+                }
+                return Ok(());
+            }
+            Err(e) => match e.downcast_ref::<oj_route_tree::Error>() {
+                Some(oj_route_tree::Error::Route(said)) => {
+                    return Err(RouteTreeError(said.clone()).into());
+                }
+                Some(oj_route_tree::Error::Unsupported(why)) => {
+                    println!("  oj start: route tree by @tanstack/router-generator ({why})");
+                    run_script()
+                }
+                None => return Err(e),
+            },
+        },
+        None => run_script(),
     };
     if let Err(e) = ran {
         // The generator's own verdict on the routes, as opposed to a script
@@ -10314,5 +10512,131 @@ mod tests {
             editor_update_frame(root, &[PathBuf::from("/app/src/routeTree.gen.ts")]).is_none(),
             "nothing to name, no frame"
         );
+    }
+}
+
+#[cfg(test)]
+mod native_route_tree_tests {
+    use super::*;
+
+    #[test]
+    fn the_native_generator_takes_router_generator_1_167_and_later() {
+        assert!(native_route_tree_version("1.167.41"));
+        assert!(native_route_tree_version("1.168.43"));
+        assert!(native_route_tree_version("1.170.0-alpha.1"));
+        assert!(native_route_tree_version("2.0.0"));
+        assert!(!native_route_tree_version("1.166.9"));
+        assert!(!native_route_tree_version("1.99.0"));
+        assert!(!native_route_tree_version("next"));
+        assert!(!native_route_tree_version(""));
+    }
+
+    fn routes(root: &Path, start: Option<&str>) -> RoutePaths {
+        RoutePaths {
+            dir: root.join("src/routes"),
+            tree: root.join("src/routeTree.gen.ts"),
+            options: None,
+            virtual_config: false,
+            entries: crate::start_bundle::StartEntries {
+                router: root.join("src/router.tsx"),
+                start: start.map(|s| root.join(s)),
+            },
+        }
+    }
+
+    #[test]
+    fn the_footer_names_the_router_entry_and_the_start_entry_when_there_is_one() {
+        let root = Path::new("/app");
+        assert_eq!(
+            route_tree_module_declaration(root, &routes(root, None)),
+            [
+                "import type { getRouter } from './router.tsx'",
+                "import type { createStart } from '@tanstack/react-start'",
+                "declare module '@tanstack/react-start' {",
+                "  interface Register {",
+                "    ssr: true",
+                "    router: Awaited<ReturnType<typeof getRouter>>",
+                "  }",
+                "}",
+            ]
+            .join("\n")
+        );
+        assert_eq!(
+            route_tree_module_declaration(root, &routes(root, Some("src/start.ts"))),
+            [
+                "import type { getRouter } from './router.tsx'",
+                "import type { startInstance } from './start.ts'",
+                "declare module '@tanstack/react-start' {",
+                "  interface Register {",
+                "    ssr: true",
+                "    router: Awaited<ReturnType<typeof getRouter>>",
+                "    config: Awaited<ReturnType<typeof startInstance.getOptions>>",
+                "  }",
+                "}",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn the_footer_import_climbs_out_of_a_nested_tree_directory() {
+        let root = Path::new("/app");
+        let mut r = routes(root, None);
+        r.tree = root.join("src/routes/routeTree.gen.ts");
+        r.entries.router = root.join("app/router.ts");
+        assert!(route_tree_module_declaration(root, &r)
+            .starts_with("import type { getRouter } from '../../app/router.ts'"));
+    }
+
+    /// The generator config the generate script builds: Start's paths and
+    /// footer inline, the router options spread, the splitter's left out.
+    #[test]
+    fn the_native_config_follows_the_generate_script() {
+        let root = std::env::temp_dir().join(format!("oj-native-rtc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("node_modules/@tanstack/router-generator")).unwrap();
+        std::fs::write(
+            root.join("node_modules/@tanstack/router-generator/package.json"),
+            r#"{"name":"@tanstack/router-generator","version":"1.167.41"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("tsr.config.json"),
+            r#"{"semicolons":true,"routesDirectory":"./elsewhere"}"#,
+        )
+        .unwrap();
+        let mut r = routes(&root, None);
+        r.options = Some(
+            r#"{"quoteStyle":"double","routeTreeFileFooter":["// app"],"codeSplittingOptions":{"defaultBehavior":[]}}"#
+                .to_string(),
+        );
+        let config = native_route_tree_config(&root, &r).expect("a supported config");
+        assert_eq!(
+            config.routes_directory,
+            root.join("src/routes").to_string_lossy()
+        );
+        assert!(config.semicolons, "tsr.config.json's own options hold");
+        assert_eq!(
+            config.quote_style,
+            oj_route_tree::config::QuoteStyle::Double
+        );
+        assert_eq!(
+            config.route_tree_file_footer.len(),
+            2,
+            "oj's declaration, then the app's"
+        );
+        assert!(config.route_tree_file_footer[0].starts_with("import type { getRouter }"));
+        assert_eq!(config.route_tree_file_footer[1], "// app");
+
+        std::fs::write(
+            root.join("node_modules/@tanstack/router-generator/package.json"),
+            r#"{"name":"@tanstack/router-generator","version":"1.160.0"}"#,
+        )
+        .unwrap();
+        assert!(
+            native_route_tree_config(&root, &r).is_none(),
+            "an older generator keeps the package's"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
