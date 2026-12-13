@@ -85,6 +85,12 @@ fn the_config_package_app_boots_with_no_plugin_host() {
         "the page rendered through the config's alias:\n{html}"
     );
     assert_no_host(&server);
+    // Start's dev styles are the dev-server plugin's middleware's to serve,
+    // which no host runs: the render links none.
+    assert!(
+        !html.contains("@tanstack-start/styles.css"),
+        "the page links Start's dev styles, which nothing serves on no host:\n{html}"
+    );
     // The client's entry: bundled on no host, with Fast Refresh (the
     // config's plugin-react) wired by the bundle itself: the runtime's
     // preamble, and the root route's registrations.

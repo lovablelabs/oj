@@ -341,6 +341,13 @@ pub fn is_tanstack_start_app(root: &Path) -> bool {
 
 type Defines = Vec<(String, String)>;
 
+/// The define under which Start's server render links its dev styles; see
+/// where a dev server folds its defines.
+const START_DEV_STYLES_DEFINES: [&str; 2] = [
+    "process.env.TSS_DEV_SSR_STYLES_ENABLED",
+    "import.meta.env.TSS_DEV_SSR_STYLES_ENABLED",
+];
+
 pub struct DevServer {
     pub root: PathBuf,
     pub port: Option<u16>,
@@ -2320,6 +2327,10 @@ impl DevServer {
         // A realm the config already ran in without a run to take over is
         // no host's: a fresh engine then.
         let prewarm = prewarm.filter(|_| plugins::host_engine_reusable(&root, "serve", &dev_mode));
+        // A Start dev server runs none of Start's plugin hooks on the host
+        // once oj checks the imports itself: the host loads Start's plugins
+        // by name, not the package.
+        let start_plugin_stand_in = is_start && import_protection.is_some();
         let plugin_host = match &plugin_file {
             Some(file) => {
                 spawn_plugin_host(
@@ -2330,10 +2341,7 @@ impl DevServer {
                     prewarm,
                     proxy_needs_host || inline_limit_fn,
                     is_start,
-                    // A Start dev server runs none of Start's plugin hooks on
-                    // the host once oj checks the imports itself: the host
-                    // loads Start's plugins by name, not the package.
-                    is_start && import_protection.is_some(),
+                    start_plugin_stand_in,
                     boot_preseed,
                 )
                 .await?
@@ -2442,6 +2450,19 @@ impl DevServer {
             if let Some(folded) = fold_plugin_defines(host, &client_defines).await {
                 defines = folded;
             }
+        }
+        // Start's server render links its dev styles
+        // (`/@tanstack-start/styles.css`) under the config's
+        // `TSS_DEV_SSR_STYLES_ENABLED` define, and only the dev-server plugin's
+        // own middleware answers that URL. On no host, and on a host that
+        // stands in for the package, nothing does: the define says so, and the
+        // page links no stylesheet that 404s (its CSS reaches it as oj's own
+        // sheets).
+        if is_start && (plugin_host.is_none() || start_plugin_stand_in) {
+            for key in START_DEV_STYLES_DEFINES {
+                defines.push((key.to_string(), "\"false\"".to_string()));
+            }
+            defines = oj_env::fold_env_keys_into_object(defines);
         }
         // Built once from the final client defines and never replaced; nothing
         // compiles before this point. `environments.ssr.define` layers over the

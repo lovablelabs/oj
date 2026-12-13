@@ -142,6 +142,12 @@ fn the_first_boot_over_an_extracted_config_stands_in_as_the_cached_one_does() {
             "{boot}: Start's styles middleware answered ({content_type}): a hook of the \
              package ran\n{output}"
         );
+        // And since nothing answers it, the render does not link it.
+        assert!(
+            !html.contains("@tanstack-start/styles.css"),
+            "{boot}: the page links Start's dev styles, which the stand-in does not \
+             serve:\n{html}"
+        );
         let fresh = "plugin host on a fresh engine: the prewarmed one ran the Start plugin package";
         assert_eq!(
             output.contains(fresh),
