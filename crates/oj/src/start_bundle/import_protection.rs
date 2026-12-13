@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use oj_server::import_protection::{self, Before, ImportProtection, Side};
+use oj_server::import_protection::{self, After, Before, ImportProtection, Side};
 use rolldown_common::ModuleType;
 use rolldown_plugin::{
     HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
@@ -25,6 +25,13 @@ pub(crate) struct ImportProtectionPlugin(pub Arc<ImportProtection>);
 /// error Start's plugin throws, which tools reading the log match on.
 pub(crate) fn violation(message: String) -> anyhow::Error {
     anyhow::anyhow!("Error: [plugin:tanstack-start-core:import-protection] {message}")
+}
+
+/// Prints the violations `"mock"` warns about, as Vite prints the plugin's.
+pub(crate) fn warn(warnings: &[String]) {
+    for warning in warnings {
+        import_protection::print_warning(warning);
+    }
 }
 
 impl Plugin for ImportProtectionPlugin {
@@ -65,6 +72,10 @@ impl Plugin for ImportProtectionPlugin {
             Before::Pass => Ok(None),
             Before::Virtual(id) => Ok(Some(HookResolveIdOutput::from_id(id))),
             Before::Denied(message) => Err(violation(message)),
+            Before::Mocked(mocked) => {
+                warn(&mocked.warnings);
+                Ok(mocked.id.map(HookResolveIdOutput::from_id))
+            }
             Before::Check => {
                 let resolved = ctx
                     .resolve(
@@ -79,16 +90,28 @@ impl Plugin for ImportProtectionPlugin {
                         }),
                     )
                     .await?;
-                // What nothing resolves is the bundle's own error to report.
-                let Ok(found) = resolved else {
-                    return Ok(None);
+                // What nothing resolves is the bundle's own error to report
+                // (a denied specifier under "mock" is mocked all the same).
+                let found = resolved.ok();
+                let file = found
+                    .as_ref()
+                    .filter(|found| !found.external.is_external())
+                    .map(|found| found.id.to_string());
+                let own = match self
+                    .0
+                    .after_resolve(Side::Client, importer, args.specifier, file.as_deref())
+                    .map_err(violation)?
+                {
+                    After::Keep => None,
+                    After::Mocked(mocked) => {
+                        warn(&mocked.warnings);
+                        mocked.id
+                    }
                 };
-                if !found.external.is_external() {
-                    self.0
-                        .after_resolve(Side::Client, importer, args.specifier, &found.id)
-                        .map_err(violation)?;
-                }
-                Ok(Some(HookResolveIdOutput::from_resolved_id(found)))
+                Ok(match own {
+                    Some(id) => Some(HookResolveIdOutput::from_id(id)),
+                    None => found.map(HookResolveIdOutput::from_resolved_id),
+                })
             }
         }
     }

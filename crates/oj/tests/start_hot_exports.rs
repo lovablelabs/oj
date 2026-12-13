@@ -132,10 +132,11 @@ async fn shows(page: &Page, dev: &Server, text: &str) {
     );
     // A render that threw into the router's error boundary is a crash too:
     // its error component took the page over until the next patch.
+    // The fixture has no favicon: the browser's 404 for it is no render.
     let rendered_errors: Vec<String> = page
         .console()
         .into_iter()
-        .filter(|line| line.starts_with("error:"))
+        .filter(|line| line.starts_with("error:") && !line.contains("favicon.ico"))
         .collect();
     assert!(
         rendered_errors.is_empty(),

@@ -13,7 +13,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Declaration, Expression, ImportDeclarationSpecifier, Program, Statement};
+use oxc_ast::ast::{
+    ComputedMemberExpression, Declaration, Expression, ImportDeclarationSpecifier, Program,
+    Statement, StaticMemberExpression,
+};
 use oxc_ast::AstKind;
 use oxc_ast_visit::Visit;
 use oxc_parser::{ParseOptions, Parser};
@@ -28,6 +31,17 @@ pub(super) enum Kind<'a> {
     /// The denied file pattern.
     File(&'a str),
     Marker,
+}
+
+impl Kind<'_> {
+    /// Start's `type` of the violation.
+    pub(super) fn name(&self) -> &'static str {
+        match self {
+            Kind::Specifier(_) => "specifier",
+            Kind::File(_) => "file",
+            Kind::Marker => "marker",
+        }
+    }
 }
 
 pub(super) struct Violation<'a> {
@@ -670,4 +684,98 @@ pub(super) fn named_exports(code: &str, path: &Path) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// The names `source`'s module must export for the importer's code to link:
+/// those it imports by name, the members it reads off a default or namespace
+/// import of it, and those it re-exports from it, sorted. Start's
+/// `getMockExportNamesBySource`, for one source. Empty for code that does
+/// not parse.
+pub(super) fn imported_names(code: &str, path: &Path, source: &str) -> Vec<String> {
+    let allocator = Allocator::default();
+    let parsed = parse(&allocator, code, path);
+    if parsed.fatal_error {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = Vec::new();
+    // The locals of the default and namespace imports of the source.
+    let mut objects: Vec<String> = Vec::new();
+    for statement in &parsed.program.body {
+        match statement {
+            Statement::ImportDeclaration(decl)
+                if text(&decl.source) == source && !decl.import_kind.is_type() =>
+            {
+                let specifiers: &[ImportDeclarationSpecifier<'_>] = decl
+                    .specifiers
+                    .as_deref()
+                    .map_or(&[], |list| list.as_slice());
+                for specifier in specifiers {
+                    match specifier {
+                        ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                            if !s.import_kind.is_type() {
+                                names.push(s.imported.name().to_string());
+                            }
+                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                            objects.push(s.local.name.to_string());
+                        }
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                            objects.push(s.local.name.to_string());
+                        }
+                    }
+                }
+            }
+            Statement::ExportFromDeclaration(decl)
+                if text(&decl.source) == source && !decl.export_kind.is_type() =>
+            {
+                for specifier in &decl.specifiers {
+                    if !specifier.export_kind.is_type() {
+                        names.push(specifier.local.name().to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !objects.is_empty() {
+        let mut members = Members {
+            objects: &objects,
+            names: &mut names,
+        };
+        members.visit_program(&parsed.program);
+    }
+    names.retain(|n| n != "default" && !n.is_empty());
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The properties read off the default and namespace imports of a source,
+/// `ns.name` and `ns["name"]`, as Start reads them: by the local's name,
+/// wherever it appears.
+struct Members<'s> {
+    objects: &'s [String],
+    names: &'s mut Vec<String>,
+}
+
+impl<'a> Visit<'a> for Members<'_> {
+    fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+        if let Expression::Identifier(object) = &it.object {
+            if self.objects.iter().any(|o| o == object.name.as_str()) {
+                self.names.push(it.property.name.to_string());
+            }
+        }
+        oxc_ast_visit::walk::walk_static_member_expression(self, it);
+    }
+
+    fn visit_computed_member_expression(&mut self, it: &ComputedMemberExpression<'a>) {
+        if let (Expression::Identifier(object), Expression::StringLiteral(property)) =
+            (&it.object, &it.expression)
+        {
+            if self.objects.iter().any(|o| o == object.name.as_str()) {
+                self.names.push(text(property));
+            }
+        }
+        oxc_ast_visit::walk::walk_computed_member_expression(self, it);
+    }
 }

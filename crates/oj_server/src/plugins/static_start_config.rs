@@ -139,9 +139,9 @@ const SANDBOX_PLUGINS: u64 = 2;
 
 /// Start's import-protection plugins active for a serve (the check and its
 /// transform cache): what a host runs when the dev server cannot check the
-/// imports itself (`crate::import_protection`), the rest of Start's package
-/// loaded beside them. The count a boot needs then: a host, its engine
-/// warmed ahead.
+/// imports itself (`crate::import_protection`: a plugin core its check was
+/// not written against), the rest of Start's package loaded beside them. The
+/// count a boot needs then: a host, its engine warmed ahead.
 const START_IMPORT_PROTECTION_PLUGINS: u64 = 2;
 
 /// react-start's `configEnvironment` exclusions, after the crawl's.
@@ -549,8 +549,9 @@ fn fill(
         Shape::Plain(config) => {
             // Every plugin the config lists is work the dev server does
             // itself (Start's, plugin-react, Tailwind, tsconfig paths), but
-            // for an import check the dev server cannot do (Start's default
-            // `"mock"`), which keeps Start's plugins on a host.
+            // for an import check the dev server cannot do (a plugin core
+            // its check was not written against), which keeps Start's
+            // plugins on a host.
             let active = if import_check_native(root, fields) {
                 0
             } else {
@@ -1026,8 +1027,8 @@ impl Packages {
 }
 
 /// Whether the dev server does Start's import check itself for the
-/// `startImportProtection` the template now holds (the `"error"` behavior,
-/// patterns Rust reads, a version it follows).
+/// `startImportProtection` the template now holds (patterns Rust reads, a
+/// version it follows).
 fn import_check_native(root: &Path, fields: &Map<String, Value>) -> bool {
     crate::import_protection::ImportProtection::native(root, fields.get("startImportProtection"))
         .is_some()
@@ -1949,8 +1950,8 @@ mod tests {
         assert_eq!(protection["client"]["files"], serde_json::Value::Null);
         assert_eq!(protection["client"]["specifiers"], serde_json::Value::Null);
         assert_eq!(
-            out["activePlugins"], 2,
-            "Start's import check under \"mock\" is a host's: its two plugins"
+            out["activePlugins"], 0,
+            "Start's import check under \"mock\" is the dev server's own"
         );
         assert_eq!(out["sourceTags"], serde_json::Value::Null);
         assert_eq!(out["reactRefresh"], true);

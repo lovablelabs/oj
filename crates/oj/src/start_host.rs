@@ -35,7 +35,7 @@ use oj_js::HostModuleType;
 use oj_js::HostResolved;
 use oj_js::JsEngine;
 use oj_js::ModuleHost;
-use oj_server::import_protection::{self, Before, ImportProtection, Side};
+use oj_server::import_protection::{self, After, Before, ImportProtection, Side};
 use oj_server::SsrBridge;
 use oj_server::StartResolution;
 
@@ -763,25 +763,50 @@ impl StartHost {
             return own(id);
         }
         let enforced = self.bridge.pre_hooks_see(&from, spec);
+        // A "mock" verdict stands for every import Vite's import analysis
+        // resolves through the plugins, as Start warns about a relative
+        // import of a denied file; a throw fails only what the pre hooks see.
+        let analyzed = enforced || self.bridge.import_analyzed(&from, spec);
         // The wording a throwing resolveId hook fails an import with.
         let denied = |message: String| {
             format!(
                 "resolveId of {spec} from {from} failed: Error: [plugin:tanstack-start-core:import-protection] {message}"
             )
         };
+        let warn = crate::start_bundle::import_protection::warn;
         match ip.before_resolve(Side::Server, &from, spec) {
             Before::Virtual(id) => own(id),
             Before::Denied(message) if enforced => Err(denied(message)),
-            Before::Pass | Before::Denied(_) => self.resolve_unchecked(from, spec).await,
-            Before::Check => {
-                let resolved = self.resolve_unchecked(from.clone(), spec).await?;
-                if let Some(file) = resolved.as_ref().and_then(resolved_file) {
-                    let checked = ip.after_resolve(Side::Server, &from, spec, &file);
-                    if enforced {
-                        checked.map_err(denied)?;
-                    }
+            Before::Mocked(mocked) if analyzed => {
+                warn(&mocked.warnings);
+                match mocked.id {
+                    Some(id) => own(id),
+                    None => self.resolve_unchecked(from, spec).await,
                 }
-                Ok(resolved)
+            }
+            Before::Pass | Before::Denied(_) | Before::Mocked(_) => {
+                self.resolve_unchecked(from, spec).await
+            }
+            Before::Check => {
+                let resolved = self.resolve_unchecked(from.clone(), spec).await;
+                let file = resolved
+                    .as_ref()
+                    .ok()
+                    .and_then(|resolved| resolved.as_ref().and_then(resolved_file));
+                let checked = ip.after_resolve(Side::Server, &from, spec, file.as_deref());
+                match checked {
+                    Ok(After::Keep) => resolved,
+                    Ok(After::Mocked(mocked)) if analyzed => {
+                        warn(&mocked.warnings);
+                        match mocked.id {
+                            Some(id) => own(id),
+                            None => resolved,
+                        }
+                    }
+                    Ok(After::Mocked(_)) => resolved,
+                    Err(message) if enforced => Err(denied(message)),
+                    Err(_) => resolved,
+                }
             }
         }
     }

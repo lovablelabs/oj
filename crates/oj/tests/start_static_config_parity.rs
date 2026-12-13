@@ -840,11 +840,11 @@ fn a_plain_tanstack_start_config_reads_equal_to_the_engine_evaluation() {
                   dedupe: [\"react\", \"react-dom\", \"@tanstack/react-query\"],\n  },\n  \
                   logLevel: \"warn\",\n}));\n";
     // The engine counts the plugins a host would run; the reader says what
-    // the dev server leaves to one: nothing, or Start's import check under
-    // its default `"mock"` (two plugins of Start's package).
+    // the dev server leaves to one: nothing, under either import protection
+    // behavior.
     for (name, config, active, reader) in [
-        ("bare", bare, 26, 2),
-        ("listed", listed, 30, 2),
+        ("bare", bare, 26, 0),
+        ("listed", listed, 30, 0),
         ("valued", valued, 26, 0),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -987,8 +987,8 @@ fn a_plain_config_reads_equal_on_the_other_installed_toolchains() {
         assert_eq!(read, evaluated, "on {name}");
         assert_eq!(
             (count, define),
-            (2, serde_json::Value::Null),
-            "on {name}: Start's import check under \"mock\" is a host's"
+            (0, serde_json::Value::Null),
+            "on {name}: no host under Start's default \"mock\""
         );
         ran += 1;
     }

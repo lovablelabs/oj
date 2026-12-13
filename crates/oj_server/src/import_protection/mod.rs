@@ -10,10 +10,19 @@
 //! violation is reported.
 //!
 //! It stands in for the plugin only where [`ImportProtection::native`] says
-//! so: a dev server whose `importProtection.behavior` is `"error"` in dev,
-//! with no `onViolation` callback and only patterns Rust reads the way
-//! picomatch and JS regular expressions do. Anywhere else (a build, the
-//! `"mock"` behavior) the plugin runs in the plugin host as before.
+//! so: a dev server, under either dev behavior (`"error"` fails the import
+//! with the violation; `"mock"`, Start's default, warns once and resolves
+//! the import to a mock), with no `onViolation` callback and only patterns
+//! Rust reads the way picomatch and JS regular expressions do. Anywhere else
+//! (a build, a plugin core it was not checked against) the plugin runs in
+//! the plugin host as before.
+//!
+//! Start defers a `"mock"` violation until the importer is reachable from
+//! an entry through imports its compiler kept, because Vite resolves
+//! imports ahead of that compile (its dependency scan, the server-function
+//! lookups). oj's bundle and server render resolve the imports of the
+//! compiled modules they load, so a violation they see is one Start would
+//! confirm, and it is reported where it is seen.
 
 mod mock;
 mod report;
@@ -200,6 +209,25 @@ enum MockAccess {
     Off,
 }
 
+/// Start's dev `behavior`: what a violation does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Behavior {
+    /// The import fails with the violation.
+    Error,
+    /// The import is warned about once and resolves to a mock.
+    Mock,
+}
+
+/// A violation under `behavior: "mock"`: the import resolves to `id` (keeps
+/// its own resolution when None), and `warnings` are the messages Start's
+/// plugin warns with, those seen for the first time (a violation is reported
+/// once for its importer, specifier and resolution).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Mocked {
+    pub id: Option<String>,
+    pub warnings: Vec<String>,
+}
+
 /// What [`ImportProtection::before_resolve`] says about an import.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Before {
@@ -212,6 +240,18 @@ pub enum Before {
     Virtual(String),
     /// A violation, as the message Start's plugin throws.
     Denied(String),
+    /// A marker import on the other side under `behavior: "mock"`: the
+    /// marker module, warned about.
+    Mocked(Mocked),
+}
+
+/// What [`ImportProtection::after_resolve`] says about a resolved import.
+#[derive(Debug, PartialEq, Eq)]
+pub enum After {
+    /// No violation: the resolution stands.
+    Keep,
+    /// A violation under `behavior: "mock"`.
+    Mocked(Mocked),
 }
 
 #[derive(Debug, Default)]
@@ -252,6 +292,8 @@ struct State {
     /// The marker each file imported, shared by both sides.
     markers: HashMap<String, Side>,
     graphs: [Graph; 2],
+    /// The violations reported, by Start's dedupe key.
+    seen: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -264,6 +306,7 @@ pub struct ImportProtection {
     ignore_importers: Vec<Pattern>,
     max_trace_depth: usize,
     mock_access: MockAccess,
+    behavior: Behavior,
     state: Mutex<State>,
 }
 
@@ -298,9 +341,11 @@ impl ImportProtection {
         if flag("enabled") != Some(true) || flag("onViolation") != Some(false) {
             return None;
         }
-        if o.get("devBehavior").and_then(Value::as_str) != Some("error") {
-            return None;
-        }
+        let behavior = match o.get("devBehavior").and_then(Value::as_str)? {
+            "error" => Behavior::Error,
+            "mock" => Behavior::Mock,
+            _ => return None,
+        };
         let mock_access = match o.get("mockAccess").and_then(Value::as_str)? {
             "error" => MockAccess::Error,
             "warn" => MockAccess::Warn,
@@ -362,6 +407,7 @@ impl ImportProtection {
                 .and_then(Value::as_u64)
                 .map_or(20, |n| n as usize),
             mock_access,
+            behavior,
             state: Mutex::new(state),
         }))
     }
@@ -410,6 +456,7 @@ impl ImportProtection {
                 ));
             }
             state.markers.insert(importer.clone(), marker);
+            let id = format!("\0{MARKER_PREFIX}{}-only", marker.name());
             if marker != side {
                 let violation = report::Violation {
                     side,
@@ -418,13 +465,43 @@ impl ImportProtection {
                     specifier: source,
                     resolved: None,
                 };
-                return Before::Denied(report::message(
-                    self,
-                    &state.graphs[side.index()],
-                    &violation,
-                ));
+                if self.behavior == Behavior::Error {
+                    return Before::Denied(report::message(
+                        self,
+                        &state.graphs[side.index()],
+                        &violation,
+                    ));
+                }
+                let mut warnings = Vec::new();
+                warnings.extend(self.warn(&mut state, &violation));
+                // Start's retro-marker pass: the importers that reached this
+                // file before its marker was read are violations too, with
+                // the file as they resolved it (an importer outside the
+                // rules' scope is not checked).
+                let importers = state.graphs[side.index()]
+                    .reverse
+                    .get(&importer)
+                    .cloned()
+                    .unwrap_or_default();
+                for (file, specifier) in importers {
+                    if specifier.is_empty() || !self.in_scope(&file) {
+                        continue;
+                    }
+                    let violation = report::Violation {
+                        side,
+                        kind: report::Kind::Marker,
+                        importer: &file,
+                        specifier: &specifier,
+                        resolved: Some(&importer),
+                    };
+                    warnings.extend(self.warn(&mut state, &violation));
+                }
+                return Before::Mocked(Mocked {
+                    id: Some(id),
+                    warnings,
+                });
             }
-            return Before::Virtual(format!("\0{MARKER_PREFIX}{}-only", marker.name()));
+            return Before::Virtual(id);
         }
         if !self.in_scope(&importer) {
             return Before::Pass;
@@ -437,6 +514,11 @@ impl ImportProtection {
             let mut state = self.state();
             let graph = &mut state.graphs[side.index()];
             graph.add_edge(source, &importer, source);
+            if self.behavior == Behavior::Mock {
+                // The mock's warning names what the specifier resolves to:
+                // after_resolve, with the resolution.
+                return Before::Check;
+            }
             let violation = report::Violation {
                 side,
                 kind: report::Kind::Specifier(pattern.text()),
@@ -450,32 +532,58 @@ impl ImportProtection {
     }
 
     /// The rest of Start's resolveId, for an import [`Before::Check`] was
-    /// answered for and `resolved` is the module of: denied files, and
-    /// modules a marker restricts to the other side. The violation is the
-    /// message Start's plugin throws.
+    /// answered for and `resolved` is the module of (None when nothing
+    /// resolves it): denied specifiers under `"mock"`, denied files, and
+    /// modules a marker restricts to the other side. Under `"error"` the
+    /// violation is the message Start's plugin throws. Under `"mock"` a
+    /// denied specifier or a marked module resolves to a mock-edge module
+    /// (the mock, exporting the names the importer takes from the source),
+    /// and a denied file keeps its resolution, its own transform being the
+    /// mock ([`self_denial`](Self::self_denial)).
     pub fn after_resolve(
         &self,
         side: Side,
         importer: &str,
         source: &str,
-        resolved: &str,
-    ) -> Result<(), String> {
+        resolved: Option<&str>,
+    ) -> Result<After, String> {
         let importer = normalize_id(importer);
-        let resolved = self.canonical(resolved);
         let mut state = self.state();
-        state.graphs[side.index()].add_edge(&resolved, &importer, source);
         let rules = &self.rules[side.index()];
+        if self.behavior == Behavior::Mock {
+            if let Some(pattern) = rules.specifiers.iter().find(|p| p.is_match(source)) {
+                let resolved = resolved.map(|r| self.canonical(r));
+                let violation = report::Violation {
+                    side,
+                    kind: report::Kind::Specifier(pattern.text()),
+                    importer: &importer,
+                    specifier: source,
+                    resolved: resolved.as_deref(),
+                };
+                let warnings = self.warn(&mut state, &violation).into_iter().collect();
+                return Ok(After::Mocked(Mocked {
+                    id: Some(self.edge(side, &importer, source)),
+                    warnings,
+                }));
+            }
+        }
+        let Some(resolved) = resolved else {
+            return Ok(After::Keep);
+        };
+        let resolved = self.canonical(resolved);
+        state.graphs[side.index()].add_edge(&resolved, &importer, source);
         let relative = self.relative(&resolved);
         if rules.exclude_files.iter().any(|p| p.is_match(relative)) {
-            return Ok(());
+            return Ok(After::Keep);
         }
         let kind = match rules.files.iter().find(|p| p.is_match(relative)) {
             Some(pattern) => report::Kind::File(pattern.text()),
             None if state.markers.get(&resolved).is_some_and(|m| *m != side) => {
                 report::Kind::Marker
             }
-            None => return Ok(()),
+            None => return Ok(After::Keep),
         };
+        let marked = matches!(kind, report::Kind::Marker);
         let violation = report::Violation {
             side,
             kind,
@@ -483,11 +591,49 @@ impl ImportProtection {
             specifier: source,
             resolved: Some(&resolved),
         };
-        Err(report::message(
-            self,
-            &state.graphs[side.index()],
-            &violation,
-        ))
+        if self.behavior == Behavior::Error {
+            return Err(report::message(
+                self,
+                &state.graphs[side.index()],
+                &violation,
+            ));
+        }
+        let warnings = self.warn(&mut state, &violation).into_iter().collect();
+        Ok(After::Mocked(Mocked {
+            id: marked.then(|| self.edge(side, &importer, source)),
+            warnings,
+        }))
+    }
+
+    /// A violation's message, the first time it is seen: Start reports a
+    /// violation once for its importer, specifier and resolution (its
+    /// `log: "once"` default).
+    fn warn(&self, state: &mut State, violation: &report::Violation<'_>) -> Option<String> {
+        let key = format!(
+            "{}:{}:{}:{}",
+            violation.kind.name(),
+            violation.importer,
+            violation.specifier,
+            violation.resolved.unwrap_or("")
+        );
+        if state.seen.contains(&key) {
+            return None;
+        }
+        let message = report::message(self, &state.graphs[violation.side.index()], violation);
+        state.seen.insert(key);
+        Some(message)
+    }
+
+    /// The mock-edge module a denied import of `source` from `importer`
+    /// resolves to under `"mock"`: the mock, exporting the names the
+    /// importer takes from the source (read off the importer's file), so the
+    /// importer links. Start's `resolveExportsForDeniedSpecifier` and
+    /// `makeMockEdgeModuleId`.
+    fn edge(&self, side: Side, importer: &str, source: &str) -> String {
+        let code = std::fs::read_to_string(importer).unwrap_or_default();
+        let names = report::imported_names(&code, Path::new(importer), source);
+        let runtime = mock::runtime_id(side, importer, source, self.mock_access);
+        format!("\0{}", mock::edge_id(&names, &runtime))
     }
 
     /// Whether `id` is a file the rules deny to `side` and import
@@ -539,6 +685,15 @@ impl ImportProtection {
         }
         normalize(&format!("{}/{id}", self.root))
     }
+}
+
+/// Prints a violation's warning as Vite logs a plugin's `this.warn`: the
+/// message, then the plugin's name.
+pub fn print_warning(message: &str) {
+    eprintln!(
+        "{} warning: {message}\n  Plugin: tanstack-start-core:import-protection",
+        crate::ui::oj_brand()
+    );
 }
 
 /// Start's `resolveEntry`: the file `name` is in `src_dir`, as written or

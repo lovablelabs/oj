@@ -195,11 +195,10 @@ fn a_sandbox_serves_its_supabase_values_to_server_modules_with_no_host() {
 }
 
 /// A plain `tanstackStart()` config on the same install: the Rust reader
-/// reads it too, so no engine evaluates the config. With Start's import
-/// protection hardened as the package hardens it (`behavior: "error"`) the
-/// dev server boots with no plugin host; under Start's default (`"mock"`,
-/// a behavior only Start's plugin has) the host loads Start's plugin
-/// package for its import protection, as before.
+/// reads it too, so no engine evaluates the config, and the dev server boots
+/// with no plugin host under either import protection behavior: hardened as
+/// the package hardens it (`behavior: "error"`), or Start's default
+/// (`"mock"`), under which a denied import is warned about and mocked.
 #[test]
 fn a_plain_tanstack_start_config_boots_on_the_rust_reader() {
     let Some(root) = config_package_app("no-host-plain") else {
@@ -243,24 +242,149 @@ fn a_plain_tanstack_start_config_boots_on_the_rust_reader() {
     assert_no_host(&server);
     drop(server);
 
+    // Start's default: a denied import in a route is warned about once, as
+    // Start's plugin warns, and the page renders with the mock in its place.
     config("");
+    std::fs::write(
+        root.join("src/lib/secret.server.ts"),
+        "export const token = \"s3cret\";\nexport const readToken = () => token;\n",
+    )
+    .unwrap();
+    index_route(
+        &root,
+        "import { greeting } from \"@/lib/greeting\";\nimport { token, readToken } from \"../lib/secret.server\";\nimport { getRequestHeaders } from \"@tanstack/react-start/server\";\nimport * as server from \"@tanstack/react-start/server\";",
+        "",
+        "return <main id=\"fixture-home\">{greeting} <span id=\"fixture-probe\">{token} {readToken()} {typeof getRequestHeaders} {typeof server.getRequestHeader}</span></main>;",
+    );
     let server = Server::oj_dev_with(&root, &[("DEBUG", "oj:boot")]);
     let (status, html) = server.request("GET", "/", &[]);
     assert_eq!(status, 200, "{html}\n{}", server.output());
     assert!(html.contains("hello through the alias"), "{html}");
+    // The server render imports both as it may.
+    assert!(
+        html.replace("<!-- -->", "")
+            .contains("<span id=\"fixture-probe\">s3cret s3cret function function</span>"),
+        "{html}"
+    );
+    assert_no_host(&server);
     let out = server.output();
-    assert!(
-        out.contains("vite-extract static (no engine)"),
-        "the config was not read in Rust:\n{out}"
+    let warning =
+        "warning: \n[import-protection] Import denied in client environment\n\n  Denied by ";
+    assert_eq!(
+        out.matches(warning).count(),
+        2,
+        "one warning for the file, one for the specifier:\n{out}"
     );
     assert!(
-        out.contains("tanstack-start-core:import-protection[pre]"),
-        "the host runs Start's import protection under \"mock\":\n{out}"
+        out.contains("  Denied by file pattern: **/*.server.*\n  Importer: src/routes/index.tsx:"),
+        "{out}"
     );
     assert!(
-        !out.contains("none active; served natively"),
-        "a host is needed under \"mock\":\n{out}"
+        out.contains("  Denied by specifier pattern: @tanstack/react-start/server\n  Importer: src/routes/index.tsx:"),
+        "{out}"
     );
+    assert!(
+        out.contains("\n  Plugin: tanstack-start-core:import-protection\n"),
+        "{out}"
+    );
+    // The client bundle carries the mocks: the file's own exports, and the
+    // names the route takes from the specifier.
+    let bundle = served_client_bundle(&server);
+    // A name the route takes from a mock is bound off the mock's default,
+    // however the bundle spells the module (a chunk, or a patch a hot bundle
+    // serves lazily).
+    let bound = |name: &str| {
+        bundle.lines().any(|line| {
+            line.trim_start().starts_with(&format!("const {name} = "))
+                && line.trim_end().ends_with(&format!(".{name};"))
+        })
+    };
+    for name in [
+        "token",
+        "readToken",
+        "getRequestHeader",
+        "getRequestHeaders",
+    ] {
+        assert!(
+            bound(name),
+            "{name} is not bound off a mock in the client bundle ({} bytes)",
+            bundle.len()
+        );
+    }
+    // The runtime that reports a use of either, with the import it is for.
+    for needle in [
+        "function __createMock(name)",
+        "\"specifier\": \"src/lib/secret.server.ts\"",
+        "\"specifier\": \"@tanstack/react-start/server\"",
+    ] {
+        assert!(
+            bundle.contains(needle),
+            "{needle:?} is not in the client bundle ({} bytes)",
+            bundle.len()
+        );
+    }
     drop(server);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The client bundle the dev server serves: the entry and every chunk it
+/// names, and the modules behind its `import()`s (a hot bundle asks the dev
+/// server for those by proxy id).
+fn served_client_bundle(dev: &Server) -> String {
+    let (status, entry) = dev.request("GET", "/@oj-start/client-entry.js", &[]);
+    assert_eq!(status, 200, "the client entry\n{}", dev.output());
+    let mut text = entry.clone();
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = vec![entry];
+    while let Some(code) = queue.pop() {
+        for chunk in code
+            .split(['"', '\''])
+            .filter_map(|s| s.strip_prefix("./").or_else(|| s.strip_prefix("../")))
+            .filter(|s| s.ends_with(".js"))
+        {
+            if seen.insert(chunk.to_string()) {
+                let (_, code) = dev.request("GET", &format!("/@oj-start/{chunk}"), &[]);
+                text.push_str(&code);
+                queue.push(code);
+            }
+        }
+        for proxy in lazy_proxies(&code) {
+            if seen.insert(proxy.clone()) {
+                let path = format!(
+                    "/@oj-start/hmr/lazy?id={}&clientId=test",
+                    percent_encode(&proxy)
+                );
+                let (status, code) = dev.request("GET", &path, &[]);
+                assert_eq!(status, 200, "the module behind {proxy}\n{}", dev.output());
+                text.push_str(&code);
+                queue.push(code);
+            }
+        }
+    }
+    text
+}
+
+/// The proxy ids of the `import()`s in `code`, as a hot bundle renders them:
+/// `requestLazy("<module>", "<proxy id>")`.
+fn lazy_proxies(code: &str) -> Vec<String> {
+    code.split("requestLazy(")
+        .skip(1)
+        .filter_map(|call| {
+            let args = call.split_once(')')?.0;
+            let (_, proxy) = args.split_once(", ")?;
+            let end = proxy.rfind('"')?;
+            serde_json::from_str::<String>(&proxy[..=end]).ok()
+        })
+        .collect()
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }

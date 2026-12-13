@@ -62,9 +62,12 @@ impl App {
     fn import(&self, side: Side, from: &str, source: &str, to: &str) -> Result<(), String> {
         let from = self.path(from);
         match self.ip.before_resolve(side, &from, source) {
-            Before::Pass | Before::Virtual(_) => Ok(()),
+            Before::Pass | Before::Virtual(_) | Before::Mocked(_) => Ok(()),
             Before::Denied(message) => Err(message),
-            Before::Check => self.ip.after_resolve(side, &from, source, &self.path(to)),
+            Before::Check => self
+                .ip
+                .after_resolve(side, &from, source, Some(&self.path(to)))
+                .map(|_| ()),
         }
     }
 }
@@ -336,7 +339,8 @@ fn only_what_rust_reads_as_start_does_runs_natively() {
     assert!(!native(&|o| o["version"] = "1.173.0".into()));
     assert!(!native(&|o| o["version"] = Value::Null));
     assert!(native(&|o| o["version"] = "1.172.0".into()));
-    assert!(!native(&|o| o["devBehavior"] = "mock".into()));
+    assert!(native(&|o| o["devBehavior"] = "mock".into()));
+    assert!(!native(&|o| o["devBehavior"] = "warn".into()));
     assert!(!native(&|o| o["onViolation"] = true.into()));
     assert!(!native(&|o| o["enabled"] = false.into()));
     // An extglob, which globset has no spelling for.
@@ -447,4 +451,264 @@ fn a_pattern_ending_in_a_globstar_matches_its_prefix_as_picomatch_does() {
     assert!(pattern.is_match("drizzle-orm"));
     assert!(pattern.is_match("drizzle-orm/pg-core"));
     assert!(!pattern.is_match("drizzle-orm-extra"));
+}
+
+/// Start's own defaults: `"mock"` in dev, `**/*.server.*` and
+/// `@tanstack/react-start/server` denied to the client.
+fn start_defaults() -> Value {
+    let mut options = lovable_options();
+    options["devBehavior"] = "mock".into();
+    options["client"]["specifiers"] = Value::Null;
+    options["client"]["files"] = Value::Null;
+    options
+}
+
+fn mock_app(files: &[(&str, &str)]) -> App {
+    app_with(&start_defaults(), files)
+}
+
+/// The exports and runtime id a mock-edge module id carries.
+fn edge_payload(id: &str) -> Value {
+    use base64::Engine;
+    let encoded = id
+        .trim_start_matches('\0')
+        .strip_prefix("tanstack-start-import-protection:mock-edge:")
+        .unwrap_or_else(|| panic!("not a mock edge: {id}"));
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[test]
+fn under_mock_a_denied_specifier_is_a_mock_edge_warned_about_once() {
+    let app = mock_app(&[
+        ("src/router.tsx", ROUTER),
+        ("src/routeTree.gen.ts", ROUTE_TREE),
+        (
+            "src/routes/index.tsx",
+            "import { getRequestHeaders } from \"@tanstack/react-start/server\";\nimport * as server from \"@tanstack/react-start/server\";\n\nexport function Index() {\n  return <p>{typeof getRequestHeaders} {typeof server.getRequestHeader} {server[\"get-cookie\"]}</p>;\n}\n",
+        ),
+    ]);
+    let client = Side::Client;
+    app.import(
+        client,
+        "src/router.tsx",
+        "./routeTree.gen",
+        "src/routeTree.gen.ts",
+    )
+    .unwrap();
+    app.import(
+        client,
+        "src/routeTree.gen.ts",
+        "./routes/index",
+        "src/routes/index.tsx",
+    )
+    .unwrap();
+    let index = app.path("src/routes/index.tsx");
+    let spec = "@tanstack/react-start/server";
+    // The warning names what the specifier resolves to: the check waits.
+    assert_eq!(app.ip.before_resolve(client, &index, spec), Before::Check);
+    let resolved = app.path("node_modules/@tanstack/react-start/dist/esm/server.js");
+    let After::Mocked(mocked) = app
+        .ip
+        .after_resolve(client, &index, spec, Some(&resolved))
+        .unwrap()
+    else {
+        panic!("not mocked");
+    };
+    let id = mocked.id.expect("a mock edge");
+    let payload = edge_payload(&id);
+    assert_eq!(
+        payload["exports"],
+        serde_json::json!(["get-cookie", "getRequestHeader", "getRequestHeaders"])
+    );
+    let runtime = payload["runtimeId"].as_str().unwrap().to_string();
+    assert!(
+        runtime.starts_with("tanstack-start-import-protection:mock-runtime:"),
+        "{runtime}"
+    );
+    assert_eq!(mocked.warnings.len(), 1, "{:?}", mocked.warnings);
+    let warning = &mocked.warnings[0];
+    assert!(
+        warning.starts_with("\n[import-protection] Import denied in client environment\n\n  Denied by specifier pattern: @tanstack/react-start/server\n  Importer: src/routes/index.tsx:"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("\n  Import: \"@tanstack/react-start/server\"\n  Resolved: node_modules/@tanstack/react-start/dist/esm/server.js\n\n  Trace:\n    1. src/router.tsx:3:28 (entry) (import \"./routeTree.gen\")\n"),
+        "{warning}"
+    );
+    // The edge loads as the mock with the importer's names, from the
+    // runtime that reports each use of this import.
+    let code = load_virtual(&resolve_virtual(&id).unwrap()).unwrap();
+    assert_eq!(
+        code,
+        format!(
+            "import mock from {};\nconst __tss_str_0 = mock[\"get-cookie\"];\nexport const getRequestHeader = mock.getRequestHeader;\nexport const getRequestHeaders = mock.getRequestHeaders;\nexport {{ __tss_str_0 as \"get-cookie\" }};\nexport default mock;\n",
+            Value::String(runtime.clone())
+        )
+    );
+    let runtime_code = load_virtual(&resolve_virtual(&runtime).unwrap()).unwrap();
+    assert!(
+        runtime_code.contains(&format!("\"importer\":{}", Value::String(index.clone()))),
+        "{runtime_code}"
+    );
+    assert!(runtime_code.contains("\"specifier\":\"@tanstack/react-start/server\""));
+    // Reported once.
+    let After::Mocked(again) = app
+        .ip
+        .after_resolve(client, &index, spec, Some(&resolved))
+        .unwrap()
+    else {
+        panic!("not mocked");
+    };
+    assert_eq!(again.id, Some(id));
+    assert!(again.warnings.is_empty(), "{:?}", again.warnings);
+    // With nothing resolving the specifier, mocked all the same.
+    let After::Mocked(unresolved) = app.ip.after_resolve(client, &index, spec, None).unwrap()
+    else {
+        panic!("not mocked");
+    };
+    assert!(unresolved.id.is_some());
+    assert_eq!(unresolved.warnings.len(), 1);
+    assert!(!unresolved.warnings[0].contains("  Resolved:"));
+    // The server imports it as it may.
+    assert_eq!(
+        app.ip.before_resolve(Side::Server, &index, spec),
+        Before::Check
+    );
+    assert_eq!(
+        app.ip
+            .after_resolve(Side::Server, &index, spec, Some(&resolved))
+            .unwrap(),
+        After::Keep
+    );
+}
+
+#[test]
+fn under_mock_a_denied_file_keeps_its_resolution_and_its_transform_is_the_mock() {
+    let app = mock_app(&[
+        (
+            "src/routes/index.tsx",
+            "import { token } from \"../secret.server\";\n\nexport const Index = () => <p>{token}</p>;\n",
+        ),
+        ("src/secret.server.ts", "export const token = \"s3cret\";\n"),
+    ]);
+    let client = Side::Client;
+    let index = app.path("src/routes/index.tsx");
+    let secret = app.path("src/secret.server.ts");
+    assert_eq!(
+        app.ip.before_resolve(client, &index, "../secret.server"),
+        Before::Check
+    );
+    let After::Mocked(mocked) = app
+        .ip
+        .after_resolve(client, &index, "../secret.server", Some(&secret))
+        .unwrap()
+    else {
+        panic!("not mocked");
+    };
+    assert_eq!(mocked.id, None);
+    assert_eq!(mocked.warnings.len(), 1);
+    assert!(
+        mocked.warnings[0].contains("\n  Denied by file pattern: **/*.server.*\n  Importer: src/routes/index.tsx:3:32\n  Import: \"../secret.server\"\n  Resolved: src/secret.server.ts\n"),
+        "{}",
+        mocked.warnings[0]
+    );
+    assert!(app.ip.denies(client, &secret));
+    let mock = app
+        .ip
+        .self_denial(client, &secret, "export const token = \"s3cret\";\n")
+        .unwrap();
+    assert!(
+        mock.contains("\nexport const token = mock.token;\n"),
+        "{mock}"
+    );
+    assert_eq!(
+        app.ip
+            .after_resolve(Side::Server, &index, "../secret.server", Some(&secret))
+            .unwrap(),
+        After::Keep
+    );
+}
+
+#[test]
+fn under_mock_a_wrong_side_marker_is_its_module_and_its_importers_are_warned() {
+    let app = mock_app(&[
+        ("src/a.ts", "import { db } from \"./db\";\ndb();\n"),
+        (
+            "src/db.ts",
+            "import \"@tanstack/react-start/server-only\";\nexport const db = () => 1;\n",
+        ),
+        (
+            "src/b.ts",
+            "import { db } from \"./db\";\nexport const n = db();\n",
+        ),
+    ]);
+    let client = Side::Client;
+    let marker = "@tanstack/react-start/server-only";
+    let a = app.path("src/a.ts");
+    let b = app.path("src/b.ts");
+    let db = app.path("src/db.ts");
+    // a reaches db before its marker is read: no violation yet.
+    assert_eq!(
+        app.ip.after_resolve(client, &a, "./db", Some(&db)).unwrap(),
+        After::Keep
+    );
+    let Before::Mocked(mocked) = app.ip.before_resolve(client, &db, marker) else {
+        panic!("not mocked");
+    };
+    assert_eq!(
+        mocked.id.as_deref(),
+        Some("\0tanstack-start-import-protection:marker:server-only")
+    );
+    assert_eq!(
+        load_virtual(mocked.id.as_deref().unwrap()).as_deref(),
+        Some("export {}")
+    );
+    // The marked file's own import, then (Start's retro-marker pass) the
+    // importer that reached it already, with the file as it resolved it.
+    assert_eq!(mocked.warnings.len(), 2, "{:?}", mocked.warnings);
+    assert!(
+        mocked.warnings[0].contains("\n  Denied by marker: module is restricted to the opposite environment\n  Importer: src/db.ts:1:9\n  Import: \"@tanstack/react-start/server-only\"\n"),
+        "{}",
+        mocked.warnings[0]
+    );
+    assert!(
+        mocked.warnings[1].contains("\n  Denied by marker: module is restricted to the opposite environment\n  Importer: src/a.ts:2:1\n  Import: \"./db\"\n  Resolved: src/db.ts\n"),
+        "{}",
+        mocked.warnings[1]
+    );
+    // An importer checked after the marker is read gets the mock edge.
+    let After::Mocked(edge) = app.ip.after_resolve(client, &b, "./db", Some(&db)).unwrap() else {
+        panic!("not mocked");
+    };
+    assert_eq!(
+        edge_payload(edge.id.as_deref().unwrap())["exports"],
+        serde_json::json!(["db"])
+    );
+    assert_eq!(edge.warnings.len(), 1);
+    // Both markers are still refused; the server reads its own with no
+    // violation.
+    assert!(matches!(
+        app.ip
+            .before_resolve(client, &db, "@tanstack/react-start/client-only"),
+        Before::Denied(_)
+    ));
+    assert!(matches!(
+        app.ip.before_resolve(Side::Server, &db, marker),
+        Before::Virtual(_)
+    ));
+}
+
+#[test]
+fn a_mock_edge_exports_the_names_the_importer_takes_from_the_source() {
+    let code = "import def, { a, type T, b as c } from \"./s\";\nimport * as ns from \"./s\";\nimport type { U } from \"./s\";\nimport { other } from \"./other\";\nexport { d, type V } from \"./s\";\nexport type { W } from \"./s\";\nconst x = def.e + ns.f + ns[\"g-h\"] + other.i + def.default;\nns.f.j;\n";
+    let path = Path::new("/app/src/x.ts");
+    assert_eq!(
+        report::imported_names(code, path, "./s"),
+        ["a", "b", "d", "e", "f", "g-h"]
+    );
+    assert_eq!(report::imported_names(code, path, "./other"), ["other"]);
+    assert!(report::imported_names("import {", path, "./s").is_empty());
 }
