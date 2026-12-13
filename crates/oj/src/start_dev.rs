@@ -3343,30 +3343,36 @@ fn generate_dev_route_tree(
     result
 }
 
-/// The installed `@tanstack/router-generator`'s version, found where the
-/// generate script's resolver finds the package: hoisted, or beside the
-/// router or start package that depends on it (pnpm's layout).
+/// The installed `@tanstack/router-generator`'s version: the copy the Start
+/// plugin loads (resolved down its import chain, react-start to
+/// start-plugin-core to router-plugin), else the hoisted copy the generate
+/// script's resolver would find.
 fn installed_router_generator_version(root: &Path) -> Option<String> {
-    let mut candidates = vec![root.join("node_modules/@tanstack/router-generator")];
-    for parent in ["@tanstack/react-router", "@tanstack/react-start"] {
-        if let Ok(real) = std::fs::canonicalize(root.join("node_modules").join(parent)) {
-            candidates.push(real.join("../router-generator"));
-            candidates.push(real.join("node_modules/@tanstack/router-generator"));
-        }
-    }
-    candidates.into_iter().find_map(|dir| {
+    let version = |dir: PathBuf| {
         let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
         let pkg: serde_json::Value = serde_json::from_str(&text).ok()?;
         pkg.get("version")?.as_str().map(String::from)
-    })
+    };
+    oj_server::plugins::start_router_generator(root)
+        .and_then(version)
+        .or_else(|| version(root.join("node_modules/@tanstack/router-generator")))
 }
 
+/// The router-generator 1.x minors whose output oj's generator writes: the
+/// port follows the package from 1.167, and was checked against 1.168's
+/// output last. A later minor gets the package's generator until the port
+/// is checked against it: run the crate's parity fixtures
+/// (`crates/oj_route_tree/tests/parity.rs`) over that version's checkout,
+/// port what changed, then raise the upper bound here and bump
+/// `ROUTE_TREE_GENERATOR_SHAPE`.
+const NATIVE_ROUTE_TREE_MINORS: std::ops::RangeInclusive<u64> = 167..=168;
+
 /// Whether oj's generator writes what this router-generator version's
-/// would: its output is the package's from 1.167 on.
+/// would.
 fn native_route_tree_version(version: &str) -> bool {
     let mut parts = version.split(['.', '-']).map(|p| p.parse::<u64>().ok());
     match (parts.next().flatten(), parts.next().flatten()) {
-        (Some(major), Some(minor)) => (major, minor) >= (1, 167),
+        (Some(1), Some(minor)) => NATIVE_ROUTE_TREE_MINORS.contains(&minor),
         _ => false,
     }
 }
@@ -3431,7 +3437,10 @@ fn native_route_tree_config(root: &Path, routes: &RoutePaths) -> Option<oj_route
     };
     if !native_route_tree_version(&version) {
         println!(
-            "  oj start: route tree by @tanstack/router-generator {version} (oj's generator follows 1.167 and later)"
+            "  oj start: route tree by @tanstack/router-generator {version} \
+             (oj's generator follows 1.{} through 1.{})",
+            NATIVE_ROUTE_TREE_MINORS.start(),
+            NATIVE_ROUTE_TREE_MINORS.end()
         );
         return None;
     }
@@ -3469,8 +3478,22 @@ fn native_route_tree_config(root: &Path, routes: &RoutePaths) -> Option<oj_route
     }
 }
 
+/// The generator's warnings as the console gets them: none under
+/// `disableLogging`, which silences the package's logger.
+fn native_route_tree_warnings<'a>(
+    output: &'a oj_route_tree::Output,
+    config: &oj_route_tree::Config,
+) -> &'a [String] {
+    if config.disable_logging {
+        &[]
+    } else {
+        &output.warnings
+    }
+}
+
 /// Runs oj's generator and writes what the generate script would: the route
-/// files whose `createFileRoute` call it brought in line, the tree (when it
+/// files whose `createFileRoute` call it brought in line (a failed run's
+/// too, as the package writes each before it fails), the tree (when it
 /// changed), the client's pruned tree and the routes manifest. The
 /// generator's own errors come back as `oj_route_tree::Error`.
 fn write_native_route_tree(
@@ -3479,8 +3502,6 @@ fn write_native_route_tree(
     client: &Path,
     manifest: &Path,
 ) -> anyhow::Result<()> {
-    let output = oj_route_tree::generate(&root.to_string_lossy(), config)?;
-    let client_tree = output.client_tree()?;
     let write = |path: &Path, text: &str| -> anyhow::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -3488,6 +3509,16 @@ fn write_native_route_tree(
         std::fs::write(path, text)
             .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))
     };
+    let output = match oj_route_tree::generate(&root.to_string_lossy(), config) {
+        Ok(output) => output,
+        Err(failure) => {
+            for (path, text) in &failure.route_files {
+                write(Path::new(path), text)?;
+            }
+            return Err(failure.error.into());
+        }
+    };
+    let client_tree = output.client_tree()?;
     for (path, text) in &output.route_files {
         write(Path::new(path), text)?;
     }
@@ -3497,7 +3528,7 @@ fn write_native_route_tree(
     }
     write(manifest, &output.manifest().to_string())?;
     write(client, &client_tree)?;
-    for warning in &output.warnings {
+    for warning in native_route_tree_warnings(&output, config) {
         eprintln!("{warning}");
     }
     let skipped = output.skipped_no_route.len();
@@ -10540,11 +10571,15 @@ mod native_route_tree_tests {
     use super::*;
 
     #[test]
-    fn the_native_generator_takes_router_generator_1_167_and_later() {
+    fn the_native_generator_takes_the_router_generator_minors_it_was_checked_against() {
         assert!(native_route_tree_version("1.167.41"));
         assert!(native_route_tree_version("1.168.43"));
-        assert!(native_route_tree_version("1.170.0-alpha.1"));
-        assert!(native_route_tree_version("2.0.0"));
+        assert!(
+            !native_route_tree_version("1.169.0"),
+            "past the checked minors"
+        );
+        assert!(!native_route_tree_version("1.170.0-alpha.1"));
+        assert!(!native_route_tree_version("2.0.0"));
         assert!(!native_route_tree_version("1.166.9"));
         assert!(!native_route_tree_version("1.99.0"));
         assert!(!native_route_tree_version("next"));
@@ -10657,6 +10692,102 @@ mod native_route_tree_tests {
             native_route_tree_config(&root, &r).is_none(),
             "an older generator keeps the package's"
         );
+        std::fs::write(
+            root.join("node_modules/@tanstack/router-generator/package.json"),
+            r#"{"name":"@tanstack/router-generator","version":"1.169.0"}"#,
+        )
+        .unwrap();
+        assert!(
+            native_route_tree_config(&root, &r).is_none(),
+            "a generator past the checked minors keeps the package's"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The version that counts is the copy the Start plugin loads, down its
+    /// import chain, not a hoisted copy of another version.
+    #[test]
+    fn the_generator_version_is_read_down_the_start_chain() {
+        let root = std::env::temp_dir().join(format!("oj-native-rtv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pkg = |dir: &Path, name: &str, version: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("package.json"),
+                format!(r#"{{"name":"{name}","version":"{version}"}}"#),
+            )
+            .unwrap();
+        };
+        let nm = root.join("node_modules/@tanstack");
+        pkg(
+            &nm.join("router-generator"),
+            "@tanstack/router-generator",
+            "1.165.0",
+        );
+        assert_eq!(
+            installed_router_generator_version(&root).as_deref(),
+            Some("1.165.0"),
+            "the hoisted copy when there is no chain"
+        );
+        let react_start = nm.join("react-start");
+        pkg(&react_start, "@tanstack/react-start", "1.168.61");
+        let core = react_start.join("node_modules/@tanstack/start-plugin-core");
+        pkg(&core, "@tanstack/start-plugin-core", "1.171.50");
+        let plugin = core.join("node_modules/@tanstack/router-plugin");
+        pkg(&plugin, "@tanstack/router-plugin", "1.168.43");
+        pkg(
+            &plugin.join("node_modules/@tanstack/router-generator"),
+            "@tanstack/router-generator",
+            "1.168.0",
+        );
+        assert_eq!(
+            installed_router_generator_version(&root).as_deref(),
+            Some("1.168.0"),
+            "the chain's copy over the hoisted one"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `disableLogging` silences the generator's warnings (a deprecated
+    /// `.component.tsx` piece here), as it does the package's logger.
+    #[test]
+    fn disable_logging_keeps_the_generator_warnings_quiet() {
+        let root = std::env::temp_dir().join(format!("oj-native-rtq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let routes = root.join("src/routes");
+        std::fs::create_dir_all(&routes).unwrap();
+        std::fs::write(
+            routes.join("__root.tsx"),
+            "import { createRootRoute } from '@tanstack/react-router'\n\
+             export const Route = createRootRoute({})\n",
+        )
+        .unwrap();
+        std::fs::write(
+            routes.join("foo.tsx"),
+            "import { createFileRoute } from '@tanstack/react-router'\n\
+             export const Route = createFileRoute('/foo')({})\n",
+        )
+        .unwrap();
+        std::fs::write(
+            routes.join("foo.component.tsx"),
+            "export const component = () => null\n",
+        )
+        .unwrap();
+        let load = |disable: bool| {
+            let mut inline = serde_json::Map::new();
+            inline.insert("disableLogging".into(), serde_json::Value::Bool(disable));
+            oj_route_tree::Config::load(&inline, &root.to_string_lossy()).unwrap()
+        };
+        let config = load(false);
+        let output = oj_route_tree::generate(&root.to_string_lossy(), &config).unwrap();
+        assert!(
+            native_route_tree_warnings(&output, &config)
+                .iter()
+                .any(|w| w.contains("deprecated")),
+            "{:?}",
+            output.warnings
+        );
+        assert!(native_route_tree_warnings(&output, &load(true)).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -69,6 +69,9 @@ pub struct Config {
     pub add_extensions: AddExtensions,
     pub enable_route_tree_formatting: bool,
     pub import_routes_using_absolute_paths: bool,
+    /// `disableLogging`: the package's logger says nothing; the warnings a
+    /// run collects are then the caller's to keep quiet.
+    pub disable_logging: bool,
 }
 
 pub const DEFAULT_HEADER: [&str; 3] = [
@@ -249,6 +252,7 @@ impl Config {
                 .unwrap_or(true),
             import_routes_using_absolute_paths: take_bool(m, "importRoutesUsingAbsolutePaths")?
                 .unwrap_or(false),
+            disable_logging: take_bool(m, "disableLogging")?.unwrap_or(false),
         };
         config.validate()?;
         Ok(config)
@@ -282,6 +286,11 @@ pub fn escape_regex(s: &str) -> String {
 
 /// A JS regular expression's flags as a Rust inline flag group; `g` and `y`
 /// are dropped as the generator drops them, `u` means nothing here.
+///
+/// `i` folds case by Unicode's simple folding where JS (without `u`) folds
+/// by `toUpperCase` per code unit: the two agree on every letter but the
+/// few whose upper case is ASCII (`\u{17F}`, `\u{212A}`), which JS leaves
+/// unmatched; ASCII-only folding would miss every non-ASCII letter instead.
 fn rust_flags(flags: &str) -> Result<String> {
     let mut out = String::new();
     for f in flags.chars() {
@@ -300,8 +309,71 @@ fn rust_flags(flags: &str) -> Result<String> {
     })
 }
 
+/// JS's `\s` (the same with or without `u`): WhiteSpace and LineTerminator.
+const JS_SPACE: &str =
+    "\\t\\n\\x0B\\x0C\\r \\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF";
+
+/// A JS pattern (the generator compiles its patterns without the `u` flag)
+/// as the regex crate reads it: `\d`, `\w` and `\b` are ASCII in JS where
+/// the crate's are Unicode, `\s` is JS's own list, and inside a class `[`
+/// is a literal in JS where the crate opens a nested class. What the crate
+/// cannot say the same way (`\B`, a lookaround, a backreference) comes back
+/// from its parser as unsupported.
+fn translate(pattern: &str) -> Result<String> {
+    let mut out = String::with_capacity(pattern.len() + 16);
+    let mut chars = pattern.chars();
+    let mut in_class = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let Some(e) = chars.next() else {
+                    return Err(Error::Unsupported(format!(
+                        "regex {pattern:?} ends with a backslash"
+                    )));
+                };
+                match (e, in_class) {
+                    ('d', false) => out.push_str("[0-9]"),
+                    ('d', true) => out.push_str("0-9"),
+                    ('D', _) => out.push_str("[^0-9]"),
+                    ('w', false) => out.push_str("[0-9A-Za-z_]"),
+                    ('w', true) => out.push_str("0-9A-Za-z_"),
+                    ('W', _) => out.push_str("[^0-9A-Za-z_]"),
+                    ('s', false) => out.push_str(&format!("[{JS_SPACE}]")),
+                    ('s', true) => out.push_str(JS_SPACE),
+                    ('S', _) => out.push_str(&format!("[^{JS_SPACE}]")),
+                    ('b', false) => out.push_str("(?-u:\\b)"),
+                    ('B', false) => {
+                        return Err(Error::Unsupported(format!(
+                            "regex {pattern:?} uses \\B, which has no ASCII form here"
+                        )));
+                    }
+                    _ => {
+                        out.push('\\');
+                        out.push(e);
+                    }
+                }
+            }
+            '[' if !in_class => {
+                in_class = true;
+                out.push('[');
+            }
+            // Literal in a JS class; a nested class or a set operation here.
+            '[' | '&' | '~' if in_class => {
+                out.push('\\');
+                out.push(c);
+            }
+            ']' if in_class => {
+                in_class = false;
+                out.push(']');
+            }
+            _ => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
 fn compile(pattern: &str, flags: &str, what: &str) -> Result<regex::Regex> {
-    let p = format!("{}{}", rust_flags(flags)?, pattern);
+    let p = format!("{}{}", rust_flags(flags)?, translate(pattern)?);
     regex::Regex::new(&p).map_err(|e| Error::Unsupported(format!("{what} regex {pattern:?}: {e}")))
 }
 
@@ -352,5 +424,61 @@ pub fn ignore_pattern(config: &Config) -> Result<Option<regex::Regex>> {
     match &config.route_file_ignore_pattern {
         None => Ok(None),
         Some(p) => compile(p, "", "routeFileIgnorePattern").map(Some),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn matches(pattern: &str, flags: &str, name: &str) -> bool {
+        compile(pattern, flags, "test").unwrap().is_match(name)
+    }
+
+    /// JS without `u`: `\d` and `\w` are ASCII, `[` is a literal in a class.
+    #[test]
+    fn js_classes_are_ascii() {
+        assert!(matches(r"page\d", "", "page1.tsx"));
+        assert!(
+            !matches(r"page\d", "", "page\u{661}.tsx"),
+            "an Arabic digit is no \\d"
+        );
+        assert!(matches(r"x\w\.", "", "xa.tsx"));
+        assert!(
+            !matches(r"x\w\.", "", "x\u{e9}.tsx"),
+            "a letter outside ASCII is no \\w"
+        );
+        assert!(matches(r"[\d]x", "", "1x"));
+        assert!(!matches(r"[\d]x", "", "\u{661}x"));
+        assert!(matches(r"[\w-]+\.tsx$", "", "a-b.tsx"));
+        assert!(matches(r"[\D]", "", "\u{661}"));
+        assert!(
+            matches(r"[[]", "", "a[b"),
+            "a bracket is literal inside a JS class"
+        );
+        assert!(matches(r"\bpage\b", "", "my page.tsx"));
+        assert!(
+            matches(r"a\sb", "", "a\u{feff}b"),
+            "JS's \\s has the byte order mark"
+        );
+        assert!(!matches(r"a\sb", "", "a\u{85}b"), "JS's \\s has no NEL");
+        assert!(
+            matches(r"caf\u00e9", "i", "CAF\u{c9}"),
+            "`i` folds beyond ASCII"
+        );
+        assert!(matches(r"^(?:page)$", "i", "PAGE"));
+        assert!(
+            compile(r"^d(?=rop)", "", "test").is_err(),
+            "a lookahead is unsupported"
+        );
+        assert!(compile(r"a\Bb", "", "test").is_err());
+    }
+
+    #[test]
+    fn disable_logging_is_read() {
+        let mut m = Map::new();
+        assert!(!Config::from_merged(&m, "/app").unwrap().disable_logging);
+        m.insert("disableLogging".into(), Value::Bool(true));
+        assert!(Config::from_merged(&m, "/app").unwrap().disable_logging);
     }
 }

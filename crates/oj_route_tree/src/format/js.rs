@@ -1072,6 +1072,35 @@ fn stmt_doc(ctx: &Ctx<'_>, stmt: &Stmt) -> Doc {
                 ])),
             ])
         }
+        Stmt::ModuleInterface {
+            module,
+            name,
+            members,
+        } => {
+            let interface = concat(vec![
+                text("interface "),
+                text(name.clone()),
+                text(" "),
+                interface_body(
+                    ctx,
+                    members
+                        .iter()
+                        .map(|(k, t)| property_signature(ctx, k, t))
+                        .collect(),
+                ),
+            ]);
+            concat(vec![
+                text("declare module "),
+                text(ctx.string(module)),
+                text(" "),
+                group(concat(vec![
+                    text("{"),
+                    indent(concat(vec![hardline(), interface])),
+                    hardline(),
+                    text("}"),
+                ])),
+            ])
+        }
         Stmt::ChildrenConst {
             export,
             name,

@@ -869,6 +869,41 @@ fn find_package(from: &Path, name: &str) -> Result<PathBuf, String> {
     package_dir(from, name).ok_or_else(|| format!("{name} not installed"))
 }
 
+/// Start's packages down to the route tree generator, each resolved from
+/// the one that imports it: what the Start plugin loads, which a hoisted
+/// copy of a later link may differ from.
+struct StartChain {
+    react_start: PathBuf,
+    start_plugin_core: PathBuf,
+    router_plugin: PathBuf,
+    router_generator: PathBuf,
+}
+
+impl StartChain {
+    fn locate(from: &Path) -> Result<Self, String> {
+        let react_start = find_package(from, "@tanstack/react-start")?;
+        let start_plugin_core = find_package(&react_start, "@tanstack/start-plugin-core")?;
+        let router_plugin = find_package(&start_plugin_core, "@tanstack/router-plugin")?;
+        let router_generator = find_package(&router_plugin, "@tanstack/router-generator")?;
+        Ok(StartChain {
+            react_start,
+            start_plugin_core,
+            router_plugin,
+            router_generator,
+        })
+    }
+}
+
+/// The `@tanstack/router-generator` the Start plugin loads, resolved down
+/// its import chain from the config package when the app has one and from
+/// the root otherwise. `None` when a link is not installed.
+pub fn start_router_generator(root: &Path) -> Option<PathBuf> {
+    let from = package_dir(root, CONFIG_PACKAGE).unwrap_or_else(|| root.to_path_buf());
+    StartChain::locate(&from)
+        .ok()
+        .map(|chain| chain.router_generator)
+}
+
 impl Packages {
     /// The config package's install: Start and plugin-react as the package
     /// resolves them.
@@ -899,17 +934,14 @@ impl Packages {
 
     /// Vite from the root, and Start's chain and plugin-react from `from`.
     fn locate_start(root: &Path, from: &Path) -> Result<Self, String> {
-        let react_start = find_package(from, "@tanstack/react-start")?;
-        let start_plugin_core = find_package(&react_start, "@tanstack/start-plugin-core")?;
-        let router_plugin = find_package(&start_plugin_core, "@tanstack/router-plugin")?;
-        let router_generator = find_package(&router_plugin, "@tanstack/router-generator")?;
+        let chain = StartChain::locate(from)?;
         Ok(Packages {
             vite: find_package(root, "vite")?,
             plugin_react: find_package(from, "@vitejs/plugin-react")?,
-            react_start,
-            start_plugin_core,
-            router_plugin,
-            router_generator,
+            react_start: chain.react_start,
+            start_plugin_core: chain.start_plugin_core,
+            router_plugin: chain.router_plugin,
+            router_generator: chain.router_generator,
             package: None,
             tailwind_vite: None,
             tsconfig_paths: None,

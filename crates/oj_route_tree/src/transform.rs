@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, Declaration, Expression, ImportDeclarationSpecifier, ImportOrExportKind,
-    ModuleExportName, PropertyKey, Statement, VariableDeclaration,
+    ModuleExportName, PropertyKey, PropertyKind, Statement, VariableDeclaration,
 };
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType, Span};
@@ -127,6 +127,18 @@ fn local_binding_name(n: &ModuleExportName) -> Option<String> {
     }
 }
 
+/// The grammar the package parses a route file with (router-utils'
+/// `getDefaultParserPluginsForFilename`): TypeScript for every file, JSX for
+/// every file but a plain `.ts`, `.mts` or `.cts`.
+fn source_type(filename: &str) -> SourceType {
+    let name = filename.rsplit('/').next().unwrap_or(filename);
+    if name.ends_with(".ts") || name.ends_with(".mts") || name.ends_with(".cts") {
+        SourceType::ts()
+    } else {
+        SourceType::tsx()
+    }
+}
+
 /// `transform({ source, filename, ctx: { target, routeId, lazy } })`.
 pub fn transform(
     source: &str,
@@ -136,13 +148,14 @@ pub fn transform(
     lazy: bool,
 ) -> TransformOutput {
     let allocator = Allocator::default();
-    let source_type = SourceType::from_path(filename).unwrap_or_else(|_| SourceType::tsx());
-    let parsed = Parser::new(&allocator, source, source_type)
+    let parsed = Parser::new(&allocator, source, source_type(filename))
         .with_options(ParseOptions {
             preserve_parens: false,
             ..ParseOptions::default()
         })
         .parse();
+    // The package spells the error it reports with its class, the way a
+    // template literal spells an Error: a parse failure is a `SyntaxError`.
     if parsed.fatal_error || parsed.diagnostics.errors().next().is_some() {
         let msg = parsed
             .diagnostics
@@ -151,7 +164,7 @@ pub fn transform(
             .map(|e| e.message.to_string())
             .unwrap_or_else(|| "parse error".to_string());
         return TransformOutput {
-            result: TransformResult::Error(msg),
+            result: TransformResult::Error(format!("SyntaxError: {msg}")),
             create_file_route_props: None,
         };
     }
@@ -162,7 +175,7 @@ pub fn transform(
         .build(&parsed.program);
     if let Some(e) = semantic.diagnostics.errors().next() {
         return TransformOutput {
-            result: TransformResult::Error(e.message.to_string()),
+            result: TransformResult::Error(format!("SyntaxError: {}", e.message)),
             create_file_route_props: None,
         };
     }
@@ -260,7 +273,7 @@ pub fn transform(
     if calls.is_empty() && has_malformed_route_call {
         return TransformOutput {
             result: TransformResult::Error(format!(
-                "expected Route export in {route_id} to use createFileRoute('/path')({{...}}) or createLazyFileRoute('/path')({{...}})"
+                "Error: expected Route export in {route_id} to use createFileRoute('/path')({{...}}) or createLazyFileRoute('/path')({{...}})"
             )),
             create_file_route_props: None,
         };
@@ -268,7 +281,7 @@ pub fn transform(
     if calls.is_empty() && has_unsupported_route_id {
         return TransformOutput {
             result: TransformResult::Error(format!(
-                "expected route id to be a string literal or plain template literal in {route_id}"
+                "Error: expected route id to be a string literal or plain template literal in {route_id}"
             )),
             create_file_route_props: None,
         };
@@ -282,7 +295,7 @@ pub fn transform(
     if calls.len() > 1 {
         return TransformOutput {
             result: TransformResult::Error(format!(
-                "expected exactly one createFileRoute/createLazyFileRoute call in {route_id}"
+                "Error: expected exactly one createFileRoute/createLazyFileRoute call in {route_id}"
             )),
             create_file_route_props: None,
         };
@@ -305,7 +318,9 @@ pub fn transform(
                 let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(prop) = p else {
                     continue;
                 };
-                if prop.computed {
+                // Babel's `isObjectProperty`: a method or an accessor is an
+                // ObjectMethod, not a prop.
+                if prop.computed || prop.method || prop.kind != PropertyKind::Init {
                     continue;
                 }
                 match &prop.key {
@@ -670,6 +685,61 @@ mod tests {
             .as_ref()
             .map(|p| p.iter().map(String::as_str).collect())
             .unwrap_or_default()
+    }
+
+    /// Babel's `isObjectProperty`: a method or an accessor is no prop.
+    #[test]
+    fn methods_and_accessors_are_no_props() {
+        let out = run(
+            "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/a')({ server: {}, loader() { return 1 }, get x() { return 1 }, set x(v) {}, component() { return null }, 'quoted': 1 })",
+            "/a",
+            false,
+        );
+        assert!(matches!(out.result, TransformResult::NotModified));
+        assert_eq!(props(&out), ["quoted", "server"]);
+    }
+
+    /// router-utils parses every route file as TypeScript, with JSX unless
+    /// it is a plain `.ts`, `.mts` or `.cts`.
+    #[test]
+    fn every_route_file_is_parsed_as_typescript() {
+        let ts_in_js = "import { createFileRoute } from '@tanstack/react-router'\nconst x: number = 1\nexport const Route = createFileRoute('/thing')({ component: () => <div>{x}</div> })";
+        for name in [
+            "/app/thing.js",
+            "/app/thing.jsx",
+            "/app/thing.mjs",
+            "/app/thing.tsx",
+        ] {
+            let out = transform(ts_in_js, name, Target::React, "/thing", false);
+            assert!(
+                matches!(out.result, TransformResult::NotModified),
+                "{name}: {}",
+                error(&out)
+            );
+        }
+        let out = transform(ts_in_js, "/app/thing.ts", Target::React, "/thing", false);
+        assert!(
+            error(&out).starts_with("SyntaxError: "),
+            "a plain .ts file has no JSX"
+        );
+    }
+
+    /// The package spells an error with its class: `SyntaxError` for a
+    /// parse failure, `Error` for the transform's own.
+    #[test]
+    fn errors_carry_their_class() {
+        let out = run("export const Route = (", "/a", false);
+        assert!(error(&out).starts_with("SyntaxError: "), "{}", error(&out));
+        let out = run(
+            "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/a')({})\nexport const Other = createFileRoute('/a')({})\nexport { Other as Route }",
+            "/a",
+            false,
+        );
+        assert!(
+            error(&out).starts_with("Error: expected exactly one"),
+            "{}",
+            error(&out)
+        );
     }
 
     #[test]

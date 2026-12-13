@@ -13,6 +13,7 @@
 
 pub mod config;
 mod emit;
+mod footer;
 mod format;
 mod generator;
 mod node;
@@ -22,7 +23,7 @@ mod transform;
 mod virtual_routes;
 
 pub use config::Config;
-pub use generator::{Output, generate};
+pub use generator::{Failure, Output, generate};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

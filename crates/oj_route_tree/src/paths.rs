@@ -249,22 +249,17 @@ pub fn capitalize(s: &str) -> String {
     }
 }
 
-fn to_variable_safe_char(ch: char, out: &mut String) {
-    if ch.is_ascii_alphanumeric() || ch == '_' {
-        out.push(ch);
-        return;
-    }
-    match ch {
-        '.' => out.push_str("Dot"),
-        '-' => out.push_str("Dash"),
-        '@' => out.push_str("At"),
-        '(' | ')' | ' ' => {}
-        _ => {
-            // `Char${char.charCodeAt(0)}`: the first UTF-16 unit.
-            let mut units = [0u16; 2];
-            let u = ch.encode_utf16(&mut units);
-            out.push_str(&format!("Char{}", u[0]));
-        }
+/// `toVariableSafeChar` for one UTF-16 code unit: the package walks a
+/// segment by `segment[j]`, so a character outside the BMP is two units,
+/// each its own `Char<unit>`.
+fn to_variable_safe_unit(unit: u16, out: &mut String) {
+    match char::from_u32(u32::from(unit)) {
+        Some(ch) if ch.is_ascii_alphanumeric() || ch == '_' => out.push(ch),
+        Some('.') => out.push_str("Dot"),
+        Some('-') => out.push_str("Dash"),
+        Some('@') => out.push_str("At"),
+        Some('(' | ')' | ' ') => {}
+        _ => out.push_str(&format!("Char{unit}")),
     }
 }
 
@@ -287,8 +282,8 @@ pub fn route_path_to_variable(route_path: &str) -> String {
         } else {
             part.to_string()
         };
-        for ch in segment.chars() {
-            to_variable_safe_char(ch, &mut result);
+        for unit in segment.encode_utf16() {
+            to_variable_safe_unit(unit, &mut result);
         }
     }
     if result.starts_with(|c: char| c.is_ascii_digit()) {
@@ -374,6 +369,9 @@ mod tests {
         assert_eq!(route_path_to_variable("/123"), "R123");
         assert_eq!(route_path_to_variable("/(group)/x.y"), "groupXDoty");
         assert_eq!(route_path_to_variable("index.tsx"), "indexDottsx");
+        // A character outside the BMP is two UTF-16 units, one `Char` each.
+        assert_eq!(route_path_to_variable("/\u{1F600}"), "Char55357Char56832");
+        assert_eq!(route_path_to_variable("/caf\u{E9}"), "CafChar233");
         assert_eq!(remove_groups("/(a)/b/(c)"), "/b/");
         assert_eq!(remove_underscores("/_a/b_/c"), "/a/b/c");
     }

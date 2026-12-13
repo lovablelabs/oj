@@ -326,7 +326,10 @@ fn the_generator_matches_tanstacks_fixtures() {
         let result = oj_route_tree::generate(&dir_s, &config);
         if let Some(prefix) = should_throw(folder) {
             match &result {
-                Err(oj_route_tree::Error::Route(msg)) if msg.starts_with(prefix) => passed += 1,
+                Err(oj_route_tree::Failure {
+                    error: oj_route_tree::Error::Route(msg),
+                    ..
+                }) if msg.starts_with(prefix) => passed += 1,
                 Err(e) => failures.push(format!("{folder}: wrong error: {e}")),
                 Ok(_) => failures.push(format!("{folder}: expected an error")),
             }
@@ -334,7 +337,10 @@ fn the_generator_matches_tanstacks_fixtures() {
         }
         if unsupported(folder) {
             match &result {
-                Err(oj_route_tree::Error::Unsupported(msg)) => {
+                Err(oj_route_tree::Failure {
+                    error: oj_route_tree::Error::Unsupported(msg),
+                    ..
+                }) => {
                     eprintln!("{folder}: unsupported as expected ({msg})");
                     passed += 1;
                 }
@@ -346,7 +352,13 @@ fn the_generator_matches_tanstacks_fixtures() {
         if folder == "file-modification" {
             // The two empty files would be scaffolded: unsupported as given;
             // without them the transform's rewrites must match the snapshots.
-            if !matches!(result, Err(oj_route_tree::Error::Unsupported(_))) {
+            if !matches!(
+                result,
+                Err(oj_route_tree::Failure {
+                    error: oj_route_tree::Error::Unsupported(_),
+                    ..
+                })
+            ) {
                 failures.push(format!("{folder}: expected unsupported with empty files"));
                 continue;
             }

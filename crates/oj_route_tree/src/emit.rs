@@ -74,6 +74,13 @@ pub enum Stmt {
         interface_name: String,
         entries: Vec<(String, Vec<(&'static str, TypeRef)>)>,
     },
+    /// `declare module 'pkg' { interface Name { key: Type } }`: a footer's
+    /// module augmentation (Start's `Register`).
+    ModuleInterface {
+        module: String,
+        name: String,
+        members: Vec<(String, TypeRef)>,
+    },
     /// `const name: Type = { key: value, ... }`
     ChildrenConst {
         export: bool,
@@ -315,6 +322,20 @@ impl Stmt {
                 format!(
                     "declare module '{module}' {{\n  interface {interface_name} {{\n    {}\n  }}\n}}",
                     e.join("\n")
+                )
+            }
+            Stmt::ModuleInterface {
+                module,
+                name,
+                members,
+            } => {
+                let m: Vec<String> = members
+                    .iter()
+                    .map(|(k, t)| format!("    {k}: {}", type_raw(t)))
+                    .collect();
+                format!(
+                    "declare module '{module}' {{\n  interface {name} {{\n{}\n  }}\n}}",
+                    m.join("\n")
                 )
             }
             Stmt::ChildrenConst {

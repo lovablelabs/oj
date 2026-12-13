@@ -208,6 +208,7 @@ pub(crate) mod static_start_config;
 pub use self::extract::*;
 pub use self::hook_plan::*;
 pub use self::host::*;
+pub use static_start_config::start_router_generator;
 
 // Extraction contract through the REAL in-process engine: one V8 isolate per
 // case, serialized on one lock (env-knob tests must hold it too).

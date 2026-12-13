@@ -116,9 +116,12 @@ impl Walker<'_> {
     fn recurse(&mut self, dir: &str) -> Result<()> {
         let full_dir = paths::resolve(&self.config.routes_directory, dir);
         let entries = std::fs::read_dir(&full_dir).map_err(|e| {
-            Error::Route(format!(
-                "ENOENT: no such file or directory, scandir '{full_dir}': {e}"
-            ))
+            // Node's message for the common failure; others keep the OS's.
+            Error::Route(if e.kind() == std::io::ErrorKind::NotFound {
+                format!("ENOENT: no such file or directory, scandir '{full_dir}'")
+            } else {
+                format!("{e}, scandir '{full_dir}'")
+            })
         })?;
         let mut files: Vec<String> = Vec::new();
         let mut dirs: Vec<String> = Vec::new();
@@ -129,19 +132,21 @@ impl Walker<'_> {
                 continue;
             }
             let ty = entry.file_type().map_err(|e| Error::Route(e.to_string()))?;
-            let is_dir = if ty.is_symlink() {
-                std::fs::metadata(entry.path())
-                    .map(|m| m.is_dir())
-                    .unwrap_or(false)
-            } else {
-                ty.is_dir()
-            };
-            if is_dir {
+            // A symlink is no directory to Node's `readdir` (`isDirectory()`
+            // is false for one): a symlinked directory is not entered, and
+            // without a route extension it is skipped below.
+            if ty.is_dir() {
                 dirs.push(name);
             } else {
                 files.push(name);
             }
         }
+        // Node's `readdir` lists entries sorted by bytes, and every later
+        // sort breaks its ties by this order (`multiSortBy`): which piece
+        // anchors a route with no route file, and the order of a conflict's
+        // file list, follow from it.
+        files.sort();
+        dirs.sort();
         if let Some(vf) = files.iter().find(|f| is_virtual_config_file(f)) {
             let path = paths::resolve(&full_dir, vf);
             let source = std::fs::read_to_string(&path)
