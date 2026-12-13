@@ -413,7 +413,7 @@ fn asset_owned(root: &Path, spec: &str) -> bool {
 
 /// The language of a file read for an id, by the file's extension: `.mts` and
 /// `.cts` are TypeScript, never JSX.
-fn file_module_type(path: &str) -> ModuleType {
+pub(crate) fn file_module_type(path: &str) -> ModuleType {
     match Path::new(path).extension().and_then(|e| e.to_str()) {
         Some("ts" | "mts" | "cts") => ModuleType::Ts,
         Some("tsx") => ModuleType::Tsx,

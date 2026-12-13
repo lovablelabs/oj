@@ -1945,18 +1945,26 @@ fn route_with_a_server_handler() -> App {
             "src/routes/fake-router.ts",
             "export const createFileRoute = (_id: string) => (options: unknown) => options;\n",
         ),
+        (
+            "node_modules/@tanstack/react-router/package.json",
+            r#"{ "name": "@tanstack/react-router", "version": "0.0.0", "type": "module", "main": "index.js" }"#,
+        ),
+        (
+            "node_modules/@tanstack/react-router/index.js",
+            "export const lazyRouteComponent = (importer, key) => () => importer().then((m) => m[key]);\n\
+             export const lazyFn = (importer, key) => (...args) => importer().then((m) => m[key](...args));\n",
+        ),
     ])
 }
 
-// Start's client code splitter deletes a route's `server`, `ssr` and
-// `headers` options (`deleteNodes`). A client bundle with no plugin host to
-// run it deletes them itself; one whose host runs Start's splitter leaves
-// them to it, which counts what they share with the component before it
-// deletes them.
+// Start's client code splitter, run by oj: a route's `server`, `ssr` and
+// `headers` options are deleted (`deleteNodes`), its component moves to the
+// split module the route imports lazily, and the server bundle keeps the
+// handler while splitting the component the same way.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_client_deletes_server_route_options_unless_its_host_splits_routes() {
+async fn the_client_deletes_server_route_options_and_splits_the_component() {
     let app = route_with_a_server_handler();
-    let alone = bundle(
+    let outputs = bundle_output(
         &app,
         "src/entry.ts",
         vec![Pluginable::new_shared(StartCodePlugin::new(
@@ -1966,23 +1974,121 @@ async fn the_client_deletes_server_route_options_unless_its_host_splits_routes()
     )
     .await
     .unwrap();
-    assert!(alone.contains("hook-page"), "{alone}");
+    let chunks: Vec<(String, String)> = outputs
+        .iter()
+        .filter_map(|o| match o {
+            rolldown_common::Output::Chunk(c) => Some((c.filename.to_string(), c.code.clone())),
+            _ => None,
+        })
+        .collect();
+    let entry = &chunks
+        .iter()
+        .find(|(name, _)| name.starts_with("entry"))
+        .unwrap()
+        .1;
     assert!(
-        !alone.contains("server-handler-only"),
-        "the handler reached the client:\n{alone}"
+        !entry.contains("server-handler-only"),
+        "the handler reached the client:\n{entry}"
     );
-    let split_in_host = bundle(
+    assert!(
+        entry.contains("tsr-split=component") || entry.contains("import("),
+        "{entry}"
+    );
+    assert!(
+        !entry.contains("hook-page"),
+        "the component stayed in the route:\n{entry}"
+    );
+    let split = chunks
+        .iter()
+        .find(|(name, _)| !name.starts_with("entry"))
+        .unwrap_or_else(|| {
+            panic!(
+                "no split chunk among {:?}",
+                chunks.iter().map(|c| &c.0).collect::<Vec<_>>()
+            )
+        });
+    assert!(split.1.contains("hook-page"), "{}", split.1);
+
+    let server = bundle(
         &app,
         "src/entry.ts",
-        vec![Pluginable::new_shared(
-            StartCodePlugin::new(&app.dir, CodeTarget::Client).routes_split_in_host(true),
-        )],
+        vec![Pluginable::new_shared(StartCodePlugin::new(
+            &app.dir,
+            CodeTarget::Server,
+        ))],
     )
     .await
     .unwrap();
+    assert!(server.contains("server-handler-only"), "{server}");
+    assert!(server.contains("hook-page"), "{server}");
+}
+
+// The configured groupings (`codeSplittingOptions.defaultBehavior`, as
+// `StartConfig::split_groupings` reads them) are the splitter's: a loader
+// grouped with the component leaves the route for the split module.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_configured_groupings_split_the_loader_with_the_component() {
+    use oj_compiler::route_split::SplitNode;
+    let app = route_with_a_server_handler();
+    let route = app.dir.join("src/routes/hook.ts");
+    let code = std::fs::read_to_string(&route).unwrap();
+    std::fs::write(
+        &route,
+        code.replace(
+            "  component:",
+            "  loader: () => \"hook-loader-data\",\n  component:",
+        ),
+    )
+    .unwrap();
+    let chunks_with = |groupings: Option<Vec<Vec<SplitNode>>>| {
+        let app = &app;
+        async move {
+            let outputs = bundle_output(
+                app,
+                "src/entry.ts",
+                vec![Pluginable::new_shared(
+                    StartCodePlugin::new(&app.dir, CodeTarget::Client).with_groupings(groupings),
+                )],
+            )
+            .await
+            .unwrap();
+            outputs
+                .iter()
+                .filter_map(|o| match o {
+                    rolldown_common::Output::Chunk(c) => {
+                        Some((c.filename.to_string(), c.code.clone()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<(String, String)>>()
+        }
+    };
+    let entry_of = |chunks: &[(String, String)]| {
+        chunks
+            .iter()
+            .find(|(name, _)| name.starts_with("entry"))
+            .unwrap()
+            .1
+            .clone()
+    };
+    // The default: the loader stays with the route.
+    let chunks = chunks_with(None).await;
+    let entry = entry_of(&chunks);
+    assert!(entry.contains("hook-loader-data"), "{entry}");
+    assert!(!entry.contains("hook-page"), "{entry}");
+    // Grouped with the component, it leaves for the split module.
+    let chunks = chunks_with(Some(vec![vec![SplitNode::Component, SplitNode::Loader]])).await;
+    let entry = entry_of(&chunks);
+    assert!(!entry.contains("hook-loader-data"), "{entry}");
+    assert!(entry.contains("lazyFn("), "{entry}");
+    let split = chunks
+        .iter()
+        .find(|(name, _)| !name.starts_with("entry"))
+        .map(|(_, code)| code.clone())
+        .unwrap_or_default();
     assert!(
-        split_in_host.contains("server-handler-only"),
-        "oj deleted what the host's splitter deletes:\n{split_in_host}"
+        split.contains("hook-loader-data") && split.contains("hook-page"),
+        "{split}"
     );
 }
 

@@ -201,18 +201,33 @@ pub fn groupings_of(code: &str, path: &str) -> Result<Option<Groupings>, String>
     let Expression::ArrayExpression(groups) = value else {
         return Err("You must provide an array of arrays for the codeSplitGroupings.".into());
     };
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut keys = Vec::new();
     for group in &groups.elements {
         let Some(Expression::ArrayExpression(items)) = group.as_expression() else {
             return Err("You must provide arrays with codeSplitGroupings options.".into());
         };
-        let mut nodes = Vec::new();
+        let mut names = Vec::new();
         for item in &items.elements {
             let Some(Expression::StringLiteral(lit)) = item.as_expression() else {
                 return Err("You must provide a string literal for the codeSplitGroupings".into());
             };
-            let key = crate::lit_str(lit.value);
+            names.push(crate::lit_str(lit.value));
+        }
+        keys.push(names);
+    }
+    groupings_from_keys(&keys).map(Some)
+}
+
+/// Groupings named by their keys (a route's `codeSplitGroupings`, the
+/// config's `codeSplittingOptions.defaultBehavior`), checked as the
+/// plugin's schema does: each key a split node, none in two groups.
+pub fn groupings_from_keys<S: AsRef<str>>(groups: &[Vec<S>]) -> Result<Groupings, String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for group in groups {
+        let mut nodes = Vec::new();
+        for key in group {
+            let key = key.as_ref();
             let Some(node) = SplitNode::parse(key) else {
                 return Err(format!(
                     "The groupings for the route are invalid: \"{key}\" is not one of {}",
@@ -232,7 +247,7 @@ pub fn groupings_of(code: &str, path: &str) -> Result<Option<Groupings>, String>
         }
         out.push(nodes);
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 /// What the client's reference compile adds for React Fast Refresh.
@@ -263,6 +278,102 @@ pub struct Reference<'o> {
     pub production: bool,
 }
 
+/// The environment a module compiles for: Start runs one splitter per
+/// environment, the client's deleting the server-only route options and
+/// adding the refresh pieces in dev, the server's splitting alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Client,
+    Server,
+}
+
+/// A module to split, as the plugins' filters see it.
+#[derive(Clone, Copy, Debug)]
+pub struct Module<'o> {
+    pub side: Side,
+    /// A dev server (`command === "serve"`): refresh pieces on the client,
+    /// the exported-component warning written into the code.
+    pub dev: bool,
+    /// Whether the generator lists the file as a route (`routesByFile`):
+    /// only such a file takes the reference compile.
+    pub is_route: bool,
+    /// The configured groupings (`codeSplittingOptions.defaultBehavior`),
+    /// behind the route's own `codeSplitGroupings`; None for the default.
+    pub groupings: Option<&'o Groupings>,
+}
+
+/// The three plugins' transforms over one module, by its id: the split
+/// module of a `?tsr-split=` id, the shared module of a `?tsr-shared=1` id,
+/// the reference compile of a route file, nothing for any other module. The
+/// shared bindings the split and shared modules import and export are
+/// computed from the route's code, as the reference compile of the same
+/// code computed them. An error for invalid groupings in the route, as the
+/// plugin throws.
+pub fn split_module(code: &str, id: &str, module: Module<'_>) -> Result<Option<String>, String> {
+    let path = id.split('?').next().unwrap_or(id);
+    let groupings = |code: &str| -> Result<Groupings, String> {
+        Ok(groupings_of(code, path)?
+            .or_else(|| module.groupings.cloned())
+            .unwrap_or_else(default_groupings))
+    };
+    if let Some(value) = split_query_of(id) {
+        let targets = decode_split_ident(value);
+        let shared = compute_shared_bindings(code, path, &groupings(code)?);
+        let rename = module.side == Side::Client && module.dev;
+        return Ok(compile_virtual(code, path, &targets, &shared, rename));
+    }
+    if is_shared_id(id) {
+        let shared = compute_shared_bindings(code, path, &groupings(code)?);
+        if shared.is_empty() {
+            return Ok(None);
+        }
+        return Ok(compile_shared(code, path, &shared));
+    }
+    if !module.is_route || !crate::route_options::names_a_route_factory(code) {
+        return Ok(None);
+    }
+    let groupings = groupings(code)?;
+    let shared = compute_shared_bindings(code, path, &groupings);
+    let route_id = route_id_of(code);
+    let hmr = (module.side == Side::Client && module.dev).then_some(Hmr {
+        module_id: path,
+        route_id: route_id.as_deref(),
+    });
+    let delete: &[&str] = match module.side {
+        Side::Client => crate::route_options::CLIENT_DELETED_ROUTE_OPTIONS,
+        Side::Server => &[],
+    };
+    Ok(compile_reference(
+        code,
+        path,
+        Reference {
+            groupings: &groupings,
+            delete,
+            hmr,
+            shared: &shared,
+            production: !module.dev,
+        },
+    ))
+}
+
+/// The route's id as the generator knows it (`hmrRouteId`): the literal
+/// the generator writes into `createFileRoute('/about')`, `__root__` for a
+/// root route, None when the file names neither.
+pub fn route_id_of(code: &str) -> Option<String> {
+    if let Some(at) = code.find("createFileRoute(") {
+        let rest = code[at + "createFileRoute(".len()..].trim_start();
+        let quote = rest
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '\'' | '"' | '`'))?;
+        let body = &rest[1..];
+        let end = body.find(quote)?;
+        return Some(body[..end].to_string());
+    }
+    (code.contains("createRootRoute(") || code.contains("createRootRouteWithContext"))
+        .then(|| "__root__".to_string())
+}
+
 /// `computeSharedBindings`: the module-level bindings (not imports, never
 /// `Route`) that two or more of the route's option groups use, a kept
 /// option counting as a group of its own, transitively through what they
@@ -290,7 +401,7 @@ pub fn compute_shared_bindings(
     let Some(options) = RouteCalls::find(&program, &["createFileRoute"])
         .into_iter()
         .filter_map(|r| bindings.resolve_object(r.arg))
-        .last()
+        .next_back()
     else {
         return Vec::new();
     };
@@ -718,7 +829,7 @@ pub fn compile_virtual(
 
     let mut edits = Edits::default();
     let mut removed_stmts: HashSet<usize> = HashSet::new();
-    let mut tail: Vec<String> = Vec::new();
+    let mut tail: Option<MovedText> = None;
     let mut head = Head::default();
 
     let shared_set: HashSet<&str> = shared.iter().map(String::as_str).collect();
@@ -803,32 +914,22 @@ pub fn compile_virtual(
             tracked.push((node, prop));
         }
         // Each target: a local name (a declaration kept, or a `const` of the
-        // value in place) exported as the router's.
-        struct Keep<'p, 'a> {
-            prop: &'p ObjectProperty<'a>,
-            local: String,
-        }
-        let mut keeps: Vec<Keep> = Vec::new();
-        let mut exports: Vec<String> = Vec::new();
+        // value after the module's last statement, as the plugin pushes it
+        // onto the program) exported as the router's, in the targets' order.
+        let mut tail_text = String::new();
+        let mut tail_moved: Vec<(usize, usize, usize)> = Vec::new();
         for &target in targets {
             let Some((_, prop)) = tracked.iter().find(|(n, _)| *n == target) else {
                 continue;
             };
             let value: &Expression = &prop.value;
-            let mut original_ident: Option<&str> = None;
             let mut local: Option<String> = None;
             let mut keep_in_place = true;
             // Through the bindings: `component: Comp`.
-            loop {
-                let Expression::Identifier(id) = value else {
-                    break;
-                };
+            if let Expression::Identifier(id) = value {
                 let name = id.name.as_str();
-                if original_ident.is_none() {
-                    original_ident = Some(name);
-                }
                 match bindings.get(name) {
-                    Some(Binding::Function { func, .. }) => {
+                    Some(Binding::Function { .. }) => {
                         let mut fn_name = name.to_string();
                         if rename_components
                             && target.is_component()
@@ -837,33 +938,18 @@ pub fn compile_virtual(
                             fn_name = unique.take(target.local());
                             rename(&program, code, name, &fn_name, &mut edits);
                         }
-                        let _ = func;
                         local = Some(fn_name);
                         keep_in_place = false;
-                        break;
                     }
-                    Some(Binding::Class { .. }) => {
+                    // A declaration kept in the module (a destructured one
+                    // under the name as written).
+                    Some(Binding::Class { .. } | Binding::Var { .. }) => {
                         local = Some(name.to_string());
                         keep_in_place = false;
-                        break;
                     }
-                    Some(Binding::Var { declarator, .. }) => {
-                        match &declarator.id {
-                            BindingPattern::BindingIdentifier(_) => {
-                                local = Some(name.to_string());
-                            }
-                            _ => {
-                                local = Some(original_ident.unwrap_or(name).to_string());
-                            }
-                        }
-                        keep_in_place = false;
-                        break;
-                    }
-                    Some(Binding::Import { .. }) | None => {
-                        // An import's local, or a name from the shared
-                        // module: `const SplitX = Comp`.
-                        break;
-                    }
+                    // An import's local, or a name from the shared module:
+                    // `const SplitX = Comp`.
+                    Some(Binding::Import { .. }) | None => {}
                 }
             }
             if keep_in_place {
@@ -871,31 +957,34 @@ pub fn compile_virtual(
                     Expression::BooleanLiteral(_) | Expression::NullLiteral(_) => continue,
                     _ => {}
                 }
-                keeps.push(Keep {
-                    prop,
-                    local: target.local().to_string(),
-                });
+                let span = value_span(code, prop);
+                let (s, e) = (span.start as usize, span.end as usize);
+                tail_text.push_str("const ");
+                tail_text.push_str(target.local());
+                tail_text.push_str(" = ");
+                tail_moved.push((s, e, tail_text.len()));
+                tail_text.push_str(&code[s..e]);
+                tail_text.push_str(";\n");
                 local = Some(target.local().to_string());
             }
             let local = local.expect("a local name");
-            exports.push(if local == target.key() {
-                format!("export {{ {local} }};")
+            if local == target.key() {
+                tail_text.push_str(&format!("export {{ {local} }};\n"));
             } else {
-                format!("export {{ {local} as {} }};", target.key())
-            });
+                tail_text.push_str(&format!("export {{ {local} as {} }};\n", target.key()));
+            }
         }
-        keeps.sort_by_key(|k| k.prop.span.start);
         let stmt = &program.body[route.stmt];
         edits.rewrite_route_statement(
             code,
             stmt.span(),
             options.span,
             route_stmt_import.as_deref(),
-            keeps
-                .iter()
-                .map(|k| (value_span(code, k.prop), k.local.as_str())),
         );
-        tail.extend(exports);
+        if !tail_text.is_empty() {
+            tail_text.pop();
+            tail = Some((tail_text, tail_moved));
+        }
     } else if let Some(text) = route_stmt_import {
         let stmt = &program.body[route.as_ref().unwrap().stmt];
         edits.replace(stmt.span(), text);
@@ -913,8 +1002,8 @@ pub fn compile_virtual(
     if !head.parts.is_empty() {
         edits.insert(head_at(code, &program), head.parts.concat(), 0);
     }
-    if !tail.is_empty() {
-        edits.append(code, tail.join("\n"));
+    if let Some((text, moved)) = tail {
+        edits.append_moved(code, text, moved);
     }
     let (out, map) = edits.apply(code);
     let out = crate::dce::drop_dead_bindings(code, out, path, &map);
@@ -989,7 +1078,7 @@ pub fn compile_shared(code: &str, path: &str, shared: &[String]) -> Option<Strin
                 if kept.iter().any(|k| *k) {
                     for (j, k) in kept.iter().enumerate() {
                         if !k {
-                            edits.remove_declarator(code, &**var, j);
+                            edits.remove_declarator(code, var, j);
                         }
                     }
                     true
@@ -1608,27 +1697,25 @@ impl<'a> Bindings<'a> {
                     } else {
                         for (j, g) in gone.iter().enumerate() {
                             if *g {
-                                edits.remove_declarator(code, &**var, j);
+                                edits.remove_declarator(code, var, j);
                             }
                         }
                     }
                 }
-                Some(Declaration::FunctionDeclaration(f)) => {
+                Some(Declaration::FunctionDeclaration(f))
                     if f.body.is_some()
                         && f.id
                             .as_ref()
-                            .is_some_and(|id| shared.contains(id.name.as_str()))
-                    {
-                        removed_stmts.insert(i);
-                    }
+                            .is_some_and(|id| shared.contains(id.name.as_str())) =>
+                {
+                    removed_stmts.insert(i);
                 }
-                Some(Declaration::ClassDeclaration(c)) => {
+                Some(Declaration::ClassDeclaration(c))
                     if c.id
                         .as_ref()
-                        .is_some_and(|id| shared.contains(id.name.as_str()))
-                    {
-                        removed_stmts.insert(i);
-                    }
+                        .is_some_and(|id| shared.contains(id.name.as_str())) =>
+                {
+                    removed_stmts.insert(i);
                 }
                 _ => {}
             }
@@ -2014,6 +2101,10 @@ struct Insert {
     prefix: &'static str,
 }
 
+/// Text with the stretches of the old code it keeps (old start, old end,
+/// offset in the text).
+type MovedText = (String, Vec<(usize, usize, usize)>);
+
 /// One text replacement, with the stretches of the old code it keeps.
 struct Edit {
     start: usize,
@@ -2063,17 +2154,26 @@ impl Edits {
 
     /// `text` after the module's last statement, on lines of its own.
     fn append(&mut self, code: &str, text: String) {
+        self.append_moved(code, text, Vec::new());
+    }
+
+    /// [`Edits::append`] with the stretches of the old code `text` keeps
+    /// (old start, old end, offset in `text`), so they map back.
+    fn append_moved(&mut self, code: &str, text: String, mut moved: Vec<(usize, usize, usize)>) {
         let at = code.len();
         let lead = if code.ends_with('\n') || code.is_empty() {
             ""
         } else {
             "\n"
         };
+        for m in &mut moved {
+            m.2 += lead.len();
+        }
         self.list.push(Edit {
             start: at,
             end: at,
             text: format!("{lead}{text}\n"),
-            moved: Vec::new(),
+            moved,
             rank: 9,
         });
     }
@@ -2197,26 +2297,22 @@ impl Edits {
     }
 
     /// The route statement of a split module: `import` in place of its
-    /// exports, each kept value a `const` under its local name, where it
-    /// was (its lines kept), the rest of the statement gone.
-    fn rewrite_route_statement<'k>(
+    /// exports, the rest of the statement gone (its values the tail holds).
+    fn rewrite_route_statement(
         &mut self,
         code: &str,
         stmt: Span,
         options: Span,
         import: Option<&str>,
-        keeps: impl Iterator<Item = (Span, &'k str)>,
     ) {
         let start = stmt.start as usize;
         let mut text = String::new();
         let mut moved = Vec::new();
-        let mut cursor = start;
-        let mut first = true;
         match import {
             Some(import) => text.push_str(import),
             None => {
                 // No export to turn around: the statement stays, its options
-                // emptied, the kept values after it.
+                // emptied.
                 let prefix = &code[start..options.start as usize];
                 moved.push((start, options.start as usize, text.len()));
                 text.push_str(prefix);
@@ -2225,27 +2321,7 @@ impl Edits {
                 moved.push((options.end as usize, stmt.end as usize, text.len()));
                 text.push_str(after);
                 text.push(';');
-                cursor = options.start as usize;
             }
-        }
-        for (span, local) in keeps {
-            let (s, e) = (span.start as usize, span.end as usize);
-            let gap = if s > cursor { &code[cursor..s] } else { "" };
-            let lines = gap.matches('\n').count();
-            if !first {
-                text.push(';');
-            }
-            text.push_str(&"\n".repeat(lines));
-            text.push_str("const ");
-            text.push_str(local);
-            text.push_str(" = ");
-            moved.push((s, e, text.len()));
-            text.push_str(&code[s..e]);
-            cursor = e;
-            first = false;
-        }
-        if !first {
-            text.push(';');
         }
         self.list.push(Edit {
             start,
@@ -2619,21 +2695,34 @@ export const Route = createRootRoute({
         );
         let dup = "export const Route = createFileRoute('/')({ codeSplitGroupings: [['component'], ['component']] })";
         assert!(groupings_of(dup, "r.tsx").is_err());
+        // The same checks over keys from a config.
+        assert_eq!(
+            groupings_from_keys(&[vec!["errorComponent", "notFoundComponent"]]).unwrap(),
+            vec![vec![
+                SplitNode::ErrorComponent,
+                SplitNode::NotFoundComponent
+            ]]
+        );
+        assert!(groupings_from_keys(&[vec!["component"], vec!["ssr"]])
+            .unwrap_err()
+            .contains("\"ssr\" is not one of"));
+        assert!(groupings_from_keys(&[vec!["loader"], vec!["loader"]])
+            .unwrap_err()
+            .contains("appears more than once"));
     }
 
     // ---- Parity with TanStack's own fixtures ---------------------------------
     //
     // `OJ_TANSTACK_ROUTER_TESTS=<router repo>/packages/router-plugin/tests`
     // runs the splitter over the plugin's fixtures and compares each output
-    // with its snapshot statement by statement (printed by oxc on both
-    // sides, so formatting is no difference; order is none either, oj keeps
-    // a value on its line where the plugin moves it to the end).
+    // with its snapshot statement by statement, in order (printed by oxc on
+    // both sides, so formatting is no difference).
 
     fn fixtures_dir() -> Option<std::path::PathBuf> {
         std::env::var_os("OJ_TANSTACK_ROUTER_TESTS").map(std::path::PathBuf::from)
     }
 
-    /// The statements of `code`, each printed by oxc, sorted; the refresh
+    /// The statements of `code`, each printed by oxc, in order; the refresh
     /// blocks (whose text differs by construction) counted apart.
     fn statements(code: &str, path: &str) -> (Vec<String>, usize) {
         let allocator = Allocator::default();
@@ -2660,7 +2749,6 @@ export const Route = createRootRoute({
             let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
             out.push(normalized);
         }
-        out.sort();
         (out, refresh)
     }
 

@@ -75,6 +75,9 @@ pub(crate) async fn spawn(
         "ojStartMode": true,
         "ojBundleHost": true,
         "ojNativeImportProtection": import_protection.is_some(),
+        // The routes manifest oj's generator run wrote (start_dev.rs
+        // generate_route_tree), for Start's build plugins.
+        "ojRoutesManifest": start.cache.join(super::ROUTES_MANIFEST).display().to_string(),
     })
     .to_string();
     let host = PluginHost::spawn(&start.root, &file, &payload, None)

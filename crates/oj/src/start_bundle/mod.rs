@@ -128,6 +128,13 @@ impl StartConfig {
         oj_config::start_route_tree(&self.config, &self.root)
     }
 
+    /// The route splitter's configured groupings
+    /// (`tanstackStart({ router: { codeSplittingOptions: { defaultBehavior } } })`),
+    /// None for its default.
+    pub fn split_groupings(&self) -> Option<oj_compiler::route_split::Groupings> {
+        route_tree::configured_groupings(&self.config)
+    }
+
     /// The app's own Start server entry (`tanstackStart({ server: { entry } })`),
     /// when it configures one; else the bundle enters at oj's.
     pub fn server_entry(&self) -> Option<PathBuf> {
@@ -713,6 +720,12 @@ pub(crate) const SERVER_FN_BASE: &str = "/_serverFn/";
 /// The client's route tree generate.mjs writes in the cache dir (see
 /// [`route_tree::ClientRouteTree`]).
 pub(crate) const CLIENT_ROUTE_TREE: &str = "route-tree.client.js";
+
+/// The routes manifest generate.mjs writes beside it: what Start's generator
+/// plugins leave on `globalThis` for its build plugins (the start-manifest
+/// plugin's `TSS_ROUTES_MANIFEST`, the prerender's `TSS_PRERENDABLE_PATHS`),
+/// which a build's plugin host sets from the file.
+pub(crate) const ROUTES_MANIFEST: &str = "routes-manifest.json";
 
 /// What the route generator said about the app's routes, while no
 /// generation of this dev server has made a tree of them: the client bundle

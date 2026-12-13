@@ -634,9 +634,16 @@ pub struct StartHost {
     warned_schemes: Mutex<HashSet<String>>,
     /// Memoized CJS detection (package type per dir, ESM sniff per file).
     cjs: CjsCache,
+    /// The route files the generated route tree imports: the ones the
+    /// server's route splitter compiles.
+    route_files: crate::start_bundle::route_tree::RouteFiles,
+    /// The splitter's configured groupings (`codeSplittingOptions.
+    /// defaultBehavior`); None for its default.
+    groupings: Option<oj_compiler::route_split::Groupings>,
 }
 
 impl StartHost {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         root: PathBuf,
         cache: &Path,
@@ -645,6 +652,8 @@ impl StartHost {
         public_dir: Option<PathBuf>,
         inline_limit: u64,
         entries: &crate::start_bundle::StartEntries,
+        route_tree: PathBuf,
+        groupings: Option<oj_compiler::route_split::Groupings>,
     ) -> Arc<StartHost> {
         let aliases = framework_aliases(cache, entries);
         Arc::new(StartHost {
@@ -658,6 +667,8 @@ impl StartHost {
             plugins_started: tokio::sync::OnceCell::new(),
             warned_schemes: Mutex::new(HashSet::new()),
             cjs: CjsCache::default(),
+            route_files: crate::start_bundle::route_tree::RouteFiles::new(route_tree),
+            groupings,
         })
     }
 
@@ -1292,12 +1303,25 @@ impl StartHost {
                 )
                 .map_err(|e| format!("{clean}: {e}"))?
                 .unwrap_or(raw);
-                Ok(oj_compiler::server_fns::rewrite_server(
+                let raw = oj_compiler::server_fns::rewrite_server(
                     &raw,
                     &rel,
                     &oj_compiler::server_fns::FsModules::new(&self.root),
                 )
-                .unwrap_or(raw))
+                .unwrap_or(raw);
+                // Start's server-side route splitter, after its compiler:
+                // a route file the generator lists imports its component
+                // lazily from `route.tsx?tsr-split=component`, which (and
+                // the shared `?tsr-shared=1`) compiles out of the same file.
+                let module = oj_compiler::route_split::Module {
+                    side: oj_compiler::route_split::Side::Server,
+                    dev: true,
+                    is_route: query.is_none() && self.route_files.contains(Path::new(&clean)),
+                    groupings: self.groupings.as_ref(),
+                };
+                Ok(oj_compiler::route_split::split_module(&raw, id, module)
+                    .map_err(|e| format!("{id}: {e}"))?
+                    .unwrap_or(raw))
             };
             match self.bridge.source_tags() {
                 None => (rewritten(raw)?, false),
@@ -1649,6 +1673,8 @@ impl StartEngine {
         inline_limit: u64,
         init_env: Vec<(String, String)>,
         entries: &crate::start_bundle::StartEntries,
+        route_tree: PathBuf,
+        groupings: Option<oj_compiler::route_split::Groupings>,
     ) -> anyhow::Result<StartEngine> {
         let bootstrap = cache.join("start-bootstrap.mjs");
         std::fs::write(&bootstrap, START_BOOTSTRAP_JS)?;
@@ -1660,6 +1686,8 @@ impl StartEngine {
             public_dir,
             inline_limit,
             entries,
+            route_tree,
+            groupings,
         );
         let engine = spawn_engine(&root, &host)?;
         Ok(StartEngine {

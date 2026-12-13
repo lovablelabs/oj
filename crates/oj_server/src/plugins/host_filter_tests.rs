@@ -89,12 +89,12 @@ async fn start_ssr_host_drops_promise_wrapped_framework_plugins() {
     assert_eq!(names, ["user-first", "user-nested", "user-last"]);
 }
 
-// Start's router plugin as Vite runs it: its code splitters and the router
-// generator that fills their route list run in a Start host, as Start ships
-// them (oj has no counterpart); the client tree plugin, which oj does
-// natively, stays out.
+// Start's router plugin: oj runs the route code splitters itself (one per
+// environment, oj_compiler::route_split), writes the route tree its generator
+// would, and loads the client tree natively, so a Start host leaves all of
+// them out.
 #[tokio::test]
-async fn a_start_host_keeps_the_route_code_splitters_and_their_generator() {
+async fn a_start_host_leaves_the_route_code_splitters_and_their_generator_out() {
     let src = r#"export default {
   plugins: [
     { name: "tanstack-start:route-tree-client-plugin" },
@@ -114,17 +114,7 @@ async fn a_start_host_keeps_the_route_code_splitters_and_their_generator() {
             bundle_host(host),
         )
         .await;
-        assert_eq!(
-            names,
-            [
-                "tanstack:router-generator",
-                "tanstack-router:code-splitter:compile-reference-file",
-                "tanstack-router:code-splitter:compile-virtual-file",
-                "tanstack-router:code-splitter:compile-shared-file",
-                "user",
-            ],
-            "the {host} host"
-        );
+        assert_eq!(names, ["user"], "the {host} host");
     }
 }
 

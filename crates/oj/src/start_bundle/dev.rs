@@ -1261,8 +1261,8 @@ impl DevBundler {
                 host_plugin.compiling(
                     StartCodePlugin::new(&start.root, CodeTarget::Client)
                         .with_route_tree(start.route_tree())
-                        .with_alias(h.facts.alias.clone())
-                        .routes_split_in_host(true),
+                        .with_groupings(start.split_groupings())
+                        .with_alias(h.facts.alias.clone()),
                 ),
             ));
         }
@@ -1289,6 +1289,7 @@ impl DevBundler {
         plugins.push(Pluginable::new_shared(
             StartCodePlugin::new(&start.root, CodeTarget::Client)
                 .with_route_tree(start.route_tree())
+                .with_groupings(start.split_groupings())
                 .with_alias(host.map(|h| h.facts.alias.clone()).unwrap_or_default())
                 .compiled_in_host(host.is_some())
                 .recording_globs(Arc::clone(&glob_scopes)),

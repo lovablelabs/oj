@@ -915,6 +915,8 @@ mod tests {
                     Pluginable::new_shared(WatchesTheFileBehindAQuery),
                     Pluginable::new_shared(
                         StartCodePlugin::new(&dir, CodeTarget::Client)
+                            .with_route_tree(start.route_tree())
+                            .with_groupings(start.split_groupings())
                             .recording_globs(Arc::clone(&glob_scopes)),
                     ),
                     Pluginable::new_shared(StartAssetsPlugin::new(

@@ -640,6 +640,8 @@ pub async fn start_dev(
             crate::start_bundle::assets::client_inline_limit(&config),
             init_env,
             &crate::start_bundle::StartEntries::resolve(&config, &root),
+            oj_config::start_route_tree(&config, &root),
+            crate::start_bundle::route_tree::configured_groupings(&config),
         )?);
         (engine, public_dir, oj_config::html_csp_nonce(&config))
     };
@@ -3331,10 +3333,15 @@ fn generate_route_tree(
 ) -> anyhow::Result<()> {
     // The client's pruned tree (generate.mjs), beside the generated one.
     let client = cache.join(crate::start_bundle::CLIENT_ROUTE_TREE);
+    let manifest = cache.join(crate::start_bundle::ROUTES_MANIFEST);
     let mut script_env = script_env.to_vec();
     script_env.push((
         "OJ_CLIENT_ROUTE_TREE".to_string(),
         client.to_string_lossy().into_owned(),
+    ));
+    script_env.push((
+        "OJ_ROUTES_MANIFEST".to_string(),
+        manifest.to_string_lossy().into_owned(),
     ));
     // Start's paths, passed inline over tsr.config.json as Start passes them.
     for (name, path) in [
@@ -3384,6 +3391,7 @@ fn generate_route_tree(
     let outputs = [
         ("routeTree.gen.ts", dest),
         (crate::start_bundle::CLIENT_ROUTE_TREE, client.as_path()),
+        (crate::start_bundle::ROUTES_MANIFEST, manifest.as_path()),
     ];
     let inputs: Vec<PathBuf> = list_route_files(&routes.dir).into_iter().collect();
     if routes.virtual_tree() {

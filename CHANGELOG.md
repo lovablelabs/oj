@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- TanStack Start's route code splitter runs in Rust. A Start dev server and build ran TanStack's three splitter plugins (`tanstack-router:code-splitter:*`, one set per environment) and the router generator they read their route list from on the plugin host, with Babel under them; oj now does their work itself on oxc: a route file the generated tree imports keeps its options and imports its component (and the other options of its split groupings: the config's `codeSplittingOptions.defaultBehavior`, or the route's own `codeSplitGroupings`) lazily from `route.tsx?tsr-split=<group>`, what the split and the kept options share moves to `route.tsx?tsr-shared=1`, the client's compile deletes the route's `ssr`, `server` and `headers` options and adds the route's Fast Refresh pieces in dev, the server's splits alone. The compiles are checked statement by statement against @tanstack/router-plugin 1.168.43's own snapshot fixtures (698 outputs, three grouping configurations and the refresh fixtures; one documented divergence where TanStack exports a binding it never declares, in a module nothing imports). The host loads no `@tanstack/router-plugin`, `@tanstack/router-generator` or Babel for a Start app any more, and a Start bundle with no plugin host splits its routes too. The splitter rewrites a route in place, so a development-mode build's `jsxDEV` positions in a split route are the route file's own lines, where TanStack's reprint gave the lines of its own output. A `codeSplittingOptions.splitBehavior` function is not read.
+
 ## [0.5.14] - 2026-12-12
 
 ### Changed

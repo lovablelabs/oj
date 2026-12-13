@@ -479,6 +479,9 @@ async function recordStartRouterPaths() {
 // The router generator's options that are data (config.js `configSchema`),
 // as Start's generator resolved them: the route tree generation passes them
 // inline, as Start does. oj owns `target`, `plugins` and `autoCodeSplitting`.
+// `codeSplittingOptions` is the code splitter's (router-plugin's config.ts),
+// on the same config: its `defaultBehavior` is data for oj's splitter (a
+// `splitBehavior` function drops out of the JSON form).
 const START_ROUTER_OPTIONS = [
   "virtualRouteConfig",
   "routeFilePrefix",
@@ -496,6 +499,7 @@ const START_ROUTER_OPTIONS = [
   "customScaffolding",
   "tmpDir",
   "importRoutesUsingAbsolutePaths",
+  "codeSplittingOptions",
 ];
 
 function startRouterOptions(c) {

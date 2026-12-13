@@ -9,8 +9,10 @@
 //! generated one; this plugin loads it in its place.
 
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
+use oj_compiler::route_split::Groupings;
 use rolldown_common::ModuleType;
 use rolldown_plugin::{
     HookLoadArgs, HookLoadOutput, HookLoadReturn, Plugin, SharedLoadPluginContext,
@@ -57,5 +59,200 @@ impl Plugin for ClientRouteTree {
             module_type: Some(ModuleType::Js),
             ..Default::default()
         }))
+    }
+}
+
+/// The route files the generated tree imports: the code splitter's
+/// `routesByFile`, which its generator fills; oj reads it off the tree it
+/// wrote, again whenever the tree changes.
+#[derive(Debug)]
+pub(crate) struct RouteFiles {
+    tree: PathBuf,
+    /// The tree's imports (extensionless), by its modification time.
+    files: std::sync::Mutex<Option<(std::time::SystemTime, HashSet<PathBuf>)>>,
+}
+
+impl RouteFiles {
+    pub fn new(tree: PathBuf) -> Self {
+        Self {
+            tree,
+            files: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Whether `file` is a route the generator knows: one the tree imports.
+    pub fn contains(&self, file: &Path) -> bool {
+        let Ok(modified) = std::fs::metadata(&self.tree).and_then(|m| m.modified()) else {
+            return false;
+        };
+        let mut cache = self.files.lock().unwrap();
+        if cache.as_ref().map(|(at, _)| *at) != Some(modified) {
+            let text = std::fs::read_to_string(&self.tree).unwrap_or_default();
+            *cache = Some((modified, route_tree_imports(&self.tree, &text)));
+        }
+        let stem = file.with_extension("");
+        cache
+            .as_ref()
+            .is_some_and(|(_, files)| files.contains(&stem))
+    }
+}
+
+/// The files a generated route tree imports (`import { Route as X } from
+/// "./routes/x"`), extensionless and absolute.
+fn route_tree_imports(tree: &Path, text: &str) -> HashSet<PathBuf> {
+    let dir = tree.parent().unwrap_or(tree);
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if !line.starts_with("import ") {
+                return None;
+            }
+            let (_, rest) = line.rsplit_once(" from ")?;
+            let spec = rest.trim().trim_end_matches(';').trim_matches(['\'', '"']);
+            let rel = spec.strip_prefix("./")?;
+            let path = dir.join(rel);
+            // An import naming its extension (`./routes/x.tsx`).
+            let stem = match path.extension().and_then(|e| e.to_str()) {
+                Some("ts" | "tsx" | "js" | "jsx" | "mjs") => path.with_extension(""),
+                _ => path,
+            };
+            Some(stem)
+        })
+        .collect()
+}
+
+/// The groupings `tanstackStart({ router: { codeSplittingOptions: {
+/// defaultBehavior } } })` configures, as the config extraction recorded
+/// them with the generator's options (Start spreads the app's
+/// `codeSplittingOptions` into both of its splitters'); None for the
+/// splitter's default. The schema checked the value when the config
+/// resolved, so a malformed one reads as none.
+pub(crate) fn configured_groupings(config: &oj_config::OjConfig) -> Option<Groupings> {
+    let behavior = config
+        .vite_start_router
+        .as_ref()?
+        .options
+        .get("codeSplittingOptions")?
+        .get("defaultBehavior")?;
+    let keys: Vec<Vec<&str>> = behavior
+        .as_array()?
+        .iter()
+        .map(|group| {
+            group
+                .as_array()?
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect::<Option<Vec<_>>>()
+        })
+        .collect::<Option<_>>()?;
+    oj_compiler::route_split::groupings_from_keys(&keys).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `codeSplittingOptions.defaultBehavior`, recorded with the generator's
+    // options, is the splitter's groupings; a config without one, or one
+    // naming an unknown option (which Start's schema would have refused),
+    // leaves the default.
+    #[test]
+    fn the_configured_groupings_are_the_recorded_default_behavior() {
+        use oj_compiler::route_split::SplitNode;
+        let with = |options: serde_json::Value| oj_config::OjConfig {
+            vite_start_router: Some(oj_config::StartRouterPaths {
+                routes_directory: "/app/src/routes".into(),
+                generated_route_tree: "/app/src/routeTree.gen.ts".into(),
+                options: options.as_object().cloned().unwrap_or_default(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(configured_groupings(&oj_config::OjConfig::default()), None);
+        assert_eq!(
+            configured_groupings(&with(serde_json::json!({ "quoteStyle": "single" }))),
+            None
+        );
+        assert_eq!(
+            configured_groupings(&with(serde_json::json!({
+                "codeSplittingOptions": {
+                    "defaultBehavior": [["component", "loader"], ["pendingComponent", "errorComponent", "notFoundComponent"]]
+                }
+            }))),
+            Some(vec![
+                vec![SplitNode::Component, SplitNode::Loader],
+                vec![
+                    SplitNode::PendingComponent,
+                    SplitNode::ErrorComponent,
+                    SplitNode::NotFoundComponent
+                ],
+            ])
+        );
+        assert_eq!(
+            configured_groupings(&with(serde_json::json!({
+                "codeSplittingOptions": { "defaultBehavior": [["component"], ["ssr"]] }
+            }))),
+            None
+        );
+    }
+
+    // The code splitter's routesByFile, read off the generated tree: every
+    // route import, a dotted file name and a footer import naming its
+    // extension included.
+    #[test]
+    fn the_route_files_are_the_trees_imports() {
+        let tree = Path::new("/app/src/routeTree.gen.ts");
+        let text = [
+            "import { Route as rootRouteImport } from './routes/__root'",
+            "import { Route as ApiHookRouteImport } from './routes/api/public/hook'",
+            "import { Route as ConsentRouteImport } from './routes/[.]well-known.consent'",
+            "import type { getRouter } from './router.tsx'",
+            "import { createStart } from \"@tanstack/react-start\";",
+            "const x = 1",
+        ]
+        .join("\n");
+        let files = route_tree_imports(tree, &text);
+        for want in [
+            "/app/src/routes/__root",
+            "/app/src/routes/api/public/hook",
+            "/app/src/routes/[.]well-known.consent",
+            "/app/src/router",
+        ] {
+            assert!(files.contains(Path::new(want)), "{want}: {files:?}");
+        }
+        assert_eq!(files.len(), 4, "{files:?}");
+    }
+
+    // A route file is one the tree on disk imports, re-read when the tree
+    // changes.
+    #[test]
+    fn route_files_follow_the_tree_on_disk() {
+        let dir = std::env::temp_dir().join(format!("oj-route-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/routes")).unwrap();
+        let tree = dir.join("src/routeTree.gen.ts");
+        let files = RouteFiles::new(tree.clone());
+        assert!(
+            !files.contains(&dir.join("src/routes/a.tsx")),
+            "no tree yet"
+        );
+        std::fs::write(&tree, "import { Route as A } from './routes/a'\n").unwrap();
+        assert!(files.contains(&dir.join("src/routes/a.tsx")));
+        assert!(!files.contains(&dir.join("src/routes/b.tsx")));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            &tree,
+            "import { Route as A } from './routes/a'\nimport { Route as B } from './routes/b'\n",
+        )
+        .unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
+        std::fs::File::open(&tree)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert!(
+            files.contains(&dir.join("src/routes/b.tsx")),
+            "the rewritten tree"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
