@@ -1383,9 +1383,13 @@ async fn spawn_plugin_host(
     prewarm: Option<plugins::HostPrewarm>,
     keep_for_proxy: bool,
     is_start: bool,
+    start_plugin_stand_in: bool,
     boot_preseed: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> anyhow::Result<Option<Arc<PluginHost>>> {
     let label = &file.label;
+    if start_plugin_stand_in {
+        boot_phase("plugin host stands in for the Start plugin package");
+    }
     // Vite's createServer creates and inits every environment before its
     // configureServer hooks run, the ssr one included: the host's own init
     // opens the ssr container (the framework plugins oj reimplements left out
@@ -1398,6 +1402,7 @@ async fn spawn_plugin_host(
         prewarm,
         &[("ssr", is_start)],
         boot_preseed,
+        start_plugin_stand_in,
     )
     .await;
     // A config whose plugins cannot load fails the boot, as it fails Vite's
@@ -2305,6 +2310,10 @@ impl DevServer {
                     prewarm,
                     proxy_needs_host || inline_limit_fn,
                     is_start,
+                    // A Start dev server runs none of Start's plugin hooks on
+                    // the host once oj checks the imports itself: the host
+                    // loads Start's plugins by name, not the package.
+                    is_start && import_protection.is_some(),
                     boot_preseed,
                 )
                 .await?

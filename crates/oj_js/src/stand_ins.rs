@@ -1,7 +1,41 @@
 //! Packages oj answers for itself when engine code imports them: a module
 //! file inside one is served oj's stand-in, never the package's own code.
+//! `@stylexjs/unplugin` always; `@tanstack/<framework>-start/plugin/vite`
+//! when the engine's owner switched that on ([`StandIns`]).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 const STYLEX_UNPLUGIN: &str = include_str!("stand_ins/stylex-unplugin.js");
+const START_PLUGIN: &str = include_str!("stand_ins/tanstack-start-plugin.js");
+
+/// The frameworks whose Start package has the `plugin/vite` module the
+/// stand-in covers (`tanstack-<framework>-start:config` is its first plugin).
+const START_FRAMEWORKS: &[&str] = &["react", "solid"];
+
+/// The stand-ins an engine switches on beyond the always-on ones, shared
+/// with its loaders so the owner can switch one after the engine spawned (a
+/// plugin host's engine starts before the boot knows what it serves). A
+/// module already loaded stays what it was.
+#[derive(Debug, Clone, Default)]
+pub struct StandIns {
+    start_plugin: Arc<AtomicBool>,
+}
+
+impl StandIns {
+    /// Whether `@tanstack/<framework>-start/plugin/vite` is stood in for
+    /// (stand_ins/tanstack-start-plugin.js): Start's Vite plugins by name,
+    /// enforce and environment, with no hooks, for a dev server's plugin host
+    /// that runs none of them.
+    pub fn start_plugin(&self) -> bool {
+        self.start_plugin.load(Ordering::Acquire)
+    }
+
+    /// Switches the Start plugin stand-in on or off.
+    pub fn set_start_plugin(&self, on: bool) {
+        self.start_plugin.store(on, Ordering::Release);
+    }
+}
 
 /// `@stylexjs/unplugin`'s bundler adapters, each a module of its own
 /// (`@stylexjs/unplugin/vite`) whose default export is the adapter.
@@ -25,8 +59,29 @@ pub(crate) enum Format {
 
 /// The stand-in for the module file at `path`, when its package is one oj
 /// replaces.
-pub(crate) fn source_for(path: &str, format: Format) -> Option<String> {
+pub(crate) fn source_for(path: &str, format: Format, stand_ins: &StandIns) -> Option<String> {
     let path = path.replace('\\', "/");
+    start_plugin_source(&path, format, stand_ins).or_else(|| stylex_source(&path, format))
+}
+
+/// The Start plugin stand-in, for the package's ESM `plugin/vite` module
+/// (its only build of it) while the switch is on.
+fn start_plugin_source(path: &str, format: Format, stand_ins: &StandIns) -> Option<String> {
+    if !stand_ins.start_plugin() || !matches!(format, Format::Esm) {
+        return None;
+    }
+    let (_, rest) = path.rsplit_once("/node_modules/@tanstack/")?;
+    let (package, file) = rest.split_once('/')?;
+    let framework = package.strip_suffix("-start")?;
+    if !START_FRAMEWORKS.contains(&framework) || file != "dist/esm/plugin/vite.js" {
+        return None;
+    }
+    Some(START_PLUGIN.replace("__OJ_FRAMEWORK__", framework))
+}
+
+/// The StyleX stand-in, for every module of `@stylexjs/unplugin` but the
+/// ones its real Vite adapter needs.
+fn stylex_source(path: &str, format: Format) -> Option<String> {
     let (prefix, file) = path.split_once("/node_modules/@stylexjs/unplugin/")?;
     let name = file.rsplit('/').next()?;
     let (stem, ext) = name.split_once('.')?;
@@ -74,7 +129,46 @@ pub(crate) fn source_for(path: &str, format: Format) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{source_for, Format};
+    use super::{source_for as source_for_with, Format, StandIns};
+
+    fn source_for(path: &str, format: Format) -> Option<String> {
+        source_for_with(path, format, &StandIns::default())
+    }
+
+    #[test]
+    fn the_start_plugin_is_stood_in_for_only_while_switched_on() {
+        let switched = StandIns::default();
+        let react = "/app/node_modules/@tanstack/react-start/dist/esm/plugin/vite.js";
+        assert!(source_for_with(react, Format::Esm, &switched).is_none());
+        switched.set_start_plugin(true);
+        let code = source_for_with(react, Format::Esm, &switched).unwrap();
+        assert!(code.contains("const FRAMEWORK = \"react\";"));
+        assert!(code.contains("export function tanstackStart()"));
+        assert!(code.contains("\"tanstack-start-core::server-fn:client\""));
+        let solid = "/app/node_modules/.pnpm/@tanstack+solid-start@1.170.0/node_modules/@tanstack/solid-start/dist/esm/plugin/vite.js";
+        assert!(source_for_with(solid, Format::Esm, &switched)
+            .unwrap()
+            .contains("const FRAMEWORK = \"solid\";"));
+        // The switch is shared by its clones, so the owner's switch reaches the loaders'.
+        let shared = switched.clone();
+        shared.set_start_plugin(false);
+        assert!(!switched.start_plugin());
+        switched.set_start_plugin(true);
+        // The package's other modules, another Start package and a CommonJS
+        // load are not covered.
+        for other in [
+            "/app/node_modules/@tanstack/react-start/dist/esm/plugin/shared.js",
+            "/app/node_modules/@tanstack/react-start/dist/esm/client.js",
+            "/app/node_modules/@tanstack/start-plugin-core/dist/esm/vite/plugin.js",
+            "/app/node_modules/@tanstack/vue-start/dist/esm/plugin/vite.js",
+        ] {
+            assert!(
+                source_for_with(other, Format::Esm, &switched).is_none(),
+                "{other}"
+            );
+        }
+        assert!(source_for_with(react, Format::CommonJs, &switched).is_none());
+    }
 
     #[test]
     fn every_module_of_the_package_is_the_stand_in() {

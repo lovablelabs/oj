@@ -217,6 +217,7 @@ impl CssEngine {
             default_deadline: None,
             code_cache_dir: Some(crate::engine_code_cache_dir(root)),
             registry,
+            stand_ins: oj_js::StandIns::default(),
         };
         // JsEngine::spawn blocks until the isolate is up; keep it off the
         // async workers.

@@ -212,6 +212,9 @@ pub struct HostPrewarm {
     bundles: BundleGraphs,
     registry: Option<oj_js::EngineRegistry>,
     boot_preseed: BootPreseed,
+    /// The engine's stand-in switches, for the host that adopts it to set
+    /// (see [`PluginHost::spawn_dev`]).
+    stand_ins: oj_js::StandIns,
 }
 
 impl HostPrewarm {
@@ -411,6 +414,7 @@ fn new_host_engine(
     post_tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
     runtime: Option<tokio::runtime::Handle>,
     boot_preseed: BootPreseed,
+    stand_ins: oj_js::StandIns,
 ) -> Result<oj_js::JsEngine, String> {
     let root = root.to_path_buf();
     let resolver = std::sync::Arc::new(OjResolver::new(&root));
@@ -439,6 +443,7 @@ fn new_host_engine(
     engine_config.code_cache_dir = Some(crate::engine_code_cache_dir(&root));
     engine_config.memory_limit_bytes = Some(memory_limit_bytes);
     engine_config.registry = registry;
+    engine_config.stand_ins = stand_ins;
     oj_js::JsEngine::spawn(
         engine_config,
         None,
@@ -482,6 +487,9 @@ pub(crate) struct BootContext {
     /// triggers it.
     runtime: Option<tokio::runtime::Handle>,
     boot_preseed: BootPreseed,
+    /// The stand-in switches every generation's engine shares (a respawn
+    /// stands in for what the first generation did).
+    stand_ins: oj_js::StandIns,
 }
 
 /// See [`HostCore::revive`].
@@ -1121,6 +1129,7 @@ impl PluginHost {
             Some(prewarm),
             &[],
             None,
+            false,
         )
         .await
     }
@@ -1130,6 +1139,13 @@ impl PluginHost {
     /// declared up front, so its own init opens them before its
     /// configureServer runs, as Vite's createServer creates and inits every
     /// environment first. [`PluginHost::environment`] hands them out.
+    /// With `start_plugin_stand_in`, the host's engine stands in for
+    /// `@tanstack/<framework>-start/plugin/vite` (see [`oj_js::StandIns`]):
+    /// a Start dev server whose boot runs none of Start's plugin hooks (oj
+    /// checks the imports itself) loads Start's plugins by name only, not the
+    /// package. Set after the config extraction ran, so an extraction on a
+    /// prewarmed engine evaluated the real plugins.
+    #[allow(clippy::too_many_arguments)]
     pub async fn spawn_dev(
         root: &Path,
         plugins_file: &Path,
@@ -1138,6 +1154,7 @@ impl PluginHost {
         prewarm: Option<HostPrewarm>,
         environments: &[(&str, bool)],
         boot_preseed: Option<tokio::sync::watch::Receiver<bool>>,
+        start_plugin_stand_in: bool,
     ) -> anyhow::Result<std::sync::Arc<PluginHost>> {
         let registry = prewarm
             .as_ref()
@@ -1152,6 +1169,7 @@ impl PluginHost {
             prewarm,
             environments,
             boot_preseed,
+            start_plugin_stand_in,
         )
         .await
     }
@@ -1178,6 +1196,7 @@ impl PluginHost {
         let bundles = BundleGraphs::default();
         let boot_preseed = BootPreseed::default();
         let resolvers = ResolverSlot::default();
+        let stand_ins = oj_js::StandIns::default();
         let engine = new_host_engine(
             root,
             plugin_host_memory_mb() * 1024 * 1024,
@@ -1188,6 +1207,7 @@ impl PluginHost {
             post_tx,
             tokio::runtime::Handle::try_current().ok(),
             Arc::clone(&boot_preseed),
+            stand_ins.clone(),
         )
         .ok()?;
         let engine = std::sync::Arc::new(engine);
@@ -1206,6 +1226,7 @@ impl PluginHost {
             bundles,
             registry,
             boot_preseed,
+            stand_ins,
         })
     }
 
@@ -1225,6 +1246,7 @@ impl PluginHost {
             None,
             &[],
             None,
+            false,
         )
         .await
     }
@@ -1239,7 +1261,15 @@ impl PluginHost {
         mut prewarm: Option<HostPrewarm>,
         environments: &[(&str, bool)],
         boot_preseed: Option<tokio::sync::watch::Receiver<bool>>,
+        start_plugin_stand_in: bool,
     ) -> anyhow::Result<std::sync::Arc<PluginHost>> {
+        // A prewarmed engine's switches are its own; the host sets them before
+        // its first generation boots (the engine imported nothing but vite).
+        let stand_ins = prewarm
+            .as_ref()
+            .map(|p| p.stand_ins.clone())
+            .unwrap_or_default();
+        stand_ins.set_start_plugin(start_plugin_stand_in);
         let boot_preseed_lock = prewarm
             .as_ref()
             .map(|p| Arc::clone(&p.boot_preseed))
@@ -1296,6 +1326,7 @@ impl PluginHost {
                     .unwrap_or_default(),
                 runtime: tokio::runtime::Handle::try_current().ok(),
                 boot_preseed: boot_preseed_lock,
+                stand_ins,
             },
             revive: Mutex::new(ReviveState {
                 generation: 0,
@@ -2760,6 +2791,7 @@ impl HostCore {
             post_tx,
             self.boot.runtime.clone(),
             Arc::clone(&self.boot.boot_preseed),
+            self.boot.stand_ins.clone(),
         )
     }
 
