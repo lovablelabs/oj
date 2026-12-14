@@ -2274,7 +2274,9 @@ async function hasEditorHmrGate(raw) {
 async function hasReactRefresh(raw) {
   if (!raw) return false;
   try {
-    return (await flattenPlugins(raw.plugins)).some((p) => p?.name === "vite:react-refresh" || p?.name === "vite:react-swc");
+    return (await flattenPlugins(raw.plugins)).some(
+      (p) => p?.name === "vite:react-refresh" || p?.name === "vite:react-swc",
+    );
   } catch {
     return false;
   }
@@ -2413,7 +2415,9 @@ export async function keptRunValues(input) {
   if (!run || typeof run.valuesOf !== "function" || !run.resolved) return null;
   const deleted = (value) => !!value && typeof value === "object" && value.__deleted === true;
   const around = (value) =>
-    !!value && typeof value === "object" && !!value.__around && typeof value.__around === "object" ? value.__around : null;
+    !!value && typeof value === "object" && !!value.__around && typeof value.__around === "object"
+      ? value.__around
+      : null;
   const list = (v) => (Array.isArray(v) ? v : []);
   const edits = Array.isArray(input?.edits) ? input.edits.filter(([path]) => Array.isArray(path) && path.length) : [];
   const config = hostCopy(run.resolved);
