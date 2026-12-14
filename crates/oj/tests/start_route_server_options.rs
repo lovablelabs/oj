@@ -30,7 +30,10 @@ use std::process::Command;
 use std::time::Duration;
 
 use browser::Page;
-use start_app::{app, Server};
+use futures_util::StreamExt;
+use start_app::{app, Server, WAIT};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
 
 const ROOT: &str = r#"import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
 
@@ -497,6 +500,107 @@ async fn the_route_tree_goes_where_tanstack_start_puts_it() {
                     && !out.contains("route tree cache miss"),
                 "the second boot regenerated the tree\n{out}"
             );
+        }
+    }
+}
+
+// A route added under a tree configured with a name of its own is one batch
+// for the editor, finished: oj's write of the tree is no change of the app,
+// as under the default name. The watcher ignored the tree by its default name
+// only, so a tree named src/routes.gen.ts was a relevant change: its write
+// was announced as a batch of its own and run through the rebundle worker
+// (the tree dropped there as oj's write, the generator's staging files left
+// in the batch); had the tree's event come alone, the batch was dropped
+// without its done frame and the editor's "Applying changes" pill stayed up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_added_under_a_renamed_tree_is_one_finished_batch_for_the_editor() {
+    let Some(app) = file_routed("route-tree-renamed-batches") else {
+        return;
+    };
+    start_options(&app.0, "router: { generatedRouteTree: \"routes.gen.ts\" }");
+    std::fs::write(
+        app.0.join("src/router.tsx"),
+        ROUTER.replace("./routeTree.gen", "./routes.gen"),
+    )
+    .unwrap();
+    let dev = Server::oj_dev(&app.0);
+    let (status, _) = dev.request("GET", "/", &[]);
+    assert_eq!(status, 200, "{}", dev.output());
+    let mut editor = editor_socket(&dev).await;
+    let tree = app.0.join("src/routes.gen.ts");
+    let before = std::fs::read_to_string(&tree).unwrap();
+    std::fs::write(
+        app.0.join("src/routes/added.tsx"),
+        INDEX.replace("\"/\"", "\"/added\""),
+    )
+    .unwrap();
+    // The tree takes the route: oj's write of it, which the watcher sees.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while std::fs::read_to_string(&tree).unwrap() == before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the tree never took the added route\n{}",
+            dev.output()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let batches = progress_batches(&mut editor, Duration::from_secs(3)).await;
+    assert_eq!(
+        batches,
+        [true],
+        "the editor hears one batch for the route file, finished; oj's write of the tree is \
+         none of its own (batches as announced, finished or not: {batches:?})\n{}",
+        dev.output()
+    );
+    let (status, _) = dev.request("GET", "/added", &[]);
+    assert_eq!(status, 200, "{}", dev.output());
+}
+
+/// The editor's socket: Vite's client channel at the preview's root.
+async fn editor_socket(dev: &Server) -> Socket {
+    let mut request = format!("ws://127.0.0.1:{}/", dev.port)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Sec-WebSocket-Protocol", "vite-hmr".parse().unwrap());
+    let (socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("dial the editor's socket");
+    socket
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The progress batches the editor hears, in the order announced, each
+/// whether its done frame came: read until every batch heard is finished and
+/// the socket has then been quiet for `quiet`, or `WAIT` has passed.
+async fn progress_batches(socket: &mut Socket, quiet: Duration) -> Vec<bool> {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let mut batches: Vec<(u64, bool)> = Vec::new();
+    loop {
+        let next = tokio::time::timeout(quiet, socket.next()).await;
+        let Ok(next) = next else {
+            if batches.iter().all(|(_, done)| *done) || tokio::time::Instant::now() > deadline {
+                return batches.into_iter().map(|(_, done)| done).collect();
+            }
+            continue;
+        };
+        let Some(Ok(Message::Text(text))) = next else {
+            continue;
+        };
+        let Ok(frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if frame["event"] != "lovable:update-progress" {
+            continue;
+        }
+        let batch = frame["data"]["batch"].as_u64().unwrap();
+        let done = frame["data"]["done"] == true;
+        match batches.iter_mut().find(|(b, _)| *b == batch) {
+            Some(entry) => entry.1 |= done,
+            None => batches.push((batch, done)),
         }
     }
 }

@@ -222,14 +222,16 @@ impl StartState {
 }
 
 // What the watcher forwards and rebuilds on: not the generated route tree (its
-// writes would loop the generator) nor the generator's temp files under
-// .tanstack/ (renamed into the tree), not declaration files (never runtime
-// modules; generated message catalogs write them by the thousand), and not
-// bare directory events (Linux inotify emits a parent-dir event alongside the
-// file write; Vite never hands directories to hotUpdate hooks either).
-fn watch_relevant(p: &Path) -> bool {
+// writes would loop the generator; `tree` is the configured path, whatever
+// its name, as `generatedRouteTree` may name it) nor the generator's temp
+// files under .tanstack/ (renamed into the tree), not declaration files (never
+// runtime modules; generated message catalogs write them by the thousand), and
+// not bare directory events (Linux inotify emits a parent-dir event alongside
+// the file write; Vite never hands directories to hotUpdate hooks either).
+fn watch_relevant(p: &Path, tree: &Path) -> bool {
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    !name.contains("routeTree.gen")
+    p != tree
+        && !name.contains("routeTree.gen")
         && !is_declaration_file(name)
         && !p.components().any(|c| c.as_os_str() == ".tanstack")
         && !p.is_dir()
@@ -818,8 +820,9 @@ pub async fn start_dev(
             .hot
             .set_gate(Arc::new(move || gate.reload_is_held()));
         // The files the watcher below would rebuild for, as it holds them.
+        let tree = routes.tree.clone();
         bundler.hot.set_holder(Arc::new(move |files| {
-            let paths = changed_files(files);
+            let paths = changed_files(files, &tree);
             if !paths.is_empty() {
                 holder.hold_reload(&paths);
             }
@@ -1551,7 +1554,7 @@ fn spawn_mw_invalidate(
     let port = state.plugin_serve.mw_port()?;
     let changed: Vec<(String, &'static str)> = paths
         .iter()
-        .filter(|p| watch_relevant(p))
+        .filter(|p| watch_relevant(p, &state.routes.tree))
         .map(|p| (p.to_string_lossy().into_owned(), change_type(p, created)))
         .collect();
     if changed.is_empty() {
@@ -2071,7 +2074,7 @@ fn spawn_start_watcher(
             // the tree has recorded it. So the tree alone is queued for the
             // worker's look, with no hold, frame or invalidate, which the
             // worker takes up when the tree was edited.
-            if !paths.iter().any(|p| watch_relevant(p)) {
+            if !paths.iter().any(|p| watch_relevant(p, &state.routes.tree)) {
                 if paths.contains(&state.routes.tree) && state.route_tree.tree_recorded() {
                     let mut slot = pending
                         .lock()
@@ -2227,7 +2230,9 @@ async fn rebundle_worker(
         };
         // Nothing of the batch is a change (oj's tree write alone): no run,
         // nothing for the pages, the server graphs or the editor. What the
-        // batch carries is still answered.
+        // batch carries is still answered, and a batch the watcher announced
+        // to the editor is finished for it, or its progress pill never
+        // clears.
         if paths.is_empty() && run.globbed.is_empty() && !run.force {
             for handle in run.invalidates {
                 let _ = handle.await;
@@ -2238,6 +2243,16 @@ async fn rebundle_worker(
                 .is_some();
             if state.flush_timing.run_ended(more) {
                 release_gate_flush(&state);
+            }
+            if run.announced {
+                let _ = state.ws_tx.send(oj_server::update_progress_frame(
+                    run.batch,
+                    "watch",
+                    0,
+                    client_module_count(&cache),
+                    Some(0),
+                    true,
+                ));
             }
             for done in run.done {
                 let _ = done.send(());
@@ -2260,7 +2275,7 @@ async fn rebundle_worker(
         let served: Vec<PathBuf> = paths.iter().chain(run.globbed.iter()).cloned().collect();
         // What the editor hears if the pages take this in place, stamped as
         // the run takes the files up (Vite stamps an event as it takes it up).
-        let editor_update = editor_update_frame(&root, &served);
+        let editor_update = editor_update_frame(&root, &routes.tree, &served);
         let regen_files = regen_output_files(&routes.tree, &cache);
         // The gate: a batch whose paths miss the last bundle's input closure
         // cannot change the client bundle (rollup watch semantics; Vite only
@@ -2380,7 +2395,7 @@ async fn rebundle_worker(
                 if bundling {
                     let mut named: Vec<&std::path::Path> = changed
                         .iter()
-                        .filter(|p| watch_relevant(p))
+                        .filter(|p| watch_relevant(p, &routes.tree))
                         .map(|p| p.as_path())
                         .collect();
                     named.sort();
@@ -2666,8 +2681,12 @@ const EDITOR_RELOAD_FRAME: &str = r#"{"type":"full-reload","path":"*","ojStart":
 /// never read them (their patches came on Start's socket); the editor
 /// counts them, and reads the stamp as the time the server sent the update.
 /// `None` with no file to name.
-fn editor_update_frame(root: &Path, changed: &[PathBuf]) -> Option<crate::start_hot::EditorUpdate> {
-    let mut files: Vec<&PathBuf> = changed.iter().filter(|p| watch_relevant(p)).collect();
+fn editor_update_frame(
+    root: &Path,
+    tree: &Path,
+    changed: &[PathBuf],
+) -> Option<crate::start_hot::EditorUpdate> {
+    let mut files: Vec<&PathBuf> = changed.iter().filter(|p| watch_relevant(p, tree)).collect();
     files.sort();
     files.dedup();
     let updates: Vec<serde_json::Value> = files
@@ -5106,7 +5125,7 @@ async fn linked_sheet_reads(state: &StartState, file: &Path) -> bool {
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(oj_server::is_style_ext);
-    if !sheet || !watch_relevant(file) {
+    if !sheet || !watch_relevant(file, &state.routes.tree) {
         return false;
     }
     let real = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
@@ -6454,12 +6473,12 @@ fn names_module(err: &serde_json::Value, proxy: &str) -> bool {
 /// also `*` (everything, before a full rebuild) and module ids that are no
 /// file (a lazy boundary's proxy, a virtual module): the ones the dev
 /// server's watcher would rebuild for.
-fn changed_files(reported: &[String]) -> Vec<PathBuf> {
+fn changed_files(reported: &[String], tree: &Path) -> Vec<PathBuf> {
     reported
         .iter()
         .filter(|id| !id.contains(['?', '\0', '*']))
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && watch_relevant(p))
+        .filter(|p| p.is_absolute() && watch_relevant(p, tree))
         .collect()
 }
 
@@ -9234,7 +9253,18 @@ mod tests {
         ]
         .map(String::from)
         .to_vec();
-        assert_eq!(changed_files(&reported), [PathBuf::from("/app/src/a.tsx")]);
+        let tree = Path::new("/app/src/routeTree.gen.ts");
+        assert_eq!(
+            changed_files(&reported, tree),
+            [PathBuf::from("/app/src/a.tsx")]
+        );
+        // The tree under the name the app gave it: filtered by its path.
+        let tree = Path::new("/app/src/tree.gen.ts");
+        let reported = ["/app/src/a.tsx", "/app/src/tree.gen.ts"].map(String::from);
+        assert_eq!(
+            changed_files(&reported, tree),
+            [PathBuf::from("/app/src/a.tsx")]
+        );
     }
 
     // The modules a lazy chunk carries are the first `localCount` ids of its
@@ -11084,8 +11114,10 @@ mod tests {
     #[test]
     fn the_editors_update_names_each_changed_file_once() {
         let root = Path::new("/app");
+        let tree = Path::new("/app/src/routeTree.gen.ts");
         let frame = editor_update_frame(
             root,
+            tree,
             &[
                 PathBuf::from("/app/src/b.tsx"),
                 PathBuf::from("/app/src/styles.css"),
@@ -11134,8 +11166,14 @@ mod tests {
         assert!(stamps.windows(2).all(|w| w[0] < w[1]), "{stamps:?}");
         assert!(stamps[0] > 0 && stamps[2] < before, "{stamps:?} {before}");
         assert!(
-            editor_update_frame(root, &[PathBuf::from("/app/src/routeTree.gen.ts")]).is_none(),
+            editor_update_frame(root, tree, &[PathBuf::from("/app/src/routeTree.gen.ts")])
+                .is_none(),
             "nothing to name, no frame"
+        );
+        let tree = Path::new("/app/src/tree.gen.ts");
+        assert!(
+            editor_update_frame(root, tree, &[tree.to_path_buf()]).is_none(),
+            "the tree under its configured name: nothing to name"
         );
     }
 }
@@ -11549,6 +11587,28 @@ mod native_route_tree_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // The generated tree is the watcher's to ignore under whatever name
+    // `generatedRouteTree` gives it: its path, not the default name, decides.
+    // Before, a tree named src/tree.gen.ts was a relevant change: oj's own
+    // write of it was a batch announced to the editor and run by the worker,
+    // and one whose event came alone was dropped without its done frame.
+    #[test]
+    fn the_configured_tree_is_never_a_relevant_change_whatever_its_name() {
+        let tree = Path::new("/app/src/tree.gen.ts");
+        assert!(!watch_relevant(tree, tree));
+        assert!(watch_relevant(Path::new("/app/src/routes/tree.tsx"), tree));
+        assert!(watch_relevant(Path::new("/app/src/tree.ts"), tree));
+        // The default name stays ignored wherever the tree is configured.
+        assert!(!watch_relevant(
+            Path::new("/app/src/routeTree.gen.ts"),
+            tree
+        ));
+        assert!(!watch_relevant(
+            Path::new("/app/src/routes/.tanstack/tmp/oj-1-2-tree.gen.ts"),
+            tree
+        ));
+    }
+
     // A temp file the root's temp directory cannot stage (the target on
     // another mount) goes under a `.tanstack` directory beside the target:
     // a path the watcher ignores, gone again once the file is in place.
@@ -11557,8 +11617,9 @@ mod native_route_tree_tests {
         let routes = Path::new("/app/src/routes");
         let dir = write_whole_fallback_dir(&routes.join("about.tsx")).unwrap();
         assert_eq!(dir, routes.join(".tanstack/tmp"));
-        assert!(!watch_relevant(&dir.join("oj-1-2-about.tsx")));
-        assert!(!watch_relevant(&dir.join("oj-1-3-routeTree.gen.ts")));
+        let tree = Path::new("/app/src/routeTree.gen.ts");
+        assert!(!watch_relevant(&dir.join("oj-1-2-about.tsx"), tree));
+        assert!(!watch_relevant(&dir.join("oj-1-3-routeTree.gen.ts"), tree));
         // Provoked where the box has a second mount to put the target on.
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let root = std::env::temp_dir().join(format!("oj-write-mount-{}", std::process::id()));
