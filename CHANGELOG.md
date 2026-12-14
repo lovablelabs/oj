@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `oj dev` probes `resolve.extensions` in the order the config lists them for an extensionless relative import, as Vite's tryFsResolve does, so `./theme` with `[".web.js", ".js"]` is `theme.web.js` beside a `theme.js`. The on-disk fast path for app source probed a fixed list (`.mjs`, `.js`, `.mts`, `.ts`, `.jsx`, `.tsx`) and took the plain `.js` first, so a platform-variant layout (react-native-web's `.web.js` beside `.js`) loaded the wrong file. The extensions the config leaves out are still probed after its list.
+
 ## [0.5.14] - 2026-12-12
 
 ### Changed

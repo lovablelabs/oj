@@ -108,6 +108,7 @@ mod query_assets;
 mod redirect_passthrough;
 mod refresh_harness;
 mod resolve_created_files;
+mod resolve_extensions_order;
 mod restart_check;
 mod runtime_env;
 mod silent_proxy;

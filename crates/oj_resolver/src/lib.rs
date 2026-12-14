@@ -168,6 +168,11 @@ impl OjResolver {
         self.inner.clear_cache();
     }
 
+    /// `resolve.extensions` in probe order, Vite's defaults when unset.
+    pub fn extensions(&self) -> &[String] {
+        &self.inner.options().extensions
+    }
+
     /// The first `resolve.alias` entry's rewrite of `specifier`, in the
     /// written order. A find takes the whole specifier or a prefix up to a
     /// `/`, as Vite's alias plugin matches (`matches` in @rollup/plugin-alias).
