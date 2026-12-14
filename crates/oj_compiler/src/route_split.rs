@@ -3457,8 +3457,10 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
     }
 
     /// The statements of `code`, each printed by oxc, in order; the refresh
-    /// blocks (whose text differs by construction) counted apart.
-    fn statements(code: &str, path: &str) -> (Vec<String>, usize) {
+    /// blocks (whose text differs from a snapshot by construction) counted
+    /// apart, or kept among the statements when `with_refresh` (then the
+    /// count is zero).
+    fn statements_of(code: &str, path: &str, with_refresh: bool) -> (Vec<String>, usize) {
         let allocator = Allocator::default();
         let program =
             parse(&allocator, code, path).unwrap_or_else(|| panic!("parse {path}:\n{code}"));
@@ -3472,10 +3474,11 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
                 continue;
             }
             let text = code_of(&printed, stmt.span());
-            if text.contains("__TSR_REACT_REFRESH__")
-                || text.contains("TSRFastRefreshAnchor")
-                || text.contains("handleRouteUpdate")
-                || text.contains("tsr-split-component:")
+            if !with_refresh
+                && (text.contains("__TSR_REACT_REFRESH__")
+                    || text.contains("TSRFastRefreshAnchor")
+                    || text.contains("handleRouteUpdate")
+                    || text.contains("tsr-split-component:"))
             {
                 refresh += 1;
                 continue;
@@ -3509,8 +3512,19 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
     }
 
     fn same(expected: &str, actual: &str, path: &str) -> Result<(), String> {
-        let (e, er) = statements(expected, path);
-        let (a, ar) = statements(actual, path);
+        same_of(expected, actual, path, false)
+    }
+
+    /// [`same`] with the refresh blocks compared as statements too: both
+    /// sides were made with the same ids, so their text is the same by
+    /// construction.
+    fn exact(expected: &str, actual: &str, path: &str) -> Result<(), String> {
+        same_of(expected, actual, path, true)
+    }
+
+    fn same_of(expected: &str, actual: &str, path: &str, with_refresh: bool) -> Result<(), String> {
+        let (e, er) = statements_of(expected, path, with_refresh);
+        let (a, ar) = statements_of(actual, path, with_refresh);
         if e == a && er == ar {
             return Ok(());
         }
@@ -3665,4 +3679,324 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
             failures.len()
         );
     }
+
+    // ---- Parity with the installed package ----------------------------------
+    //
+    // The splitter runs as Start's two splitter plugins run it, the client's
+    // and the server's, in a dev server and in a build, over the plugin's
+    // fixture inputs and the route files of the test apps; the installed
+    // @tanstack/router-plugin runs the same jobs under node
+    // (tests/installed_splitter/compile.mjs) and every output is compared
+    // statement by statement, the refresh blocks included. The snapshot test
+    // above never deletes the client's `ssr`, `server` and `headers` options,
+    // never compiles for production and never pairs the refresh pieces with
+    // a split; this one does, against the package an app installs.
+
+    /// The route files of the test apps, by their path from the repository
+    /// root.
+    fn app_route_files(repo: &std::path::Path) -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path
+                    .extension()
+                    .is_some_and(|ext| ext == "ts" || ext == "tsx")
+                {
+                    out.push(path);
+                }
+            }
+        }
+        let mut dirs: Vec<std::path::PathBuf> =
+            std::fs::read_dir(repo.join("crates/oj/tests/golden"))
+                .expect("golden apps")
+                .map(|e| e.unwrap().path())
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with("start-"))
+                })
+                .map(|p| p.join("app/src/routes"))
+                .collect();
+        dirs.push(repo.join("e2e/fixtures/start-app/src/routes"));
+        let mut files = Vec::new();
+        for dir in dirs {
+            walk(&dir, &mut files);
+        }
+        files.sort();
+        files
+            .into_iter()
+            .map(|path| {
+                let id = path
+                    .strip_prefix(repo)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                (id, std::fs::read_to_string(&path).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_splitter_matches_the_installed_package() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let repo = repo.canonicalize().unwrap_or(repo);
+        let required = std::env::var_os("OJ_REQUIRE_FIXTURES").is_some();
+        let installed = repo.join(
+            "e2e/fixtures/start-config-package/node_modules/@tanstack/router-plugin/package.json",
+        );
+        let node = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !installed.is_file() || !node {
+            let why = if node {
+                format!("no install at {}", installed.display())
+            } else {
+                "no node on PATH".to_string()
+            };
+            assert!(
+                !required,
+                "the installed splitter parity test cannot run: {why}"
+            );
+            eprintln!("skipped: {why} (npm ci --prefix e2e/fixtures/start-config-package)");
+            return;
+        }
+
+        let groups: [(&str, Groupings); 3] = [
+            ("1-default", default_groupings()),
+            (
+                "2-components-combined-loader-separate",
+                vec![
+                    vec![SplitNode::Loader],
+                    vec![
+                        SplitNode::Component,
+                        SplitNode::PendingComponent,
+                        SplitNode::ErrorComponent,
+                        SplitNode::NotFoundComponent,
+                    ],
+                ],
+            ),
+            (
+                "3-all-combined-errorComponent-separate",
+                vec![
+                    vec![
+                        SplitNode::Loader,
+                        SplitNode::Component,
+                        SplitNode::PendingComponent,
+                        SplitNode::NotFoundComponent,
+                    ],
+                    vec![SplitNode::ErrorComponent],
+                ],
+            ),
+        ];
+        // Start's splitter plugins: the client's deletes the server-only
+        // options and adds the refresh pieces in dev, the server's splits
+        // alone; a build writes no warning into the code.
+        let configs: [(&str, Side, bool); 4] = [
+            ("client-dev", Side::Client, true),
+            ("client-build", Side::Client, false),
+            ("server-dev", Side::Server, true),
+            ("server-build", Side::Server, false),
+        ];
+
+        // The inputs: the plugin's fixtures by their file name, the apps'
+        // route files by their path.
+        let fixtures = fixtures_dir().join("code-splitter/test-files/react");
+        let mut inputs: Vec<(String, String)> = Vec::new();
+        let mut names: Vec<String> = std::fs::read_dir(&fixtures)
+            .expect("fixtures")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in &names {
+            inputs.push((
+                name.clone(),
+                std::fs::read_to_string(fixtures.join(name)).unwrap(),
+            ));
+        }
+        let fixture_count = inputs.len();
+        inputs.extend(app_route_files(&repo));
+        assert!(
+            inputs.len() > fixture_count,
+            "no app route files under {}",
+            repo.display()
+        );
+
+        struct Job<'a> {
+            config: usize,
+            group: usize,
+            input: &'a (String, String),
+        }
+        let mut jobs: Vec<Job> = Vec::new();
+        let mut json: Vec<serde_json::Value> = Vec::new();
+        for (c, (_, side, dev)) in configs.iter().enumerate() {
+            for (g, (_, groupings)) in groups.iter().enumerate() {
+                for input in &inputs {
+                    let (id, code) = input;
+                    // The generator's id of the route, as Start's plugin hands
+                    // it to the compile (`/__root` for the root route).
+                    let route_id = route_id_of(code, id).map(|r| {
+                        if r == "__root__" {
+                            "/__root".to_string()
+                        } else {
+                            r
+                        }
+                    });
+                    let delete: &[&str] = match side {
+                        Side::Client => crate::route_options::CLIENT_DELETED_ROUTE_OPTIONS,
+                        Side::Server => &[],
+                    };
+                    json.push(serde_json::json!({
+                        "code": code,
+                        "id": id,
+                        "routeId": route_id,
+                        "groupings": groupings
+                            .iter()
+                            .map(|group| group.iter().map(|n| n.key()).collect::<Vec<_>>())
+                            .collect::<Vec<_>>(),
+                        "deleteNodes": delete,
+                        "addHmr": *side == Side::Client && *dev,
+                        "production": !dev,
+                    }));
+                    jobs.push(Job {
+                        config: c,
+                        group: g,
+                        input,
+                    });
+                }
+            }
+        }
+
+        let driver = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/installed_splitter/compile.mjs");
+        let mut child = std::process::Command::new("node")
+            .arg(&driver)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .expect("node");
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin
+                .write_all(serde_json::to_string(&json).unwrap().as_bytes())
+                .unwrap();
+        }
+        let out = child.wait_with_output().expect("node output");
+        assert!(
+            out.status.success(),
+            "{} failed: {}",
+            driver.display(),
+            out.status
+        );
+        let results: Vec<serde_json::Value> =
+            serde_json::from_slice(&out.stdout).expect("the driver's JSON");
+        assert_eq!(results.len(), jobs.len());
+
+        let mut failures: Vec<String> = Vec::new();
+        let mut checked = 0;
+        for (job, result) in jobs.iter().zip(&results) {
+            let (config_name, side, dev) = configs[job.config];
+            let (group_name, groupings) = &groups[job.group];
+            let (id, code) = job.input;
+            let label = format!("{config_name}/{group_name}/{id}");
+            let module = Module {
+                side,
+                dev,
+                is_route: true,
+                groupings: Some(groupings),
+            };
+            let reference = split_module(code, id, module);
+            if let Some(error) = result.get("error").and_then(|e| e.as_str()) {
+                checked += 1;
+                match reference {
+                    Err(_) => {}
+                    Ok(_) => failures.push(format!(
+                        "{label} (reference): the package throws, oj compiles\n--- package\n{error}"
+                    )),
+                }
+                continue;
+            }
+            let reference = match reference {
+                Ok(r) => r,
+                Err(e) => {
+                    checked += 1;
+                    failures.push(format!(
+                        "{label} (reference): oj fails, the package compiles\n--- oj\n{e}"
+                    ));
+                    continue;
+                }
+            };
+            let expected = result["reference"].as_str();
+            checked += 1;
+            match (expected, &reference) {
+                (None, None) => {}
+                (Some(expected), Some(actual)) => {
+                    if let Err(e) = exact(expected, actual, id) {
+                        failures.push(format!("{label} (reference): {e}"));
+                    }
+                }
+                (None, Some(actual)) => failures.push(format!(
+                    "{label} (reference): the package leaves the module alone, oj changes it\n--- oj\n{actual}"
+                )),
+                (Some(expected), None) => failures.push(format!(
+                    "{label} (reference): oj leaves the module alone, the package changes it\n--- package\n{expected}"
+                )),
+            }
+            let stem = id.rsplit_once('.').map_or(id.as_str(), |(stem, _)| stem);
+            for (ident, expected) in result["virtual"].as_object().unwrap() {
+                let expected = expected.as_str().unwrap();
+                let split = format!("{id}?{SPLIT_QUERY}={ident}");
+                let actual = split_module(code, &split, module)
+                    .unwrap()
+                    .unwrap_or_default();
+                checked += 1;
+                if let Err(e) = exact(expected, &actual, id) {
+                    if known_divergence(group_name, stem, ident, expected, &actual) {
+                        continue;
+                    }
+                    failures.push(format!("{label}?{SPLIT_QUERY}={ident} (virtual): {e}"));
+                }
+            }
+            let expected = result["shared"].as_str();
+            let actual = split_module(code, &shared_id(id), module).unwrap();
+            checked += 1;
+            match (expected, actual) {
+                (None, None) => {}
+                (Some(expected), Some(actual)) => {
+                    if let Err(e) = exact(expected, &actual, id) {
+                        failures.push(format!("{label}?{SHARED_QUERY}=1 (shared): {e}"));
+                    }
+                }
+                (None, Some(actual)) => failures.push(format!(
+                    "{label}?{SHARED_QUERY}=1 (shared): the package shares nothing, oj does\n--- oj\n{actual}"
+                )),
+                (Some(expected), None) => failures.push(format!(
+                    "{label}?{SHARED_QUERY}=1 (shared): oj shares nothing, the package does\n--- package\n{expected}"
+                )),
+            }
+        }
+        eprintln!(
+            "{checked} outputs checked against the installed package over {} inputs, {} differ",
+            inputs.len(),
+            failures.len()
+        );
+        for f in &failures {
+            eprintln!("\n==== {f}");
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {checked} outputs differ from the installed @tanstack/router-plugin",
+            failures.len()
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "route_split/ported_tests.rs"]
+mod ported_tests;
