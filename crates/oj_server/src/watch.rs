@@ -763,7 +763,9 @@ fn new_watcher<F: notify::EventHandler>(handler: F) -> notify::Result<notify::Re
 /// channel, so the thread owns the watcher outright with no lock.
 pub(crate) enum WatchMsg {
     Fs(notify::Result<notify::Event>),
-    Dir(PathBuf),
+    /// A directory to watch, with a sender for whether it is watched once
+    /// the thread took it (a load that declared a file there waits on it).
+    Dir(PathBuf, Option<std::sync::mpsc::Sender<bool>>),
     /// Stop watching (Vite's `server.close()` closes its watcher); acked once
     /// the watcher is dropped, so no event can follow.
     Close(std::sync::mpsc::Sender<()>),
@@ -806,6 +808,23 @@ impl WatchFeed {
             return;
         }
         subscribers.retain(|tx| tx.send(ev.clone()).is_ok());
+    }
+
+    /// `paths` to every subscriber once more, as changes: for an edit whose
+    /// event the consumers could not act on when it came (see
+    /// `SsrBridge::resettle`). The watcher thread and the plugin hooks saw
+    /// the event itself; this does not pass through them again.
+    pub(crate) fn republish(&self, paths: &[PathBuf]) {
+        let mut subscribers = self.0.lock().unwrap();
+        if subscribers.is_empty() {
+            return;
+        }
+        for path in paths {
+            let event =
+                notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+                    .add_path(path.clone());
+            subscribers.retain(|tx| tx.send(event.clone()).is_ok());
+        }
     }
 }
 
@@ -853,24 +872,52 @@ pub(crate) fn ensure_watched_file(state: &ServerState, file: &Path) {
         return;
     }
     if let Some(dir) = file.parent() {
-        let _ = state.watch_tx.send(WatchMsg::Dir(dir.to_path_buf()));
+        let _ = state.watch_tx.send(WatchMsg::Dir(dir.to_path_buf(), None));
     }
+}
+
+/// Puts the directory of a plugin's watch file outside the root on the
+/// watcher before the load reads the file, and waits for the watcher thread
+/// to take it up, so the file's next change is an event. Nothing to do inside
+/// the root (watched whole) or under node_modules (never watched). A watcher
+/// thread that is gone (a root watch that failed to start) costs the file its
+/// watch, as `ensure_watched_file`'s unanswered send does, never the load.
+/// Answers the directory once it is watched, for the caller to skip next time.
+pub(crate) fn watch_file_before_load(
+    root: &Path,
+    tx: &std::sync::mpsc::Sender<WatchMsg>,
+    file: &Path,
+) -> Option<PathBuf> {
+    if file.starts_with(root) || file.components().any(|c| c.as_os_str() == "node_modules") {
+        return None;
+    }
+    let dir = file.parent()?.to_path_buf();
+    let (ack, ready) = std::sync::mpsc::channel();
+    if tx.send(WatchMsg::Dir(dir.clone(), Some(ack))).is_err() {
+        return None;
+    }
+    matches!(ready.recv(), Ok(true)).then_some(dir)
 }
 
 /// Recorded only on success, so a directory that does not exist yet (a plugin
 /// watch file created later) is retried instead of skipped forever.
+/// Watches `dir` for the files served from it; whether it is watched now.
 fn watch_served_dir(
     watchers: &mut Watchers,
     watched: &mut std::collections::HashSet<PathBuf>,
     dir: PathBuf,
-) {
-    if !watched.contains(&dir)
-        && watchers
-            .watch(&dir, notify::RecursiveMode::NonRecursive)
-            .is_ok()
-    {
-        watched.insert(dir);
+) -> bool {
+    if watched.contains(&dir) {
+        return true;
     }
+    if watchers
+        .watch(&dir, notify::RecursiveMode::NonRecursive)
+        .is_err()
+    {
+        return false;
+    }
+    watched.insert(dir);
+    true
 }
 
 type EventSink = Arc<dyn Fn(notify::Result<notify::Event>) + Send + Sync>;
@@ -1665,8 +1712,11 @@ pub(crate) fn spawn_watcher(
             let first = match rx.recv() {
                 Ok(WatchMsg::Fs(Ok(ev))) => ev,
                 Ok(WatchMsg::Fs(Err(_))) => continue,
-                Ok(WatchMsg::Dir(dir)) => {
-                    watch_served_dir(&mut watchers, &mut served_dirs, dir);
+                Ok(WatchMsg::Dir(dir, ack)) => {
+                    let watched = watch_served_dir(&mut watchers, &mut served_dirs, dir);
+                    if let Some(ack) = ack {
+                        let _ = ack.send(watched);
+                    }
                     continue;
                 }
                 Ok(WatchMsg::Close(ack)) => {
@@ -1708,8 +1758,11 @@ pub(crate) fn spawn_watcher(
                         }
                     }
                     Ok(WatchMsg::Fs(Err(_))) => {}
-                    Ok(WatchMsg::Dir(dir)) => {
-                        watch_served_dir(&mut watchers, &mut served_dirs, dir)
+                    Ok(WatchMsg::Dir(dir, ack)) => {
+                        let watched = watch_served_dir(&mut watchers, &mut served_dirs, dir);
+                        if let Some(ack) = ack {
+                            let _ = ack.send(watched);
+                        }
                     }
                     Ok(WatchMsg::Close(ack)) => {
                         drop(watchers);

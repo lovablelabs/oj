@@ -40,7 +40,7 @@ use oj_server::SsrBridge;
 use oj_server::StartResolution;
 
 use crate::ssr_dev::normalize_path;
-use crate::ssr_host::{importer_id, versioned_id, VersionGraph};
+use crate::ssr_host::{importer_id, mtime_of, versioned_id, VersionGraph};
 
 const START_BOOTSTRAP_JS: &str = include_str!("assets/start-bootstrap.mjs");
 
@@ -1029,8 +1029,9 @@ impl StartHost {
         };
         self.ensure_plugins_started().await;
 
+        let version = self.graph.version_of(&id);
         let module = self.load_id(&id).await?;
-        self.graph.record_loaded(&id);
+        self.graph.record_loaded_if_current(&id, version);
         Ok(Some(module))
     }
 
@@ -1108,6 +1109,41 @@ impl StartHost {
         }))
     }
 
+    async fn load_plugin(
+        &self,
+        host: &oj_server::plugins::PluginHost,
+        id: &str,
+        importer: &str,
+        phase: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let began = std::time::Instant::now();
+        let loaded = host.load_with_watch_files(id, phase).await?;
+        let known = self.graph.record_watch_files(importer, &loaded.watch_files);
+        let changed: Vec<PathBuf> = loaded
+            .watch_files
+            .iter()
+            .filter(|(file, observed)| {
+                watch_file_changed(file, **observed, loaded.started, known.contains(*file))
+            })
+            .map(|(file, _)| PathBuf::from(file))
+            .collect();
+        if changed.is_empty() {
+            return Ok(loaded.code);
+        }
+        self.graph.invalidate_for(&changed);
+        // The walk dropped the files' records: back, so the watcher's batch
+        // for the edit, when it is still to come, finds the importer to bump
+        // and reloads the page; and so the next load knows these mtimes.
+        self.graph.record_watch_files(importer, &loaded.watch_files);
+        // A batch that came during the load found no record for the file and
+        // reloaded nothing: the reload it owed goes through the watcher now.
+        let missed = self.graph.take_missed_since(&changed, began);
+        if !missed.is_empty() {
+            self.bridge.resettle(&missed);
+        }
+        Ok(loaded.code)
+    }
+
     async fn load_id(&self, id: &str) -> Result<HostModule, String> {
         let js = |code: String| HostModule {
             code,
@@ -1152,7 +1188,7 @@ impl StartHost {
             };
             let loaded = match self.bridge.plugin_host().await {
                 Some(host) if host.hook_wants_load(&plugin_id) => {
-                    host.load(&plugin_id).await.ok().flatten()
+                    self.load_plugin(&host, &plugin_id, id, None).await?
                 }
                 _ => None,
             };
@@ -1171,7 +1207,7 @@ impl StartHost {
         }
 
         if let Some(kind) = intent {
-            let code = self.asset_module(&clean, kind).await?;
+            let code = self.asset_module(id, kind).await?;
             return Ok(js(self.asset_transform(&clean, kind, code).await?));
         }
 
@@ -1180,9 +1216,10 @@ impl StartHost {
         // full id; unclaimed, it is the file's served URL, as vite:asset's.
         if is_path && query.is_some() && oj_server::is_importable_asset(&self.root, &clean) {
             let loaded = match self.bridge.plugin_host().await {
-                Some(host) if host.hook_wants_load(id) => {
-                    host.load_pre(id).await.map_err(|e| format!("{id}: {e}"))?
-                }
+                Some(host) if host.hook_wants_load(id) => self
+                    .load_plugin(&host, id, id, Some("pre"))
+                    .await
+                    .map_err(|e| format!("{id}: {e}"))?,
                 _ => None,
             };
             return match loaded {
@@ -1197,8 +1234,18 @@ impl StartHost {
         }
 
         if !is_path {
-            // A plugin virtual id: the pipeline's load() consults the plugin
-            // host and compiles the result.
+            if let Some(host) = self.bridge.plugin_host().await {
+                if host.hook_wants_load(id) {
+                    if let Some(code) = self.load_plugin(&host, id, id, None).await? {
+                        return self
+                            .bridge
+                            .transform_loaded_module(id, code)
+                            .await
+                            .map(js)
+                            .map_err(|e| e.to_string());
+                    }
+                }
+            }
             return self
                 .bridge
                 .load_module(id)
@@ -1247,13 +1294,17 @@ impl StartHost {
         // on its own query (`?tsr-split=...`); then the file.
         let plugin_loaded = match self.bridge.plugin_host().await {
             Some(host) if query.is_some() && host.hook_wants_load(id) => {
-                match host.load(id).await.ok().flatten() {
+                match self.load_plugin(&host, id, id, None).await? {
                     Some(code) => Some(code),
-                    None if host.hook_wants_load(&clean) => host.load(&clean).await.ok().flatten(),
+                    None if host.hook_wants_load(&clean) => {
+                        self.load_plugin(&host, &clean, id, None).await?
+                    }
                     None => None,
                 }
             }
-            Some(host) if host.hook_wants_load(&clean) => host.load(&clean).await.ok().flatten(),
+            Some(host) if host.hook_wants_load(&clean) => {
+                self.load_plugin(&host, &clean, id, None).await?
+            }
             Some(_) => {
                 if oj_server::plugins::hook_gate_debug() {
                     eprintln!("oj: hook gate skipped start load for {clean}");
@@ -1378,35 +1429,51 @@ impl StartHost {
         }
     }
 
-    async fn asset_module(&self, path: &str, kind: &str) -> Result<String, String> {
+    async fn asset_module(&self, id: &str, kind: &str) -> Result<String, String> {
+        let path = id.split('?').next().unwrap_or(id);
         match kind {
             "raw" => {
                 let text =
                     std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
                 Ok(format!("export default {};", json_str(&text)))
             }
-            "inline" => {
-                let ext = ext_of(path).to_ascii_lowercase();
-                if oj_server::is_style_ext(&ext) {
-                    // Vite's `?inline` sheet: compiled, as the client bundle
-                    // inlines it.
-                    self.bridge.start_dev_inline_style(Path::new(path)).await
+            "css" | "inline" if oj_server::is_style_ext(&ext_of(path).to_ascii_lowercase()) => {
+                if kind == "css" && !self.bridge.module_allowed(Path::new(path)) {
+                    return Err("oj: module not allow-listed".into());
+                }
+                let plugin_id = if kind == "inline" {
+                    format!("{path}?inline")
                 } else {
-                    // Vite's `assetToDataURL`: an svg as `svgToDataURL` writes
-                    // it, any other file base64; the client bundle, plain dev
-                    // and the build write the same.
-                    let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
-                    let url = oj_server::asset_data_url(Path::new(path), &bytes);
-                    Ok(format!("export default {};", json_str(&url)))
+                    path.to_string()
+                };
+                let loaded = match self.bridge.plugin_host().await {
+                    Some(host) if host.hook_wants_load(&plugin_id) => {
+                        self.load_plugin(&host, &plugin_id, id, None).await?
+                    }
+                    _ => None,
+                };
+                let source = match loaded {
+                    Some(source) => source,
+                    None => oj_server::read_style_source(None, Path::new(path)).await?,
+                };
+                if kind == "inline" {
+                    self.bridge
+                        .start_dev_inline_style(Path::new(path), source)
+                        .await
+                } else {
+                    self.bridge
+                        .transform_loaded_module(&plugin_id, source)
+                        .await
+                        .map_err(|e| e.to_string())
                 }
             }
-            "css" => {
-                // The pipeline serves css modules with the client's exact
-                // scoped names (oj_css) and plain css as an empty module.
-                self.bridge
-                    .load_module(path)
-                    .await
-                    .map_err(|e| e.to_string())
+            "inline" => {
+                // Vite's `assetToDataURL`: an svg as `svgToDataURL` writes
+                // it, any other file base64; the client bundle, plain dev
+                // and the build write the same.
+                let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+                let url = oj_server::asset_data_url(Path::new(path), &bytes);
+                Ok(format!("export default {};", json_str(&url)))
             }
             // Vite's unbundled worker load: the worker file's dev URL with
             // `worker_file&type=<type>` (its type `module`, or the one the
@@ -1939,9 +2006,124 @@ fn spawn_engine(root: &Path, host: &Arc<StartHost>) -> Result<JsEngine, oj_js::E
     JsEngine::spawn(config, Some(link), None)
 }
 
+/// Whether a watch file a load declared may have changed under the load:
+/// its mtime moved since the load observed it, or the observed mtime falls
+/// in the load's own span, a write after the load began and so possibly
+/// after its read (Vite caches a load only when nothing invalidated the
+/// module since it started, `lastInvalidationTimestamp`). The span rule
+/// fires once per mtime: a file `known` at this mtime was loaded under it
+/// before, and an mtime that stays ahead of the clock (a stamp a generator
+/// set, a clock the file system runs ahead of) would otherwise invalidate
+/// the importer on every request. An mtime on a whole second is a coarse
+/// clock's: a write late in the second the load began in reads as before
+/// the load, so the span starts a second early.
+fn watch_file_changed(
+    file: &str,
+    observed: Option<std::time::SystemTime>,
+    started: std::time::SystemTime,
+    known: bool,
+) -> bool {
+    if mtime_of(file) != observed {
+        return true;
+    }
+    let Some(observed) = observed else {
+        return false;
+    };
+    if known {
+        return false;
+    }
+    let coarse = observed
+        .duration_since(std::time::UNIX_EPOCH)
+        .is_ok_and(|since| since.subsec_nanos() == 0);
+    let slack = if coarse {
+        std::time::Duration::from_secs(1)
+    } else {
+        std::time::Duration::ZERO
+    };
+    observed + slack >= started
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The span rule of `watch_file_changed`: a file written after the load
+    // began is a change until a load knows it at that mtime; a coarse mtime
+    // gets its second of slack; a file written since the observation is a
+    // change whatever the load knows.
+    #[test]
+    fn a_watch_file_changed_under_the_load_once_per_mtime() {
+        use std::time::{Duration, SystemTime};
+        let dir = std::env::temp_dir().join(format!("oj-watch-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("label.txt");
+        std::fs::write(&path, "1").unwrap();
+        let file = path.display().to_string();
+        let observed = mtime_of(&file);
+        let at = observed.unwrap();
+        let before = at - Duration::from_secs(1);
+        let after = at + Duration::from_secs(1);
+        assert!(
+            watch_file_changed(&file, observed, before, false),
+            "written in the load's span"
+        );
+        assert!(
+            !watch_file_changed(&file, observed, before, true),
+            "known at this mtime"
+        );
+        assert!(
+            !watch_file_changed(&file, observed, after, false),
+            "written before the load"
+        );
+        // A coarse clock: the mtime on a whole second, the load begun half a
+        // second into it.
+        let whole = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(whole)
+            .unwrap();
+        let coarse = mtime_of(&file);
+        assert_eq!(coarse, Some(whole));
+        assert!(watch_file_changed(
+            &file,
+            coarse,
+            whole + Duration::from_millis(500),
+            false
+        ));
+        assert!(!watch_file_changed(
+            &file,
+            coarse,
+            whole + Duration::from_millis(1500),
+            false
+        ));
+        assert!(!watch_file_changed(
+            &file,
+            coarse,
+            whole + Duration::from_millis(500),
+            true
+        ));
+        // Written since the observation: a change, known or not.
+        std::fs::write(&path, "2").unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(after)
+            .unwrap();
+        assert!(watch_file_changed(
+            &file,
+            coarse,
+            whole + Duration::from_millis(1500),
+            true
+        ));
+        // The file gone since the observation, or appeared since.
+        std::fs::remove_file(&path).unwrap();
+        assert!(watch_file_changed(&file, coarse, after, true));
+        assert!(
+            !watch_file_changed(&file, None, after, true),
+            "still missing: unchanged"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn intent_queries_split_like_the_loader() {

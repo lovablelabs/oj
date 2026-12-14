@@ -212,6 +212,7 @@ pub struct HostPrewarm {
     bundles: BundleGraphs,
     registry: Option<oj_js::EngineRegistry>,
     boot_preseed: BootPreseed,
+    watcher: WatcherSlot,
 }
 
 impl HostPrewarm {
@@ -399,6 +400,7 @@ impl EnvResolverSlot {
 /// (preseed.rs): set once, before the host builds its environments, and read
 /// by every generation's engine. Unset means there is none to wait for.
 pub(crate) type BootPreseed = Arc<std::sync::OnceLock<tokio::sync::watch::Receiver<bool>>>;
+type WatcherSlot = Arc<std::sync::OnceLock<std::sync::mpsc::Sender<crate::watch::WatchMsg>>>;
 
 #[allow(clippy::too_many_arguments)]
 fn new_host_engine(
@@ -411,6 +413,7 @@ fn new_host_engine(
     post_tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
     runtime: Option<tokio::runtime::Handle>,
     boot_preseed: BootPreseed,
+    watcher: WatcherSlot,
 ) -> Result<oj_js::JsEngine, String> {
     let root = root.to_path_buf();
     let resolver = std::sync::Arc::new(OjResolver::new(&root));
@@ -421,7 +424,31 @@ fn new_host_engine(
     };
     let rpc_handler: oj_js::RpcHandler = {
         let root = root.clone();
+        // The directories outside the root a load's watch files put on the
+        // watcher: one round trip to the watcher thread each, not one per load.
+        let watched_dirs =
+            std::sync::Mutex::new(std::collections::HashSet::<std::path::PathBuf>::new());
         Box::new(move |method, args| {
+            if method == "loadStart" {
+                return Ok(serde_json::json!(std::time::SystemTime::now()));
+            }
+            if method == "watchFile" {
+                let file = Path::new(args.first().and_then(|v| v.as_str()).unwrap_or(""));
+                let known = file
+                    .parent()
+                    .is_some_and(|dir| watched_dirs.lock().unwrap().contains(dir));
+                if let Some(tx) = watcher.get().filter(|_| !known) {
+                    if let Some(dir) = crate::watch::watch_file_before_load(&root, tx, file) {
+                        watched_dirs.lock().unwrap().insert(dir);
+                    }
+                }
+                // An mtime from before 1970 (a tarball's zeroed stamps) has
+                // no JSON form: unknown, as a missing file's.
+                return Ok(serde_json::json!(std::fs::metadata(file)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .filter(|at| at.duration_since(std::time::UNIX_EPOCH).is_ok())));
+            }
             bundle_rpc(method, args, &bundles)
                 .or_else(|| preseeds.rpc(method, args, &root))
                 .unwrap_or_else(|| {
@@ -482,6 +509,7 @@ pub(crate) struct BootContext {
     /// triggers it.
     runtime: Option<tokio::runtime::Handle>,
     boot_preseed: BootPreseed,
+    watcher: WatcherSlot,
 }
 
 /// See [`HostCore::revive`].
@@ -1178,6 +1206,7 @@ impl PluginHost {
         let bundles = BundleGraphs::default();
         let boot_preseed = BootPreseed::default();
         let resolvers = ResolverSlot::default();
+        let watcher = WatcherSlot::default();
         let engine = new_host_engine(
             root,
             plugin_host_memory_mb() * 1024 * 1024,
@@ -1188,6 +1217,7 @@ impl PluginHost {
             post_tx,
             tokio::runtime::Handle::try_current().ok(),
             Arc::clone(&boot_preseed),
+            Arc::clone(&watcher),
         )
         .ok()?;
         let engine = std::sync::Arc::new(engine);
@@ -1206,6 +1236,7 @@ impl PluginHost {
             bundles,
             registry,
             boot_preseed,
+            watcher,
         })
     }
 
@@ -1296,6 +1327,10 @@ impl PluginHost {
                     .unwrap_or_default(),
                 runtime: tokio::runtime::Handle::try_current().ok(),
                 boot_preseed: boot_preseed_lock,
+                watcher: prewarm
+                    .as_ref()
+                    .map(|p| Arc::clone(&p.watcher))
+                    .unwrap_or_default(),
             },
             revive: Mutex::new(ReviveState {
                 generation: 0,
@@ -1631,6 +1666,30 @@ impl PluginHost {
     #[inline]
     pub async fn load(&self, id: &str) -> Result<Option<String>, String> {
         self.call("load", &[id]).await
+    }
+
+    pub async fn load_with_watch_files(
+        &self,
+        id: &str,
+        phase: Option<&str>,
+    ) -> Result<HostLoad, String> {
+        let raw = self
+            .call("loadWithWatchFiles", &[id, phase.unwrap_or("")])
+            .await?
+            .ok_or_else(|| "loadWithWatchFiles: missing reply".to_string())?;
+        let value: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("loadWithWatchFiles: {e}"))?;
+        let started = serde_json::from_value(value["started"].clone())
+            .map_err(|e| format!("loadWithWatchFiles started: {e}"))?;
+        let code = serde_json::from_value(value["code"].clone())
+            .map_err(|e| format!("loadWithWatchFiles code: {e}"))?;
+        let watch_files = serde_json::from_value(value["watchFiles"].clone())
+            .map_err(|e| format!("loadWithWatchFiles watchFiles: {e}"))?;
+        Ok(HostLoad {
+            started,
+            code,
+            watch_files,
+        })
     }
 
     /// Environment `env`'s `build.assetsInlineLimit` for `file`: Ok(Ok(true
@@ -2561,6 +2620,10 @@ impl PluginHost {
         self.core.set_server_events_sender(tx)
     }
 
+    pub(crate) fn set_watcher(&self, tx: std::sync::mpsc::Sender<crate::watch::WatchMsg>) {
+        let _ = self.core.boot.watcher.set(tx);
+    }
+
     /// The dev server's defines for `moduleInfo` compiles (`oj build` leaves it unset).
     pub fn set_import_meta_env(&self, env: Arc<oj_compiler::ImportMetaEnv>) {
         self.core.set_import_meta_env(env)
@@ -2760,6 +2823,7 @@ impl HostCore {
             post_tx,
             self.boot.runtime.clone(),
             Arc::clone(&self.boot.boot_preseed),
+            Arc::clone(&self.boot.watcher),
         )
     }
 
@@ -3622,7 +3686,10 @@ pub(crate) fn probe_answer_of(answer: &serde_json::Value) -> ProbeAnswer {
 /// the module they are asked about. Lifecycle hooks and the server's own
 /// calls each run every time.
 fn shares_a_run(hook: &str) -> bool {
-    matches!(hook, "transform" | "transformPhase" | "load" | "loadPhase")
+    matches!(
+        hook,
+        "transform" | "transformPhase" | "load" | "loadPhase" | "loadWithWatchFiles"
+    )
 }
 
 /// What a shared run's map entry is found by: the container, the hook
@@ -3732,7 +3799,11 @@ fn hook_subject<'a>(hook: &str, args: &[&'a str]) -> (Option<&'a str>, Option<&'
     match hook {
         "transform" => (args.get(1).copied(), None),
         "transformPhase" => (args.get(1).copied(), args.get(3).copied()),
-        "loadPhase" => (args.first().copied(), args.get(1).copied()),
+        // loadWithWatchFiles sends "" for no phase.
+        "loadPhase" | "loadWithWatchFiles" => (
+            args.first().copied(),
+            args.get(1).copied().filter(|phase| !phase.is_empty()),
+        ),
         "load" | "resolveId" | "resolveIdPhase" | "scanResolveId" => (args.first().copied(), None),
         _ => (None, None),
     }
@@ -3802,7 +3873,7 @@ pub(crate) fn long_hooks_notice(
 fn hook_name(hook: &str) -> &str {
     match hook {
         "transformPhase" => "transform",
-        "loadPhase" => "load",
+        "loadPhase" | "loadWithWatchFiles" => "load",
         "resolveIdPhase" | "scanResolveId" => "resolveId",
         other => other,
     }
@@ -3814,6 +3885,13 @@ fn emitted_chunks(v: &serde_json::Value) -> Vec<ChunkEmit> {
         .and_then(|c| c.as_array())
         .map(|a| a.iter().filter_map(ChunkEmit::from_value).collect())
         .unwrap_or_default()
+}
+
+#[derive(Debug)]
+pub struct HostLoad {
+    pub started: std::time::SystemTime,
+    pub code: Option<String>,
+    pub watch_files: std::collections::HashMap<String, Option<std::time::SystemTime>>,
 }
 
 /// What a plugin chain (transform or renderChunk) made of a module or chunk.
@@ -3988,6 +4066,29 @@ fn package_side_effects(field: &serde_json::Value, relative: &str) -> Option<boo
             Some(patterns.iter().filter_map(|p| p.as_str()).any(covers))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod hook_subject_tests {
+    use super::hook_subject;
+
+    // A phaseless loadWithWatchFiles is sent with an empty phase: a load
+    // with no phase, as loadPhase's subject reads, not one of phase "".
+    #[test]
+    fn an_empty_phase_is_no_phase() {
+        assert_eq!(
+            hook_subject("loadWithWatchFiles", &["/a.ts", ""]),
+            (Some("/a.ts"), None)
+        );
+        assert_eq!(
+            hook_subject("loadWithWatchFiles", &["/a.ts", "pre"]),
+            (Some("/a.ts"), Some("pre"))
+        );
+        assert_eq!(
+            hook_subject("loadPhase", &["/a.ts", "pre"]),
+            (Some("/a.ts"), Some("pre"))
+        );
     }
 }
 
