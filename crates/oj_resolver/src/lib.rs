@@ -24,7 +24,7 @@ pub use defaults::{
 use exports::{directory_entry, DirectoryEntry};
 pub use settings::ResolveSettings;
 pub use spec::package_name;
-pub use tsconfig_paths::TsconfigPaths;
+pub use tsconfig_paths::{TsconfigError, TsconfigPaths};
 
 pub struct OjResolver {
     /// oxc with tsconfig `paths`, without `resolve.alias` (applied first,
@@ -120,10 +120,7 @@ impl OjResolver {
                 .map(|(find, replacement)| alias::Alias::new(find, replacement))
                 .collect(),
             tsconfig_paths: settings.tsconfig_paths,
-            stand_in: std::sync::Arc::new(tsconfig_paths::StandIn::new(
-                root,
-                settings.tsconfig_projects.as_deref(),
-            )),
+            stand_in: tsconfig_paths::StandIn::shared(root, settings.tsconfig_projects.as_deref()),
             root: root.to_path_buf(),
             root_tsconfig: root.join("tsconfig.json"),
             dedupe: settings.dedupe.into_iter().collect(),
@@ -171,10 +168,63 @@ impl OjResolver {
     }
 
     /// Drops the fs cache. Misses are cached like hits, so a file created after
-    /// a failed lookup stays unresolvable until this runs.
+    /// a failed lookup stays unresolvable until this runs. The projects oj
+    /// discovered standing in for vite-tsconfig-paths go too, for every
+    /// resolver of the root ([`Self::clear_cache_for`] keeps them for a
+    /// change that cannot reach them).
     pub fn clear_cache(&self) {
         self.inner.clear_cache();
-        self.stand_in.clear();
+        // The shared discovery is this resolver's to drop only where it
+        // reads it: a resolver of another mode never loads it, and a plugin
+        // host's clear must not cost the stand-in resolvers of the root
+        // their projects.
+        if self.stands_in() {
+            self.stand_in.clear();
+        }
+    }
+
+    /// [`Self::clear_cache`] for the files `changed` (created, removed or
+    /// edited): the fs cache goes always; the projects oj discovered
+    /// standing in for vite-tsconfig-paths ([`TsconfigPaths::PluginStandIn`]),
+    /// which every resolver of the root shares and whose discovery walks
+    /// the workspace and parses every config, only for a change that can
+    /// reach them, as Vite's own tsconfig watch judges one: a
+    /// `tsconfig*.json` or `jsconfig*.json` by name, a file the plugin's
+    /// `projects` option names, a file the discovery read or looked for (a
+    /// base an `extends` leads to, a reference), or a directory holding one.
+    /// Whether the projects went: when they did, the stand-in reads the
+    /// configs again on the next import, and the line about the ones it
+    /// drops ([`Self::tsconfig_errors`]) is due again.
+    pub fn clear_cache_for<'a>(&self, changed: impl IntoIterator<Item = &'a Path>) -> bool {
+        self.inner.clear_cache();
+        let affected = self.stands_in()
+            && changed
+                .into_iter()
+                .any(|path| self.stand_in.affected_by(path));
+        if affected {
+            self.stand_in.clear();
+        }
+        affected
+    }
+
+    /// Whether oj stands in for vite-tsconfig-paths.
+    fn stands_in(&self) -> bool {
+        matches!(
+            self.tsconfig_paths,
+            TsconfigPaths::PluginStandIn | TsconfigPaths::PluginStandInNative
+        )
+    }
+
+    /// The config files oj standing in for vite-tsconfig-paths
+    /// ([`TsconfigPaths::PluginStandIn`]) read and dropped, as the plugin
+    /// drops one tsconfck cannot parse: one per file, with the cause, read
+    /// now when the stand-in has not read them yet (or not since
+    /// [`Self::clear_cache`]). Empty where no stand-in runs.
+    pub fn tsconfig_errors(&self) -> Vec<TsconfigError> {
+        if !self.stands_in() {
+            return Vec::new();
+        }
+        self.stand_in.errors(&self.no_paths)
     }
 
     /// The first `resolve.alias` entry's rewrite of `specifier`, in the
@@ -261,9 +311,15 @@ impl OjResolver {
     ) -> Result<PathBuf, ResolveFailure> {
         // A root tsconfig that does not parse leaves the `paths` unknown:
         // oxc's resolver fails with an error that names it, not a guess.
-        if self.inner.options().tsconfig.is_some()
-            && self.tsconfig_paths != TsconfigPaths::Off
-            && self.inner.resolve_tsconfig(&self.root_tsconfig).is_err()
+        // Vite's own resolver meets it where it reads the file
+        // (`resolve_native`); with no `paths` step the error would be
+        // nobody's, so these modes keep it. Standing in for
+        // vite-tsconfig-paths, oj drops the file as the plugin does (on
+        // record for the dev server's line) and maps through the rest.
+        if matches!(
+            self.tsconfig_paths,
+            TsconfigPaths::Plugin | TsconfigPaths::Neither
+        ) && self.root_tsconfig_fails()
         {
             return self.resolve_with(&self.inner, importer_dir, specifier);
         }
@@ -289,26 +345,28 @@ impl OjResolver {
         }
     }
 
+    /// Whether `root/tsconfig.json` is there and oxc cannot load it (not
+    /// JSON, an `extends` it cannot find, a reference that does not parse).
+    fn root_tsconfig_fails(&self) -> bool {
+        self.inner.options().tsconfig.is_some()
+            && self.inner.resolve_tsconfig(&self.root_tsconfig).is_err()
+    }
+
     /// vite-tsconfig-paths' answer for `specifier` as oj stands in for it
     /// ([`TsconfigPaths::PluginStandIn`]): the file its mapping names for
     /// the importer, resolved as Vite resolves a path (the plugin's
     /// `this.resolve`), or None where the plugin passes the specifier on.
-    /// With only a directory, a TypeScript file in it stands in for the
-    /// importer.
+    /// With only a directory, None: the plugin answers nothing without an
+    /// importer (`resolveId`'s `if (!importer) return`), and its filter
+    /// judges the importer's extension, which a directory has not (a
+    /// stylesheet's `url()` or a virtual module's import stays as written).
     fn plugin_mapping(
         &self,
         importer_dir: &Path,
         importer: Option<&Path>,
         specifier: &str,
     ) -> Option<PathBuf> {
-        let stand_in;
-        let file = match importer {
-            Some(file) => file,
-            None => {
-                stand_in = importer_dir.join("__oj_importer__.ts");
-                &stand_in
-            }
-        };
+        let file = importer?;
         let resolve = |candidate: &Path| {
             self.resolve_with(&self.no_paths, importer_dir, &candidate.to_string_lossy())
                 .ok()
@@ -326,6 +384,11 @@ impl OjResolver {
         importer: Option<&Path>,
         specifier: &str,
     ) -> Result<PathBuf, ResolveFailure> {
+        // Vite's own resolver reads the root tsconfig: one that does not
+        // parse fails the import with the error that names it.
+        if self.root_tsconfig_fails() {
+            return self.resolve_with(&self.inner, importer_dir, specifier);
+        }
         // Vite's resolver resolves from the file, Vite's `tsconfig` option
         // or not (`resolve_file`: the reference whose `include` holds it).
         if self.should_dedupe(specifier) {
@@ -1871,10 +1934,9 @@ mod tests {
             src.join("events.ts"),
             "an exact key, after every `*` key"
         );
-        assert_eq!(
-            stand_in.resolve(&src, "@/x").unwrap(),
-            src.join("x.ts"),
-            "a TypeScript importer stands in for a directory"
+        assert!(
+            stand_in.resolve(&src, "@/x").is_err(),
+            "the plugin answers nothing without an importer file"
         );
         assert!(
             stand_in.resolve_from(&m, "@/missing").is_err(),
@@ -2094,8 +2156,10 @@ mod tests {
 
     // The plugin filters importers by extension and the tsconfig's
     // `include`: from the file, a `.tsx` importer under an `include` of
-    // `.tsx` files maps and a `.js` one without `allowJs` does not; the
-    // directory alone (a TypeScript file standing in) cannot tell either.
+    // `.tsx` files maps and a `.js` one without `allowJs` does not, nor a
+    // stylesheet's `url()` (a `.css` importer is not applicable); the
+    // directory alone is no importer, and the plugin answers nothing
+    // without one.
     #[test]
     fn the_stand_in_judges_the_importer_file() {
         let (_tmp, root) = tree(&[
@@ -2107,6 +2171,8 @@ mod tests {
             ("src/a.ts", ""),
             ("src/m.tsx", ""),
             ("src/m.js", ""),
+            ("src/a.css", ""),
+            ("src/x.png", ""),
         ]);
         let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
         let src = root.join("src");
@@ -2116,11 +2182,325 @@ mod tests {
         );
         assert!(
             stand_in.resolve(&src, "@/a").is_err(),
-            "a `.ts` file standing in for the directory is not included"
+            "no importer file: the plugin answers nothing"
         );
         assert!(
             stand_in.resolve_from(&src.join("m.js"), "@/a").is_err(),
             "a JavaScript importer without allowJs"
+        );
+        assert!(
+            stand_in
+                .resolve_from(&src.join("a.css"), "@/x.png")
+                .is_err(),
+            "a sheet's url(@/x.png): a `.css` importer is not the plugin's"
+        );
+        assert!(
+            stand_in.resolve(&src, "@/x.png").is_err(),
+            "a sheet's url resolved from its directory alone maps nothing"
+        );
+    }
+
+    // A tsconfig tsconfck cannot parse is dropped as the plugin drops it
+    // (it logs the file and goes on with the other projects), and the
+    // stand-in records the file and the cause for the dev server's line.
+    // The record is per project file, the cause names the file at fault,
+    // and a change that mends the file clears it with the cache.
+    #[test]
+    fn the_stand_in_names_the_configs_it_drops() {
+        let (_tmp, root) = tree(&[
+            ("package.json", "{}"),
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }"#,
+            ),
+            ("jsconfig.json", r#"{ "extends": "./missing.json" }"#),
+            ("src/a.ts", ""),
+            ("src/m.ts", ""),
+        ]);
+        let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        let m = root.join("src/m.ts");
+        assert_eq!(
+            stand_in.resolve_from(&m, "@/a").unwrap(),
+            root.join("src/a.ts"),
+            "the valid tsconfig still maps"
+        );
+        let errors = stand_in.tsconfig_errors();
+        assert_eq!(errors.len(), 1, "one failure, the jsconfig's: {errors:?}");
+        assert_eq!(errors[0].file, root.join("jsconfig.json"));
+        assert_eq!(
+            errors[0].cause,
+            format!(
+                "failed to resolve \"extends\":\"./missing.json\" in {}",
+                root.join("jsconfig.json").display()
+            )
+        );
+        // Mended, and the cache dropped as a config edit drops it.
+        std::fs::write(root.join("jsconfig.json"), "{}").unwrap();
+        stand_in.clear_cache();
+        assert!(
+            stand_in.tsconfig_errors().is_empty(),
+            "the mended jsconfig is a project again"
+        );
+        assert!(
+            moded(&root, TsconfigPaths::Plugin, &[])
+                .tsconfig_errors()
+                .is_empty(),
+            "no stand-in, nothing read"
+        );
+
+        // A file that is not JSON, and a solution whose reference is missing:
+        // the solution is the failing project, the cause names the reference.
+        let (_tmp, root) = tree(&[
+            ("package.json", "{}"),
+            (
+                "tsconfig.json",
+                r#"{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }"#,
+            ),
+            ("src/jsconfig.json", "{ oops"),
+            ("src/m.ts", ""),
+        ]);
+        let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        assert!(stand_in
+            .resolve_from(&root.join("src/m.ts"), "@/a")
+            .is_err());
+        let errors = stand_in.tsconfig_errors();
+        let mut files: Vec<&Path> = errors.iter().map(|e| e.file.as_path()).collect();
+        files.sort();
+        assert_eq!(
+            files,
+            [root.join("src/jsconfig.json"), root.join("tsconfig.json")]
+                .iter()
+                .map(PathBuf::as_path)
+                .collect::<Vec<_>>(),
+            "{errors:?}"
+        );
+        for error in &errors {
+            let at_fault = if error.file.ends_with("tsconfig.json") {
+                root.join("tsconfig.app.json")
+            } else {
+                error.file.clone()
+            };
+            assert!(
+                error
+                    .cause
+                    .starts_with(&format!("parsing {} failed: ", at_fault.display())),
+                "tsconfck's PARSE_FILE wording, naming the file at fault: {error:?}"
+            );
+        }
+        // The plugin's `projects` option names a file that is not there.
+        let listed = stand_in_with_projects(&root, &["./tsconfig.node.json"]);
+        let errors = listed.tsconfig_errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].file, root.join("tsconfig.node.json"));
+    }
+
+    // Every resolver of a root shares the stand-in's discovery, and a clear
+    // for a change drops it only when the change can reach a config: an
+    // edit of the tsconfig, cleared through one resolver, is what the other
+    // maps by next; an edit of a module keeps the projects as discovered,
+    // the per-importer match included.
+    #[test]
+    fn the_stand_in_shares_its_discovery_and_drops_it_for_a_config_change() {
+        let (_tmp, root) = tree(&[
+            ("package.json", "{}"),
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }"#,
+            ),
+            ("src/a.ts", ""),
+            ("src/m.ts", ""),
+            ("lib/a.ts", ""),
+        ]);
+        let m = root.join("src/m.ts");
+        let one = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        let other = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        assert_eq!(one.resolve_from(&m, "@/a").unwrap(), root.join("src/a.ts"));
+        assert_eq!(
+            other.resolve_from(&m, "@/a").unwrap(),
+            root.join("src/a.ts")
+        );
+
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "compilerOptions": { "paths": { "@/*": ["./lib/*"] } } }"#,
+        )
+        .unwrap();
+        assert!(
+            !one.clear_cache_for([m.as_path()]),
+            "a module's edit reaches no config"
+        );
+        assert_eq!(
+            one.resolve_from(&m, "@/a").unwrap(),
+            root.join("src/a.ts"),
+            "the projects stay as discovered until a config changes"
+        );
+        assert!(
+            one.clear_cache_for([root.join("tsconfig.json").as_path()]),
+            "the tsconfig's edit drops the projects"
+        );
+        assert_eq!(
+            other.resolve_from(&m, "@/a").unwrap(),
+            root.join("lib/a.ts"),
+            "the other resolver of the root shares the discovery, and the clear"
+        );
+        assert_eq!(one.resolve_from(&m, "@/a").unwrap(), root.join("lib/a.ts"));
+
+        // A tsconfig in a new directory applies by name alone; a package's
+        // edit reaches none.
+        assert!(!one.clear_cache_for([root.join("package.json").as_path()]));
+        assert!(one.clear_cache_for([root.join("pkg/tsconfig.json").as_path()]));
+        assert!(one.clear_cache_for([root.join("pkg/jsconfig.json").as_path()]));
+        assert!(one.clear_cache_for([root.join("tsconfig.app.json").as_path()]));
+        assert!(
+            !moded(&root, TsconfigPaths::Plugin, &[])
+                .clear_cache_for([root.join("tsconfig.json").as_path()]),
+            "no stand-in, no discovery to drop"
+        );
+    }
+
+    // A change to a file the discovery read under another name (a base an
+    // `extends` leads to), or to a directory above one, reaches the
+    // projects; so does a base that was missing when the discovery looked
+    // for it. An importer the edited config no longer includes is matched
+    // again after the clear, not before.
+    #[test]
+    fn the_stand_in_rereads_for_the_files_its_configs_lead_to() {
+        let (_tmp, root) = tree(&[
+            ("package.json", "{}"),
+            ("tsconfig.json", r#"{ "extends": "./config/base.json" }"#),
+            (
+                "config/base.json",
+                r#"{ "compilerOptions": { "paths": { "@/*": ["../src/*"] } } }"#,
+            ),
+            ("src/a.ts", ""),
+            ("src/m.ts", ""),
+            ("other/m.ts", ""),
+        ]);
+        let m = root.join("src/m.ts");
+        let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        assert_eq!(
+            stand_in.resolve_from(&m, "@/a").unwrap(),
+            root.join("src/a.ts")
+        );
+        assert_eq!(
+            stand_in
+                .resolve_from(&root.join("other/m.ts"), "@/a")
+                .unwrap(),
+            root.join("src/a.ts")
+        );
+        std::fs::write(
+            root.join("config/base.json"),
+            r#"{ "include": ["../other"], "compilerOptions": { "paths": { "@/*": ["../src/*"] } } }"#,
+        )
+        .unwrap();
+        assert!(
+            stand_in
+                .resolve_from(&root.join("other/m.ts"), "@/a")
+                .is_ok(),
+            "the importer's match is kept until a clear"
+        );
+        assert!(
+            stand_in.clear_cache_for([root.join("config/base.json").as_path()]),
+            "a base the tsconfig extends, by the path the discovery read"
+        );
+        assert!(
+            stand_in.resolve_from(&m, "@/a").is_err(),
+            "src/m.ts is no longer included"
+        );
+        assert_eq!(
+            stand_in
+                .resolve_from(&root.join("other/m.ts"), "@/a")
+                .unwrap(),
+            root.join("src/a.ts")
+        );
+        assert!(
+            stand_in.clear_cache_for([root.join("config").as_path()]),
+            "the directory above the base"
+        );
+        assert!(!stand_in.clear_cache_for([root.join("src").as_path()]));
+        assert!(
+            !stand_in.clear_cache_for([root.join("config/base.json").as_path()]),
+            "nothing discovered yet: nothing to drop"
+        );
+
+        // The base goes missing: the project fails, and the base's return
+        // (a create under a name that is no tsconfig's) mends it.
+        assert!(stand_in
+            .resolve_from(&root.join("other/m.ts"), "@/a")
+            .is_ok());
+        std::fs::remove_file(root.join("config/base.json")).unwrap();
+        assert!(stand_in.clear_cache_for([root.join("config/base.json").as_path()]));
+        assert_eq!(stand_in.tsconfig_errors().len(), 1);
+        std::fs::write(
+            root.join("config/base.json"),
+            r#"{ "compilerOptions": { "paths": { "@/*": ["../src/*"] } } }"#,
+        )
+        .unwrap();
+        assert!(
+            stand_in.clear_cache_for([root.join("config/base.json").as_path()]),
+            "the base the discovery looked for and missed"
+        );
+        assert!(stand_in.tsconfig_errors().is_empty());
+        assert_eq!(
+            stand_in.resolve_from(&m, "@/a").unwrap(),
+            root.join("src/a.ts")
+        );
+    }
+
+    // A root tsconfig oxc cannot load (an `extends` of a missing file) fails
+    // what reads it: Vite's own resolver, with `resolve.tsconfigPaths`,
+    // errors on every import. vite-tsconfig-paths drops the config and goes
+    // on, and vite:resolve reads no tsconfig: standing in, oj resolves
+    // `react` and `./a` and leaves `@/a` unmapped.
+    #[test]
+    fn a_root_tsconfig_that_does_not_load_fails_what_reads_it() {
+        let (_tmp, root) = tree(&[
+            ("package.json", "{}"),
+            (
+                "tsconfig.json",
+                r#"{ "extends": "./missing.json", "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }"#,
+            ),
+            ("src/a.ts", ""),
+            ("src/m.ts", ""),
+            (
+                "node_modules/react/package.json",
+                r#"{"name":"react","main":"index.js"}"#,
+            ),
+            ("node_modules/react/index.js", ""),
+        ]);
+        let m = root.join("src/m.ts");
+        let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        assert_eq!(
+            stand_in.resolve_from(&m, "react").unwrap(),
+            root.join("node_modules/react/index.js")
+        );
+        assert_eq!(
+            stand_in.resolve_from(&m, "./a").unwrap(),
+            root.join("src/a.ts")
+        );
+        let unmapped = stand_in.resolve_from(&m, "@/a").unwrap_err();
+        assert!(
+            !unmapped.reason.contains("missing.json"),
+            "passed on, not failed on the tsconfig: {unmapped}"
+        );
+        assert_eq!(
+            stand_in.tsconfig_errors().len(),
+            1,
+            "the dropped config is on record"
+        );
+        let native = moded(&root, TsconfigPaths::Native, &[]);
+        let failure = native.resolve_from(&m, "react").unwrap_err();
+        assert!(
+            failure.reason.contains("missing.json"),
+            "Vite's own resolver fails on the tsconfig it reads: {failure}"
+        );
+        let both = moded(&root, TsconfigPaths::PluginStandInNative, &[]);
+        assert!(
+            both.resolve_from(&m, "react")
+                .unwrap_err()
+                .reason
+                .contains("missing.json"),
+            "what the stand-in passes on reaches Vite's own resolver"
         );
     }
 

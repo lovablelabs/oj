@@ -120,17 +120,10 @@ impl SsrBridge {
         style_slot(slots, code, "post").await
     }
 
-    /// Whether an `enforce: "pre"` resolveId hook sees `spec` as `importer`
-    /// wrote it, ahead of the ssr resolver.
-    pub fn pre_hooks_see(&self, importer: &str, spec: &str) -> bool {
-        reaches_pre_resolve(spec) && self.import_analyzed(importer, spec)
-    }
-
     /// Whether Vite's import analysis resolves `spec` from `importer` through
     /// the plugins at all: not an import it externalizes ahead of them. A
-    /// `pre` hook's throw fails only what [`Self::pre_hooks_see`]; its
-    /// answer for an import (a warning, a mock) stands for every analyzed
-    /// one, a relative import included.
+    /// plugin's answer for an import (a throw, a warning, a mock) stands for
+    /// every analyzed one, a relative import included.
     pub fn import_analyzed(&self, importer: &str, spec: &str) -> bool {
         let native = plain_resolution(&self.state, importer, spec);
         !externalized_ahead_of_plugins(&self.state, importer, spec, native.as_ref())

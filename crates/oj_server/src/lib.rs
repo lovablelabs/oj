@@ -1682,6 +1682,21 @@ pub fn tsconfig_projects(config: &oj_config::OjConfig) -> Option<Vec<PathBuf>> {
         .map(|projects| projects.iter().map(PathBuf::from).collect())
 }
 
+/// One line per config file oj standing in for vite-tsconfig-paths dropped,
+/// in the plugin's words (it logs a tsconfig tsconfck cannot parse and goes
+/// on without it). Nothing where no stand-in runs. Called where the
+/// stand-in reads the files: at the resolver's construction and after a
+/// config change drops what it read.
+pub fn report_tsconfig_errors(resolver: &OjResolver) {
+    for error in resolver.tsconfig_errors() {
+        eprintln!(
+            "[tsconfig-paths] An error occurred while parsing \"{}\": {}",
+            error.file.display(),
+            error.cause
+        );
+    }
+}
+
 /// The client environment's resolver, as the dev server builds it.
 pub fn client_resolver(root: &Path, config: &oj_config::OjConfig) -> OjResolver {
     OjResolver::with_settings(
@@ -2322,9 +2337,19 @@ impl DevServer {
         // own splitter there (`ojRoutesSplitInHost`: the config's splitter
         // options, or a router-plugin version oj's splitter does not
         // follow): its hooks, and the router generator's, are the package's
-        // to run.
+        // to run. And only for an installed plugin core whose plugin list
+        // the stand-in's is (oj_js's `START_PLUGIN_CORE_VERSIONS`, the
+        // versions it was checked against): the version the extraction
+        // recorded decides, so the first boot and a cached one agree.
+        let start_plugin_core_covered = config
+            .vite_start_import_protection
+            .as_ref()
+            .and_then(|o| o.get("version"))
+            .and_then(|v| v.as_str())
+            .is_some_and(oj_js::StandIns::covers_start_plugin_core);
         let start_plugin_stand_in = is_start
             && import_protection.is_some()
+            && start_plugin_core_covered
             && plugins::start_routes_split_in_host(&root, &config).is_none();
 
         let payload = plugin_host_payload(
@@ -2520,6 +2545,7 @@ impl DevServer {
             None => oj_compiler::ImportMetaEnv::new(defines, ssr_defines),
         });
         let client_resolver = Arc::new(client_resolver(&root, &config));
+        report_tsconfig_errors(&client_resolver);
         let ssr_resolver = Arc::new(ssr_resolver(&root, &config));
         if let Some(host) = &plugin_host {
             host.set_import_meta_env(Arc::clone(&import_meta_env));

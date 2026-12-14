@@ -27,6 +27,7 @@
 mod mock;
 mod report;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -218,12 +219,14 @@ enum Behavior {
     Mock,
 }
 
-/// A violation under `behavior: "mock"`: the import resolves to `id` (keeps
-/// its own resolution when None), and `warnings` are the messages Start's
-/// plugin warns with, those seen for the first time (a violation is reported
-/// once for its importer, specifier and resolution). The warnings count as
-/// reported from here on: a caller that drops them unprinted hands the
-/// answer back to [`ImportProtection::withdraw`].
+/// A violation under `behavior: "mock"`: the import resolves to `id` (a
+/// marker module or a mock edge; None keeps its own resolution, a denied
+/// file the importer loads with `import()`, whose own transform is the
+/// mock), and `warnings` are the messages Start's plugin warns with, those
+/// seen for the first time (a violation is reported once for its importer,
+/// specifier and resolution). The warnings count as reported from here on:
+/// a caller that drops them unprinted hands the answer back to
+/// [`ImportProtection::withdraw`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct Mocked {
     pub id: Option<String>,
@@ -268,16 +271,37 @@ struct Graph {
 }
 
 impl Graph {
+    /// Records that `importer` imports `resolved` as `specifier`. An edge
+    /// seen before (a re-resolve after an edit) costs lookups alone: the
+    /// keys are copied for a new module or a new edge only.
     fn add_edge(&mut self, resolved: &str, importer: &str, specifier: &str) {
-        let importers = self.reverse.entry(resolved.to_string()).or_default();
-        match importers.iter_mut().find(|(file, _)| file == importer) {
-            Some(edge) => edge.1 = specifier.to_string(),
-            None => importers.push((importer.to_string(), specifier.to_string())),
+        match self.reverse.get_mut(resolved) {
+            Some(importers) => match importers.iter_mut().find(|(file, _)| file == importer) {
+                Some(edge) => {
+                    if edge.1 != specifier {
+                        edge.1 = specifier.to_string();
+                    }
+                }
+                None => importers.push((importer.to_string(), specifier.to_string())),
+            },
+            None => {
+                self.reverse.insert(
+                    resolved.to_string(),
+                    vec![(importer.to_string(), specifier.to_string())],
+                );
+            }
         }
-        self.forward
-            .entry(importer.to_string())
-            .or_default()
-            .insert(resolved.to_string());
+        match self.forward.get_mut(importer) {
+            Some(imports) => {
+                if !imports.contains(resolved) {
+                    imports.insert(resolved.to_string());
+                }
+            }
+            None => {
+                self.forward
+                    .insert(importer.to_string(), HashSet::from([resolved.to_string()]));
+            }
+        }
     }
 
     /// Drops the imports `file` made. Its importers did not change, and
@@ -514,7 +538,7 @@ impl ImportProtection {
             let mut state = self.state();
             if state
                 .markers
-                .get(&importer)
+                .get(importer.as_ref())
                 .is_some_and(|m| m.side != marker)
             {
                 return Before::Denied(format!(
@@ -522,9 +546,9 @@ impl ImportProtection {
                     self.relative(&importer)
                 ));
             }
-            let content = state.read[side.index()].get(&importer).copied();
+            let content = state.read[side.index()].get(importer.as_ref()).copied();
             state.markers.insert(
-                importer.clone(),
+                importer.to_string(),
                 Marker {
                     side: marker,
                     content,
@@ -556,7 +580,7 @@ impl ImportProtection {
                 let retro_key = state.seen.insert(retro_key.clone()).then(|| {
                     let importers = state.graphs[side.index()]
                         .reverse
-                        .get(&importer)
+                        .get(importer.as_ref())
                         .cloned()
                         .unwrap_or_default();
                     for (file, specifier) in importers {
@@ -633,11 +657,11 @@ impl ImportProtection {
     /// answered for and `resolved` is the module of (None when nothing
     /// resolves it): denied specifiers under `"mock"`, denied files, and
     /// modules a marker restricts to the other side. Under `"error"` the
-    /// violation is the message Start's plugin throws. Under `"mock"` a
-    /// denied specifier or a marked module resolves to a mock-edge module
-    /// (the mock, exporting the names the importer takes from the source),
-    /// and a denied file keeps its resolution, its own transform being the
-    /// mock ([`self_denial`](Self::self_denial)).
+    /// violation is the message Start's plugin throws. Under `"mock"` the
+    /// import resolves to a mock-edge module: the mock, exporting the names
+    /// the importer takes from the source (see [`edge`](Self::edge)); a
+    /// denied file loaded with `import()` alone keeps its resolution, its
+    /// own transform being the mock ([`self_denial`](Self::self_denial)).
     pub fn after_resolve(
         &self,
         side: Side,
@@ -659,7 +683,7 @@ impl ImportProtection {
                 };
                 let noted = self.note(&mut self.state(), &violation);
                 let mut mocked = Mocked {
-                    id: Some(self.edge(&violation)),
+                    id: self.edge(&violation),
                     warnings: Vec::new(),
                     reported: Vec::new(),
                 };
@@ -674,19 +698,26 @@ impl ImportProtection {
         };
         let resolved = self.canonical(resolved);
         let relative = self.relative(&resolved);
+        // The rules are matched ahead of the lock, which both sides' resolves
+        // share: it is held for the edge and the marker lookup alone.
+        let excluded = rules.exclude_files.iter().any(|p| p.is_match(relative));
+        let denied = if excluded {
+            None
+        } else {
+            rules.files.iter().find(|p| p.is_match(relative))
+        };
         let mut state = self.state();
         state.graphs[side.index()].add_edge(&resolved, &importer, source);
-        if rules.exclude_files.iter().any(|p| p.is_match(relative)) {
+        if excluded {
             return Ok(After::Keep);
         }
-        let kind = match rules.files.iter().find(|p| p.is_match(relative)) {
+        let kind = match denied {
             Some(pattern) => report::Kind::File(pattern.text()),
             None if state.markers.get(&resolved).is_some_and(|m| m.side != side) => {
                 report::Kind::Marker
             }
             None => return Ok(After::Keep),
         };
-        let marked = matches!(kind, report::Kind::Marker);
         let violation = report::Violation {
             side,
             kind,
@@ -702,7 +733,7 @@ impl ImportProtection {
         let noted = self.note(&mut state, &violation);
         drop(state);
         let mut mocked = Mocked {
-            id: marked.then(|| self.edge(&violation)),
+            id: self.edge(&violation),
             warnings: Vec::new(),
             reported: Vec::new(),
         };
@@ -777,15 +808,36 @@ impl ImportProtection {
     /// mock, exporting the names the importer takes from the source (read
     /// off the importer's file), so the importer links. Start's
     /// `resolveExportsForDeniedSpecifier` and `makeMockEdgeModuleId`.
-    fn edge(&self, violation: &report::Violation<'_>) -> String {
+    ///
+    /// For a denied file, Start keeps the resolution and rewrites the
+    /// importer's import and re-export statements of it in its transform
+    /// (`rewriteDeniedImports`): each name becomes a member read off the
+    /// default export of the file's self-denial module
+    /// ([`self_denial`](Self::self_denial)), the mock of the file's own
+    /// runtime id. The file's own exports never come into it, so a name only
+    /// an `export *` of the file provides links the same. The edge here is
+    /// that rewrite in one module: the importer's names, off the file's
+    /// runtime. None where the rewrite touches nothing, a file the importer
+    /// loads with `import()` alone: the resolution stands, and the file's
+    /// own transform is the mock.
+    fn edge(&self, violation: &report::Violation<'_>) -> Option<String> {
         let names = report::mock_exports(self, violation);
-        let runtime = mock::runtime_id(
-            violation.side,
-            violation.importer,
-            violation.specifier,
-            self.mock_access,
-        );
-        format!("\0{}", mock::edge_id(&names, &runtime))
+        let runtime = match (&violation.kind, violation.resolved) {
+            (report::Kind::File(_), Some(file)) => {
+                names.as_ref()?;
+                mock::runtime_id(violation.side, file, self.relative(file), self.mock_access)
+            }
+            _ => mock::runtime_id(
+                violation.side,
+                violation.importer,
+                violation.specifier,
+                self.mock_access,
+            ),
+        };
+        Some(format!(
+            "\0{}",
+            mock::edge_id(&names.unwrap_or_default(), &runtime)
+        ))
     }
 
     /// Whether `id` is a file the rules deny to `side` and import
@@ -811,15 +863,25 @@ impl ImportProtection {
             return None;
         }
         let file = normalize_id(id);
-        let names = report::named_exports(code, Path::new(&file));
+        let names = report::named_exports(code, Path::new(file.as_ref()));
         let runtime = mock::runtime_id(side, &file, self.relative(&file), self.mock_access);
         Some(mock::self_denial_module(&names, &runtime))
     }
 
     /// `side` read `file` as `code`, ahead of resolving its imports: what a
     /// marker import of the file is then stamped with (see [`Marker`]).
+    ///
+    /// The stamp is read back for a marker import alone, so only a file
+    /// whose text names a marker is hashed and kept: the rest of a bundle's
+    /// modules (the packages above all) cost a scan for the name.
     pub fn read(&self, side: Side, file: &str, code: &str) {
-        self.state().read[side.index()].insert(normalize_id(file), content_hash(code.as_bytes()));
+        if !names_a_marker(code) {
+            return;
+        }
+        self.state().read[side.index()].insert(
+            normalize_id(file).into_owned(),
+            content_hash(code.as_bytes()),
+        );
     }
 
     /// Forgets what `side` learned about `file`, which changed and `side`
@@ -827,17 +889,29 @@ impl ImportProtection {
     /// it did when the marker was resolved (see [`Marker`]).
     pub fn changed(&self, side: Side, file: &str) {
         let file = normalize_id(file);
+        let mut state = self.state();
+        state.read[side.index()].remove(file.as_ref());
+        state.graphs[side.index()].invalidate(&file);
+        // Only a marked file is read: the comparison is with its marker.
+        if !state.markers.contains_key(file.as_ref()) {
+            return;
+        }
+        drop(state);
         // The file is read ahead of the lock. A marker the other side stamps
         // in between, from the same text, still matches; one from a later
         // edit goes with that edit's own notification.
-        let now = std::fs::read(&file).ok().map(|bytes| content_hash(&bytes));
+        let now = std::fs::read(file.as_ref())
+            .ok()
+            .map(|bytes| content_hash(&bytes));
         let mut state = self.state();
-        let kept = now.is_some() && state.markers.get(&file).is_some_and(|m| m.content == now);
+        let kept = now.is_some()
+            && state
+                .markers
+                .get(file.as_ref())
+                .is_some_and(|m| m.content == now);
         if !kept {
-            state.markers.remove(&file);
+            state.markers.remove(file.as_ref());
         }
-        state.read[side.index()].remove(&file);
-        state.graphs[side.index()].invalidate(&file);
     }
 
     /// Start's `canonicalizeResolvedId`.
@@ -846,9 +920,12 @@ impl ImportProtection {
         let has_scheme = id.split_once(':').is_some_and(|(scheme, _)| {
             !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphabetic())
         });
-        if Path::new(&id).is_absolute() || id.starts_with('.') || id.starts_with('\0') || has_scheme
+        if Path::new(id.as_ref()).is_absolute()
+            || id.starts_with('.')
+            || id.starts_with('\0')
+            || has_scheme
         {
-            return id;
+            return id.into_owned();
         }
         normalize(&format!("{}/{id}", self.root))
     }
@@ -937,9 +1014,37 @@ fn marker_kind(source: &str) -> Option<Side> {
 }
 
 /// Start's `normalizeFilePath`: the id without its query and hash, as a
-/// `/`-separated path with no `.` or `..` parts.
-fn normalize_id(id: &str) -> String {
-    normalize(id.split(['?', '#']).next().unwrap_or(id))
+/// `/`-separated path with no `.` or `..` parts. Borrowed where the id
+/// is one already (the absolute ids a bundle and a render write): the
+/// check runs per import, the copy for the rare id that needs it.
+fn normalize_id(id: &str) -> Cow<'_, str> {
+    let path = id.split(['?', '#']).next().unwrap_or(id);
+    if is_normal(path) {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(normalize(path))
+    }
+}
+
+/// Whether [`normalize`] hands `path` back as it is: `/`-separated, no
+/// empty, `.` or `..` part, no trailing separator.
+fn is_normal(path: &str) -> bool {
+    if path.is_empty() {
+        return true;
+    }
+    if path.contains('\\') || path.ends_with('/') {
+        return false;
+    }
+    path.split('/')
+        .enumerate()
+        .all(|(i, part)| !matches!(part, "." | "..") && (i == 0 || !part.is_empty()))
+}
+
+/// Whether `code` names one of Start's marker modules
+/// (`@tanstack/<framework>-start/server-only` or `client-only`): what
+/// [`marker_kind`] matches contains one of these.
+fn names_a_marker(code: &str) -> bool {
+    code.contains("-start/server-only") || code.contains("-start/client-only")
 }
 
 fn normalize(path: &str) -> String {

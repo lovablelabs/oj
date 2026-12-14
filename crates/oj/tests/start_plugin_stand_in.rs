@@ -18,7 +18,7 @@
 #[allow(dead_code)]
 mod start_app;
 
-use start_app::{config_package_app, Server};
+use start_app::{app, config_package_app, Server};
 
 #[test]
 fn the_host_stands_in_for_the_start_plugin_package_and_the_app_serves() {
@@ -256,4 +256,196 @@ fn stored_optimize_deps_exclude(root: &std::path::Path) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The fixture app's `tanstackStart(...)` call, as its config writes it.
+const FIXTURE_START: &str = r#"tanstackStart({ server: { entry: "ssr-entry" } }),"#;
+
+/// The line the host prints when it leaves the package's plugins to run.
+const PACKAGE_RUNS: &str = "the Start plugin package's plugins run";
+
+/// Whether the host's run of Start's dev-server plugin answered: its styles
+/// middleware (configureServer) serves `/@tanstack-start/styles.css` as CSS,
+/// and no hook of the stand-in does.
+fn start_styles_answer(server: &Server) -> bool {
+    let (_, headers, _) = server.fetch("GET", "/@tanstack-start/styles.css?routes=", &[]);
+    content_type(&headers).starts_with("text/css")
+}
+
+/// The Start fixture app (e2e/fixtures/start-app, whose config the reader
+/// declines, so the host takes the extraction's run over on the first boot
+/// and resolves the config itself on a cached one) with `plugin` in its
+/// plugin list, declared ahead of the config's `export default`, and
+/// `start` in place of the fixture's `tanstackStart(..)` entry.
+fn fixture_app_with(name: &str, plugin: &str, start: &str) -> Option<start_app::App> {
+    let app = app(name)?;
+    let config = app.0.join("vite.config.ts");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains(FIXTURE_START), "{text}");
+    let edited = text.replace(FIXTURE_START, start).replace(
+        "export default defineConfig({",
+        &format!("{plugin}\nexport default defineConfig({{"),
+    );
+    std::fs::write(&config, edited).unwrap();
+    Some(app)
+}
+
+/// Start's `tanstack-start-core:load-env` plugin puts every variable of the
+/// mode's `.env` files in `process.env` from its configResolved, whatever
+/// the variable's prefix, and a plugin of the app reads a token or a key
+/// there in its later hooks. The stand-in keeps that one hook, so a hosted
+/// plugin's transform sees the fixture's `UNPREFIXED_SECRET` (its
+/// `.env.development`, a variable no `envPrefix` admits to
+/// `import.meta.env`) on the first boot, whose run the host takes over with
+/// the package's instances swapped for the stand-in's, and on the cached
+/// boot, whose fresh engine loads the stand-in module itself.
+#[test]
+fn hosted_plugins_read_the_apps_env_values_on_the_first_and_the_cached_boot() {
+    const PLUGIN: &str = r#"
+function secretProbePlugin(): Plugin {
+  return {
+    name: "fixture-secret-probe",
+    transform(code, id) {
+      if (!id.replace(/\\/g, "/").endsWith("/src/lib/secret-probe.js")) return;
+      return code.replace('"__OJ_SECRET_PROBE__"', JSON.stringify(process.env.UNPREFIXED_SECRET ?? "unset"));
+    },
+  };
+}
+"#;
+    let Some(app) = fixture_app_with(
+        "stand-in-env",
+        PLUGIN,
+        &format!("secretProbePlugin(),\n    {FIXTURE_START}"),
+    ) else {
+        return;
+    };
+    let root = &app.0;
+    let env = std::fs::read_to_string(root.join(".env.development")).unwrap();
+    assert!(
+        env.lines().any(|l| l == "UNPREFIXED_SECRET=must-not-leak"),
+        "the fixture's .env.development:\n{env}"
+    );
+    std::fs::write(
+        root.join("src/lib/secret-probe.js"),
+        "export const secretProbe = \"__OJ_SECRET_PROBE__\";\n",
+    )
+    .unwrap();
+    let index = root.join("src/routes/index.tsx");
+    let text = std::fs::read_to_string(&index).unwrap();
+    let probe_line = r#"      <p data-testid="js-env" suppressHydrationWarning>{envProbe}</p>"#;
+    assert!(text.contains(probe_line), "{text}");
+    let edited = text
+        .replace(
+            probe_line,
+            &format!(
+                "{probe_line}\n      <p data-testid=\"secret-probe\">{{secretProbe}}</p>"
+            ),
+        )
+        .replace(
+            "import { envProbe } from \"../lib/env-probe.js\";",
+            "import { envProbe } from \"../lib/env-probe.js\";\nimport { secretProbe } from \"../lib/secret-probe.js\";",
+        );
+    assert_ne!(edited, text);
+    std::fs::write(&index, edited).unwrap();
+    let port = start_app::free_port();
+    for (boot, extraction) in [
+        ("the first boot", "vite-extract cache miss (engine ran)"),
+        ("the cached boot", "vite-extract cache hit"),
+    ] {
+        let server = Server::oj_dev_port(root, port, &[], &[("DEBUG", "oj:boot")]);
+        let (status, html) = server.request("GET", "/", &[]);
+        assert_eq!(status, 200, "{boot}: {html}\n{}", server.output());
+        let output = server.output();
+        assert!(
+            output.contains(extraction),
+            "{boot}: {extraction}:\n{output}"
+        );
+        assert!(
+            output.contains("plugin host stands in for the Start plugin package"),
+            "{boot}: the boot said so:\n{output}"
+        );
+        assert!(
+            !output.contains(PACKAGE_RUNS),
+            "{boot}: the host left the package's plugins to run:\n{output}"
+        );
+        assert!(
+            html.contains("data-testid=\"secret-probe\">must-not-leak<"),
+            "{boot}: the hosted plugin's transform did not read the .env value from \
+             process.env:\n{html}\n{output}"
+        );
+        // The module served to the browser carries the value too.
+        let (status, module) = server.request("GET", "/src/lib/secret-probe.js", &[]);
+        assert_eq!(status, 200, "{boot}: {module}");
+        assert!(
+            module.contains("must-not-leak"),
+            "{boot}: the served module:\n{module}"
+        );
+        assert!(
+            !start_styles_answer(&server),
+            "{boot}: Start's styles middleware answered: a hook of the package ran\n{output}"
+        );
+        drop(server);
+    }
+}
+
+/// A config that spreads the package's plugins into its own list
+/// (`plugins: [...tanstackStart(), react()]`) puts the framework's config
+/// plugin and the plugin core's array beside each other as entries of
+/// `plugins`. The host finds the package's instances where they sit and
+/// stands in all the same: the boot says so, the host lists Start's plugins
+/// by name, and no hook of the package runs (its dev-server plugin's styles
+/// middleware answers nothing), as for a config holding the array whole.
+#[test]
+fn the_host_stands_in_for_a_start_plugin_package_spread_into_the_plugins_list() {
+    let Some(app) = fixture_app_with(
+        "stand-in-spread",
+        "",
+        r#"...tanstackStart({ server: { entry: "ssr-entry" } }),"#,
+    ) else {
+        return;
+    };
+    let server = Server::oj_dev_with(&app.0, &[("DEBUG", "oj:boot")]);
+    let (status, html) = server.request("GET", "/", &[]);
+    assert_eq!(status, 200, "{html}\n{}", server.output());
+    assert!(
+        html.contains("fixture-heading"),
+        "the page rendered:\n{html}"
+    );
+    let output = server.output();
+    assert!(
+        output.contains("vite-extract cache miss (engine ran)"),
+        "the first boot took the extraction's run over:\n{output}"
+    );
+    assert!(
+        output.contains("plugin host stands in for the Start plugin package"),
+        "the boot said so:\n{output}"
+    );
+    assert!(
+        !output.contains(PACKAGE_RUNS),
+        "the host left the package's plugins to run:\n{output}"
+    );
+    // The config container's list, which holds the package's plugins whole
+    // (an environment container leaves them out by name).
+    let listed = output
+        .lines()
+        .find(|l| {
+            l.contains("plugin(s) active for serve:") && l.contains("tanstack-start-core:config")
+        })
+        .unwrap_or_else(|| panic!("the host listed its plugins:\n{output}"));
+    for name in [
+        "tanstack-react-start:config[-]",
+        "tanstack-start-core::server-fn:client[pre]",
+        "tanstack-start-core:dev-server[-]",
+        "fixture-build-info[-]",
+    ] {
+        assert!(listed.contains(name), "{name} listed: {listed}");
+    }
+    assert!(
+        !start_styles_answer(&server),
+        "Start's styles middleware answered: a hook of the package ran\n{output}"
+    );
+    assert!(
+        !html.contains("@tanstack-start/styles.css"),
+        "the page links Start's dev styles, which the stand-in does not serve:\n{html}"
+    );
 }

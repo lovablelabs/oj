@@ -19,6 +19,8 @@
 //! the ignored `Route` export, a refresh anchor and the route's own
 //! `import.meta.hot.accept` that patches the live route.
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use oxc_allocator::Allocator;
@@ -33,7 +35,7 @@ use oxc_ast::ast::{
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
-use oxc_semantic::SemanticBuilder;
+use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 
 use crate::dce::{EditMap, Replaced};
@@ -185,9 +187,17 @@ pub fn groupings_of(code: &str, path: &str) -> Result<Option<Groupings>, String>
     let Some(program) = parse(&allocator, code, path) else {
         return Ok(None);
     };
-    let bindings = Bindings::of(&program);
+    groupings_in(&Parsed::new(code, path, &program))
+}
+
+/// [`groupings_of`] over a parsed module.
+fn groupings_in(parsed: &Parsed<'_>) -> Result<Option<Groupings>, String> {
+    if !parsed.code.contains("codeSplitGroupings") {
+        return Ok(None);
+    }
+    let bindings = Bindings::of(parsed.program);
     let mut found: Option<&Expression> = None;
-    for route in RouteCalls::find(&program, &["createRoute", "createFileRoute"]) {
+    for route in parsed.route_calls(&["createRoute", "createFileRoute"]) {
         let Some(options) = bindings.resolve_object(route.arg) else {
             continue;
         };
@@ -312,50 +322,74 @@ pub struct Module<'o> {
 /// code computed them. An error for invalid groupings in the route, as the
 /// plugin throws.
 pub fn split_module(code: &str, id: &str, module: Module<'_>) -> Result<Option<String>, String> {
+    enum Kind {
+        Split(Vec<SplitNode>),
+        Shared,
+        Route,
+    }
     let path = id.split('?').next().unwrap_or(id);
-    let groupings = |code: &str| -> Result<Groupings, String> {
-        Ok(groupings_of(code, path)?
-            .or_else(|| module.groupings.cloned())
-            .unwrap_or_else(default_groupings))
-    };
-    if let Some(value) = split_query_of(id) {
-        let targets = decode_split_ident(value);
-        let shared = compute_shared_bindings(code, path, &groupings(code)?);
-        let rename = module.side == Side::Client && module.dev;
-        return Ok(compile_virtual(code, path, &targets, &shared, rename));
-    }
-    if is_shared_id(id) {
-        let shared = compute_shared_bindings(code, path, &groupings(code)?);
-        if shared.is_empty() {
-            return Ok(None);
-        }
-        return Ok(compile_shared(code, path, &shared));
-    }
-    if !module.is_route || !crate::route_options::names_a_route_factory(code) {
+    let names_factory = crate::route_options::names_a_route_factory(code);
+    let kind = if let Some(value) = split_query_of(id) {
+        Kind::Split(decode_split_ident(value))
+    } else if is_shared_id(id) {
+        Kind::Shared
+    } else if module.is_route && names_factory {
+        Kind::Route
+    } else {
         return Ok(None);
-    }
-    let groupings = groupings(code)?;
-    let shared = compute_shared_bindings(code, path, &groupings);
-    let route_id = route_id_of(code, path);
-    let hmr = (module.side == Side::Client && module.dev).then_some(Hmr {
-        module_id: path,
-        route_id: route_id.as_deref(),
-    });
-    let delete: &[&str] = match module.side {
-        Side::Client => crate::route_options::CLIENT_DELETED_ROUTE_OPTIONS,
-        Side::Server => &[],
     };
-    compile_reference(
-        code,
-        path,
-        Reference {
-            groupings: &groupings,
-            delete,
-            hmr,
-            shared: &shared,
-            production: !module.dev,
+    // One parse for the three compiles, their shared bindings and the
+    // route's groupings and id.
+    let allocator = Allocator::default();
+    let Some(program) = parse(&allocator, code, path) else {
+        return Ok(None);
+    };
+    let parsed = Parsed::new(code, path, &program);
+    let groupings: Cow<'_, [Vec<SplitNode>]> = match groupings_in(&parsed)? {
+        Some(own) => Cow::Owned(own),
+        None => match module.groupings {
+            Some(configured) => Cow::Borrowed(configured.as_slice()),
+            None => Cow::Owned(default_groupings()),
         },
-    )
+    };
+    let shared = if names_factory {
+        shared_bindings(&parsed, &groupings)
+    } else {
+        Vec::new()
+    };
+    match kind {
+        Kind::Split(targets) => {
+            let rename = module.side == Side::Client && module.dev;
+            Ok(virtual_module(&parsed, &targets, &shared, rename))
+        }
+        Kind::Shared => {
+            if shared.is_empty() {
+                return Ok(None);
+            }
+            Ok(shared_module(&parsed, &shared))
+        }
+        Kind::Route => {
+            let route_id = route_id_in(&parsed);
+            let hmr = (module.side == Side::Client && module.dev).then_some(Hmr {
+                module_id: path,
+                route_id: route_id.as_deref(),
+            });
+            let delete: &[&str] = match module.side {
+                Side::Client => crate::route_options::CLIENT_DELETED_ROUTE_OPTIONS,
+                Side::Server => &[],
+            };
+            reference_module(
+                &parsed,
+                Reference {
+                    groupings: &groupings,
+                    delete,
+                    hmr,
+                    shared: &shared,
+                    production: !module.dev,
+                },
+            )
+        }
+    }
 }
 
 /// The route's id as the generator knows it (`hmrRouteId`): the literal
@@ -369,16 +403,12 @@ pub fn route_id_of(code: &str, path: &str) -> Option<String> {
     }
     let allocator = Allocator::default();
     let program = parse(&allocator, code, path)?;
-    let route = RouteCalls::find(
-        &program,
-        &[
-            "createFileRoute",
-            "createRootRoute",
-            "createRootRouteWithContext",
-        ],
-    )
-    .into_iter()
-    .next()?;
+    route_id_in(&Parsed::new(code, path, &program))
+}
+
+/// [`route_id_of`] over a parsed module.
+fn route_id_in(parsed: &Parsed<'_>) -> Option<String> {
+    let route = parsed.route_calls(REFERENCE_FACTORIES).next()?;
     match route.name {
         "createFileRoute" => route.id.map(str::to_string),
         _ => Some("__root__".to_string()),
@@ -402,15 +432,20 @@ pub fn compute_shared_bindings(
     let Some(program) = parse(&allocator, code, path) else {
         return Vec::new();
     };
-    let bindings = Bindings::of(&program);
+    shared_bindings(&Parsed::new(code, path, &program), groupings)
+}
+
+/// [`compute_shared_bindings`] over a parsed module.
+fn shared_bindings(parsed: &Parsed<'_>, groupings: &[Vec<SplitNode>]) -> Vec<String> {
+    let bindings = Bindings::of(parsed.program);
     let mut local: Vec<&str> = bindings.declared_names();
     local.retain(|n| *n != "Route");
     if local.is_empty() {
         return Vec::new();
     }
     let local_set: HashSet<&str> = local.iter().copied().collect();
-    let Some(options) = RouteCalls::find(&program, &["createFileRoute"])
-        .into_iter()
+    let Some(options) = parsed
+        .route_calls(&["createFileRoute"])
         .filter_map(|r| bindings.resolve_object(r.arg))
         .next_back()
     else {
@@ -439,11 +474,20 @@ pub fn compute_shared_bindings(
     if !has_kept && present.len() < 2 {
         return Vec::new();
     }
-    let refs = References::of(&program, code);
-    let graph = bindings.dependency_graph(&refs, &local_set);
+    let refs = References::of(parsed);
     let mut with_route = local_set.clone();
     with_route.insert("Route");
     let full_graph = bindings.dependency_graph(&refs, &with_route);
+    // The graph over the local names alone: the same edges, less `Route`
+    // and the ones to it.
+    let graph: HashMap<&str, Vec<&str>> = full_graph
+        .iter()
+        .filter(|(name, _)| **name != "Route")
+        .map(|(name, deps)| {
+            let deps = deps.iter().copied().filter(|d| *d != "Route").collect();
+            (*name, deps)
+        })
+        .collect();
 
     // name -> the groups that reach it, in first-seen order.
     let mut by_group: Vec<(&str, Vec<i32>)> = Vec::new();
@@ -473,9 +517,10 @@ pub fn compute_shared_bindings(
         .collect();
     // A destructuring declarator initializes once: names of one used by
     // different groups make it shared whole.
-    for names in bindings.destructured_declarators() {
+    let destructured = bindings.destructured_declarators();
+    for names in &destructured {
         let mut groups: Vec<i32> = Vec::new();
-        for name in &names {
+        for name in names {
             if let Some((_, g)) = by_group.iter().find(|(n, _)| n == name) {
                 for g in g {
                     if !groups.contains(g) {
@@ -486,7 +531,7 @@ pub fn compute_shared_bindings(
         }
         if groups.len() >= 2 {
             for name in names {
-                if !shared.contains(&name) {
+                if !shared.contains(name) {
                     shared.push(name);
                 }
             }
@@ -495,10 +540,10 @@ pub fn compute_shared_bindings(
     if shared.is_empty() {
         return Vec::new();
     }
-    for names in bindings.destructured_declarators() {
+    for names in &destructured {
         if names.iter().any(|n| shared.contains(n)) {
             for name in names {
-                if !shared.contains(&name) {
+                if !shared.contains(name) {
                     shared.push(name);
                 }
             }
@@ -526,19 +571,16 @@ pub fn compile_reference(
     let Some(program) = parse(&allocator, code, path) else {
         return Ok(None);
     };
-    let bindings = Bindings::of(&program);
-    let names = Names::of(&program);
+    reference_module(&Parsed::new(code, path, &program), opts)
+}
+
+/// [`compile_reference`] over a parsed module.
+fn reference_module(parsed: &Parsed<'_>, opts: Reference<'_>) -> Result<Option<String>, String> {
+    let (code, path, program) = (parsed.code, parsed.path, parsed.program);
+    let bindings = Bindings::of(program);
+    let names = Names::of(program);
     let file = path.split('?').next().unwrap_or(path);
-    let Some(route) = RouteCalls::find(
-        &program,
-        &[
-            "createFileRoute",
-            "createRootRoute",
-            "createRootRouteWithContext",
-        ],
-    )
-    .into_iter()
-    .next() else {
+    let Some(route) = parsed.route_calls(REFERENCE_FACTORIES).next() else {
         return Ok(None);
     };
     let Some(options) = bindings.resolve_object(route.arg) else {
@@ -593,7 +635,7 @@ pub fn compile_reference(
                          tail: &mut Vec<String>,
                          modified: &mut bool,
                          hmr_added: &mut bool,
-                         unique: &mut Unique| {
+                         unique: &mut Unique<'_, '_>| {
         let Some(hmr) = opts.hmr else { return };
         if *hmr_added {
             return;
@@ -637,7 +679,7 @@ pub fn compile_reference(
                 continue;
             }
             let to = unique.take(&stable_name(prop));
-            rename(&program, code, name, &to, edits);
+            rename(parsed, name, &to, edits);
             renamed.borrow_mut().push(name.to_string());
             *modified = true;
         }
@@ -673,8 +715,8 @@ pub fn compile_reference(
             &mut unique,
         );
         return Ok(finish_reference(
-            code,
-            path,
+            parsed,
+            route.stmt,
             edits,
             head,
             before,
@@ -711,7 +753,7 @@ pub fn compile_reference(
                 }
                 continue;
             }
-            bindings.remove_binding(name, code, &program, &mut edits, &mut removed_stmts);
+            bindings.remove_binding(name, code, program, &mut edits, &mut removed_stmts);
         }
         modified = true;
         let lazy = if node.is_component() {
@@ -792,13 +834,7 @@ pub fn compile_reference(
             return Err(format!("Duplicate declaration \"{name}\""));
         }
         let exported = bindings.exported_among(&shared);
-        bindings.remove_shared_declarations(
-            &shared,
-            code,
-            &program,
-            &mut edits,
-            &mut removed_stmts,
-        );
+        bindings.remove_shared_declarations(&shared, code, program, &mut edits, &mut removed_stmts);
         let url = shared_id(file);
         head.unshift(format!(
             "import {{ {} }} from '{url}';",
@@ -818,8 +854,8 @@ pub fn compile_reference(
     }
 
     Ok(finish_reference(
-        code,
-        path,
+        parsed,
+        route.stmt,
         edits,
         head,
         before,
@@ -829,10 +865,14 @@ pub fn compile_reference(
     ))
 }
 
+/// The reference compile's edits applied, with the pieces around them:
+/// the head after the directives, `before` ahead of the route statement
+/// (`insertionPath.insertBefore`, on its line), the tail at the end, then
+/// the dead-code pass.
 #[allow(clippy::too_many_arguments)]
 fn finish_reference(
-    code: &str,
-    path: &str,
+    parsed: &Parsed<'_>,
+    route_stmt: usize,
     mut edits: Edits,
     head: Head,
     before: Vec<String>,
@@ -843,22 +883,20 @@ fn finish_reference(
     if !modified {
         return None;
     }
-    let allocator = Allocator::default();
-    let program = parse(&allocator, code, path)?;
-    edits.remove_statements(code, &program, &removed_stmts);
+    let (code, program) = (parsed.code, parsed.program);
+    edits.remove_statements(code, program, &removed_stmts);
     if !head.parts.is_empty() {
-        edits.insert(head_at(code, &program), head.parts.concat(), 0);
+        edits.insert(head_at(code, program), head.parts.concat(), 0);
     }
     if !before.is_empty() {
-        let (at, text) = statement_start(code, &program, &edits);
-        let _ = at;
-        edits.insert(text, before.concat(), 1);
+        let at = program.body[route_stmt].span().start as usize;
+        edits.insert(Insert { at, prefix: "" }, before.concat(), 1);
     }
     if !tail.is_empty() {
         edits.append(code, tail.join("\n"));
     }
     let (out, map) = edits.apply(code);
-    Some(crate::dce::drop_dead_bindings(code, out, path, &map))
+    Some(parsed.drop_dead_bindings(out, &map))
 }
 
 /// `compileCodeSplitVirtualRoute`: the split module for `targets`, cut from
@@ -876,8 +914,20 @@ pub fn compile_virtual(
 ) -> Option<String> {
     let allocator = Allocator::default();
     let program = parse(&allocator, code, path)?;
-    let bindings = Bindings::of(&program);
-    let names = Names::of(&program);
+    let parsed = Parsed::new(code, path, &program);
+    virtual_module(&parsed, targets, shared, rename_components)
+}
+
+/// [`compile_virtual`] over a parsed module.
+fn virtual_module(
+    parsed: &Parsed<'_>,
+    targets: &[SplitNode],
+    shared: &[String],
+    rename_components: bool,
+) -> Option<String> {
+    let (code, path, program) = (parsed.code, parsed.path, parsed.program);
+    let bindings = Bindings::of(program);
+    let names = Names::of(program);
     let mut unique = names.unique();
     let file = path.split('?').next().unwrap_or(path);
 
@@ -891,15 +941,13 @@ pub fn compile_virtual(
         bindings.remove_shared_declarations(
             &shared_set,
             code,
-            &program,
+            program,
             &mut edits,
             &mut removed_stmts,
         );
     }
 
-    let route = RouteCalls::find(&program, &["createFileRoute"])
-        .into_iter()
-        .next();
+    let route = parsed.route_calls(&["createFileRoute"]).next();
     let options = route.as_ref().and_then(|r| bindings.resolve_object(r.arg));
 
     // A declarator the shared removal took out whole.
@@ -958,7 +1006,7 @@ pub fn compile_virtual(
                     && !matches!(bindings.get(name), Some(Binding::Var { declarator, .. }) if shared_gone(declarator))
                     && !matches!(bindings.get(name), Some(Binding::Function { stmt, .. } | Binding::Class { stmt, .. }) if removed_stmts.contains(stmt));
                 if still_exported {
-                    for i in bindings.export_statements_of(&program, name) {
+                    for i in bindings.export_statements_of(program, name) {
                         removed_stmts.insert(i);
                     }
                     continue;
@@ -990,7 +1038,7 @@ pub fn compile_virtual(
                             && !name.starts_with(|c: char| c.is_ascii_uppercase())
                         {
                             fn_name = unique.take(target.local());
-                            rename(&program, code, name, &fn_name, &mut edits);
+                            rename(parsed, name, &fn_name, &mut edits);
                         }
                         local = Some(fn_name);
                         keep_in_place = false;
@@ -1052,16 +1100,16 @@ pub fn compile_virtual(
         ));
     }
 
-    edits.remove_statements(code, &program, &removed_stmts);
+    edits.remove_statements(code, program, &removed_stmts);
     if !head.parts.is_empty() {
-        edits.insert(head_at(code, &program), head.parts.concat(), 0);
+        edits.insert(head_at(code, program), head.parts.concat(), 0);
     }
     if let Some((text, moved)) = tail {
         edits.append_moved(code, text, moved);
     }
     let (out, map) = edits.apply(code);
-    let out = crate::dce::drop_dead_bindings(code, out, path, &map);
-    Some(strip_unreferenced_expression_statements(&out, path))
+    let out = parsed.drop_dead_bindings(out, &map);
+    Some(strip_unreferenced_expression_statements(out, path))
 }
 
 /// `compileCodeSplitSharedRoute`: the shared module, holding the shared
@@ -1070,8 +1118,14 @@ pub fn compile_virtual(
 pub fn compile_shared(code: &str, path: &str, shared: &[String]) -> Option<String> {
     let allocator = Allocator::default();
     let program = parse(&allocator, code, path)?;
-    let bindings = Bindings::of(&program);
-    let refs = References::of(&program, code);
+    shared_module(&Parsed::new(code, path, &program), shared)
+}
+
+/// [`compile_shared`] over a parsed module.
+fn shared_module(parsed: &Parsed<'_>, shared: &[String]) -> Option<String> {
+    let (code, path, program) = (parsed.code, parsed.path, parsed.program);
+    let bindings = Bindings::of(program);
+    let refs = References::of(parsed);
     let mut local: HashSet<&str> = bindings.declared_names().into_iter().collect();
     local.remove("Route");
     let graph = bindings.dependency_graph(&refs, &local);
@@ -1158,15 +1212,15 @@ pub fn compile_shared(code: &str, path: &str, shared: &[String]) -> Option<Strin
             edits.blank(prefix.start as usize, prefix.end as usize);
         }
     }
-    edits.remove_statements(code, &program, &removed_stmts);
+    edits.remove_statements(code, program, &removed_stmts);
     let mut names: Vec<&str> = shared.iter().map(String::as_str).collect();
     names.sort_by(|a, b| locale_order(a, b));
     if !names.is_empty() {
         edits.append(code, format!("export {{ {} }};", names.join(", ")));
     }
     let (out, map) = edits.apply(code);
-    let out = crate::dce::drop_dead_bindings(code, out, path, &map);
-    Some(strip_directives_of_empty(&out, path))
+    let out = parsed.drop_dead_bindings(out, &map);
+    Some(strip_directives_of_empty(out, path))
 }
 
 /// The keys of the options refresh keeps stable across a route update
@@ -1241,6 +1295,78 @@ fn not_exportable_message(file: &str, idents: &[&str]) -> String {
 }
 
 // ---- The module's shape ----------------------------------------------------
+
+/// The route factories the reference compile edits (`allCreateRouteFns`).
+const REFERENCE_FACTORIES: &[&str] = &[
+    "createFileRoute",
+    "createRootRoute",
+    "createRootRouteWithContext",
+];
+
+/// Every factory a compile looks for, the groupings' `createRoute` included.
+const ALL_FACTORIES: &[&str] = &[
+    "createRoute",
+    "createFileRoute",
+    "createRootRoute",
+    "createRootRouteWithContext",
+];
+
+/// One parse of a module, shared by the compiles over it: the program; its
+/// scoping and node table, built the first time one of them resolves a
+/// name; its route factory calls, found once. A compile that only edits
+/// text never builds the semantic.
+struct Parsed<'a> {
+    code: &'a str,
+    path: &'a str,
+    program: &'a Program<'a>,
+    semantic: OnceCell<Semantic<'a>>,
+    route_calls: OnceCell<Vec<RouteCall<'a>>>,
+}
+
+impl<'a> Parsed<'a> {
+    fn new(code: &'a str, path: &'a str, program: &'a Program<'a>) -> Self {
+        Parsed {
+            code,
+            path,
+            program,
+            semantic: OnceCell::new(),
+            route_calls: OnceCell::new(),
+        }
+    }
+
+    fn semantic(&self) -> &Semantic<'a> {
+        self.semantic.get_or_init(|| {
+            SemanticBuilder::new()
+                .with_build_nodes(true)
+                .build(self.program)
+                .semantic
+        })
+    }
+
+    /// The route factory calls among `factories`, in source order.
+    fn route_calls(
+        &self,
+        factories: &'static [&'static str],
+    ) -> impl DoubleEndedIterator<Item = &RouteCall<'a>> {
+        self.route_calls
+            .get_or_init(|| RouteCalls::find(self))
+            .iter()
+            .filter(move |r| factories.contains(&r.name))
+    }
+
+    /// The dead-code pass over an edit of the module ([`crate::dce`]), the
+    /// candidates read off this parse.
+    fn drop_dead_bindings(&self, after: String, map: &EditMap) -> String {
+        crate::dce::drop_dead_bindings_in(
+            self.code,
+            self.program,
+            self.semantic(),
+            after,
+            self.path,
+            map,
+        )
+    }
+}
 
 fn parse<'a>(allocator: &'a Allocator, code: &'a str, path: &str) -> Option<Program<'a>> {
     let source_type = SourceType::from_path(path.split('?').next().unwrap_or(path))
@@ -1835,15 +1961,12 @@ struct RouteCall<'a> {
 struct RouteCalls;
 
 impl RouteCalls {
-    /// The factory calls among `factories`, in source order, whose parent is
-    /// a call (`createFileRoute(id)(options)`) or a declarator
-    /// (`const Route = createRootRoute(options)`).
-    fn find<'a>(program: &'a Program<'a>, factories: &[&str]) -> Vec<RouteCall<'a>> {
-        let semantic = SemanticBuilder::new()
-            .with_build_nodes(true)
-            .build(program)
-            .semantic;
-        let nodes = semantic.nodes();
+    /// The calls of [`ALL_FACTORIES`], in source order, whose parent is a
+    /// call (`createFileRoute(id)(options)`) or a declarator (`const Route =
+    /// createRootRoute(options)`).
+    fn find<'a>(parsed: &Parsed<'a>) -> Vec<RouteCall<'a>> {
+        let program = parsed.program;
+        let nodes = parsed.semantic().nodes();
         let mut out = Vec::new();
         for node in nodes.iter() {
             let AstKind::CallExpression(call) = node.kind() else {
@@ -1852,7 +1975,7 @@ impl RouteCalls {
             let Expression::Identifier(callee) = &call.callee else {
                 continue;
             };
-            if !factories.contains(&callee.name.as_str()) {
+            if !ALL_FACTORIES.contains(&callee.name.as_str()) {
                 continue;
             }
             let (arg, id) = match nodes.parent_kind(node.id()) {
@@ -1903,9 +2026,9 @@ struct References<'a> {
 }
 
 impl<'a> References<'a> {
-    fn of(program: &'a Program<'a>, code: &'a str) -> Self {
-        let semantic = SemanticBuilder::new().build(program).semantic;
-        let scoping = semantic.scoping();
+    fn of(parsed: &Parsed<'a>) -> Self {
+        let (program, code) = (parsed.program, parsed.code);
+        let scoping = parsed.semantic().scoping();
         let root = scoping.root_scope_id();
         #[derive(Default)]
         struct Spans {
@@ -2093,17 +2216,17 @@ fn depending_on<'p>(graph: &HashMap<&'p str, Vec<&'p str>>, root: &str) -> HashS
 
 /// Every identifier name in the module: what `getUniqueProgramIdentifier`
 /// avoids (bindings, references, globals).
-struct Names(HashSet<String>);
+struct Names<'a>(HashSet<&'a str>);
 
-impl Names {
-    fn of(program: &Program<'_>) -> Self {
-        struct All(HashSet<String>);
-        impl<'a> Visit<'a> for All {
+impl<'a> Names<'a> {
+    fn of(program: &Program<'a>) -> Self {
+        struct All<'a>(HashSet<&'a str>);
+        impl<'a> Visit<'a> for All<'a> {
             fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
-                self.0.insert(it.name.to_string());
+                self.0.insert(it.name.as_str());
             }
             fn visit_binding_identifier(&mut self, it: &oxc_ast::ast::BindingIdentifier<'a>) {
-                self.0.insert(it.name.to_string());
+                self.0.insert(it.name.as_str());
             }
         }
         let mut all = All(HashSet::new());
@@ -2111,36 +2234,39 @@ impl Names {
         Names(all.0)
     }
 
-    fn unique(&self) -> Unique {
+    fn unique(&self) -> Unique<'_, 'a> {
         Unique {
-            taken: self.0.clone(),
+            names: self,
+            taken: Vec::new(),
         }
     }
 }
 
-struct Unique {
-    taken: HashSet<String>,
+/// The names a compile introduces, beside the module's own.
+struct Unique<'n, 'a> {
+    names: &'n Names<'a>,
+    taken: Vec<String>,
 }
 
-impl Unique {
+impl Unique<'_, '_> {
     /// `getUniqueProgramIdentifier`: `base`, else `base2`, `base3`...
     fn take(&mut self, base: &str) -> String {
         let mut name = base.to_string();
         let mut suffix = 2;
-        while self.taken.contains(&name) {
+        while self.names.0.contains(name.as_str()) || self.taken.contains(&name) {
             name = format!("{base}{suffix}");
             suffix += 1;
         }
-        self.taken.insert(name.clone());
+        self.taken.push(name.clone());
         name
     }
 }
 
 /// `scope.rename(from, to)` for a module-level binding: its declaration
 /// and every reference, a shorthand property or export written out.
-fn rename(program: &Program<'_>, code: &str, from: &str, to: &str, edits: &mut Edits) {
-    let semantic = SemanticBuilder::new().build(program).semantic;
-    let scoping = semantic.scoping();
+fn rename(parsed: &Parsed<'_>, from: &str, to: &str, edits: &mut Edits) {
+    let program = parsed.program;
+    let scoping = parsed.semantic().scoping();
     let root = scoping.root_scope_id();
     let Some(symbol) = scoping
         .get_bindings(root)
@@ -2256,7 +2382,6 @@ fn rename(program: &Program<'_>, code: &str, from: &str, to: &str, edits: &mut E
             0,
         );
     }
-    let _ = code;
 }
 
 /// The export declaration declaring the binding at `decl`, as Babel's
@@ -2348,27 +2473,6 @@ fn head_at(code: &str, program: &Program<'_>) -> Insert {
         at: program.hashbang.as_ref().map_or(0, |h| h.span.end as usize),
         prefix: "",
     }
-}
-
-/// The route statement's start: what `insertionPath.insertBefore` puts
-/// before it goes there, on its line.
-fn statement_start(code: &str, program: &Program<'_>, edits: &Edits) -> (usize, Insert) {
-    // The reference compile's route statement: the first one holding a
-    // route factory call.
-    let route = RouteCalls::find(
-        program,
-        &[
-            "createFileRoute",
-            "createRootRoute",
-            "createRootRouteWithContext",
-        ],
-    );
-    let at = route
-        .first()
-        .map(|r| program.body[r.stmt].span().start as usize)
-        .unwrap_or(0);
-    let _ = (code, edits);
-    (at, Insert { at, prefix: "" })
 }
 
 #[derive(Clone, Copy)]
@@ -2691,47 +2795,55 @@ impl Edits {
 
 /// `stripUnreferencedTopLevelExpressionStatements`, then the directives of
 /// an emptied module.
-fn strip_unreferenced_expression_statements(code: &str, path: &str) -> String {
-    let allocator = Allocator::default();
-    let Some(program) = parse(&allocator, code, path) else {
-        return code.to_string();
-    };
-    let bindings = Bindings::of(&program);
-    let local: HashSet<&str> = bindings.declared_names().into_iter().collect();
-    let mut removed = HashSet::new();
-    for (i, stmt) in program.body.iter().enumerate() {
-        let Statement::ExpressionStatement(expr) = stmt else {
-            continue;
-        };
-        struct Idents(Vec<String>);
-        impl<'a> Visit<'a> for Idents {
-            fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
-                self.0.push(it.name.to_string());
+fn strip_unreferenced_expression_statements(code: String, path: &str) -> String {
+    /// The stripped module, or None when nothing goes.
+    fn strip(code: &str, path: &str) -> Option<String> {
+        let allocator = Allocator::default();
+        let program = parse(&allocator, code, path)?;
+        let bindings = Bindings::of(&program);
+        let local: HashSet<&str> = bindings.declared_names().into_iter().collect();
+        let mut removed = HashSet::new();
+        for (i, stmt) in program.body.iter().enumerate() {
+            let Statement::ExpressionStatement(expr) = stmt else {
+                continue;
+            };
+            struct Reads<'a>(bool, &'a HashSet<&'a str>);
+            impl<'a> Visit<'a> for Reads<'_> {
+                fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+                    self.0 |= self.1.contains(it.name.as_str());
+                }
+            }
+            let mut reads = Reads(false, &local);
+            reads.visit_expression(&expr.expression);
+            if !reads.0 {
+                removed.insert(i);
             }
         }
-        let mut idents = Idents(Vec::new());
-        idents.visit_expression(&expr.expression);
-        if !idents.0.iter().any(|n| local.contains(n.as_str())) {
-            removed.insert(i);
+        if removed.is_empty() {
+            return directives_of_empty(code, &program);
         }
+        let mut edits = Edits::default();
+        edits.remove_statements(code, &program, &removed);
+        let (out, _) = edits.apply(code);
+        Some(strip_directives_of_empty(out, path))
     }
-    if removed.is_empty() {
-        return strip_directives_of_empty(code, path);
-    }
-    let mut edits = Edits::default();
-    edits.remove_statements(code, &program, &removed);
-    let (out, _) = edits.apply(code);
-    strip_directives_of_empty(&out, path)
+    strip(&code, path).unwrap_or(code)
 }
 
 /// A module with no statement left loses its directives too.
-fn strip_directives_of_empty(code: &str, path: &str) -> String {
-    let allocator = Allocator::default();
-    let Some(program) = parse(&allocator, code, path) else {
-        return code.to_string();
+fn strip_directives_of_empty(code: String, path: &str) -> String {
+    let stripped = {
+        let allocator = Allocator::default();
+        parse(&allocator, &code, path).and_then(|program| directives_of_empty(&code, &program))
     };
+    stripped.unwrap_or(code)
+}
+
+/// `code` without its directives when no statement is left; None when some
+/// is, or it has none.
+fn directives_of_empty(code: &str, program: &Program<'_>) -> Option<String> {
     if !program.body.is_empty() || program.directives.is_empty() {
-        return code.to_string();
+        return None;
     }
     let mut edits = Edits::default();
     for d in &program.directives {
@@ -2739,7 +2851,7 @@ fn strip_directives_of_empty(code: &str, path: &str) -> String {
         let semi = code[end..].starts_with(';') as usize;
         edits.blank(d.span.start as usize, end + semi);
     }
-    edits.apply(code).0
+    Some(edits.apply(code).0)
 }
 
 #[cfg(test)]

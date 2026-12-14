@@ -1197,7 +1197,7 @@ async fn runner_render_warm(app: axum::Router) -> bool {
 /// Where the app's Start keeps its routes and generated route tree: what
 /// `tanstackStart({ srcDirectory, router })` resolves to, which wins over
 /// tsr.config.json under Start (see `oj_config::start_route_tree`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RoutePaths {
     dir: PathBuf,
     tree: PathBuf,
@@ -3067,6 +3067,101 @@ const SERVER_FN_RESOLVER_SHAPE: &str = "providers:tss-serverfn-split;ids:sha256(
 /// generate script's output is one with; bumped when either changes shape.
 const ROUTE_TREE_GENERATOR_SHAPE: &str = "oj_route_tree:router-generator-1.167.41-1.168.0";
 
+/// A file as it stands, by modification time and size: what tells one
+/// version of it from another without reading it (`None`: no such file).
+type FileStamp = Option<(Option<std::time::SystemTime>, u64)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| (meta.modified().ok(), meta.len()))
+}
+
+/// What a store's salt is read from, each as it stood when the store was
+/// built: the start entry the route tree's footer names (the route tree's
+/// kind alone) and the files whose content keys the outputs, the codegen
+/// script first, then the root's by name. A later call with the same
+/// arguments reuses the store while none of them moved: a lockfile runs to
+/// megabytes, and the dev server builds the route tree's store once per
+/// change under the routes directory.
+#[derive(PartialEq)]
+struct SaltInputs {
+    start_entry: Option<PathBuf>,
+    script: Option<(PathBuf, FileStamp)>,
+    /// (the name the salt labels it with, the file, as it stood)
+    files: Vec<(String, PathBuf, FileStamp)>,
+}
+
+impl SaltInputs {
+    fn of(root: &Path, cache: &Path, kind: &str, script: Option<&str>) -> SaltInputs {
+        let mut names: Vec<String> = [
+            "tsr.config.json",
+            "package.json",
+            "package-lock.json",
+            "yarn.lock",
+            "pnpm-lock.yaml",
+            "bun.lockb",
+        ]
+        .map(String::from)
+        .to_vec();
+        // The server-fn finder resolves an import through the tsconfig `paths`.
+        if kind.starts_with("server-fn") {
+            names.extend(
+                resolution_configs(root)
+                    .iter()
+                    .map(|p| {
+                        p.strip_prefix(root)
+                            .unwrap_or(p)
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .filter(|name| name != "package.json"),
+            );
+        }
+        SaltInputs {
+            start_entry: (kind == "route-tree")
+                .then(|| crate::start_host::app_start_entry(root))
+                .flatten(),
+            script: script.map(|s| {
+                let path = cache.join(s);
+                let stamp = file_stamp(&path);
+                (path, stamp)
+            }),
+            files: names
+                .into_iter()
+                .map(|name| {
+                    let path = root.join(&name);
+                    let stamp = file_stamp(&path);
+                    (name, path, stamp)
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The arguments a store is built from.
+#[derive(PartialEq, Eq, Hash)]
+struct CodegenStoreKey {
+    root: PathBuf,
+    cache: PathBuf,
+    kind: String,
+    script: Option<String>,
+    marker: Option<String>,
+    env: Vec<(String, String)>,
+}
+
+struct CodegenStoreMemo {
+    inputs: SaltInputs,
+    store: Arc<oj_cache::start_codegen::StartCodegenStore>,
+}
+
+/// The stores this process built, by their arguments, each with the salt
+/// inputs it read; one is built again when any of them moved.
+static CODEGEN_STORES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<CodegenStoreKey, CodegenStoreMemo>>,
+> = std::sync::LazyLock::new(Default::default);
+
 fn codegen_store(
     root: &Path,
     cache: &Path,
@@ -3074,39 +3169,49 @@ fn codegen_store(
     script: Option<&str>,
     marker: Option<&str>,
     env: &[(String, String)],
-) -> oj_cache::start_codegen::StartCodegenStore {
-    let mut extra = script
-        .and_then(|s| std::fs::read(cache.join(s)).ok())
+) -> Arc<oj_cache::start_codegen::StartCodegenStore> {
+    let mut env: Vec<&(String, String)> = env.iter().collect();
+    env.sort();
+    let key = CodegenStoreKey {
+        root: root.to_path_buf(),
+        cache: cache.to_path_buf(),
+        kind: kind.to_string(),
+        script: script.map(str::to_string),
+        marker: marker.map(str::to_string),
+        env: env.iter().map(|pair| (*pair).clone()).collect(),
+    };
+    // The stamps are taken before the reads below: a file that moves between
+    // the two misses the memo on the next call, never the other way round.
+    let inputs = SaltInputs::of(root, cache, kind, script);
+    let mut memos = CODEGEN_STORES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(memo) = memos.get(&key) {
+        if memo.inputs == inputs {
+            return Arc::clone(&memo.store);
+        }
+    }
+    let mut extra = inputs
+        .script
+        .as_ref()
+        .and_then(|(path, _)| std::fs::read(path).ok())
         .unwrap_or_default();
     // The route tree's footer names the start entry, so which file (if any)
     // resolves keys the output; its content does not.
     if kind == "route-tree" {
-        if let Some(entry) = crate::start_host::app_start_entry(root) {
+        if let Some(entry) = &inputs.start_entry {
             extra.extend_from_slice(entry.to_string_lossy().as_bytes());
         }
         extra.push(0);
         extra.extend_from_slice(ROUTE_TREE_GENERATOR_SHAPE.as_bytes());
         extra.push(0);
     }
-    let mut env: Vec<&(String, String)> = env.iter().collect();
-    env.sort();
     for (k, v) in env {
         for part in [k, v] {
             extra.extend_from_slice(part.as_bytes());
             extra.push(0);
         }
     }
-    let mut names: Vec<String> = [
-        "tsr.config.json",
-        "package.json",
-        "package-lock.json",
-        "yarn.lock",
-        "pnpm-lock.yaml",
-        "bun.lockb",
-    ]
-    .map(String::from)
-    .to_vec();
-    // The server-fn finder resolves an import through the tsconfig `paths`.
     if kind.starts_with("server-fn") {
         // The resolver's shape is oj's own: a change to what it writes (the
         // provider ids it imports, the function ids it keys) must miss a
@@ -3115,33 +3220,30 @@ fn codegen_store(
         // and the split callers had no handler to reach).
         extra.extend_from_slice(SERVER_FN_RESOLVER_SHAPE.as_bytes());
         extra.push(0);
-        names.extend(
-            resolution_configs(root)
-                .iter()
-                .map(|p| {
-                    p.strip_prefix(root)
-                        .unwrap_or(p)
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .filter(|name| name != "package.json"),
-        );
     }
-    for name in &names {
-        if let Ok(bytes) = std::fs::read(root.join(name)) {
+    for (name, path, _) in &inputs.files {
+        if let Ok(bytes) = std::fs::read(path) {
             extra.extend_from_slice(name.as_bytes());
             extra.push(0);
             extra.extend_from_slice(&bytes);
             extra.push(0);
         }
     }
-    oj_cache::start_codegen::StartCodegenStore::new(
+    let store = Arc::new(oj_cache::start_codegen::StartCodegenStore::new(
         root,
         kind,
         env!("CARGO_PKG_VERSION"),
         &extra,
         marker,
-    )
+    ));
+    memos.insert(
+        key,
+        CodegenStoreMemo {
+            inputs,
+            store: Arc::clone(&store),
+        },
+    );
+    store
 }
 
 /// Whether `path` is a server-only route as the generator sees it; None when
@@ -3371,18 +3473,53 @@ fn generate_dev_route_tree(
 /// workspace app with no copy of its own gets the hoisted one), and walks
 /// the dependency graph only when none has it. So the first copy up from
 /// the root counts when there is one, and Start's import chain (react-start
-/// to start-plugin-core to router-plugin) otherwise.
+/// to start-plugin-core to router-plugin) otherwise. The generations read
+/// it through [`cached_native_route_tree_config`]; the tests pin the
+/// resolution here.
+#[cfg(test)]
 fn installed_router_generator_version(root: &Path) -> Option<String> {
-    let version = |dir: PathBuf| {
-        let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
-        let pkg: serde_json::Value = serde_json::from_str(&text).ok()?;
-        pkg.get("version")?.as_str().map(String::from)
-    };
+    installed_router_generator(root, hoisted_router_generator(root)).map(|found| found.version)
+}
+
+/// The installed `@tanstack/router-generator` as found: its version, and
+/// the package.json it was read from as it stood, which is what a later
+/// generation checks before reading it again.
+struct InstalledRouterGenerator {
+    version: String,
+    package_json: PathBuf,
+    stamp: FileStamp,
+}
+
+/// The copy Node resolves from the app root: the first `node_modules` with
+/// one, from the root's up.
+fn hoisted_router_generator(root: &Path) -> Option<PathBuf> {
     root.ancestors()
         .map(|dir| dir.join("node_modules/@tanstack/router-generator"))
         .find(|dir| dir.join("package.json").is_file())
-        .and_then(version)
-        .or_else(|| oj_server::plugins::start_router_generator(root).and_then(version))
+}
+
+/// [`installed_router_generator_version`] with `hoisted` already looked up.
+fn installed_router_generator(
+    root: &Path,
+    hoisted: Option<PathBuf>,
+) -> Option<InstalledRouterGenerator> {
+    let read = |dir: PathBuf| {
+        let package_json = dir.join("package.json");
+        // Stamped before the read: a write between the two misses the memo
+        // on the next generation, never the other way round.
+        let stamp = file_stamp(&package_json);
+        let text = std::fs::read_to_string(&package_json).ok()?;
+        let pkg: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let version = pkg.get("version")?.as_str().map(String::from)?;
+        Some(InstalledRouterGenerator {
+            version,
+            package_json,
+            stamp,
+        })
+    };
+    hoisted
+        .and_then(read)
+        .or_else(|| oj_server::plugins::start_router_generator(root).and_then(read))
 }
 
 /// The router-generator 1.x minors whose output oj's generator writes: the
@@ -3457,16 +3594,92 @@ fn route_tree_module_declaration(root: &Path, routes: &RoutePaths) -> String {
 /// Start passes them), the options Start's generator ran with, and oj's
 /// footer (the declare-module block, then the app's own). The error says
 /// why the package's generator is to run instead: an installed version
-/// oj's does not follow, or a config it does not cover.
+/// oj's does not follow, or a config it does not cover. The generations
+/// read it through [`cached_native_route_tree_config`]; the tests pin what
+/// one generation builds here, with nothing kept between calls.
+#[cfg(test)]
 fn native_route_tree_config(
     root: &Path,
     routes: &RoutePaths,
 ) -> Result<oj_route_tree::Config, String> {
+    let found = installed_router_generator(root, hoisted_router_generator(root));
+    native_route_tree_config_for(root, routes, found.as_ref())
+}
+
+/// What a root's last native config was made from, and the config: the
+/// generations of a dev server (one per change under the routes directory)
+/// build it again only when one of them moved. `hoisted` is where Node's
+/// resolution from the root found the generator (`None`: Start's chain was
+/// asked), so a copy installed or removed above the root is seen too.
+struct NativeRouteTreeMemo {
+    routes: RoutePaths,
+    hoisted: Option<PathBuf>,
+    package_json: PathBuf,
+    package_json_stamp: FileStamp,
+    tsr_config_stamp: FileStamp,
+    config: Result<oj_route_tree::Config, String>,
+}
+
+static NATIVE_ROUTE_TREE_CONFIGS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, NativeRouteTreeMemo>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// [`native_route_tree_config`], kept per root between generations: the
+/// package.json the version came from, tsr.config.json (which the config
+/// reads) and Start's paths and options are checked, not read, while they
+/// stand as they did. A root with no generator to read is asked again each
+/// time: there is no file to check, and the package's generator runs then.
+fn cached_native_route_tree_config(
+    root: &Path,
+    routes: &RoutePaths,
+) -> Result<oj_route_tree::Config, String> {
+    let hoisted = hoisted_router_generator(root);
+    let tsr_config_stamp = file_stamp(&root.join("tsr.config.json"));
+    let mut memos = NATIVE_ROUTE_TREE_CONFIGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(memo) = memos.get(root) {
+        if memo.hoisted == hoisted
+            && memo.tsr_config_stamp == tsr_config_stamp
+            && memo.routes == *routes
+            && file_stamp(&memo.package_json) == memo.package_json_stamp
+        {
+            return memo.config.clone();
+        }
+    }
+    let found = installed_router_generator(root, hoisted.clone());
+    let config = native_route_tree_config_for(root, routes, found.as_ref());
+    match found {
+        Some(found) => {
+            memos.insert(
+                root.to_path_buf(),
+                NativeRouteTreeMemo {
+                    routes: routes.clone(),
+                    hoisted,
+                    package_json: found.package_json,
+                    package_json_stamp: found.stamp,
+                    tsr_config_stamp,
+                    config: config.clone(),
+                },
+            );
+        }
+        None => {
+            memos.remove(root);
+        }
+    }
+    config
+}
+
+fn native_route_tree_config_for(
+    root: &Path,
+    routes: &RoutePaths,
+    found: Option<&InstalledRouterGenerator>,
+) -> Result<oj_route_tree::Config, String> {
     use serde_json::{Map, Value};
-    let Some(version) = installed_router_generator_version(root) else {
+    let Some(version) = found.map(|found| found.version.as_str()) else {
         return Err("version unknown".to_string());
     };
-    if !native_route_tree_version(&version) {
+    if !native_route_tree_version(version) {
         return Err(format!(
             "{version} installed; oj's generator follows 1.{} through 1.{}",
             NATIVE_ROUTE_TREE_MINORS.start(),
@@ -3561,8 +3774,16 @@ fn write_native_route_tree(
     if std::fs::read_to_string(tree).ok().as_deref() != Some(output.route_tree.as_str()) {
         write(tree, &output.route_tree)?;
     }
-    write(manifest, &output.manifest().to_string())?;
-    write(client, &client_tree)?;
+    // The client tree and the manifest the same way: an output that did not
+    // change keeps its modification time, and no watcher hears a rewrite.
+    let write_if_changed = |path: &Path, text: &str| -> anyhow::Result<()> {
+        if std::fs::read_to_string(path).ok().as_deref() == Some(text) {
+            return Ok(());
+        }
+        write(path, text)
+    };
+    write_if_changed(manifest, &output.manifest().to_string())?;
+    write_if_changed(client, &client_tree)?;
     // The package's warnings (a route file that exports no Route among
     // them, each with the file and the remedies), then the line that says
     // the tree is generated, with the count of files left out; none of it
@@ -3664,6 +3885,10 @@ fn generate_route_tree(
         (crate::start_bundle::CLIENT_ROUTE_TREE, client.as_path()),
         (crate::start_bundle::ROUTES_MANIFEST, manifest.as_path()),
     ];
+    // Listed once: the files the generator is given. Its own crawl is what
+    // decides the tree, and a file created or removed while it runs changes
+    // the routes directory the next generation is held against; the entry
+    // persisted below is keyed by this list, so such a file misses it.
     let inputs: Vec<PathBuf> = list_route_files(&routes.dir).into_iter().collect();
     if routes.virtual_tree() {
         println!("  oj start: route tree not cached (a virtual route config decides it)");
@@ -3706,10 +3931,9 @@ fn generate_route_tree(
     };
     // oj's own generator first; the package's for what it does not cover,
     // with the reason (`declined`) for the caller to say.
-    let declined = match native_route_tree_config(root, routes) {
+    let declined = match cached_native_route_tree_config(root, routes) {
         Ok(config) => match write_native_route_tree(root, &config, &client, &manifest) {
             Ok(()) => {
-                let inputs: Vec<PathBuf> = list_route_files(&routes.dir).into_iter().collect();
                 if !routes.virtual_tree() {
                     store.persist(&inputs, &outputs);
                 }
@@ -3735,7 +3959,6 @@ fn generate_route_tree(
             Err(_) => e,
         });
     }
-    let inputs: Vec<PathBuf> = list_route_files(&routes.dir).into_iter().collect();
     if !routes.virtual_tree() {
         store.persist(&inputs, &outputs);
     }
@@ -7041,6 +7264,58 @@ mod tests {
         assert!(store(&env("development"))
             .restore(&inputs, &outputs)
             .is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A store is built once for its arguments and handed out again while
+    /// the files its salt reads stand as they did; one of them moving builds
+    /// it again, under a key of its own.
+    #[test]
+    fn the_codegen_store_is_reused_until_a_salt_input_moves() {
+        let root = tmp("storememo");
+        std::fs::create_dir_all(root.join("src/routes")).unwrap();
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(root.join("src/routes/index.tsx"), "export const Route = 1;").unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        let tree = root.join("src/routeTree.gen.ts");
+        std::fs::write(&tree, "// tree").unwrap();
+        let inputs = vec![root.join("src/routes/index.tsx")];
+        let outputs = [("routeTree.gen.ts", tree.as_path())];
+        let store = || codegen_store(&root, &cache, "route-tree", Some("generate.mjs"), None, &[]);
+
+        let first = store();
+        assert!(
+            Arc::ptr_eq(&first, &store()),
+            "the same arguments, nothing moved: the same store"
+        );
+        assert!(
+            !Arc::ptr_eq(
+                &first,
+                &codegen_store(&root, &cache, "server-fn", None, None, &[])
+            ),
+            "another kind is another store"
+        );
+        first.persist(&inputs, &outputs).unwrap();
+        assert!(store().restore(&inputs, &outputs).is_ok());
+
+        std::fs::write(root.join("package.json"), r#"{"name":"app","version":"2"}"#).unwrap();
+        let second = store();
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "package.json rewritten: the salt is read again"
+        );
+        assert!(
+            second.restore(&inputs, &outputs).is_err(),
+            "and the tree is keyed anew"
+        );
+        assert!(Arc::ptr_eq(&second, &store()), "held again from there");
+
+        std::fs::write(cache.join("generate.mjs"), "// script").unwrap();
+        let third = store();
+        assert!(!Arc::ptr_eq(&second, &third), "the codegen script appeared");
+        std::fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: 9").unwrap();
+        assert!(!Arc::ptr_eq(&third, &store()), "a lockfile appeared");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -10753,6 +11028,83 @@ mod native_route_tree_tests {
             "no copy to read keeps the package's"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The native config is kept between generations and built again when
+    /// what it was made from moved: the generator's package.json, a copy
+    /// installed nearer the root, tsr.config.json, Start's paths and options.
+    #[test]
+    fn the_cached_native_config_follows_its_inputs() {
+        let workspace = std::env::temp_dir().join(format!("oj-native-memo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        let root = workspace.join("apps/web");
+        std::fs::create_dir_all(root.join("src/routes")).unwrap();
+        let generator = |dir: &Path, version: &str| {
+            let dir = dir.join("node_modules/@tanstack/router-generator");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("package.json"),
+                format!(r#"{{"name":"@tanstack/router-generator","version":"{version}"}}"#),
+            )
+            .unwrap();
+        };
+        let r = routes(&root, None);
+        assert_eq!(
+            cached_native_route_tree_config(&root, &r).err().as_deref(),
+            Some("version unknown")
+        );
+        generator(&workspace, "1.167.41");
+        let config = cached_native_route_tree_config(&root, &r)
+            .expect("a hoisted copy oj's generator follows");
+        assert!(!config.semicolons);
+
+        generator(&root, "1.16.0");
+        assert_eq!(
+            cached_native_route_tree_config(&root, &r).err().as_deref(),
+            Some("1.16.0 installed; oj's generator follows 1.167 through 1.168"),
+            "a copy installed at the root shadows the hoisted one"
+        );
+        std::fs::remove_dir_all(root.join("node_modules")).unwrap();
+        assert!(
+            cached_native_route_tree_config(&root, &r).is_ok(),
+            "removed again: the hoisted copy"
+        );
+
+        std::fs::write(root.join("tsr.config.json"), r#"{"semicolons":true}"#).unwrap();
+        assert!(
+            cached_native_route_tree_config(&root, &r)
+                .expect("still supported")
+                .semicolons,
+            "tsr.config.json appeared: the config reads it"
+        );
+
+        let mut other = r.clone();
+        other.options = Some(r#"{"quoteStyle":"double"}"#.to_string());
+        assert_eq!(
+            cached_native_route_tree_config(&root, &other)
+                .unwrap()
+                .quote_style,
+            oj_route_tree::config::QuoteStyle::Double,
+            "other options: another config"
+        );
+        assert_ne!(
+            cached_native_route_tree_config(&root, &r)
+                .unwrap()
+                .quote_style,
+            oj_route_tree::config::QuoteStyle::Double,
+            "the config is the one made for the paths and options asked"
+        );
+
+        std::fs::write(
+            workspace.join("node_modules/@tanstack/router-generator/package.json"),
+            r#"{"name":"@tanstack/router-generator","version":"1.1.0"}"#,
+        )
+        .unwrap();
+        assert!(
+            cached_native_route_tree_config(&root, &r).is_err(),
+            "the hoisted package.json rewritten: the version is read again"
+        );
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     /// The line for the package's generator is news once per reason: not on

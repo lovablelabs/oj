@@ -103,15 +103,34 @@ impl EditMap {
 
 /// `after` (what `map` made of `before`) with what only the edit's removed
 /// code used gone, the candidates being the bindings `before` read.
-pub(crate) fn drop_dead_bindings(
+pub(crate) fn drop_dead_bindings(before: &str, after: String, path: &str, map: &EditMap) -> String {
+    let Some(start) = Analysis::of(before, path, |a| a.start_candidates()) else {
+        return after;
+    };
+    drop_from(start, after, path, map)
+}
+
+/// [`drop_dead_bindings`] for a caller holding the parse of `before`: its
+/// program and scoping stand in for the pass's own.
+pub(crate) fn drop_dead_bindings_in<'a>(
     before: &str,
+    program: &Program<'a>,
+    semantic: &Semantic<'a>,
+    after: String,
+    path: &str,
+    map: &EditMap,
+) -> String {
+    let start = Analysis::new(before, program, semantic).start_candidates();
+    drop_from(start, after, path, map)
+}
+
+/// The passes over `after`, from the candidates `before` had.
+fn drop_from(
+    start: (HashSet<String>, Vec<(String, u32)>),
     mut after: String,
     path: &str,
     map: &EditMap,
 ) -> String {
-    let Some(start) = Analysis::of(before, path, |a| a.start_candidates()) else {
-        return after;
-    };
     // No early exit without candidates: Babel's empty-pattern visitors run
     // regardless.
     let (module, nested_keys) = start;

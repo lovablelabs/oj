@@ -254,9 +254,12 @@ fn touch(path: &str) {
 
 #[test]
 fn an_edit_forgets_the_files_marker() {
-    let app = app(&[("src/a.ts", "import \"./db\";\n"), ("src/db.ts", "")]);
+    // The file names the marker it imports: a stamp is kept for one that
+    // does (`read` hashes no other).
+    let marked = "import \"@tanstack/react-start/server-only\";\n";
+    let app = app(&[("src/a.ts", "import \"./db\";\n"), ("src/db.ts", marked)]);
     let db = app.path("src/db.ts");
-    app.ip.read(Side::Server, &db, "");
+    app.ip.read(Side::Server, &db, marked);
     app.ip
         .before_resolve(Side::Server, &db, "@tanstack/react-start/server-only");
     assert!(app
@@ -903,17 +906,40 @@ fn under_mock_a_denied_specifier_is_a_mock_edge_warned_about_once() {
 }
 
 #[test]
-fn under_mock_a_denied_file_keeps_its_resolution_and_its_transform_is_the_mock() {
+fn under_mock_a_denied_file_is_a_mock_edge_of_the_importers_names_off_the_files_runtime() {
+    // The barrel exports `token` through `export *` alone: a name its own
+    // text does not show. Start rewrites the importer to read each name off
+    // the default export of the file's self-denial module, so the importer
+    // links whatever the file exports; the edge carries the same names,
+    // from the same runtime.
     let app = mock_app(&[
         (
             "src/routes/index.tsx",
             "import { token } from \"../secret.server\";\n\nexport const Index = () => <p>{token}</p>;\n",
         ),
-        ("src/secret.server.ts", "export const token = \"s3cret\";\n"),
+        ("src/secret.server.ts", "export * from \"./secret-impl\";\n"),
+        ("src/secret-impl.ts", "export const token = \"s3cret\";\n"),
+        (
+            "src/routes/later.tsx",
+            "export const Later = async () => (await import(\"../secret.server\")).token;\n",
+        ),
     ]);
     let client = Side::Client;
     let index = app.path("src/routes/index.tsx");
+    let later = app.path("src/routes/later.tsx");
     let secret = app.path("src/secret.server.ts");
+    // A dynamic `import()` is no import statement: Start's rewrite leaves it
+    // as written, the resolution stands, and the file's own transform is the
+    // mock (the self-denial module below).
+    let After::Mocked(dynamic) = app
+        .ip
+        .after_resolve(client, &later, "../secret.server", Some(&secret))
+        .unwrap()
+    else {
+        panic!("not mocked");
+    };
+    assert_eq!(dynamic.id, None);
+    assert_eq!(dynamic.warnings.len(), 1);
     assert_eq!(
         app.ip.before_resolve(client, &index, "../secret.server"),
         Before::Check
@@ -925,7 +951,31 @@ fn under_mock_a_denied_file_keeps_its_resolution_and_its_transform_is_the_mock()
     else {
         panic!("not mocked");
     };
-    assert_eq!(mocked.id, None);
+    let payload = edge_payload(mocked.id.as_deref().unwrap());
+    assert_eq!(payload["exports"], serde_json::json!(["token"]));
+    let runtime = payload["runtimeId"].as_str().unwrap();
+    let runtime_code = load_virtual(&resolve_virtual(runtime).unwrap()).unwrap();
+    assert!(
+        runtime_code.contains(&format!("\"importer\":{}", Value::String(secret.clone()))),
+        "{runtime_code}"
+    );
+    assert!(
+        runtime_code.contains("\"specifier\":\"src/secret.server.ts\""),
+        "{runtime_code}"
+    );
+    // The file's own self-denial module, for an importer outside import
+    // protection's scope, takes the same runtime.
+    let own = app
+        .ip
+        .self_denial(client, &secret, "export * from \"./secret-impl\";\n")
+        .unwrap();
+    assert_eq!(
+        own,
+        format!(
+            "import mock from {};\n\nexport default mock;\n",
+            Value::String(runtime.to_string())
+        )
+    );
     assert_eq!(mocked.warnings.len(), 1);
     assert!(
         mocked.warnings[0].contains("\n  Denied by file pattern: **/*.server.*\n  Importer: src/routes/index.tsx:3:32\n  Import: \"../secret.server\"\n  Resolved: src/secret.server.ts\n"),
@@ -1022,17 +1072,38 @@ fn under_mock_a_wrong_side_marker_is_its_module_and_its_importers_are_warned() {
 fn a_mock_edge_exports_the_names_the_importer_takes_from_the_source() {
     let code = "import def, { a, type T, b as c } from \"./s\";\nimport * as ns from \"./s\";\nimport type { U } from \"./s\";\nimport { other } from \"./other\";\nexport { d, type V } from \"./s\";\nexport type { W } from \"./s\";\nconst x = def.e + ns.f + ns[\"g-h\"] + other.i + def.default;\nns.f.j;\n";
     let path = Path::new("/app/src/x.ts");
+    let names = |code: &str, source: &str| report::imported_names(code, path, source);
     assert_eq!(
-        report::imported_names(code, path, "./s"),
-        ["a", "b", "d", "e", "f", "g-h"]
+        names(code, "./s").as_deref(),
+        Some(
+            ["a", "b", "d", "e", "f", "g-h"]
+                .map(String::from)
+                .as_slice()
+        )
     );
-    assert_eq!(report::imported_names(code, path, "./other"), ["other"]);
-    assert!(report::imported_names("import {", path, "./s").is_empty());
+    assert_eq!(
+        names(code, "./other").as_deref(),
+        Some(["other".to_string()].as_slice())
+    );
+    assert_eq!(names("import {", "./s"), None);
     // A barrel's `export *` names nothing, as it names nothing to Start's
     // analysis: the mock edge it gets has the default export alone.
     let barrel = "export * from \"./s\";\nexport { a } from \"./s\";\n";
-    assert_eq!(report::imported_names(barrel, path, "./s"), ["a"]);
-    assert!(report::imported_names("export * from \"./s\";\n", path, "./s").is_empty());
+    assert_eq!(
+        names(barrel, "./s").as_deref(),
+        Some(["a".to_string()].as_slice())
+    );
+    assert_eq!(names("export * from \"./s\";\n", "./s"), Some(Vec::new()));
+    // A source loaded with `import()` alone is in no import statement:
+    // Start's rewrite leaves the importer as written.
+    assert_eq!(
+        names("const m = await import(\"./s\");\nm.a;\n", "./s"),
+        None
+    );
+    assert_eq!(
+        names("import \"./other\";\nimport(\"./s\");\n", "./s"),
+        None
+    );
 }
 
 #[test]
@@ -1218,4 +1289,55 @@ fn an_import_through_a_regexp_alias_is_found_in_the_importer_too() {
         edge_payload(mocked.id.as_deref().unwrap())["exports"],
         serde_json::json!(["readSecret"])
     );
+}
+
+/// The ids a bundle and a render write are normal already and borrowed;
+/// any other comes out as `normalize` writes it.
+#[test]
+fn an_id_is_normalized_only_where_it_needs_to_be() {
+    for plain in [
+        "/app/src/a.ts",
+        "/app/src/a.ts?tsr-split=component",
+        "a/b.ts",
+        "",
+        "/app/.oj/x.js",
+    ] {
+        let want = plain.split(['?', '#']).next().unwrap_or(plain);
+        assert!(
+            matches!(normalize_id(plain), Cow::Borrowed(got) if got == want),
+            "{plain:?}"
+        );
+    }
+    for (odd, want) in [
+        ("/app/src/./a.ts", "/app/src/a.ts"),
+        ("/app/src/../lib/a.ts#x", "/app/lib/a.ts"),
+        ("/app//src/a.ts", "/app/src/a.ts"),
+        ("/app/src/", "/app/src"),
+        ("./a.ts", "a.ts"),
+        ("../a.ts", "../a.ts"),
+        ("C:\\app\\a.ts", "C:/app/a.ts"),
+    ] {
+        let got = normalize_id(odd);
+        assert!(matches!(got, Cow::Owned(_)), "{odd:?}");
+        assert_eq!(
+            got,
+            normalize(odd.split(['?', '#']).next().unwrap()),
+            "{odd:?}"
+        );
+        assert_eq!(got, want, "{odd:?}");
+    }
+}
+
+/// Only a file naming a marker is stamped: the rest are not hashed.
+#[test]
+fn only_a_file_naming_a_marker_is_stamped() {
+    assert!(names_a_marker(
+        "import \"@tanstack/react-start/server-only\";"
+    ));
+    assert!(names_a_marker(
+        "export * from '@tanstack/solid-start/client-only'"
+    ));
+    assert!(!names_a_marker(
+        "import { createServerFn } from \"@tanstack/react-start\";"
+    ));
 }

@@ -1095,9 +1095,12 @@ pub(crate) fn rewrite_sheet_urls(
     let resolve = state.css_resolve.as_ref();
     let alias = |spec: &str| resolve.alias_spec(spec);
     // The css url resolver probes no extensions (`extensions: []`): a file
-    // with another extension than the url's is not what it names.
-    let package = |dir: &Path, spec: &str| {
-        let file = state.resolver.resolve(dir, spec).ok()?;
+    // with another extension than the url's is not what it names. The sheet
+    // is the importer, as Vite's css plugin resolves a url with the sheet's
+    // id: tsconfig `paths` judge it as they judge one (vite-tsconfig-paths
+    // maps nothing for a `.css` importer).
+    let package = |_dir: &Path, spec: &str| {
+        let file = state.resolver.resolve_from(sheet, spec).ok()?;
         (file.extension() == Path::new(spec).extension()).then_some(file)
     };
     crate::css_urls::CssUrls {

@@ -2862,3 +2862,59 @@ async fn a_tagged_modules_marker_is_stamped_with_the_files_text() {
         "the marker was dropped: the stamp was not of the file's text"
     );
 }
+
+/// Under `"mock"`, a denied barrel whose names come through `export *`
+/// alone: the importer links on the mock, as it does with Start's plugin,
+/// which rewrites the importer's names into reads off the denied file's
+/// mock. The self-denial module of the file itself names none of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn under_mock_an_importer_of_a_denied_export_star_barrel_links_on_the_mock() {
+    use oj_server::import_protection::ImportProtection;
+    let app = App::new(&[
+        (
+            "package.json",
+            r#"{"name":"denied-barrel","private":true,"type":"module"}"#,
+        ),
+        (
+            "src/entry.ts",
+            "import { db } from \"./api.server\";\nconsole.log(db);\n",
+        ),
+        ("src/api.server.ts", "export * from \"./api-impl\";\n"),
+        (
+            "src/api-impl.ts",
+            "export const db = { name: \"real-db\" };\n",
+        ),
+    ]);
+    let options = serde_json::json!({
+        "version": "1.171.49",
+        "srcDirectory": "src",
+        "enabled": true,
+        "devBehavior": "mock",
+        "mockAccess": "error",
+        "onViolation": false,
+        "include": [],
+        "exclude": [],
+        "ignoreImporters": [],
+        "client": { "specifiers": null, "files": null, "excludeFiles": null },
+        "server": { "specifiers": null, "files": null, "excludeFiles": null },
+        "maxTraceDepth": null,
+    });
+    let ip = ImportProtection::native(&app.dir, Some(&options)).expect("native import protection");
+    let plugins: Vec<SharedPluginable> = vec![Pluginable::new_shared(
+        super::import_protection::ImportProtectionPlugin(Arc::clone(&ip)),
+    )];
+    let code = bundle(&app, "src/entry.ts", plugins)
+        .await
+        .unwrap_or_else(|err| panic!("the importer did not link on the mock: {err}"));
+    // `const db = mock.db;` of the edge, with the mock's default inlined by
+    // the bundler (`(__createMock("mock")).db`).
+    assert!(
+        code.lines()
+            .any(|line| line.starts_with("const db = ") && line.ends_with(".db;")),
+        "the name is not read off the mock:\n{code}"
+    );
+    assert!(
+        !code.contains("real-db"),
+        "the denied file's own code was bundled:\n{code}"
+    );
+}

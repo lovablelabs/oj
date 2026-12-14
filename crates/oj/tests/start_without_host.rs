@@ -186,6 +186,116 @@ fn tsconfig_paths_resolve_with_no_host_as_the_plugin_resolves_them() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A stylesheet's `url()` through a `paths` key stays as written under the
+/// stand-in: the plugin maps nothing for a `.css` importer, and Vite serves
+/// the url as the sheet has it. And a config tsconfck cannot parse (the
+/// package's one project, `./tsconfig.json`, with an `extends` of a missing
+/// file) is dropped as the plugin drops it: a line on the output in the
+/// plugin's words names the file and the cause, and the app still boots and
+/// renders on its package and relative imports, where Vite's own resolver
+/// would fail every import on the file.
+#[test]
+fn a_config_the_stand_in_drops_is_named_and_a_sheet_url_stays_as_written() {
+    let Some(root) = config_package_app("no-host-paths-dropped") else {
+        return;
+    };
+    std::fs::create_dir_all(root.join("src/lib")).unwrap();
+    std::fs::write(
+        root.join("src/lib/tilde.ts"),
+        "export const tilde = \"hello through tsconfig paths\";\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/lib/bg.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let styles = std::fs::read_to_string(root.join("src/styles.css")).unwrap();
+    std::fs::write(
+        root.join("src/styles.css"),
+        format!("{styles}\n.tilde {{\n  background-image: url(~/lib/bg.png);\n}}\n"),
+    )
+    .unwrap();
+    index_route(
+        &root,
+        "import { tilde } from \"~/lib/tilde\";",
+        "",
+        "return <main id=\"fixture-home\" className=\"tilde\">{tilde}</main>;",
+    );
+    let server = Server::oj_dev_with(&root, &[("DEBUG", "oj:boot")]);
+    let (status, html) = server.request("GET", "/", &[]);
+    assert_eq!(status, 200, "{html}\n{}", server.output());
+    assert!(
+        html.contains("hello through tsconfig paths"),
+        "the valid tsconfig still maps ~/lib/tilde:\n{html}\n{}",
+        server.output()
+    );
+    assert_no_host(&server);
+    let dropped = |out: &str| -> Vec<String> {
+        out.lines()
+            .filter(|line| line.contains("[tsconfig-paths] An error occurred while parsing \""))
+            .map(str::to_string)
+            .collect()
+    };
+    assert!(
+        dropped(&server.output()).is_empty(),
+        "a valid tsconfig: no line\n{}",
+        server.output()
+    );
+    let href = html
+        .split("<link rel=\"stylesheet\" href=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("the app stylesheet linked on the page:\n{html}"));
+    let (status, css) = server.request("GET", href, &[]);
+    assert_eq!(status, 200, "{href}: {css}\n{}", server.output());
+    assert!(
+        css.contains("~/lib/bg.png") && !css.contains("/src/lib/bg.png"),
+        "the sheet's url(~/lib/bg.png) stays as written ({href}):\n{css}"
+    );
+    drop(server);
+
+    // The one project's `extends` names a missing file: dropped and named,
+    // and the app's other imports still resolve.
+    let tsconfig = std::fs::read_to_string(root.join("tsconfig.json")).unwrap();
+    std::fs::write(
+        root.join("tsconfig.json"),
+        tsconfig.replacen('{', "{\n  \"extends\": \"./missing.json\",", 1),
+    )
+    .unwrap();
+    index_route(
+        &root,
+        "import { useState } from \"react\";\nimport { plain } from \"../plain\";",
+        "",
+        "const [n] = useState(1);\n  return <main id=\"fixture-home\">{plain} {n}</main>;",
+    );
+    std::fs::write(
+        root.join("src/plain.ts"),
+        "export const plain = \"hello on the dropped tsconfig\";\n",
+    )
+    .unwrap();
+    let server = Server::oj_dev_with(&root, &[("DEBUG", "oj:boot")]);
+    let (status, html) = server.request("GET", "/", &[]);
+    assert_eq!(status, 200, "{html}\n{}", server.output());
+    // React's text boundaries (`<!-- -->`) sit between the two values.
+    assert!(
+        html.replace("<!-- -->", "")
+            .contains("hello on the dropped tsconfig 1"),
+        "the package and relative imports resolve with the tsconfig dropped:\n{html}\n{}",
+        server.output()
+    );
+    let lines = dropped(&server.output());
+    assert!(
+        !lines.is_empty(),
+        "the dropped tsconfig is named on the output:\n{}",
+        server.output()
+    );
+    for line in &lines {
+        assert!(
+            line.contains("/tsconfig.json\"") && line.contains("missing.json"),
+            "the line names the file and the cause: {line}"
+        );
+    }
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn start_import_protection_is_the_dev_servers_own_with_no_host() {
     let Some(root) = config_package_app("no-host-protection") else {
@@ -233,16 +343,15 @@ fn start_import_protection_is_the_dev_servers_own_with_no_host() {
 }
 
 #[test]
-fn a_relative_import_of_a_file_denied_to_the_server_is_the_mock_under_error() {
+fn a_relative_import_of_a_file_denied_to_the_server_fails_the_render_under_error() {
     let Some(root) = config_package_app("no-host-server-denial") else {
         return;
     };
-    // Start denies `**/*.client.*` to the server. Under the package's
-    // `behavior: "error"` a relative import of such a file is not failed:
-    // it resolves, and the file loads as its mock (Start's self-denial
-    // transform), as it does with Start's own plugin on a host. The render
-    // goes through with the mock in the module's place and nothing is
-    // reported.
+    // Start denies `**/*.client.*` to the server. Vite's ssr import analysis
+    // resolves a relative import through the plugin container as it does a
+    // bare one, so Start's `pre` resolveId hook sees it; under the package's
+    // `behavior: "error"` the hook throws and the render fails with the
+    // violation. The native check answers the same.
     std::fs::create_dir_all(root.join("src/lib")).unwrap();
     std::fs::write(
         root.join("src/lib/widget.client.ts"),
@@ -256,26 +365,22 @@ fn a_relative_import_of_a_file_denied_to_the_server_is_the_mock_under_error() {
         "return <main id=\"fixture-home\">{String(widget)}</main>;",
     );
     let server = Server::oj_dev_with(&root, &[("DEBUG", "oj:boot")]);
-    let (status, html) = server.request("GET", "/", &[]);
-    assert_eq!(status, 200, "{html}\n{}", server.output());
-    let main = html
-        .split("id=\"fixture-home\"")
-        .nth(1)
-        .and_then(|rest| rest.split("</main>").next())
-        .unwrap_or_else(|| panic!("the route rendered:\n{html}"));
-    assert!(
-        main.ends_with(">[import-protection mock]"),
-        "the route rendered with the mock in the module's place:\n{main}\n{html}"
-    );
+    let (_, html) = server.request("GET", "/", &[]);
     assert!(!html.contains("browser widget"), "{html}");
+    assert!(!html.contains("[import-protection mock]"), "{html}");
     assert_no_host(&server);
-    assert!(
-        !server
-            .output()
-            .contains("Import denied in server environment"),
-        "the relative import was denied:\n{}",
-        server.output()
-    );
+    for needle in [
+        "[import-protection] Import denied in server environment",
+        "Denied by file pattern: **/*.client.*",
+        "Import: \"../lib/widget.client\"",
+        "Resolved: src/lib/widget.client.ts",
+    ] {
+        assert!(
+            server.logs(needle),
+            "the server's output lacks {needle:?}\n{}",
+            server.output()
+        );
+    }
     drop(server);
     let _ = std::fs::remove_dir_all(&root);
 }

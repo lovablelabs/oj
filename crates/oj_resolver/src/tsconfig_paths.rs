@@ -40,9 +40,10 @@ pub enum TsconfigPaths {
     Off,
 }
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, Weak};
 
 use oxc_resolver::{ExtendsField, PathUtil, Resolver, TsConfig};
 
@@ -50,6 +51,17 @@ use oxc_resolver::{ExtendsField, PathUtil, Resolver, TsConfig};
 const CONFIG_NAMES: [&str; 2] = ["tsconfig.json", "jsconfig.json"];
 /// TypeScript's template for the directory of the config being read.
 const CONFIG_DIR: &str = "${configDir}";
+
+/// A config file the stand-in read and dropped, as the plugin drops one
+/// tsconfck cannot parse (it logs the file and the cause and goes on without
+/// it): the project file the plugin asked for, and the cause in tsconfck's
+/// words, which names the file at fault when it is another (a base the
+/// `extends` leads to, a referenced project).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TsconfigError {
+    pub file: PathBuf,
+    pub cause: String,
+}
 
 /// oj standing in for vite-tsconfig-paths ([`TsconfigPaths::PluginStandIn`]):
 /// the plugin's resolution (6.1.1 under its defaults) over the tsconfigs it
@@ -79,26 +91,88 @@ const CONFIG_DIR: &str = "${configDir}";
 /// passes it on.
 pub(crate) struct StandIn {
     root: PathBuf,
-    /// The plugin's `projects` option as written, each relative to the
-    /// root; None discovers them.
+    /// The plugin's `projects` option as the files it names, resolved
+    /// against the root (a directory names its tsconfig.json); None
+    /// discovers them.
     projects: Option<Vec<PathBuf>>,
-    discovered: Mutex<Option<Arc<Discovered>>>,
+    /// The projects, read on the first mapping and dropped by
+    /// [`Self::clear`]: a read lock per mapping (the resolves of a bundle
+    /// run in parallel), the write lock for the one read.
+    discovered: RwLock<Option<Arc<Discovered>>>,
 }
 
 impl StandIn {
-    pub(crate) fn new(root: &Path, projects: Option<&[PathBuf]>) -> StandIn {
-        StandIn {
-            root: root.to_path_buf(),
-            projects: projects.map(<[PathBuf]>::to_vec),
-            discovered: Mutex::new(None),
+    /// The stand-in for `root` under `projects`, one per process while any
+    /// resolver holds it: a dev server builds several resolvers of one root
+    /// (the client's, the SSR's, the externals', the bundle's), and the
+    /// plugin's discovery walks the workspace and parses every config, so
+    /// they share one, and one clear drops it for all of them.
+    pub(crate) fn shared(root: &Path, projects: Option<&[PathBuf]>) -> Arc<StandIn> {
+        type Key = (PathBuf, Option<Vec<PathBuf>>);
+        static SHARED: LazyLock<Mutex<HashMap<Key, Weak<StandIn>>>> =
+            LazyLock::new(Default::default);
+        let projects = projects.map(|projects| {
+            projects
+                .iter()
+                .map(|project| {
+                    let file = if ends_with_json(project) {
+                        project.clone()
+                    } else {
+                        project.join("tsconfig.json")
+                    };
+                    root.normalize_with(file)
+                })
+                .collect::<Vec<PathBuf>>()
+        });
+        let key = (root.to_path_buf(), projects);
+        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(alive) = shared.get(&key).and_then(Weak::upgrade) {
+            return alive;
         }
+        shared.retain(|_, stand_in| stand_in.strong_count() > 0);
+        let stand_in = Arc::new(StandIn {
+            root: key.0.clone(),
+            projects: key.1.clone(),
+            discovered: RwLock::new(None),
+        });
+        shared.insert(key, Arc::downgrade(&stand_in));
+        stand_in
     }
 
     pub(crate) fn clear(&self) {
         *self
             .discovered
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Whether a change to `path` (created, removed or edited) can change
+    /// what the stand-in discovers, as Vite's own tsconfig watch judges a
+    /// change (`reloadOnTsconfigChange`: the file by name, or one tsconfck
+    /// parsed): a `tsconfig*.json` or `jsconfig*.json`, a file the
+    /// `projects` option names, a file the discovery read or looked for (a
+    /// base an `extends` leads to, a reference), or a directory holding one.
+    /// A workspace marker is none: the workspace root is found once per
+    /// process ([`crate::workspace_root`]).
+    pub(crate) fn affected_by(&self, path: &Path) -> bool {
+        if path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(is_config_name)
+        {
+            return true;
+        }
+        let holds = |file: &PathBuf| file.starts_with(path);
+        if self.projects.iter().flatten().any(holds) {
+            return true;
+        }
+        let discovered = self
+            .discovered
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        discovered
+            .as_ref()
+            .is_some_and(|discovered| discovered.touched.iter().any(holds))
     }
 
     /// The file `specifier` maps to for `importer`, resolved by `resolve`
@@ -120,36 +194,41 @@ impl StandIn {
             Some(at) if at + 1 < specifier.len() => specifier.split_at(at),
             _ => (specifier, ""),
         };
-        let dir = importer.parent()?;
         let discovered = self.discovered(packages);
-        for ancestor in dir.ancestors() {
-            // The plugin stops short of the file system root.
-            if ancestor.parent().is_none() {
-                break;
-            }
-            let Some(projects) = discovered.by_dir.get(ancestor) else {
-                continue;
-            };
-            for project in projects {
-                match project.map(importer, id, resolve) {
-                    Mapped::File(file) if query.is_empty() => return Some(file),
-                    Mapped::File(file) => {
-                        return Some(PathBuf::from(format!("{}{query}", file.display())))
-                    }
-                    Mapped::NotFound => return None,
-                    Mapped::NotApplicable => {}
+        let projects = discovered.projects_for(importer)?;
+        for project in projects.iter() {
+            match project.map(id, resolve) {
+                Mapped::File(file) if query.is_empty() => return Some(file),
+                Mapped::File(file) => {
+                    return Some(PathBuf::from(format!("{}{query}", file.display())))
                 }
+                Mapped::NotFound => return None,
+                Mapped::Declaration => {}
             }
         }
         None
     }
 
+    /// The config files the stand-in dropped, read now if not yet (or not
+    /// since [`Self::clear`]), in discovery order.
+    pub(crate) fn errors(&self, packages: &Resolver) -> Vec<TsconfigError> {
+        self.discovered(packages).failures.clone()
+    }
+
     fn discovered(&self, packages: &Resolver) -> Arc<Discovered> {
-        let mut cache = self
+        if let Some(discovered) = &*self
             .discovered
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(discovered) = &*cache {
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return Arc::clone(discovered);
+        }
+        let mut slot = self
+            .discovered
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Another mapping may have read them while this one waited.
+        if let Some(discovered) = &*slot {
             return Arc::clone(discovered);
         }
         let discovered = Arc::new(Discovered::load(
@@ -157,9 +236,16 @@ impl StandIn {
             self.projects.as_deref(),
             packages,
         ));
-        *cache = Some(Arc::clone(&discovered));
+        *slot = Some(Arc::clone(&discovered));
         discovered
     }
+}
+
+/// `tsconfig.json`, `jsconfig.json` and the names beside them
+/// (`tsconfig.app.json`, `tsconfig.base.json`): a file a project extends,
+/// references or is, by its name alone.
+fn is_config_name(name: &str) -> bool {
+    name.ends_with(".json") && (name.starts_with("tsconfig") || name.starts_with("jsconfig"))
 }
 
 /// The plugin's projects, as its eager discovery files them.
@@ -168,58 +254,129 @@ struct Discovered {
     /// Each directory's projects, in the plugin's `sortProjects` order
     /// (`localeCompare` on the file names).
     by_dir: HashMap<PathBuf, Vec<Arc<Project>>>,
+    /// Whether any project maps for any module (`allowJs`, a jsconfig).
+    /// With none, an importer that is no TypeScript file is no project's,
+    /// and its imports skip the walk: a package's `.js` files import more
+    /// than the app's modules do.
+    any_module: bool,
+    /// The files that are no project because tsconfck's parse of them
+    /// fails, each once, in the order they were tried.
+    failures: Vec<TsconfigError>,
+    /// Every file the discovery read or looked for (a project, a base an
+    /// `extends` leads to or would, a reference): a change to one, or to a
+    /// directory above one, is a change to the discovery.
+    touched: HashSet<PathBuf>,
+    /// The projects that apply to each importer asked about so far, in the
+    /// order the plugin tries them: the importer's directory's, then each
+    /// parent's. An importer's projects are matched once (the directory
+    /// walk, the extension, the `include` and `exclude` globs), not once
+    /// per import it has.
+    importers: RwLock<HashMap<PathBuf, Arc<[Arc<Project>]>>>,
 }
 
 impl Discovered {
     fn load(root: &Path, projects: Option<&[PathBuf]>, packages: &Resolver) -> Discovered {
         let files: Vec<PathBuf> = match projects {
-            // The option's entries, resolved against the root; a directory
-            // names its tsconfig.json.
-            Some(projects) => projects
-                .iter()
-                .map(|project| {
-                    let file = if ends_with_json(project) {
-                        project.clone()
-                    } else {
-                        project.join("tsconfig.json")
-                    };
-                    root.normalize_with(file)
-                })
-                .collect(),
+            Some(projects) => projects.to_vec(),
             None => {
                 let mut found = Vec::new();
-                walk(&workspace_root(root), &mut found);
+                walk(&crate::workspace_root(root), &mut found);
                 found
             }
         };
         let mut discovered = Discovered::default();
-        let mut loaded = HashSet::new();
+        let mut loaded = HashMap::new();
         for file in files {
             discovered.load_project(&file, true, packages, &mut loaded);
         }
         for projects in discovered.by_dir.values_mut() {
             projects.sort_by(|a, b| locale_compare(&a.file, &b.file));
         }
+        discovered.any_module = discovered
+            .by_dir
+            .values()
+            .flatten()
+            .any(|project| project.any_module);
         discovered
+    }
+
+    /// The projects that apply to `importer`, in the order they are tried,
+    /// or None where none can: an importer whose extension no project maps
+    /// for (every project's first test, hoisted ahead of the walk), or one
+    /// without a directory.
+    fn projects_for(&self, importer: &Path) -> Option<Arc<[Arc<Project>]>> {
+        if !extension_supported(importer, self.any_module) {
+            return None;
+        }
+        if let Some(projects) = self
+            .importers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(importer)
+        {
+            return Some(Arc::clone(projects));
+        }
+        let dir = importer.parent()?;
+        let mut applicable = Vec::new();
+        for ancestor in dir.ancestors() {
+            // The plugin stops short of the file system root.
+            if ancestor.parent().is_none() {
+                break;
+            }
+            let Some(projects) = self.by_dir.get(ancestor) else {
+                continue;
+            };
+            applicable.extend(
+                projects
+                    .iter()
+                    .filter(|project| project.applies_to(importer))
+                    .cloned(),
+            );
+        }
+        let applicable: Arc<[Arc<Project>]> = applicable.into();
+        self.importers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(importer.to_path_buf(), Arc::clone(&applicable));
+        Some(applicable)
     }
 
     /// `file` as a project under its own directory, with the projects it
     /// references (one level, as tsconfck parses them); a config that does
-    /// not parse, or whose reference does not, is no project (the plugin
-    /// logs the error and goes on).
+    /// not parse, or whose reference does not, is no project: the cause,
+    /// recorded once per file (the plugin logs the error and goes on).
+    /// `loaded` holds every file tried, with the cause where it failed.
     fn load_project(
         &mut self,
         file: &Path,
         with_references: bool,
         packages: &Resolver,
-        loaded: &mut HashSet<PathBuf>,
-    ) {
-        if !loaded.insert(file.to_path_buf()) {
-            return;
+        loaded: &mut HashMap<PathBuf, Option<String>>,
+    ) -> Option<String> {
+        if let Some(outcome) = loaded.get(file) {
+            return outcome.clone();
         }
-        let Some(chain) = extends_chain(file, packages) else {
-            return;
-        };
+        loaded.insert(file.to_path_buf(), None);
+        self.touched.insert(file.to_path_buf());
+        let cause = self
+            .project(file, with_references, packages, loaded)
+            .err()?;
+        loaded.insert(file.to_path_buf(), Some(cause.clone()));
+        self.failures.push(TsconfigError {
+            file: file.to_path_buf(),
+            cause: cause.clone(),
+        });
+        Some(cause)
+    }
+
+    fn project(
+        &mut self,
+        file: &Path,
+        with_references: bool,
+        packages: &Resolver,
+        loaded: &mut HashMap<PathBuf, Option<String>>,
+    ) -> Result<(), String> {
+        let chain = extends_chain(file, packages, &mut self.touched)?;
         if with_references {
             let references: Vec<PathBuf> = chain[0]
                 .config
@@ -234,11 +391,17 @@ impl Discovered {
                     chain[0].dir.normalize_with(path)
                 })
                 .collect();
-            if references
-                .iter()
-                .any(|r| !loaded.contains(r) && extends_chain(r, packages).is_none())
-            {
-                return;
+            // tsconfck parses every reference before the solution counts:
+            // one that fails fails the solution, and none of its references
+            // enters through it.
+            for reference in &references {
+                let failed = match loaded.get(reference) {
+                    Some(outcome) => outcome.clone(),
+                    None => extends_chain(reference, packages, &mut self.touched).err(),
+                };
+                if let Some(cause) = failed {
+                    return Err(cause);
+                }
             }
             for reference in references {
                 self.load_project(&reference, false, packages, loaded);
@@ -250,6 +413,7 @@ impl Discovered {
                 .or_default()
                 .push(Arc::new(project));
         }
+        Ok(())
     }
 }
 
@@ -274,47 +438,6 @@ fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// Vite's `searchForWorkspaceRoot(root)`: the nearest directory at or above
-/// the root with a workspace marker (`pnpm-workspace.yaml`, `lerna.json`,
-/// a package.json with `workspaces`, a deno.json with `workspace`), else
-/// the nearest with a package.json, else the root.
-fn workspace_root(root: &Path) -> PathBuf {
-    let package_root = root
-        .ancestors()
-        .find(|dir| dir.join("package.json").exists())
-        .unwrap_or(root);
-    root.ancestors()
-        .find(|dir| {
-            ["pnpm-workspace.yaml", "lerna.json"]
-                .iter()
-                .any(|file| dir.join(file).exists())
-                || json_field_truthy(&dir.join("package.json"), "workspaces")
-                || ["deno.json", "deno.jsonc"]
-                    .iter()
-                    .any(|file| json_field_truthy(&dir.join(file), "workspace"))
-        })
-        .unwrap_or(package_root)
-        .to_path_buf()
-}
-
-/// Whether `file` parses as JSON with a truthy `field`, as Vite reads a
-/// workspace marker (`JSON.parse`: a comment fails it).
-fn json_field_truthy(file: &Path, field: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(file) else {
-        return false;
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    match json.get(field) {
-        None | Some(serde_json::Value::Null) => false,
-        Some(serde_json::Value::Bool(b)) => *b,
-        Some(serde_json::Value::Number(n)) => n.as_f64() != Some(0.0),
-        Some(serde_json::Value::String(s)) => !s.is_empty(),
-        Some(_) => true,
-    }
-}
-
 fn ends_with_json(path: &Path) -> bool {
     path.to_string_lossy().ends_with(".json")
 }
@@ -335,18 +458,25 @@ struct Raw {
 }
 
 impl Raw {
-    fn read(file: &Path) -> Option<Raw> {
-        let text = std::fs::read_to_string(file).ok()?;
-        let mut config = TsConfig::parse(false, file, file, text).ok()?;
+    /// The file parsed, or tsconfck's `PARSE_FILE` message for one that
+    /// cannot be read or is not JSON.
+    fn read(file: &Path) -> Result<Raw, String> {
+        let failed =
+            |cause: &dyn std::fmt::Display| format!("parsing {} failed: {cause}", file.display());
+        let text = std::fs::read_to_string(file).map_err(|e| failed(&e))?;
+        let mut config = TsConfig::parse(false, file, file, text).map_err(|e| failed(&e))?;
         // tsconfck's defaults for a jsconfig.json.
         if file.file_name().is_some_and(|name| name == "jsconfig.json")
             && config.compiler_options.allow_js.is_none()
         {
             config.compiler_options.allow_js = Some(true);
         }
-        Some(Raw {
+        let dir = file
+            .parent()
+            .ok_or_else(|| failed(&"the file has no directory"))?;
+        Ok(Raw {
             file: file.to_path_buf(),
-            dir: file.parent()?.to_path_buf(),
+            dir: dir.to_path_buf(),
             config,
         })
     }
@@ -364,44 +494,70 @@ impl Raw {
 
 /// `file` and the configs it extends, in tsconfck's order (the file, then
 /// each base depth first, a later `extends` entry ahead of an earlier one):
-/// an option is the first config's in the chain that writes it. None where
-/// tsconfck's parse fails: an unreadable file, an `extends` that does not
-/// resolve, a cycle.
-fn extends_chain(file: &Path, packages: &Resolver) -> Option<Vec<Raw>> {
+/// an option is the first config's in the chain that writes it. Where
+/// tsconfck's parse fails (an unreadable file, an `extends` that does not
+/// resolve, a cycle), its message. Every file read or looked for goes on
+/// `touched`.
+fn extends_chain(
+    file: &Path,
+    packages: &Resolver,
+    touched: &mut HashSet<PathBuf>,
+) -> Result<Vec<Raw>, String> {
     fn push(
         file: &Path,
         packages: &Resolver,
         chain: &mut Vec<Raw>,
         branch: &mut Vec<PathBuf>,
-    ) -> bool {
+        touched: &mut HashSet<PathBuf>,
+    ) -> Result<(), String> {
         if branch.iter().any(|f| f == file) {
-            return false;
+            let circle: Vec<String> = branch
+                .iter()
+                .chain(std::iter::once(&file.to_path_buf()))
+                .map(|f| f.display().to_string())
+                .collect();
+            return Err(format!(
+                "Circular dependency in \"extends\": {}",
+                circle.join(" -> ")
+            ));
         }
-        let Some(raw) = Raw::read(file) else {
-            return false;
-        };
-        let bases: Option<Vec<PathBuf>> = raw
+        touched.insert(file.to_path_buf());
+        let raw = Raw::read(file)?;
+        let bases = raw
             .extends()
             .iter()
-            .map(|specifier| resolve_extends(specifier, &raw.file, packages))
-            .collect();
-        let Some(bases) = bases else {
-            return false;
-        };
+            .map(|specifier| {
+                resolve_extends(specifier, &raw.file, packages, touched).ok_or_else(|| {
+                    format!(
+                        "failed to resolve \"extends\":\"{specifier}\" in {}",
+                        raw.file.display()
+                    )
+                })
+            })
+            .collect::<Result<Vec<PathBuf>, String>>()?;
         chain.push(raw);
         branch.push(file.to_path_buf());
-        let ok = bases.iter().all(|base| push(base, packages, chain, branch));
+        let outcome = bases
+            .iter()
+            .try_for_each(|base| push(base, packages, chain, branch, touched));
         branch.pop();
-        ok
+        outcome
     }
     let mut chain = Vec::new();
-    push(file, packages, &mut chain, &mut Vec::new()).then_some(chain)
+    push(file, packages, &mut chain, &mut Vec::new(), touched).map(|()| chain)
 }
 
 /// tsconfck's `resolveExtends`: Node's `require.resolve` of the specifier
 /// from the config (a relative path as is or with `.json`; a package's file
-/// through `packages`), then `<package>/tsconfig.json`.
-fn resolve_extends(specifier: &str, from: &Path, packages: &Resolver) -> Option<PathBuf> {
+/// through `packages`), then `<package>/tsconfig.json`. A relative path's
+/// candidates go on `touched` whether they are there or not: the base a
+/// config waits for may be created later.
+fn resolve_extends(
+    specifier: &str,
+    from: &Path,
+    packages: &Resolver,
+    touched: &mut HashSet<PathBuf>,
+) -> Option<PathBuf> {
     let dir = from.parent()?;
     let specifier = if specifier == "." || specifier == ".." {
         format!("{specifier}/tsconfig.json")
@@ -410,10 +566,12 @@ fn resolve_extends(specifier: &str, from: &Path, packages: &Resolver) -> Option<
     };
     if specifier.starts_with('.') || specifier.starts_with('/') {
         let candidate = dir.normalize_with(&specifier);
+        touched.insert(candidate.clone());
         if candidate.is_file() {
             return Some(candidate);
         }
         let with_json = PathBuf::from(format!("{}.json", candidate.display()));
+        touched.insert(with_json.clone());
         return with_json.is_file().then_some(with_json);
     }
     [specifier.clone(), format!("{specifier}/tsconfig.json")]
@@ -428,10 +586,11 @@ fn resolve_extends(specifier: &str, from: &Path, packages: &Resolver) -> Option<
 
 enum Mapped {
     File(PathBuf),
-    /// The project applies and maps nothing: the plugin's `notFound`.
+    /// The project maps nothing: the plugin's `notFound`.
     NotFound,
-    /// Not this project's importer, or a declaration file.
-    NotApplicable,
+    /// The project maps to a declaration file, which is no answer: the
+    /// next project's turn.
+    Declaration,
 }
 
 /// One tsconfig as the plugin resolves by it.
@@ -455,10 +614,11 @@ struct Project {
 }
 
 /// One `paths` key: the literal parts between its `*`s (one part for a key
-/// without one), and its targets, absolute, a `*` standing for a match.
+/// without one), and its targets, absolute, each as the pieces between its
+/// `*`s (split once here, not per import), a `*` standing for a match.
 struct Mapping {
     parts: Vec<String>,
-    targets: Vec<PathBuf>,
+    targets: Vec<Vec<String>>,
 }
 
 impl Project {
@@ -500,7 +660,13 @@ impl Project {
                 parts: key.split('*').map(str::to_string).collect(),
                 targets: targets
                     .iter()
-                    .map(|target| anchor_at(&paths_root, child, target))
+                    .map(|target| {
+                        anchor_at(&paths_root, child, target)
+                            .to_string_lossy()
+                            .split('*')
+                            .map(str::to_string)
+                            .collect()
+                    })
                     .collect(),
             })
             .collect();
@@ -565,15 +731,14 @@ impl Project {
         })
     }
 
-    fn map(&self, importer: &Path, id: &str, resolve: &dyn Fn(&Path) -> Option<PathBuf>) -> Mapped {
-        if !self.applies_to(importer) {
-            return Mapped::NotApplicable;
-        }
+    /// The project's answer for `id` from an importer it applies to
+    /// ([`Self::applies_to`]).
+    fn map(&self, id: &str, resolve: &dyn Fn(&Path) -> Option<PathBuf>) -> Mapped {
         let found = self
             .by_paths(id, resolve)
             .or_else(|| self.by_base_url(id, resolve));
         match found {
-            Some(file) if is_declaration(&file) => Mapped::NotApplicable,
+            Some(file) if is_declaration(&file) => Mapped::Declaration,
             Some(file) => Mapped::File(file),
             None => Mapped::NotFound,
         }
@@ -582,14 +747,7 @@ impl Project {
     /// The plugin's importer filter (its extension) and the config's
     /// `include` and `exclude`.
     fn applies_to(&self, importer: &Path) -> bool {
-        let name = importer.to_string_lossy();
-        let typescript = [".ts", ".tsx", ".mts", ".cts"];
-        let any = [
-            ".js", ".jsx", ".mjs", ".cjs", ".astro", ".mdx", ".svelte", ".vue",
-        ];
-        let supported = typescript.iter().any(|ext| name.ends_with(ext))
-            || (self.any_module && any.iter().any(|ext| name.ends_with(ext)));
-        if !supported {
+        if !extension_supported(importer, self.any_module) {
             return false;
         }
         let Some((include, exclude)) = &self.globs else {
@@ -601,24 +759,30 @@ impl Project {
         let id = if relative == ".." || relative.starts_with("../") {
             relative
         } else {
-            format!("./{relative}")
+            Cow::Owned(format!("./{relative}"))
         };
         let matches = |globs: &[regress::Regex]| globs.iter().any(|glob| glob.find(&id).is_some());
         matches(include) && !matches(exclude)
     }
 
     fn by_paths(&self, id: &str, resolve: &dyn Fn(&Path) -> Option<PathBuf>) -> Option<PathBuf> {
+        // One list of captures for every key tried.
+        let mut captures = Vec::new();
         self.mappings.iter().find_map(|mapping| {
-            let matched = mapping.matches(id)?;
-            mapping.targets.iter().find_map(|target| {
+            captures.clear();
+            if !mapping.matches(id, &mut captures) {
+                return None;
+            }
+            mapping.targets.iter().find_map(|pieces| {
                 // Each `*` of the target takes the match in turn, the last
                 // match every `*` past them (the whole id for a key
                 // without a `*`).
-                let mut candidate = String::new();
-                for (i, piece) in target.to_string_lossy().split('*').enumerate() {
+                let mut candidate =
+                    String::with_capacity(id.len() + pieces.iter().map(String::len).sum::<usize>());
+                for (i, piece) in pieces.iter().enumerate() {
                     if i > 0 {
-                        let filled = matched.get(i - 1).or_else(|| matched.last());
-                        candidate.push_str(filled.unwrap_or(&id));
+                        let filled = captures.get(i - 1).or_else(|| captures.last());
+                        candidate.push_str(filled.map_or(id, |capture| capture));
                     }
                     candidate.push_str(piece);
                 }
@@ -637,19 +801,36 @@ impl Project {
 }
 
 impl Mapping {
-    /// The texts the key's `*`s stand for in `id` (none for a key without
-    /// one), as the plugin's `^key$` with each `*` a greedy `(.+)` matches.
-    fn matches<'a>(&self, id: &'a str) -> Option<Vec<&'a str>> {
+    /// Whether the key matches `id`, as the plugin's `^key$` with each `*`
+    /// a greedy `(.+)` matches, the texts the `*`s stand for pushed on
+    /// `captures` (none for a key without one; nothing on a miss).
+    fn matches<'a>(&self, id: &'a str, captures: &mut Vec<&'a str>) -> bool {
         let [first, stars @ ..] = self.parts.as_slice() else {
-            return None;
+            return false;
         };
         if stars.is_empty() {
-            return (id == first).then(Vec::new);
+            return id == first;
         }
-        let rest = id.strip_prefix(first.as_str())?;
-        let mut captures = Vec::new();
-        greedy(rest, stars, &mut captures).then_some(captures)
+        let Some(rest) = id.strip_prefix(first.as_str()) else {
+            return false;
+        };
+        greedy(rest, stars, captures)
     }
+}
+
+/// The plugin's importer filter: a TypeScript file, or any module's under
+/// `any_module` (the project's `allowJs` or jsconfig; for the discovery,
+/// whether any project has it).
+fn extension_supported(importer: &Path, any_module: bool) -> bool {
+    let Some(name) = importer.file_name().map(std::ffi::OsStr::to_string_lossy) else {
+        return false;
+    };
+    let typescript = [".ts", ".tsx", ".mts", ".cts"];
+    let any = [
+        ".js", ".jsx", ".mjs", ".cjs", ".astro", ".mdx", ".svelte", ".vue",
+    ];
+    typescript.iter().any(|ext| name.ends_with(ext))
+        || (any_module && any.iter().any(|ext| name.ends_with(ext)))
 }
 
 /// Whether `text` is `(.+)parts[0](.+)parts[1]…(.+)parts[last]` to its end,
@@ -715,7 +896,7 @@ fn glob_patterns(raw: &Raw, child: &Raw, entry: &Path, out_dir: bool) -> Vec<Str
     let text = entry.to_string_lossy();
     let written = match text.strip_prefix(CONFIG_DIR) {
         Some(rest) => normalize_posix(rest),
-        None if entry.is_absolute() => relative_posix(&child.dir, &entry.normalize()),
+        None if entry.is_absolute() => relative_posix(&child.dir, &entry.normalize()).into_owned(),
         None if raw.file != child.file => join_posix(&relative_posix(&child.dir, &raw.dir), &text),
         None if out_dir => join_posix("", &text),
         None => text.into_owned(),
@@ -780,25 +961,46 @@ fn normalize_posix(path: &str) -> String {
 
 /// `path.relative(from, to)` of two absolute paths, in posix form: lexical,
 /// empty for the same path.
-fn relative_posix(from: &Path, to: &Path) -> String {
-    let from: Vec<String> = from
-        .components()
-        .filter(|c| matches!(c, std::path::Component::Normal(_)))
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    let to: Vec<String> = to
-        .components()
-        .filter(|c| matches!(c, std::path::Component::Normal(_)))
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
+fn relative_posix<'a>(from: &Path, to: &'a Path) -> Cow<'a, str> {
+    // The common case, `to` under `from` (an importer under its config's
+    // directory): the rest of `to` as written, where that is the posix
+    // form already (plain names, one `/` between each).
+    if let Ok(rest) = to.strip_prefix(from) {
+        if std::path::MAIN_SEPARATOR == '/' {
+            if let Some(text) = rest.to_str() {
+                let mut names = 0;
+                let mut plain = true;
+                for component in rest.components() {
+                    match component {
+                        Component::Normal(name) => names += name.len(),
+                        _ => plain = false,
+                    }
+                }
+                let separators = rest.components().count().saturating_sub(1);
+                if plain && names + separators == text.len() {
+                    return Cow::Borrowed(text);
+                }
+            }
+        }
+    }
+    fn names(path: &Path) -> Vec<Cow<'_, str>> {
+        path.components()
+            .filter_map(|c| match c {
+                Component::Normal(name) => Some(name.to_string_lossy()),
+                _ => None,
+            })
+            .collect()
+    }
+    let from = names(from);
+    let to = names(to);
     let common = from
         .iter()
         .zip(to.iter())
         .take_while(|(a, b)| a == b)
         .count();
     let mut out: Vec<&str> = std::iter::repeat_n("..", from.len() - common).collect();
-    out.extend(to[common..].iter().map(String::as_str));
-    out.join("/")
+    out.extend(to[common..].iter().map(Cow::as_ref));
+    Cow::Owned(out.join("/"))
 }
 
 /// The patterns compiled as the plugin compiles them (`compileGlob`); one
@@ -1026,6 +1228,29 @@ mod tests {
         names.reverse();
         names.sort_by(|a, b| locale_compare(Path::new(a), Path::new(b)));
         assert_eq!(names, sorted);
+    }
+
+    // `path.relative` in posix form: the importer's path under the config's
+    // directory borrowed as written, any other pair walked; the same text
+    // either way.
+    #[test]
+    fn relative_posix_borrows_the_path_under_the_directory() {
+        for (from, to, relative, borrowed) in [
+            ("/w/app", "/w/app/src/m.ts", "src/m.ts", true),
+            ("/w/app", "/w/app", "", true),
+            ("/w/app/src", "/w/app/m.ts", "../m.ts", false),
+            ("/w/app", "/w/lib/x.ts", "../lib/x.ts", false),
+            ("/w/app", "/w/app/src/../m.ts", "src/m.ts", false),
+            ("/w/app", "/w/app/src//m.ts", "src/m.ts", false),
+        ] {
+            let got = relative_posix(Path::new(from), Path::new(to));
+            assert_eq!(got, relative, "relative({from}, {to})");
+            assert_eq!(
+                matches!(got, Cow::Borrowed(_)),
+                borrowed,
+                "relative({from}, {to}) borrowed"
+            );
+        }
     }
 
     // `path.posix.join` and `normalize` as tsconfck rebases an entry: a

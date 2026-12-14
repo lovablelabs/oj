@@ -631,38 +631,33 @@ enum Verdict {
 /// The server render's answer for an import with a violation: `outcome` is
 /// the violation's message under `"error"`, or the mock under `"mock"`.
 ///
-/// A throw fails only an import the `pre` resolveId hooks see ahead of the
-/// ssr resolver, a bare or queried specifier (`enforced`,
-/// `SsrBridge::pre_hooks_see`). A relative import of a denied file is not
-/// failed: it resolves, and the file's own transform is the mock, as Start's
-/// plugin has it where its resolveId reports nothing for the import (a
-/// resolve it treats as pre-transform, `handleViolation`'s silent branch
-/// under `"error"` in serve, returns with the resolution standing) and its
-/// transform-cache plugin's self-denial (`checkFileDenial` on the file,
-/// `generateDevSelfDenialModule`) serves the file as the mock; the
-/// `onViolation` run with Start's own plugin on the host serves the same.
-///
-/// A `"mock"` answer stands for every import Vite's import analysis
-/// resolves through the plugins (`analyzed`, `SsrBridge::import_analyzed`),
-/// a relative one included; an import Vite externalizes ahead of them keeps
-/// its resolution. Both questions take a plain resolution and are asked
-/// only here, for the violation. A mock the render drops is withdrawn, so
-/// its warnings, recorded as reported when it was built, are printed the
-/// next time they come.
+/// Either stands for every import Vite's import analysis resolves through
+/// the plugins (`analyzed`, `SsrBridge::import_analyzed`): Start's plugin
+/// is an `enforce: "pre"` resolveId hook, and Vite's ssr import analysis
+/// resolves each import through the plugin container, a relative or
+/// `/`-rooted specifier as much as a bare one. Under `"error"` in serve the
+/// plugin never defers (`shouldDeferViolation`) and throws from the hook
+/// (`handleViolation`), which fails the import; under `"mock"` it warns and
+/// mocks. An import Vite externalizes ahead of the plugins keeps its
+/// resolution, and a denied file it names loads as its mock (`load_id`,
+/// Start's self-denial transform). The question takes a plain resolution
+/// and is asked only here, for the violation. A mock the render drops is
+/// withdrawn, so its warnings, recorded as reported when it was built, are
+/// printed the next time they come.
 fn verdict(
     ip: &ImportProtection,
     outcome: Result<Mocked, String>,
-    enforced: impl FnOnce() -> bool,
     analyzed: impl FnOnce() -> bool,
 ) -> Verdict {
-    match outcome {
-        Err(message) if enforced() => Verdict::Fail(message),
-        Err(_) => Verdict::Resolve,
-        Ok(mocked) if analyzed() => Verdict::Mock(mocked),
-        Ok(mocked) => {
+    if !analyzed() {
+        if let Ok(mocked) = outcome {
             ip.withdraw(mocked);
-            Verdict::Resolve
         }
+        return Verdict::Resolve;
+    }
+    match outcome {
+        Err(message) => Verdict::Fail(message),
+        Ok(mocked) => Verdict::Mock(mocked),
     }
 }
 
@@ -801,10 +796,11 @@ impl StartHost {
 
     /// [`resolve_unchecked`](Self::resolve_unchecked) under Start's import
     /// protection, on the server side. A marker import is its marker module.
-    /// A denied import fails with the violation where Start's plugin, an
-    /// `enforce: "pre"` resolveId hook, would have seen it: a specifier the
-    /// `pre` hooks get (see [`verdict`]). Any other resolves as before, and
-    /// a denied file it names loads as its mock (`load_id`).
+    /// A denied import fails with the violation, or resolves to its mock,
+    /// where Start's plugin would have seen it: any import the render's
+    /// import analysis resolves through the plugins (see [`verdict`]). One
+    /// Vite externalizes ahead of them resolves as before, and a denied file
+    /// it names loads as its mock (`load_id`).
     async fn resolve_inner(
         &self,
         importer: &str,
@@ -822,8 +818,7 @@ impl StartHost {
             return own(id);
         }
         // Asked only for an import with a violation: the plain resolution
-        // each takes is work the rest of the imports skip.
-        let enforced = || self.bridge.pre_hooks_see(&from, spec);
+        // it takes is work the rest of the imports skip.
         let analyzed = || self.bridge.import_analyzed(&from, spec);
         // The wording a throwing resolveId hook fails an import with.
         let denied = |message: String| {
@@ -835,11 +830,11 @@ impl StartHost {
         match ip.before_resolve(Side::Server, &from, spec) {
             Before::Pass => self.resolve_unchecked(from, spec).await,
             Before::Virtual(id) => own(id),
-            Before::Denied(message) => match verdict(&ip, Err(message), enforced, analyzed) {
+            Before::Denied(message) => match verdict(&ip, Err(message), analyzed) {
                 Verdict::Fail(message) => Err(denied(message)),
                 Verdict::Resolve | Verdict::Mock(_) => self.resolve_unchecked(from, spec).await,
             },
-            Before::Mocked(mocked) => match verdict(&ip, Ok(mocked), enforced, analyzed) {
+            Before::Mocked(mocked) => match verdict(&ip, Ok(mocked), analyzed) {
                 Verdict::Mock(mocked) => {
                     warn(&mocked.warnings);
                     match mocked.id {
@@ -861,7 +856,7 @@ impl StartHost {
                     Ok(After::Mocked(mocked)) => Ok(mocked),
                     Err(message) => Err(message),
                 };
-                match verdict(&ip, checked, enforced, analyzed) {
+                match verdict(&ip, checked, analyzed) {
                     Verdict::Resolve => resolved,
                     Verdict::Fail(message) => Err(denied(message)),
                     Verdict::Mock(mocked) => {
@@ -1409,8 +1404,10 @@ impl StartHost {
             }
         }
         let (raw, pre_tagged) = if !in_deps {
+            let root = self.root.to_string_lossy();
             let rel = clean
-                .strip_prefix(&format!("{}/", self.root.to_string_lossy()))
+                .strip_prefix(root.as_ref())
+                .and_then(|rest| rest.strip_prefix('/'))
                 .unwrap_or(&clean)
                 .to_string();
             let rewritten = |raw: String| -> Result<String, String> {
@@ -1437,10 +1434,14 @@ impl StartHost {
                 if self.routes_split_in_host {
                     return Ok(raw);
                 }
+                // The tree is read only for a module that can be a route
+                // (one naming a route factory): the split needs both.
                 let module = oj_compiler::route_split::Module {
                     side: oj_compiler::route_split::Side::Server,
                     dev: true,
-                    is_route: query.is_none() && self.route_files.contains(Path::new(&clean)),
+                    is_route: query.is_none()
+                        && oj_compiler::route_options::names_a_route_factory(&raw)
+                        && self.route_files.contains(Path::new(&clean)),
                     groupings: self.groupings.as_ref(),
                 };
                 Ok(oj_compiler::route_split::split_module(&raw, id, module)
@@ -1453,11 +1454,21 @@ impl StartHost {
                 // ahead of Start's compiler, where a rewrite or a hosted
                 // transform reads the module at its positions; a module
                 // neither touches is tagged by the compile's own pass, on
-                // the AST it parses anyway (no second parse).
+                // the AST it parses anyway (no second parse). Whether a
+                // rewrite can touch the module is read off its text ahead
+                // of running one (the passes all start from a name the
+                // source holds, or from the id's split query), so the
+                // chain runs once, on the tagged text, and only where it
+                // can change something.
                 Some(tags) => {
-                    let out = rewritten(raw.clone())?;
-                    if out == raw && !self.bridge.wants_text_tags(id, &raw).await {
-                        (out, false)
+                    let may_rewrite = oj_compiler::env_fns::has_factory_name(&raw)
+                        || oj_compiler::server_fns::may_declare(&raw)
+                        || (!self.routes_split_in_host
+                            && (oj_compiler::route_options::names_a_route_factory(&raw)
+                                || oj_compiler::route_split::split_query_of(id).is_some()
+                                || oj_compiler::route_split::is_shared_id(id)));
+                    if !may_rewrite && !self.bridge.wants_text_tags(id, &raw).await {
+                        (raw, false)
                     } else {
                         let tagged =
                             oj_compiler::source_tags::tag_text(&raw, Path::new(&clean), &tags)
@@ -2765,9 +2776,10 @@ mod tests {
     }
 
     #[test]
-    fn a_violation_under_error_fails_only_an_import_the_pre_hooks_see() {
-        // Whether the pre hooks see the import is asked once, for the
-        // violation alone; whether it is analyzed is not asked for a throw.
+    fn a_violation_under_error_fails_every_import_the_plugins_analyze() {
+        // Whether the import is analyzed is asked once, for the violation
+        // alone. A relative import of a denied file is analyzed like a bare
+        // one: Start's hook throws for it, and the render fails.
         let (dir, ip) = import_protection("error");
         let root = dir.path().to_string_lossy().into_owned();
         let a = format!("{root}/src/a.ts");
@@ -2776,22 +2788,18 @@ mod tests {
             .after_resolve(Side::Server, &a, "./b.client", Some(&b))
             .unwrap_err();
         let asked = std::cell::Cell::new(0);
-        let enforced = || {
+        let analyzed = || {
             asked.set(asked.get() + 1);
             true
         };
-        let analyzed = || panic!("asked whether a thrown import is analyzed");
         assert_eq!(
-            verdict(&ip, Err(message.clone()), enforced, analyzed),
+            verdict(&ip, Err(message.clone()), analyzed),
             Verdict::Fail(message.clone())
         );
         assert_eq!(asked.get(), 1);
-        // A relative import of a denied file (one the pre hooks do not see)
-        // resolves as usual: the file loads as its mock.
-        assert_eq!(
-            verdict(&ip, Err(message), || false, analyzed),
-            Verdict::Resolve
-        );
+        // An import Vite externalizes ahead of the plugins resolves as
+        // usual: a denied file it names loads as its mock.
+        assert_eq!(verdict(&ip, Err(message), || false), Verdict::Resolve);
     }
 
     #[test]
@@ -2807,20 +2815,12 @@ mod tests {
         let mocked = check();
         assert_eq!(mocked.warnings.len(), 1);
         // Dropped unprinted (the import is not one the plugins analyze):
-        // the violation is not reported yet. Whether the pre hooks see it is
-        // not asked for a mock.
-        let enforced = || panic!("asked whether a mocked import is enforced");
-        assert_eq!(
-            verdict(&ip, Ok(mocked), enforced, || false),
-            Verdict::Resolve
-        );
+        // the violation is not reported yet.
+        assert_eq!(verdict(&ip, Ok(mocked), || false), Verdict::Resolve);
         let again = check();
         assert_eq!(again.warnings.len(), 1, "{:?}", again.warnings);
         // Printed: reported, so the next check is quiet.
-        assert!(matches!(
-            verdict(&ip, Ok(again), enforced, || true),
-            Verdict::Mock(_)
-        ));
+        assert!(matches!(verdict(&ip, Ok(again), || true), Verdict::Mock(_)));
         assert!(check().warnings.is_empty());
     }
 }

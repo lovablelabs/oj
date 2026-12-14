@@ -17,8 +17,9 @@
 //! plugins out: the violations it logs are the ones Start's plugin logs for
 //! the same app, a handler-only import passes, and a page serves again once
 //! its denied import is gone. The server render denies a `*.client.*` file
-//! reached through an alias and mocks one imported by a relative path, as it
-//! does with Start's plugin. An app whose documents a worker renders keeps
+//! reached through an alias or a relative path, as Vite's import analysis
+//! hands either to Start's plugin; under `"mock"` the render runs on the
+//! mock. An app whose documents a worker renders keeps
 //! Start's plugin, which denies that render's imports.
 //!
 //! The app is the Start fixture (see `start_app`). The browser half skips
@@ -2236,6 +2237,11 @@ async fn dev_hydrates_every_shape_of_the_functions_module_with_a_handler_only_se
 /// of the plugin host.
 const ERRORS: &str = "importProtection: { behavior: \"error\" }";
 
+/// `importProtection.behavior: "mock"` (Start's default), checked by oj the
+/// same way: a violation is warned about once and the import resolves to the
+/// mock.
+const MOCKS: &str = "importProtection: { behavior: \"mock\" }";
+
 /// Start's import protection among the plugins the plugin host lists.
 const STARTS_PLUGIN: &str = "tanstack-start-core:import-protection[";
 
@@ -2468,35 +2474,94 @@ fn dev_denies_a_client_only_file_the_server_render_reaches_through_an_alias() {
     }
 }
 
+/// Vite's ssr import analysis resolves a relative import through the plugin
+/// container as it does a bare one, so Start's `pre` resolveId hook sees it:
+/// under `"error"` the hook throws and the render fails with the violation
+/// (`vite dev` on the same app prints it and streams the error boundary);
+/// under `"mock"` it warns once and the render runs on the mock.
+#[test]
+fn dev_denies_a_client_only_file_the_server_render_imports_by_a_relative_path() {
+    let files = client_only_use("../lib/widget.client");
+    let Some(app) = app_with("ip-native-server-relative", &files, Some(ERRORS)) else {
+        return;
+    };
+    let dev = Server::oj_dev(&app.0);
+    let (_, body) = dev.request("GET", "/about", &[]);
+    assert!(
+        !dev.output().contains(STARTS_PLUGIN),
+        "the plugin host ran Start's import protection:\n{}",
+        dev.output()
+    );
+    assert_denied(
+        &dev.output(),
+        &[
+            "[import-protection] Import denied in server environment",
+            "Denied by file pattern: **/*.client.*",
+            "Import: \"../lib/widget.client\"",
+            "src/lib/widget.client.ts",
+        ],
+    );
+    assert!(
+        !body.contains("[import-protection mock]"),
+        "the render ran on the mock where the import is denied:\n{body}"
+    );
+}
+
 #[test]
 fn dev_mocks_a_client_only_file_the_server_render_imports_by_a_relative_path() {
     let files = client_only_use("../lib/widget.client");
-    for (name, options) in [
-        ("ip-native-server-relative", ERRORS),
-        ("ip-native-server-relative-hosted", HOSTED),
-    ] {
-        let Some(app) = app_with(name, &files, Some(options)) else {
-            return;
-        };
-        let dev = Server::oj_dev(&app.0);
-        let (status, body) = dev.request("GET", "/about", &[]);
-        assert_eq!(
-            dev.output().contains(STARTS_PLUGIN),
-            options == HOSTED,
-            "{name}: the wrong side checked the imports:\n{}",
-            dev.output()
-        );
-        assert_eq!(status, 200, "{name}: {body}\n{}", dev.output());
-        assert!(
-            body.contains("[import-protection mock]"),
-            "{name}: the server render used the file itself:\n{body}"
-        );
-        assert!(
-            !dev.output().contains("Import denied in server environment"),
-            "{name}: the relative import was denied:\n{}",
-            dev.output()
-        );
-    }
+    let Some(app) = app_with("ip-native-server-relative-mock", &files, Some(MOCKS)) else {
+        return;
+    };
+    let dev = Server::oj_dev(&app.0);
+    let (status, body) = dev.request("GET", "/about", &[]);
+    assert!(
+        !dev.output().contains(STARTS_PLUGIN),
+        "the plugin host ran Start's import protection:\n{}",
+        dev.output()
+    );
+    assert_eq!(status, 200, "{body}\n{}", dev.output());
+    assert!(
+        body.contains("[import-protection mock]"),
+        "the server render used the file itself:\n{body}"
+    );
+    assert_denied(
+        &dev.output(),
+        &[
+            "[import-protection] Import denied in server environment",
+            "Denied by file pattern: **/*.client.*",
+        ],
+    );
+}
+
+/// oj's own plugin host: its ssr resolution runs the `pre` resolveId hooks
+/// for a bare or queried specifier only, so Start's plugin on the host does
+/// not see a relative import, and the file loads as its self-denial mock.
+/// That is the host's gap, not what Vite does with the package (see
+/// `dev_denies_a_client_only_file_the_server_render_imports_by_a_relative_path`).
+#[test]
+fn dev_on_the_plugin_host_mocks_a_client_only_file_imported_by_a_relative_path() {
+    let files = client_only_use("../lib/widget.client");
+    let Some(app) = app_with("ip-native-server-relative-hosted", &files, Some(HOSTED)) else {
+        return;
+    };
+    let dev = Server::oj_dev(&app.0);
+    let (status, body) = dev.request("GET", "/about", &[]);
+    assert!(
+        dev.output().contains(STARTS_PLUGIN),
+        "the hosted run left Start's import protection out:\n{}",
+        dev.output()
+    );
+    assert_eq!(status, 200, "{body}\n{}", dev.output());
+    assert!(
+        body.contains("[import-protection mock]"),
+        "the server render used the file itself:\n{body}"
+    );
+    assert!(
+        !dev.output().contains("Import denied in server environment"),
+        "the relative import was denied:\n{}",
+        dev.output()
+    );
 }
 
 #[test]

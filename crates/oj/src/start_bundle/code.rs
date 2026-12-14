@@ -210,6 +210,19 @@ fn is_script(id: &str) -> bool {
 /// same `../` path, not its absolute one.
 pub(crate) fn relative_to(root: &Path, file: &Path) -> String {
     use std::path::Component;
+    // The common case, a file under the root with no `..` in its path:
+    // the suffix as it is, no component lists.
+    if let Ok(rest) = file.strip_prefix(root) {
+        let plain = rest.components().all(|c| matches!(c, Component::Normal(_)));
+        if plain {
+            let rest = rest.to_string_lossy();
+            return if std::path::MAIN_SEPARATOR == '/' {
+                rest.into_owned()
+            } else {
+                rest.replace(std::path::MAIN_SEPARATOR, "/")
+            };
+        }
+    }
     let normal = |p: &Path| -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for c in p.components() {
@@ -626,7 +639,11 @@ impl StartCodePlugin {
             let module = oj_compiler::route_split::Module {
                 side,
                 dev: self.dev,
-                is_route: !id.contains('?') && self.route_files.contains(&file),
+                // The tree is read only for a module that can be a route
+                // (one naming a route factory): the split needs both.
+                is_route: !id.contains('?')
+                    && oj_compiler::route_options::names_a_route_factory(&code)
+                    && self.route_files.contains(&file),
                 groupings: self.groupings.as_ref(),
             };
             if let Some(out) = oj_compiler::route_split::split_module(&code, id, module)

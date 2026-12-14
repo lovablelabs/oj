@@ -129,9 +129,14 @@ impl Plugin for ImportProtectionPlugin {
         // and what a change notification compares the file against. Read
         // here and not in `transform`, whose code the pre-group transforms
         // (the source tags, StyleX) have already rewritten.
+        // A package's file is not read for it: one that imports a marker
+        // (a rare thing, and a file that does not change) goes unstamped,
+        // and its marker is cleared and read again on a change like any
+        // file's whose stamp is missing.
         if !args.id.starts_with('\0')
             && !args.id.starts_with("virtual:")
             && !rolldown_common::is_lazy_proxy(args.id)
+            && !args.id.contains("/node_modules/")
         {
             let file = args.id.split(['?', '#']).next().unwrap_or(args.id);
             if import_protection::is_script(file) {

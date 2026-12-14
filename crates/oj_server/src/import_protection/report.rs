@@ -753,37 +753,43 @@ pub(super) fn named_exports(code: &str, path: &Path) -> Vec<String> {
 /// Start reads the importer's transformed code, so an importer only a plugin
 /// makes parse still gives its names; this reads the file, and gives none
 /// for code oxc cannot parse (the edge is the mock's default alone then).
-pub(super) fn mock_exports(ip: &ImportProtection, v: &Violation<'_>) -> Vec<String> {
-    let Ok(code) = std::fs::read_to_string(v.importer) else {
-        return Vec::new();
-    };
+///
+/// None when the importer names the source in no import or re-export
+/// statement (it loads the source with `import()` alone, or the code does
+/// not parse): what Start's `rewriteDeniedImports` leaves as written.
+pub(super) fn mock_exports(ip: &ImportProtection, v: &Violation<'_>) -> Option<Vec<String>> {
+    let code = std::fs::read_to_string(v.importer).ok()?;
     let path = Path::new(v.importer);
-    let Some(module) = Module::parse(&code, path) else {
-        return Vec::new();
-    };
+    let module = Module::parse(&code, path)?;
     let mut sources = candidates(v, &ip.root);
     sources.extend(module.written_as(&sources, &ip.aliases));
-    sources
-        .iter()
-        .map(|source| imported_names(&code, path, source))
-        .find(|names| !names.is_empty())
-        .unwrap_or_default()
+    let mut found = None;
+    for source in &sources {
+        match imported_names(&code, path, source) {
+            Some(names) if !names.is_empty() => return Some(names),
+            Some(names) => found.get_or_insert(names),
+            None => continue,
+        };
+    }
+    found
 }
 
 /// The names `source`'s module must export for the importer's code to link:
 /// those it imports by name, the members it reads off a default or namespace
 /// import of it, and those it re-exports from it by name, sorted. Start's
-/// `getMockExportNamesBySource`, for one source. Empty for code that does
-/// not parse. An `export * from source` names nothing, as it does not to
-/// Start (its analysis records the source's location alone): the mock has
-/// no names for a barrel to pass on.
-pub(super) fn imported_names(code: &str, path: &Path, source: &str) -> Vec<String> {
+/// `getMockExportNamesBySource`, for one source. None for code that does
+/// not parse, or that names the source in no import or re-export statement
+/// (a dynamic `import()` is not one). An `export * from source` names
+/// nothing, as it does not to Start (its analysis records the source's
+/// location alone): the mock has no names for a barrel to pass on.
+pub(super) fn imported_names(code: &str, path: &Path, source: &str) -> Option<Vec<String>> {
     let allocator = Allocator::default();
     let parsed = parse(&allocator, code, path);
     if parsed.fatal_error {
-        return Vec::new();
+        return None;
     }
     let mut names: Vec<String> = Vec::new();
+    let mut named = false;
     // The locals of the default and namespace imports of the source.
     let mut objects: Vec<String> = Vec::new();
     for statement in &parsed.program.body {
@@ -791,6 +797,7 @@ pub(super) fn imported_names(code: &str, path: &Path, source: &str) -> Vec<Strin
             Statement::ImportDeclaration(decl)
                 if text(&decl.source) == source && !decl.import_kind.is_type() =>
             {
+                named = true;
                 let specifiers: &[ImportDeclarationSpecifier<'_>] = decl
                     .specifiers
                     .as_deref()
@@ -814,14 +821,23 @@ pub(super) fn imported_names(code: &str, path: &Path, source: &str) -> Vec<Strin
             Statement::ExportFromDeclaration(decl)
                 if text(&decl.source) == source && !decl.export_kind.is_type() =>
             {
+                named = true;
                 for specifier in &decl.specifiers {
                     if !specifier.export_kind.is_type() {
                         names.push(specifier.local.name().to_string());
                     }
                 }
             }
+            Statement::ExportAllDeclaration(decl)
+                if text(&decl.source) == source && !decl.export_kind.is_type() =>
+            {
+                named = true;
+            }
             _ => {}
         }
+    }
+    if !named {
+        return None;
     }
     if !objects.is_empty() {
         let mut members = Members {
@@ -833,7 +849,7 @@ pub(super) fn imported_names(code: &str, path: &Path, source: &str) -> Vec<Strin
     names.retain(|n| n != "default" && !n.is_empty());
     names.sort();
     names.dedup();
-    names
+    Some(names)
 }
 
 /// The properties read off the default and namespace imports of a source,

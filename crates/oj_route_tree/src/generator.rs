@@ -6,6 +6,7 @@
 //! a tree, and the tree's statements built.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -39,10 +40,25 @@ pub struct Output {
 #[derive(Debug)]
 struct Built {
     config: Config,
+    /// The tokens' regexes, compiled once per run: the tree and the client
+    /// tree sort by them, and the client tree's config differs from the
+    /// run's in nothing that feeds them.
+    tokens: TokenRegexes,
     root: RouteNode,
     nodes: Vec<RouteNode>,
     acc: Acc,
 }
+
+/// The static patterns, compiled once per process rather than once per node
+/// (the group test runs for every node of every generation).
+static GROUP_SEGMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\(.+\)").expect("static regex"));
+static BRACED_PARAM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{(-?\$)([^}]*)\}").expect("static regex"));
+static COMPONENT_PIECE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[./](component|errorComponent|notFoundComponent|pendingComponent|loader|lazy)[.]")
+        .expect("static regex")
+});
 
 #[derive(Default, Clone, Debug)]
 struct Pieces {
@@ -139,10 +155,6 @@ fn run(root: &str, config: &Config, route_files: &mut Vec<(String, String)>) -> 
         }
     }
 
-    let component_piece = Regex::new(
-        r"[./](component|errorComponent|notFoundComponent|pendingComponent|loader|lazy)[.]",
-    )
-    .expect("static regex");
     let root_route_path = format!("/{ROOT_PATH_ID}");
     let pre: Vec<NodeId> = multi_sort_by(nodes.len(), |i| {
         let d = &nodes[i];
@@ -155,7 +167,7 @@ fn run(root: &str, config: &Config, route_files: &mut Vec<(String, String)>) -> 
             } else {
                 -1
             })),
-            Some(Key::Int(if component_piece.is_match(&d.file_path) {
+            Some(Key::Int(if COMPONENT_PIECE.is_match(&d.file_path) {
                 1
             } else {
                 -1
@@ -220,6 +232,7 @@ fn run(root: &str, config: &Config, route_files: &mut Vec<(String, String)>) -> 
 
     let built = Built {
         config: config.clone(),
+        tokens,
         root: root_node,
         nodes,
         acc,
@@ -299,6 +312,7 @@ impl Output {
         config.route_tree_file_footer = Vec::new();
         let built = Built {
             config: config.clone(),
+            tokens: b.tokens.clone(),
             root: b.root.clone(),
             nodes,
             acc,
@@ -577,7 +591,6 @@ fn validate_route_params(route_path: &str, file_path: &str, warnings: &mut Vec<S
         matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
     };
-    let brace = Regex::new(r"\{(-?\$)([^}]*)\}").expect("static regex");
     let mut names: Vec<String> = Vec::new();
     for segment in route_path.split('/') {
         if segment.is_empty() || !segment.contains('$') || segment == "$" || segment == "{$}" {
@@ -590,7 +603,7 @@ fn validate_route_params(route_path: &str, file_path: &str, warnings: &mut Vec<S
             }
             continue;
         }
-        for cap in brace.captures_iter(segment) {
+        for cap in BRACED_PARAM.captures_iter(segment) {
             let name = &cap[2];
             if !name.is_empty() {
                 names.push(name.to_string());
@@ -777,10 +790,9 @@ fn handle_node(
     let last_meta = metas
         .as_ref()
         .and_then(|m| m.get(path_split_len - 1).copied().flatten());
-    let group = Regex::new(r"\(.+\)").expect("static regex");
     nodes[id].is_non_path = (!last_meta.is_some_and(|m| m.literal_leading_underscore)
         && is_segment_pathless(last_route_segment, last_original_segment))
-        || split.iter().all(|part| group.is_match(part));
+        || split.iter().all(|part| GROUP_SEGMENT.is_match(part));
 
     let mut cleaned = paths::remove_groups(&remove_layout_segments_and_underscores_with_escape(
         path.as_deref(),
@@ -1213,8 +1225,7 @@ fn check_route_full_path_uniqueness(
 fn build_route_tree(built: &Built, config: &Config) -> Result<String> {
     let nodes = &built.nodes;
     let acc = &built.acc;
-    let tokens = TokenRegexes::new(config)?;
-    let sorted = sort_route_nodes(nodes, &acc.route_nodes, &tokens.index.segment);
+    let sorted = sort_route_nodes(nodes, &acc.route_nodes, &built.tokens.index.segment);
     let full_pkg = config.target.full_pkg();
     let root_route_path = format!("/{ROOT_PATH_ID}");
 

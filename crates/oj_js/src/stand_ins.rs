@@ -13,6 +13,22 @@ const START_PLUGIN: &str = include_str!("stand_ins/tanstack-start-plugin.js");
 /// stand-in covers (`tanstack-<framework>-start:config` is its first plugin).
 const START_FRAMEWORKS: &[&str] = &["react", "solid"];
 
+/// The `@tanstack/start-plugin-core` versions whose `tanStackStartVite`
+/// list the Start plugin stand-in's is, as (major, minor, patch): every
+/// published 1.171.34 to 1.172.0 lists the same plugins in the same order
+/// (checked over the published packages), 1.173 adds one
+/// (`tanstack-start-core:test-run-router-entry`) and nests two, and 1.169
+/// names the entry plugin differently and has a dev-server plugin more.
+/// The owner switches the stand-in on for a plugin core in this range
+/// ([`StandIns::covers_start_plugin_core`]) and no other, whatever the
+/// boot: the version decides, so a first boot and a cached one agree, and
+/// the host's own comparison of the installed package's list
+/// (plugin-host.mjs `standInForStartPackage`) is a check on a run it takes
+/// over, not the decision. Widening the range means checking the new
+/// versions' lists against stand_ins/tanstack-start-plugin.js.
+const START_PLUGIN_CORE_VERSIONS: std::ops::RangeInclusive<(u32, u32, u32)> =
+    (1, 171, 34)..=(1, 172, u32::MAX);
+
 /// The stand-ins an engine switches on beyond the always-on ones, shared
 /// with its loaders so the owner can switch one after the engine spawned (a
 /// plugin host's engine starts before the boot knows what it serves). A
@@ -25,13 +41,12 @@ pub struct StandIns {
 impl StandIns {
     /// Whether `@tanstack/<framework>-start/plugin/vite` is stood in for
     /// (stand_ins/tanstack-start-plugin.js): Start's Vite plugins by name,
-    /// enforce, apply and environment, with no hooks, for a dev server's
-    /// plugin host that runs none of them. The list is the one
-    /// `@tanstack/start-plugin-core` 1.171.50 returns, checked against that
-    /// version (oj_js's stand_ins test); the owner switches it on for the
-    /// plugin cores its own import check covers, 1.171.34 to 1.172.x, and
-    /// no other (1.169 names the entry plugin differently and has a
-    /// dev-server plugin more).
+    /// enforce, apply and environment, with no hooks but the load-env
+    /// plugin's configResolved, for a dev server's plugin host that runs
+    /// none of the others. The list is the one the plugin cores of
+    /// `START_PLUGIN_CORE_VERSIONS` return; the owner switches it on for
+    /// an installed plugin core in that range
+    /// ([`Self::covers_start_plugin_core`]) and no other.
     pub fn start_plugin(&self) -> bool {
         self.start_plugin.load(Ordering::Acquire)
     }
@@ -39,6 +54,21 @@ impl StandIns {
     /// Switches the Start plugin stand-in on or off.
     pub fn set_start_plugin(&self, on: bool) {
         self.start_plugin.store(on, Ordering::Release);
+    }
+
+    /// Whether `version` names a `@tanstack/start-plugin-core` whose plugin
+    /// list the Start plugin stand-in's is (`START_PLUGIN_CORE_VERSIONS`):
+    /// a version the owner may switch the stand-in on for. A prerelease
+    /// (`1.172.1-pre.0`) counts as its release; a version that is not three
+    /// numbers is no plugin core this covers.
+    pub fn covers_start_plugin_core(version: &str) -> bool {
+        let mut parts = version.split(['.', '-']).map(|p| p.parse::<u32>().ok());
+        let (Some(Some(major)), Some(Some(minor)), Some(Some(patch))) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        START_PLUGIN_CORE_VERSIONS.contains(&(major, minor, patch))
     }
 }
 
@@ -173,6 +203,69 @@ mod tests {
             );
         }
         assert!(source_for_with(react, Format::CommonJs, &switched).is_none());
+    }
+
+    /// The stand-in's plugins carry no hook but the load-env plugin's
+    /// configResolved, the package's own line (start-plugin-core
+    /// vite/load-env-plugin/plugin.js), so the app's plugins on the host
+    /// read the `.env` files' values from `process.env` as under the
+    /// package.
+    #[test]
+    fn the_start_plugin_stand_in_keeps_the_load_env_hook_alone() {
+        let switched = StandIns::default();
+        switched.set_start_plugin(true);
+        let code = source_for_with(
+            "/app/node_modules/@tanstack/react-start/dist/esm/plugin/vite.js",
+            Format::Esm,
+            &switched,
+        )
+        .unwrap();
+        assert!(code.contains("import { loadEnv } from \"vite\";"));
+        assert!(
+            code.contains("Object.assign(process.env, loadEnv(config.mode, config.root, \"\"));")
+        );
+        assert_eq!(code.matches("configResolved(").count(), 1);
+        // The other plugins are shape alone: `plugin(..)` makes them, and
+        // only the load-env entry adds to what it makes.
+        assert!(code.contains("...plugin(\"tanstack-start-core:load-env\", \"pre\"),"));
+        for hook in [
+            "configureServer(",
+            "transform(",
+            "resolveId(",
+            "load(",
+            "config(",
+        ] {
+            assert!(!code.contains(hook), "{hook} in the stand-in");
+        }
+    }
+
+    /// The owner switches the stand-in on for the plugin cores whose list
+    /// was checked, and no other: from the first patch of the first minor
+    /// through every patch of the last, and nothing past it.
+    #[test]
+    fn the_start_plugin_stand_in_covers_the_checked_plugin_cores_alone() {
+        use super::START_PLUGIN_CORE_VERSIONS;
+        let covers = StandIns::covers_start_plugin_core;
+        let (first_major, first_minor, first_patch) = *START_PLUGIN_CORE_VERSIONS.start();
+        let (last_major, last_minor, _) = *START_PLUGIN_CORE_VERSIONS.end();
+        assert_eq!((first_major, first_minor, first_patch), (1, 171, 34));
+        assert_eq!((last_major, last_minor), (1, 172));
+        for inside in [
+            "1.171.34",
+            "1.171.50",
+            "1.171.55",
+            "1.171.57",
+            "1.172.0",
+            "1.172.99",
+            "1.172.1-pre.0",
+        ] {
+            assert!(covers(inside), "{inside}");
+        }
+        for outside in [
+            "1.171.33", "1.170.99", "1.169.0", "1.173.0", "1.173.1", "2.0.0", "1.172", "", "latest",
+        ] {
+            assert!(!covers(outside), "{outside}");
+        }
     }
 
     #[test]
