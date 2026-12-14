@@ -163,7 +163,7 @@ fn rewrite_specifier_inner(
     // (or map one to `false`), and only the resolver applies that map: the
     // on-disk fast path is for app source.
     if (spec.starts_with("./") || spec.starts_with("../")) && !in_node_modules(dir) {
-        if let Some(p) = find_relative_on_disk(dir, dir_cache, spec) {
+        if let Some(p) = find_relative_on_disk(dir, dir_cache, spec, resolver.extensions()) {
             return Some(mark_css_import(
                 root,
                 url_of(root, &p),
@@ -377,8 +377,15 @@ fn import_site<'a>(
 }
 
 /// The file a relative import names, trying `.ts`/`.tsx` for a missing `.js`/`.jsx`
-/// and the compilable extensions for an extensionless path.
-fn find_relative_on_disk(dir: &Path, dir_cache: &Mutex<DirCache>, spec: &str) -> Option<PathBuf> {
+/// and `resolve.extensions`, in its order, for an extensionless path, as Vite's
+/// tryFsResolve does: `./Button` with `[".web.js", ".js"]` is `Button.web.js`
+/// even beside a `Button.js`.
+fn find_relative_on_disk(
+    dir: &Path,
+    dir_cache: &Mutex<DirCache>,
+    spec: &str,
+    extensions: &[String],
+) -> Option<PathBuf> {
     let mut joined = normalize(&dir.join(spec));
     if !is_file_cached(dir_cache, &joined) {
         if let Some("js" | "jsx") = joined.extension().and_then(|e| e.to_str()) {
@@ -394,9 +401,21 @@ fn find_relative_on_disk(dir: &Path, dir_cache: &Mutex<DirCache>, spec: &str) ->
     if is_file_cached(dir_cache, &joined) {
         Some(joined)
     } else if joined.extension().is_none() {
-        COMPILABLE
+        // The compilable extensions the list leaves out come after it, as
+        // this path probed them before it read `resolve.extensions`.
+        let leftover = COMPILABLE
             .iter()
-            .map(|ext| joined.with_extension(ext))
+            .map(|ext| format!(".{ext}"))
+            .filter(|ext| !extensions.contains(ext));
+        extensions
+            .iter()
+            .cloned()
+            .chain(leftover)
+            .map(|ext| {
+                let mut candidate = joined.clone().into_os_string();
+                candidate.push(ext);
+                PathBuf::from(candidate)
+            })
             .find(|c| is_file_cached(dir_cache, c))
     } else {
         None
