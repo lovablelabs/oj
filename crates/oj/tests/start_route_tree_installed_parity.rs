@@ -1089,6 +1089,13 @@ fn ojs_generator_writes_what_the_installed_router_generator_writes() {
                           oj: {our_skipped:?}"
                 ));
             }
+            // The package warns in crawl order, and its crawl recurses into
+            // sibling directories concurrently (`Promise.all` over the
+            // directory listing in getRouteNodes): which of `w/` and `z/`
+            // warns first is whichever readdir returns first. Compared as
+            // sets, as the skipped lists are.
+            their_warnings.sort();
+            our_warnings.sort();
             if their_warnings != our_warnings {
                 same = false;
                 failures.push(format!(
