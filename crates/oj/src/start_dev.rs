@@ -635,7 +635,13 @@ pub async fn start_dev(
         };
         let entry = configured_start_server_entry(&config, &root)
             .unwrap_or_else(|| cache.join("server-entry.tsx"));
-        crate::start_bundle::route_tree::note_routes_split_in_host(&config);
+        // On no plugin host there is no splitter but oj's, whatever the
+        // config or the installed router-plugin says.
+        let routes_split_in_host = built.plugin_host.is_some()
+            && oj_server::plugins::start_routes_split_in_host(&root, &config).is_some();
+        if routes_split_in_host {
+            crate::start_bundle::route_tree::note_routes_split_in_host(&root, &config);
+        }
         let init_env = script_vars.to_vec();
         let public_dir = oj_config::public_dir(&config, &root);
         let engine = Arc::new(StartEngine::new(
@@ -650,7 +656,7 @@ pub async fn start_dev(
             &crate::start_bundle::StartEntries::resolve(&config, &root),
             oj_config::start_route_tree(&config, &root),
             crate::start_bundle::route_tree::configured_groupings(&config),
-            oj_config::start_routes_split_in_host(&config),
+            routes_split_in_host,
             import_protection,
         )?);
         (engine, public_dir, oj_config::html_csp_nonce(&config))

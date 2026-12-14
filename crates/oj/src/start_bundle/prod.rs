@@ -506,7 +506,7 @@ pub(crate) async fn build(
     out: BuildOutput,
 ) -> anyhow::Result<()> {
     let start = Arc::new(start);
-    super::route_tree::note_routes_split_in_host(&start.config);
+    super::route_tree::note_routes_split_in_host(&start.root, &start.config);
     let dist = out.out_dir.clone();
     // The client environment writes where Start's config hook declared
     // (`environments.client.build.outDir`, else `<outDir>/client`).

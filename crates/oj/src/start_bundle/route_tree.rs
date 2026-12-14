@@ -70,7 +70,7 @@ impl Plugin for ClientRouteTree {
 #[derive(Debug)]
 pub(crate) struct RouteFiles {
     tree: PathBuf,
-    /// The tree's imports (extensionless), by the text they were read from.
+    /// The tree's imports (as written), by the text they were read from.
     files: std::sync::Mutex<Option<(String, HashSet<PathBuf>)>>,
 }
 
@@ -95,19 +95,23 @@ impl RouteFiles {
             let files = route_tree_imports(&self.tree, &text);
             *cache = Some((text, files));
         }
-        let stem = file.with_extension("");
-        cache
-            .as_ref()
-            .is_some_and(|(_, files)| files.contains(&stem))
+        // The generator imports a route by its file name less the last
+        // extension (`./routes/docs.js` for docs.js.tsx), or with it under
+        // a config that keeps extensions (`./routes/docs.js.tsx`).
+        cache.as_ref().is_some_and(|(_, files)| {
+            files.contains(file) || files.contains(&file.with_extension(""))
+        })
     }
 }
 
 /// The files a generated route tree imports (`import { Route as X } from
 /// "./routes/x"`, or from `/app/src/routes/x` under
-/// `importRoutesUsingAbsolutePaths`), extensionless and absolute, with no
+/// `importRoutesUsingAbsolutePaths`), as written, made absolute, with no
 /// `..` or `.` left in them (a tree outside the routes directory imports
 /// `./../routes/x`; the bundler's ids carry none), so a route file's id
-/// matches. A package import is no route.
+/// matches by its stem or, under a config that keeps extensions, by its
+/// name. What looks like an extension is not stripped: `./routes/docs.js`
+/// is docs.js.tsx's stem, not docs.tsx's. A package import is no route.
 fn route_tree_imports(tree: &Path, text: &str) -> HashSet<PathBuf> {
     let dir = tree.parent().unwrap_or(tree);
     text.lines()
@@ -125,13 +129,7 @@ fn route_tree_imports(tree: &Path, text: &str) -> HashSet<PathBuf> {
             } else {
                 return None;
             };
-            let path = normalize(&path);
-            // An import naming its extension (`./routes/x.tsx`).
-            let stem = match path.extension().and_then(|e| e.to_str()) {
-                Some("ts" | "tsx" | "js" | "jsx" | "mjs") => path.with_extension(""),
-                _ => path,
-            };
-            Some(stem)
+            Some(normalize(&path))
         })
         .collect()
 }
@@ -178,25 +176,18 @@ pub(crate) fn configured_groupings(config: &oj_config::OjConfig) -> Option<Group
     oj_compiler::route_split::groupings_from_keys(&keys).ok()
 }
 
-/// Says so, once per boot or build, when the config's splitter options
-/// keep the route code splitting on the plugin host
-/// (`oj_config::start_routes_split_in_host`): Start's own splitter plugins
-/// and its router generator run there, as under Vite, and oj's splitter
-/// stands aside. The line names the options, so a slower boot has its
-/// reason on the terminal.
-pub(crate) fn note_routes_split_in_host(config: &oj_config::OjConfig) {
-    let options = oj_config::start_splitter_options_for_host(config);
-    if options.is_empty() {
-        return;
+/// Says so, once per boot or build, when the route code splitting stays on
+/// the plugin host (`oj_server::plugins::start_routes_split_in_host`: the
+/// config's splitter options, or the installed router-plugin's version):
+/// Start's own splitter plugins and its router generator run there, as
+/// under Vite, and oj's splitter stands aside. The line names the reason,
+/// so a slower boot has it on the terminal.
+pub(crate) fn note_routes_split_in_host(root: &Path, config: &oj_config::OjConfig) {
+    if let Some(why) = oj_server::plugins::start_routes_split_in_host(root, config) {
+        eprintln!(
+            "oj: {why}: the routes are split by Start's own code splitter on the plugin host"
+        );
     }
-    let named: Vec<String> = options
-        .iter()
-        .map(|o| format!("codeSplittingOptions.{o}"))
-        .collect();
-    eprintln!(
-        "oj: {} set: the routes are split by Start's own code splitter on the plugin host",
-        named.join(" and ")
-    );
 }
 
 #[cfg(test)]
@@ -262,6 +253,10 @@ mod tests {
             "import { Route as AbsRouteImport } from '/app/src/routes/abs'",
             "import { Route as UpRouteImport } from './../src/routes/up'",
             "import { Route as DotRouteImport } from '././routes/./dot'",
+            // A route file named docs.js.tsx, imported by its stem; and one
+            // imported with its extension kept.
+            "import { Route as DocsJsRouteImport } from './routes/docs.js'",
+            "import { Route as PostsRouteImport } from './routes/posts.tsx'",
             "import { createStart } from \"@tanstack/react-start\";",
             "const x = 1",
         ]
@@ -271,14 +266,16 @@ mod tests {
             "/app/src/routes/__root",
             "/app/src/routes/api/public/hook",
             "/app/src/routes/[.]well-known.consent",
-            "/app/src/router",
+            "/app/src/router.tsx",
             "/app/src/routes/abs",
             "/app/src/routes/up",
             "/app/src/routes/dot",
+            "/app/src/routes/docs.js",
+            "/app/src/routes/posts.tsx",
         ] {
             assert!(files.contains(Path::new(want)), "{want}: {files:?}");
         }
-        assert_eq!(files.len(), 7, "{files:?}");
+        assert_eq!(files.len(), 9, "{files:?}");
     }
 
     // A route file is one the tree on disk imports, re-read when the tree
@@ -322,6 +319,24 @@ mod tests {
             !files.contains(&dir.join("src/routes/a.tsx")),
             "a route the rewritten tree dropped"
         );
+        // A route file with a dot in its name is imported by its stem
+        // (`docs.js` for docs.js.tsx), one under a config keeping extensions
+        // by its name: both are routes, and docs.tsx is not one.
+        std::fs::write(
+            &tree,
+            "import { Route as D } from './routes/docs.js'\nimport { Route as P } from './routes/posts.tsx'\n",
+        )
+        .unwrap();
+        assert!(
+            files.contains(&dir.join("src/routes/docs.js.tsx")),
+            "a dotted name"
+        );
+        assert!(
+            files.contains(&dir.join("src/routes/posts.tsx")),
+            "an extension kept"
+        );
+        assert!(!files.contains(&dir.join("src/routes/docs.tsx")));
+        assert!(!files.contains(&dir.join("src/routes/posts.js")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

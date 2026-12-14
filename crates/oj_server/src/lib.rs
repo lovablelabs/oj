@@ -1375,10 +1375,12 @@ fn plugin_host_payload(
         // instances swapped for the stand-in's.
         "ojStartPluginStandIn": start_plugin_stand_in,
         // A Start config setting a splitter option only Start's own code
-        // splitter runs (`splitBehavior`, `compilerPlugins`): the host keeps
-        // its splitter plugins and the router generator in, as before oj
-        // split routes itself.
-        "ojRoutesSplitInHost": is_start && oj_config::start_routes_split_in_host(config),
+        // splitter runs (`splitBehavior`, `compilerPlugins`), or an installed
+        // router-plugin whose splitter oj's does not follow
+        // (`plugins::start_routes_split_in_host`): the host keeps its
+        // splitter plugins and the router generator in, as before oj split
+        // routes itself.
+        "ojRoutesSplitInHost": is_start && plugins::start_routes_split_in_host(root, config).is_some(),
         // `--debug boot`: the host's own `[oj-phase]` lines.
         "bootPhases": oj_env::get().knobs.boot_phases,
         // What the command line set (`--port`, `--host`): Vite's CLI puts these in
@@ -2317,11 +2319,13 @@ impl DevServer {
         // A Start dev server runs none of Start's plugin hooks on the host
         // once oj checks the imports itself: the host loads Start's plugins
         // by name, not the package. Unless the routes are split by Start's
-        // own splitter there (`ojRoutesSplitInHost`): its hooks, and the
-        // router generator's, are the package's to run.
+        // own splitter there (`ojRoutesSplitInHost`: the config's splitter
+        // options, or a router-plugin version oj's splitter does not
+        // follow): its hooks, and the router generator's, are the package's
+        // to run.
         let start_plugin_stand_in = is_start
             && import_protection.is_some()
-            && !oj_config::start_routes_split_in_host(&config);
+            && plugins::start_routes_split_in_host(&root, &config).is_none();
 
         let payload = plugin_host_payload(
             &root,

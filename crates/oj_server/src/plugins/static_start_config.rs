@@ -1012,6 +1012,18 @@ pub fn start_router_generator(root: &Path) -> Option<PathBuf> {
         .map(|chain| chain.router_generator)
 }
 
+/// The `@tanstack/router-plugin` the Start plugin loads, whose code
+/// splitter plugins a host runs where oj's splitter stands aside: the copy
+/// start-plugin-core imports, resolved down the chain from the config
+/// package when the app has one and from the root otherwise. `None` when a
+/// link is not installed.
+pub fn start_router_plugin(root: &Path) -> Option<PathBuf> {
+    let from = package_dir(root, CONFIG_PACKAGE).unwrap_or_else(|| root.to_path_buf());
+    StartChain::locate(&from)
+        .ok()
+        .map(|chain| chain.router_plugin)
+}
+
 impl Packages {
     /// The config package's install: Start and plugin-react as the package
     /// resolves them.

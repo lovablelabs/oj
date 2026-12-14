@@ -144,10 +144,13 @@ impl StartConfig {
     /// Whether the routes are split by Start's own splitter plugins on the
     /// plugin host rather than by oj's: the config sets a splitter option
     /// only they run (`codeSplittingOptions.splitBehavior`, a function, or
-    /// `compilerPlugins`). A host told so keeps those plugins and the
-    /// router generator in (plugin-host.mjs `startLeavesOut`).
+    /// `compilerPlugins`), or the installed router-plugin is one oj's
+    /// splitter does not follow (`oj_server::plugins::start_routes_split_in_host`).
+    /// A host told so keeps those plugins and the router generator in
+    /// (plugin-host.mjs `startLeavesOut`); a bundle on no host splits with
+    /// oj's whatever this says.
     pub fn routes_split_in_host(&self) -> bool {
-        oj_config::start_routes_split_in_host(&self.config)
+        oj_server::plugins::start_routes_split_in_host(&self.root, &self.config).is_some()
     }
 
     /// The app's own Start server entry (`tanstackStart({ server: { entry } })`),
