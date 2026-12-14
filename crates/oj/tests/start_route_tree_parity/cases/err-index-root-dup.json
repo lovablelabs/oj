@@ -1,0 +1,8 @@
+{
+  "expect": "error",
+  "routes": {
+    "index.lazy.tsx": null,
+    "index.tsx": null,
+    "route.tsx": null
+  }
+}

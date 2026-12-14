@@ -1,0 +1,23 @@
+{
+  "expect": "same",
+  "routes": {
+    "a.b.c.d.e.tsx": null,
+    "a.b.tsx": null,
+    "a.tsx": null,
+    "a/b.c.tsx": null,
+    "a/b.c/d.tsx": null,
+    "a/b/c.d.tsx": null,
+    "a/route.tsx": null,
+    "deep.$a.$b.$c.$.tsx": null,
+    "deep.$a.tsx": null,
+    "deep.tsx": null,
+    "f.g.h.tsx": null,
+    "f.g.tsx": null,
+    "f/g.index.tsx": null,
+    "f/g/h.tsx": null,
+    "f/g/h/i.tsx": null,
+    "f/g/h/index.tsx": null,
+    "q.tsx": null,
+    "q/route.index.tsx": null
+  }
+}

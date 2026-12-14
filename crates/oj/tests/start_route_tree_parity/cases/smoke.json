@@ -1,0 +1,14 @@
+{
+  "expect": "same",
+  "routes": {
+    "(group)/team.tsx": null,
+    "_layout.about.tsx": null,
+    "_layout.tsx": null,
+    "api/health.ts": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/api/health')({ server: { handlers: { GET: () => new Response('ok') } } })\n",
+    "index.tsx": null,
+    "posts.$postId.lazy.tsx": null,
+    "posts.$postId.tsx": null,
+    "posts.index.tsx": null,
+    "posts.tsx": null
+  }
+}

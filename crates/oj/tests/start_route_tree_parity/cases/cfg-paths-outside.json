@@ -1,0 +1,14 @@
+{
+  "expect": "same",
+  "start": {
+    "router": {
+      "routesDirectory": "../app/routes",
+      "generatedRouteTree": "../generated/tree/routeTree.gen.ts"
+    }
+  },
+  "routes": {
+    "deep/x.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "index.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "x.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n"
+  }
+}

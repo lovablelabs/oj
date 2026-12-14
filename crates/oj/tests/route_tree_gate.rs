@@ -13,6 +13,10 @@
 //! off the source line that declares it.
 //!
 //! Without a fixture installed its check skips, unless `OJ_REQUIRE_FIXTURES`.
+//! The canary fixture (`OJ_TANSTACK_CANARY_FIXTURE`, see tanstack_canary) has
+//! its versions read against both gates and the verdict printed.
+
+mod tanstack_canary;
 
 use std::path::{Path, PathBuf};
 
@@ -163,5 +167,57 @@ fn the_fixtures_router_plugins_are_inside_the_native_split_gate() {
         copy.trim(),
         gate.start(),
         gate.end()
+    );
+}
+
+/// The canary fixture's versions against both gates, printed for the job
+/// that watches the latest release: whether oj's generator and splitter
+/// would run for an app on it, or the package's would. A gate the version
+/// falls outside of is the job's finding, not a failure; a manifest that
+/// cannot be read is.
+#[test]
+fn the_canary_fixtures_versions_are_read_against_both_gates() {
+    let Some(root) = tanstack_canary::fixture() else {
+        return;
+    };
+    let versions = tanstack_canary::versions(&root);
+    // The generator's gate reads the hoisted copy first, then the chain's
+    // (start_dev's `installed_router_generator_version`).
+    let generator = tanstack_canary::package_dir(&root, "@tanstack/router-generator")
+        .and_then(|dir| tanstack_canary::version_of(&dir))
+        .or_else(|| Some(versions.router_generator.clone()).filter(|v| v != "?"));
+    let plugin = oj_server::plugins::installed_router_plugin_version(&root);
+    let tree_gate = gate();
+    let split_gate = oj_server::plugins::NATIVE_ROUTE_SPLIT_MINORS;
+    let verdict = |admits: bool| if admits { "admits" } else { "does not admit" };
+    let tree = generator.as_deref().map(|v| {
+        let (major, minor) = major_minor(v);
+        verdict(major == 1 && tree_gate.contains(&minor))
+    });
+    let split = plugin
+        .as_deref()
+        .map(|v| verdict(oj_server::plugins::native_route_split_version(v)));
+    eprintln!(
+        "canary: {versions}: the route tree gate (1.{}..=1.{}) {} router-generator {}; the \
+         route split gate (1.{}.{}..=1.{}) {} router-plugin {}",
+        tree_gate.start(),
+        tree_gate.end(),
+        tree.unwrap_or("cannot read"),
+        generator.as_deref().unwrap_or("?"),
+        split_gate.start(),
+        oj_server::plugins::NATIVE_ROUTE_SPLIT_FIRST_PATCH,
+        split_gate.end(),
+        split.unwrap_or("cannot read"),
+        plugin.as_deref().unwrap_or("?")
+    );
+    assert!(
+        generator.is_some(),
+        "no @tanstack/router-generator manifest readable under {}",
+        root.display()
+    );
+    assert!(
+        plugin.is_some(),
+        "no @tanstack/router-plugin manifest readable down Start's chain under {}",
+        root.display()
     );
 }

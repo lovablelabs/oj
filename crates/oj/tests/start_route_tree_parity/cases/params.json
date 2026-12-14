@@ -1,0 +1,17 @@
+{
+  "expect": "same",
+  "routes": {
+    "$.tsx": null,
+    "$orphan.tsx": null,
+    "a.$b.$c.tsx": null,
+    "blog.{$slug}.tsx": null,
+    "docs.{-$version}.tsx": null,
+    "files.$.tsx": null,
+    "posts.$.tsx": null,
+    "posts.$postId.tsx": null,
+    "prefix{$id}suffix.tsx": null,
+    "users.$userId.edit.tsx": null,
+    "users.$userId.tsx": null,
+    "users.tsx": null
+  }
+}

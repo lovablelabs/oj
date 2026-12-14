@@ -1,0 +1,103 @@
+{
+  "expect": "error",
+  "tsr": {
+    "virtualRouteConfig": {
+      "type": "root",
+      "file": "root.tsx",
+      "children": [
+        {
+          "type": "index",
+          "file": "home.tsx"
+        },
+        {
+          "type": "route",
+          "path": "/about",
+          "file": "about.tsx"
+        },
+        {
+          "type": "route",
+          "path": "posts",
+          "file": "posts/posts.tsx",
+          "children": [
+            {
+              "type": "index",
+              "file": "posts/posts-home.tsx"
+            },
+            {
+              "type": "route",
+              "path": "$postId",
+              "file": "posts/posts-detail.tsx"
+            }
+          ]
+        },
+        {
+          "type": "layout",
+          "file": "layout/first-layout.tsx",
+          "children": [
+            {
+              "type": "layout",
+              "id": "second",
+              "file": "layout/second-layout.tsx",
+              "children": [
+                {
+                  "type": "route",
+                  "path": "nested",
+                  "file": "layout/nested.tsx"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "route",
+          "path": "/fileless",
+          "children": [
+            {
+              "type": "route",
+              "path": "esc",
+              "file": "esc.tsx"
+            }
+          ]
+        },
+        {
+          "type": "route",
+          "path": "/$",
+          "file": "dollar.tsx"
+        },
+        {
+          "type": "physical",
+          "pathPrefix": "/classic",
+          "directory": "classic"
+        },
+        {
+          "type": "physical",
+          "pathPrefix": "",
+          "directory": "file-based-subtree"
+        }
+      ]
+    }
+  },
+  "root": false,
+  "routes": {
+    "about.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "classic/index.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "classic/nested/$p.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "classic/x.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "dollar.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "esc.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "file-based-subtree/$id.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "file-based-subtree/__root.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "file-based-subtree/_pl.deep.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "file-based-subtree/_pl.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "file-based-subtree/index.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "home.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "layout/first-layout.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "layout/nested.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "layout/second-layout.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "lazy.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "posts/posts-detail.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "posts/posts-home.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "posts/posts.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "root.tsx": "import { createRootRoute, Outlet } from '@tanstack/react-router'\nexport const Route = createRootRoute({ component: () => <Outlet /> })\n"
+  }
+}

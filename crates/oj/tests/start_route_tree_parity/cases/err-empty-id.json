@@ -1,0 +1,6 @@
+{
+  "expect": "same",
+  "routes": {
+    "x.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('')({ component: () => null })\n"
+  }
+}

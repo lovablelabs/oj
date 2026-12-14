@@ -219,3 +219,36 @@ fn the_build_keeps_starts_splitter_on_the_host_for_a_router_plugin_the_port_does
     let served = Server::node_server(root);
     assert_home_renders(&served);
 }
+
+/// The splitter parity test in oj_compiler
+/// (`the_splitter_matches_the_installed_package`) reports a canary outside
+/// the gate instead of failing on it, and cannot see oj_server: it carries
+/// the gate's bounds as literals (`SPLIT_GATE_MINORS`,
+/// `SPLIT_GATE_FIRST_PATCH` in crates/oj_compiler/src/route_split.rs). Held
+/// here to the gate itself, so moving one moves the other.
+#[test]
+fn the_parity_tests_copy_of_the_gate_is_the_gate() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oj_compiler/src/route_split.rs");
+    let source = std::fs::read_to_string(&source).unwrap();
+    let minors = regex::Regex::new(r"const SPLIT_GATE_MINORS[^=]*=\s*(\d+)\.\.=(\d+);").unwrap();
+    let caps = minors
+        .captures(&source)
+        .expect("SPLIT_GATE_MINORS is declared as `<from>..=<to>` in route_split.rs");
+    let (from, to): (u64, u64) = (caps[1].parse().unwrap(), caps[2].parse().unwrap());
+    assert_eq!(
+        from..=to,
+        oj_server::plugins::NATIVE_ROUTE_SPLIT_MINORS,
+        "SPLIT_GATE_MINORS in crates/oj_compiler/src/route_split.rs is not \
+         NATIVE_ROUTE_SPLIT_MINORS"
+    );
+    let patch = regex::Regex::new(r"const SPLIT_GATE_FIRST_PATCH: u64 = (\d+);").unwrap();
+    let caps = patch
+        .captures(&source)
+        .expect("SPLIT_GATE_FIRST_PATCH is declared as a literal in route_split.rs");
+    assert_eq!(
+        caps[1].parse::<u64>().unwrap(),
+        oj_server::plugins::NATIVE_ROUTE_SPLIT_FIRST_PATCH,
+        "SPLIT_GATE_FIRST_PATCH in crates/oj_compiler/src/route_split.rs is not \
+         NATIVE_ROUTE_SPLIT_FIRST_PATCH"
+    );
+}

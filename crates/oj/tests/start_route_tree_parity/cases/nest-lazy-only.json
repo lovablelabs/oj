@@ -1,0 +1,22 @@
+{
+  "expect": "same",
+  "routes": {
+    "$a/$b.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "$a/$b/$c.tsx": null,
+    "_layout.tsx": null,
+    "_layout/path.$id.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "_layout/path.index.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "_layout/path.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "deep.child.grand.tsx": null,
+    "deep.child.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "deep.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "lp.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "lp/kid.tsx": null,
+    "lp/route.tsx": null,
+    "lz.tsx": null,
+    "lz/index.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "lz/route.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "only.index.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "only.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n"
+  }
+}

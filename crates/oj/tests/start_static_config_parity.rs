@@ -13,6 +13,12 @@
 //! The env the config reads (the sandbox flags, the Supabase vars, a shell
 //! `VITE_` var) is a process-wide snapshot to oj, so each shape runs in a
 //! child of this test binary with the env set (`OJ_PARITY_SHAPE`).
+//!
+//! The canary fixture (`OJ_TANSTACK_CANARY_FIXTURE`, see tanstack_canary) has
+//! the plain shape read on its install too: equal to the engine, or declined
+//! with a line naming the package and version the reader does not know.
+
+mod tanstack_canary;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1005,4 +1011,69 @@ fn a_plain_config_reads_equal_on_the_other_installed_toolchains() {
         ran > 0 || std::env::var_os("OJ_REQUIRE_FIXTURES").is_none(),
         "OJ_REQUIRE_FIXTURES is set but no other Start fixture is installed"
     );
+}
+
+/// The plain shape on the canary fixture's install (the latest packages):
+/// the reader reads it equal to the engine, or declines it naming the
+/// package and version it was not taken from. Either is the job's finding,
+/// printed on the `canary:` line; a decline that names no version, or a
+/// read that differs, is a failure.
+#[test]
+fn the_canary_fixtures_plain_config_reads_equal_or_declines() {
+    let Some(canary) = tanstack_canary::fixture() else {
+        return;
+    };
+    engine_via_subprocess();
+    let bare = "import { tanstackStart } from \"@tanstack/react-start/plugin/vite\";\n\
+                import react from \"@vitejs/plugin-react\";\n\
+                import { defineConfig } from \"vite\";\n\n\
+                export default defineConfig({\n  plugins: [tanstackStart(), react()],\n});\n";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app");
+    std::fs::create_dir_all(&root).unwrap();
+    for file in ["package.json", "tsconfig.json", ".env.development"] {
+        if canary.join(file).is_file() {
+            std::fs::copy(canary.join(file), root.join(file)).unwrap();
+        }
+    }
+    std::os::unix::fs::symlink(canary.join("node_modules"), root.join("node_modules")).unwrap();
+    copy_dir(&canary.join("src"), &root.join("src"));
+    if canary.join("packages").is_dir() {
+        copy_dir(&canary.join("packages"), &root.join("packages"));
+    }
+    std::fs::write(root.join("vite.config.ts"), bare).unwrap();
+    let root = root.canonicalize().unwrap();
+    let vite = root.join("vite.config.ts");
+    let versions = tanstack_canary::versions(&canary);
+    let (read, evaluated) = both(&root, &vite);
+    match read {
+        Some(mut read) => {
+            let (count, define) = reader_facts(&mut read, &evaluated);
+            let equal = read == evaluated && count == 0 && define.is_null();
+            eprintln!(
+                "canary: {versions}: the reader reads the plain config {}",
+                if equal {
+                    "equal to the engine"
+                } else {
+                    "differently from the engine"
+                }
+            );
+            assert_eq!(read, evaluated, "the plain config on the canary install");
+            assert_eq!(
+                (count, define),
+                (0, serde_json::Value::Null),
+                "on the canary install: no host under Start's default \"mock\""
+            );
+        }
+        None => {
+            let reason =
+                oj_server::plugins::static_extraction_declined(&root, &vite).unwrap_or_default();
+            eprintln!("canary: {versions}: the reader declines the plain config: {reason}");
+            let names_a_version = regex::Regex::new(r"\S+ \d+\.\d+\.\d+\S* installed").unwrap();
+            assert!(
+                names_a_version.is_match(&reason),
+                "the decline names no package and version: {reason}"
+            );
+        }
+    }
 }

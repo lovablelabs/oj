@@ -156,8 +156,6 @@ for (const job of jobs) {
     };
     const { pkg, version } = await generatorOf(install);
     result.version = version;
-    const config = pkg.getConfig(inline, root);
-    const generator = new pkg.Generator({ config, root });
     const logged = result.logged;
     const original = {};
     for (const k of ["log", "debug", "info", "warn", "error"]) {
@@ -166,9 +164,20 @@ for (const job of jobs) {
         logged.push({ level: k, message: args.map((a) => String(a)).join(" ") });
       };
     }
+    // The package's config reader ends the process over a retired option
+    // (`experimental.enableCodeSplitting`) after saying why on the console:
+    // here that is the job's error, the other jobs go on.
+    const exit = process.exit;
+    process.exit = (code) => {
+      const said = logged.filter((l) => l.level === "error").map((l) => l.message);
+      throw new Error(said.join("\n") || `the package exited with ${code}`);
+    };
     try {
+      const config = pkg.getConfig(inline, root);
+      const generator = new pkg.Generator({ config, root });
       await generator.run();
     } finally {
+      process.exit = exit;
       for (const k of Object.keys(original)) console[k] = original[k];
     }
   } catch (e) {

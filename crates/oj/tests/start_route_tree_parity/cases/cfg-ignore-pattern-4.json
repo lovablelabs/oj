@@ -1,0 +1,29 @@
+{
+  "expect": "declined",
+  "tsr": {
+    "routeFileIgnorePattern": "(?i)über|CAFÉ|special|foo\\[bar\\]|a\\{b\\}"
+  },
+  "routes": {
+    "(group)/team.tsx": null,
+    "CAFÉ.tsx": null,
+    "_layout.about.tsx": null,
+    "_layout.tsx": null,
+    "a/b/c.component.tsx": "export const component = () => null\n",
+    "a/b/c.loader.tsx": "export const loader = () => 1\n",
+    "a/b/c.tsx": null,
+    "api/x.ts": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/api/x')({ server: { handlers: { GET: () => new Response('ok') } } })\n",
+    "a{b}.tsx": null,
+    "café.tsx": null,
+    "foo-bar.tsx": null,
+    "foo[bar].tsx": null,
+    "index.tsx": null,
+    "posts.$postId.lazy.tsx": null,
+    "posts.$postId.tsx": null,
+    "posts.index.tsx": null,
+    "posts.tsx": null,
+    "special.tsx": null,
+    "Über.tsx": null,
+    "über.tsx": null,
+    "ſpecial.tsx": null
+  }
+}

@@ -9,7 +9,10 @@
 //! installed. The switch reaches an engine after its spawn, as a plugin
 //! host's does. The stand-in's list is the package's: checked against the
 //! installed one when the config package fixture
-//! (e2e/fixtures/start-config-package) is installed.
+//! (e2e/fixtures/start-config-package) is installed, and against the canary
+//! fixture (`OJ_TANSTACK_CANARY_FIXTURE`, an installed Start app on the latest
+//! packages) when a job names one: a start-plugin-core the stand-in covers
+//! must list the same, one it does not has its differences reported.
 
 use std::path::Path;
 
@@ -298,17 +301,14 @@ async fn the_switch_on_at_spawn_serves_the_stand_in() {
     assert_stand_in_list(&list);
 }
 
-/// The stand-in against the installed package: the same plugins in the same
-/// order, each with the package's enforce, apply and applyToEnvironment (its
-/// verdict too, where the package's hook answers without its config). The
-/// package's plugins have hooks; the stand-in's have none but the config
-/// plugins' and load-env's, each a hook the package's plugin has.
-#[tokio::test]
-async fn the_stand_in_lists_what_the_installed_package_lists() {
-    let Some(node_modules) = fixture_node_modules() else {
-        return;
-    };
-    let root = root_over(&node_modules);
+/// The stand-in's list against the package's at `node_modules`, plugin by
+/// plugin: the same names in the same order, each with the package's
+/// enforce, apply and applyToEnvironment (its verdict too, where the
+/// package's hook answers without its config), and every hook of the
+/// stand-in's a hook the package's plugin has. The differences, after the
+/// stand-in's own list is checked against [`STAND_IN`].
+async fn differences_from_the_installed_package(node_modules: &Path) -> Vec<String> {
+    let root = root_over(node_modules);
     let real = JsEngine::spawn(EngineConfig::new(root.path()), None, None).unwrap();
     let real = plugins(&real)
         .await
@@ -324,36 +324,163 @@ async fn the_stand_in_lists_what_the_installed_package_lists() {
             .map(|p| p["name"].as_str().unwrap().to_string())
             .collect()
     };
-    assert_eq!(
-        names(stood_in),
-        names(real),
-        "the package's plugins, in its order"
-    );
+    let mut differences = Vec::new();
+    if names(stood_in) != names(real) {
+        differences.push(format!(
+            "the package lists {:?}, the stand-in {:?}",
+            names(real),
+            names(stood_in)
+        ));
+        return differences;
+    }
     for (ours, theirs) in stood_in.iter().zip(real) {
         let name = theirs["name"].as_str().unwrap();
         for key in ["enforce", "apply", "appliesToEnvironment"] {
-            assert_eq!(ours[key], theirs[key], "{name} {key}");
+            if ours[key] != theirs[key] {
+                differences.push(format!(
+                    "{name} {key}: the package's {}, the stand-in's {}",
+                    theirs[key], ours[key]
+                ));
+            }
         }
         for environment in ["client", "ssr"] {
-            if !theirs[environment].is_null() {
-                assert_eq!(
-                    ours[environment], theirs[environment],
-                    "{name} in {environment}"
-                );
+            if !theirs[environment].is_null() && ours[environment] != theirs[environment] {
+                differences.push(format!(
+                    "{name} in {environment}: the package's {}, the stand-in's {}",
+                    theirs[environment], ours[environment]
+                ));
             }
         }
         let hooks = theirs["hooks"].as_array().unwrap();
-        assert!(
-            !hooks.is_empty(),
-            "the package's {name} has hooks the stand-in leaves out"
-        );
+        if hooks.is_empty() {
+            differences.push(format!(
+                "the package's {name} has no hooks: the stand-in leaves out nothing"
+            ));
+        }
         for hook in ours["hooks"].as_array().unwrap() {
-            assert!(
-                hooks.contains(hook),
-                "the package's {name} has the hook {hook}"
-            );
+            if !hooks.contains(hook) {
+                differences.push(format!("the package's {name} has no hook {hook}"));
+            }
         }
     }
+    differences
+}
+
+/// The `version` of the package at `node_modules/<name>`, as Node resolves
+/// it from `from`'s directory up; `?` when it is not there.
+fn installed_version(from: &Path, name: &str) -> String {
+    from.ancestors()
+        .find_map(|dir| {
+            let text =
+                std::fs::read_to_string(dir.join("node_modules").join(name).join("package.json"))
+                    .ok()?;
+            let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+            Some(json.get("version")?.as_str()?.to_string())
+        })
+        .unwrap_or_else(|| "?".to_string())
+}
+
+/// The stand-in against the installed package: the same plugins in the same
+/// order, each with the package's enforce, apply and applyToEnvironment (its
+/// verdict too, where the package's hook answers without its config). The
+/// package's plugins have hooks; the stand-in's have none but the config
+/// plugins' and load-env's, each a hook the package's plugin has.
+#[tokio::test]
+async fn the_stand_in_lists_what_the_installed_package_lists() {
+    let Some(node_modules) = fixture_node_modules() else {
+        return;
+    };
+    let differences = differences_from_the_installed_package(&node_modules).await;
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+/// The versions the stand-in covers (`START_PLUGIN_CORE_VERSIONS` in
+/// crates/oj_js/src/stand_ins.rs), read off the source for the `canary:`
+/// line: the constant is private, [`StandIns::covers_start_plugin_core`]
+/// is the decision.
+fn covered_versions() -> String {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/stand_ins.rs");
+    let source = std::fs::read_to_string(source).unwrap();
+    let declaration = source
+        .split("const START_PLUGIN_CORE_VERSIONS")
+        .nth(1)
+        .and_then(|rest| rest.split_once('=').map(|(_, v)| v))
+        .and_then(|v| v.split_once(';').map(|(v, _)| v))
+        .expect("START_PLUGIN_CORE_VERSIONS is declared in src/stand_ins.rs");
+    let (from, to) = declaration
+        .split_once("..=")
+        .expect("START_PLUGIN_CORE_VERSIONS is a `<from>..=<to>` range");
+    let version = |triple: &str| -> String {
+        let digits = triple.replace("u32::MAX", "");
+        digits
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join(".")
+    };
+    format!("{} through {}", version(from), version(to))
+}
+
+/// The stand-in against the canary fixture's package
+/// (`OJ_TANSTACK_CANARY_FIXTURE`: an installed Start app on the latest
+/// packages), for the job that watches the latest release: the installed
+/// versions and the verdict on one `canary:` line, then the differences.
+/// A start-plugin-core the stand-in does not cover has its differences
+/// printed, not failed: an engine on it runs the package's own plugin.
+#[tokio::test]
+async fn the_stand_in_lists_what_the_canary_package_lists() {
+    let Some(root) = std::env::var_os("OJ_TANSTACK_CANARY_FIXTURE").map(std::path::PathBuf::from)
+    else {
+        return;
+    };
+    let node_modules = root.join("node_modules");
+    assert!(
+        root.is_absolute()
+            && node_modules
+                .join("@tanstack/react-start/dist/esm/plugin/vite.js")
+                .is_file(),
+        "OJ_TANSTACK_CANARY_FIXTURE={} is not an installed Start app",
+        root.display()
+    );
+    let node_modules = node_modules.canonicalize().unwrap();
+    let react_start = node_modules
+        .join("@tanstack/react-start")
+        .canonicalize()
+        .unwrap();
+    let core = installed_version(&react_start, "@tanstack/start-plugin-core");
+    let covered = oj_js::StandIns::covers_start_plugin_core(&core);
+    let differences = differences_from_the_installed_package(&node_modules).await;
+    let verdict = if !covered {
+        format!(
+            "outside the versions the stand-in covers ({}): not followed; {} difference(s) \
+             against the stand-in's {} plugins",
+            covered_versions(),
+            differences.len(),
+            STAND_IN.len()
+        )
+    } else if differences.is_empty() {
+        format!(
+            "the stand-in's {} plugins match the package's",
+            STAND_IN.len()
+        )
+    } else {
+        format!(
+            "the stand-in's {} plugins differ from the package's",
+            STAND_IN.len()
+        )
+    };
+    eprintln!(
+        "canary: @tanstack/react-start {}, start-plugin-core {core}: {verdict}",
+        installed_version(&react_start, "@tanstack/react-start")
+    );
+    for d in &differences {
+        eprintln!("--- canary: {d}");
+    }
+    assert!(
+        !covered || differences.is_empty(),
+        "{}",
+        differences.join("\n")
+    );
 }
 
 #[tokio::test]

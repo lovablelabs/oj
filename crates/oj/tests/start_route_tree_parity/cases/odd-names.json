@@ -1,0 +1,27 @@
+{
+  "expect": "error_differs",
+  "routes": {
+    "#hash.tsx": null,
+    "%percent.tsx": null,
+    "amp&x.tsx": null,
+    "at@x.tsx": null,
+    "brace{x.tsx": null,
+    "caret^x.tsx": null,
+    "colon:x.tsx": null,
+    "comma,x.tsx": null,
+    "eq=x.tsx": null,
+    "excl!x.tsx": null,
+    "it's.tsx": null,
+    "lt<x.tsx": null,
+    "pipe|x.tsx": null,
+    "plus+x.tsx": null,
+    "q\"uote.tsx": null,
+    "ques?x.tsx": null,
+    "semi;colon.tsx": null,
+    "sp ace.$pa ram.tsx": null,
+    "star*x.tsx": null,
+    "tab\there.tsx": null,
+    "tilde~x.tsx": null,
+    "ünï.$cödé.tsx": null
+  }
+}

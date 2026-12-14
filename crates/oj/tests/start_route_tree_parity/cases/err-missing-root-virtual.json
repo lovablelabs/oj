@@ -1,0 +1,19 @@
+{
+  "expect": "error",
+  "tsr": {
+    "virtualRouteConfig": {
+      "type": "root",
+      "file": "nope.tsx",
+      "children": [
+        {
+          "type": "index",
+          "file": "home.tsx"
+        }
+      ]
+    }
+  },
+  "root": false,
+  "routes": {
+    "home.tsx": null
+  }
+}

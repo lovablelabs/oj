@@ -1,0 +1,15 @@
+{
+  "expect": "declined",
+  "tsr": {
+    "virtualRouteConfig": "./routes.ts"
+  },
+  "root": false,
+  "routes": {
+    "a.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "home.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "root.tsx": "import { createRootRoute, Outlet } from '@tanstack/react-router'\nexport const Route = createRootRoute({ component: () => <Outlet /> })\n"
+  },
+  "files": {
+    "routes.ts": "import { rootRoute, index, route } from '@tanstack/virtual-file-routes'\nexport const routes = rootRoute(`root.tsx`, [index('home' + '.tsx'), route('/a', 'a.tsx') satisfies unknown as any])\n"
+  }
+}

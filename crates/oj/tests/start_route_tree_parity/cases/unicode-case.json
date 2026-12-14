@@ -1,0 +1,28 @@
+{
+  "expect": "same",
+  "routes": {
+    "A.tsx": null,
+    "ALLCAPS.tsx": null,
+    "Emoji.😀.tsx": null,
+    "MixedCase.Sub.tsx": null,
+    "UpperCase.tsx": null,
+    "Zeta.tsx": null,
+    "_Layout.inside.tsx": null,
+    "_Layout.tsx": null,
+    "_zeta.tsx": null,
+    "a.tsx": null,
+    "café.tsx": null,
+    "uppercase.tsx": null,
+    "zeta$x.tsx": null,
+    "zeta-dash.tsx": null,
+    "zeta.dot.tsx": null,
+    "zeta1.tsx": null,
+    "zetaA.tsx": null,
+    "zeta_under.tsx": null,
+    "zetaa.tsx": null,
+    "Über.tsx": null,
+    "日本語.tsx": null,
+    "日本語/ページ.tsx": null,
+    "😀.tsx": null
+  }
+}

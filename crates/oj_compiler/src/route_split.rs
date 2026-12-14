@@ -4110,15 +4110,24 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
         }
     }
 
-    /// The statements of `code`, each printed by oxc, in order; the refresh
-    /// blocks (whose text differs from a snapshot by construction) counted
-    /// apart, or kept among the statements when `with_refresh` (then the
-    /// count is zero).
+    /// The statements of `code`, each printed by oxc without its comments
+    /// (Babel moves a trailing comment to the next line and drops one
+    /// inside an expression; oj keeps the text as written), in order; the
+    /// refresh blocks (whose text differs from a snapshot by construction)
+    /// counted apart, or kept among the statements when `with_refresh`
+    /// (then the count is zero).
     fn statements_of(code: &str, path: &str, with_refresh: bool) -> (Vec<String>, usize) {
         let allocator = Allocator::default();
         let program =
             parse(&allocator, code, path).unwrap_or_else(|| panic!("parse {path}:\n{code}"));
-        let printed = oxc_codegen::Codegen::new().build(&program).code;
+        let options = oxc_codegen::CodegenOptions {
+            comments: oxc_codegen::CommentOptions::disabled(),
+            ..Default::default()
+        };
+        let printed = oxc_codegen::Codegen::new()
+            .with_options(options)
+            .build(&program)
+            .code;
         let allocator2 = Allocator::default();
         let program2 = parse(&allocator2, &printed, path).expect("printed parses");
         let mut out = Vec::new();
@@ -4338,13 +4347,17 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
     //
     // The splitter runs as Start's two splitter plugins run it, the client's
     // and the server's, in a dev server and in a build, over the plugin's
-    // fixture inputs and the route files of the test apps; the installed
+    // fixture inputs, the route files of the test apps and a corpus of
+    // route files in the shapes an app may write
+    // (tests/installed_splitter/corpus); the installed
     // @tanstack/router-plugin runs the same jobs under node
     // (tests/installed_splitter/compile.mjs) and every output is compared
     // statement by statement, the refresh blocks included. The snapshot test
     // above never deletes the client's `ssr`, `server` and `headers` options,
     // never compiles for production and never pairs the refresh pieces with
-    // a split; this one does, against the package an app installs.
+    // a split; this one does, against the package an app installs: the
+    // config package fixture's, and the one `OJ_TANSTACK_CANARY_FIXTURE`
+    // names when it is set.
 
     /// The route files of the test apps, by their path from the repository
     /// root.
@@ -4394,32 +4407,253 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
             .collect()
     }
 
-    #[test]
-    fn the_splitter_matches_the_installed_package() {
-        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let repo = repo.canonicalize().unwrap_or(repo);
-        let required = std::env::var_os("OJ_REQUIRE_FIXTURES").is_some();
-        let installed = repo.join(
-            "e2e/fixtures/start-config-package/node_modules/@tanstack/router-plugin/package.json",
+    /// The corpus (tests/installed_splitter/corpus, its README lists the
+    /// shapes), each file by `corpus/<name>`. A name holding `.throws.`
+    /// marks a route file the installed package throws on, on at least one
+    /// of the configurations ([`package_throws_on`]).
+    fn corpus_inputs() -> Vec<(String, String)> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/installed_splitter/corpus");
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .expect("the corpus directory")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".ts") || n.ends_with(".tsx"))
+            .collect();
+        names.sort();
+        assert!(
+            names.len() > 50,
+            "the corpus holds {} route files",
+            names.len()
         );
-        let node = std::process::Command::new("node")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if !installed.is_file() || !node {
-            let why = if node {
-                format!("no install at {}", installed.display())
-            } else {
-                "no node on PATH".to_string()
-            };
-            assert!(
-                !required,
-                "the installed splitter parity test cannot run: {why}"
-            );
-            eprintln!("skipped: {why} (npm ci --prefix e2e/fixtures/start-config-package)");
-            return;
-        }
+        names
+            .into_iter()
+            .map(|name| {
+                let code = std::fs::read_to_string(dir.join(&name)).unwrap();
+                (format!("corpus/{name}"), code)
+            })
+            .collect()
+    }
 
+    /// Whether the corpus marks `id` as a route file the package throws on:
+    /// a shape its compile rejects (a class as the component, a member
+    /// expression, `satisfies`, a `!`, a call holding JSX it reparses
+    /// without JSX, a destructured parameter with a default its dead code
+    /// elimination does not know) or a module it cannot parse; oj compiles
+    /// these, or leaves the module alone, and [`sound_without_the_package`]
+    /// says what its output must hold.
+    fn package_throws_on(id: &str) -> bool {
+        id.starts_with("corpus/") && id.contains(".throws.")
+    }
+
+    /// The names a module exports (`default` for a default export), as a
+    /// bundler sees them; the type-only exports left out. None when the
+    /// module does not parse.
+    fn exported_names(code: &str, path: &str) -> Option<Vec<String>> {
+        let allocator = Allocator::default();
+        let program = parse(&allocator, code, path)?;
+        let mut out = Vec::new();
+        for stmt in &program.body {
+            match stmt {
+                Statement::ExportDefaultDeclaration(_) => out.push("default".to_string()),
+                Statement::ExportDeclaration(e) => match &e.declaration {
+                    Declaration::VariableDeclaration(v) => {
+                        for d in &v.declarations {
+                            for id in d.id.get_binding_identifiers() {
+                                out.push(id.name.to_string());
+                            }
+                        }
+                    }
+                    Declaration::FunctionDeclaration(f) => {
+                        if let Some(id) = &f.id {
+                            out.push(id.name.to_string());
+                        }
+                    }
+                    Declaration::ClassDeclaration(c) => {
+                        if let Some(id) = &c.id {
+                            out.push(id.name.to_string());
+                        }
+                    }
+                    _ => {}
+                },
+                Statement::ExportNamedDeclaration(e) if e.export_kind.is_value() => {
+                    for s in &e.specifiers {
+                        if s.export_kind.is_value() {
+                            out.push(s.exported.name().to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.sort();
+        out.dedup();
+        Some(out)
+    }
+
+    /// What oj's compile of a route file the package throws on must hold,
+    /// for a bundler to take its modules: the reference module parses and
+    /// exports what the route file exports, each split module and the
+    /// shared module parse. A module oj leaves alone is the unsplit shape,
+    /// every export kept, which is sound on its own (a route file that does
+    /// not parse is one; the bundler reports it where it is).
+    fn sound_without_the_package(
+        code: &str,
+        id: &str,
+        module: Module<'_>,
+        groupings: &Groupings,
+    ) -> Result<(), String> {
+        let Some(reference) = split_module(code, id, module)? else {
+            return Ok(());
+        };
+        let before = exported_names(code, id).ok_or("the route file does not parse")?;
+        let after = exported_names(&reference, id)
+            .ok_or_else(|| format!("oj's reference module does not parse:\n{reference}"))?;
+        let dropped: Vec<&String> = before.iter().filter(|n| !after.contains(n)).collect();
+        if !dropped.is_empty() {
+            return Err(format!(
+                "oj's reference module lost the exports {dropped:?}:\n{reference}"
+            ));
+        }
+        for group in groupings {
+            let split = format!("{id}?{SPLIT_QUERY}={}", split_ident(group));
+            if let Some(out) = split_module(code, &split, module)? {
+                exported_names(&out, id)
+                    .ok_or_else(|| format!("oj's split module {split} does not parse:\n{out}"))?;
+            }
+        }
+        if let Some(out) = split_module(code, &shared_id(id), module)? {
+            exported_names(&out, id)
+                .ok_or_else(|| format!("oj's shared module does not parse:\n{out}"))?;
+        }
+        Ok(())
+    }
+
+    /// The statements of `expected` that `actual` lacks, and the other way
+    /// round, the refresh blocks among them: what a listed divergence has
+    /// to be made of.
+    fn statement_diff(expected: &str, actual: &str, path: &str) -> (Vec<String>, Vec<String>) {
+        let (e, _) = statements_of(expected, path, true);
+        let (a, _) = statements_of(actual, path, true);
+        let missing = e.iter().filter(|s| !a.contains(s)).cloned().collect();
+        let extra = a.iter().filter(|s| !e.contains(s)).cloned().collect();
+        (missing, extra)
+    }
+
+    /// The corpus outputs oj differs from the package on, on purpose, each
+    /// accepted for the difference it is and no other. `output` is
+    /// `reference`, a split module's ident, or `shared`.
+    fn corpus_divergence(
+        stem: &str,
+        output: &str,
+        expected: &str,
+        actual: &str,
+        path: &str,
+    ) -> bool {
+        let (missing, extra) = statement_diff(expected, actual, path);
+        match stem {
+            // The plugin splits every `createFileRoute` call in the file,
+            // and its split module exports the last call's component under
+            // the first's name; oj takes the first call alone, the second
+            // stays as written.
+            "corpus/two_route_calls" => {
+                output != "shared"
+                    && missing.iter().chain(&extra).all(|s| {
+                        s.contains("Other")
+                            || s.contains("TSRSplitComponent2")
+                            || s.contains("<div>y</div>")
+                            || s.contains("<div>x</div>")
+                    })
+            }
+            // A `declare function` the plugin keeps in the route and split
+            // modules and oj drops: a declaration without a value, gone
+            // after type stripping either way.
+            "corpus/declare_statements_shared" => {
+                extra.is_empty()
+                    && !missing.is_empty()
+                    && missing.iter().all(|s| s.starts_with("declare function "))
+            }
+            // A top-level assignment to a binding a split module keeps
+            // (`a = 2`): the plugin's
+            // `stripUnreferencedTopLevelExpressionStatements` drops it, oj
+            // keeps the value the component reads.
+            "corpus/assigned_bindings" => {
+                output != "reference"
+                    && missing.is_empty()
+                    && !extra.is_empty()
+                    && extra.iter().all(|s| {
+                        s.contains(" = ")
+                            && !s.starts_with("const ")
+                            && !s.starts_with("let ")
+                            && !s.starts_with("var ")
+                            && !s.starts_with("export ")
+                    })
+            }
+            // A namespace body the plugin's dead code elimination empties
+            // (`namespace X {}`) in a split module, oj keeps.
+            "corpus/export_star_and_namespace" | "corpus/enum_and_namespace_shared" => {
+                output != "reference"
+                    && missing.len() == extra.len()
+                    && missing.iter().zip(&extra).all(|(m, e)| {
+                        m.ends_with("{}") && e.starts_with(m.trim_end_matches("{}").trim_end())
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// The `@tanstack/router-plugin` line oj's splitter follows, as
+    /// `oj_server::plugins::NATIVE_ROUTE_SPLIT_MINORS` and
+    /// `NATIVE_ROUTE_SPLIT_FIRST_PATCH` (crates/oj_server/src/plugins/
+    /// route_split_gate.rs) declare it: this crate cannot see them, so the
+    /// bounds are copied here, and crates/oj/tests/start_splitter_gate.rs
+    /// holds the copy to the gate. A canary outside the line is reported,
+    /// not failed: oj hands such an app's routes to the package's splitter.
+    const SPLIT_GATE_MINORS: std::ops::RangeInclusive<u64> = 168..=168;
+    const SPLIT_GATE_FIRST_PATCH: u64 = 24;
+
+    /// `native_route_split_version` in oj_server, over the copied bounds.
+    fn inside_split_gate(version: &str) -> bool {
+        let mut parts = version.split(['.', '-']).map(|p| p.parse::<u64>().ok());
+        match (
+            parts.next().flatten(),
+            parts.next().flatten(),
+            parts.next().flatten(),
+        ) {
+            (Some(1), Some(minor), Some(patch)) => {
+                SPLIT_GATE_MINORS.contains(&minor)
+                    && (minor != *SPLIT_GATE_MINORS.start() || patch >= SPLIT_GATE_FIRST_PATCH)
+            }
+            _ => false,
+        }
+    }
+
+    /// `OJ_TANSTACK_CANARY_FIXTURE`: an installed Start app (a copy of
+    /// e2e/fixtures/start-app on the latest TanStack packages) the parity
+    /// runs over beside the pinned fixture, for a job that watches the
+    /// latest release. None when unset; set to no such install, a failure.
+    fn canary_fixture() -> Option<std::path::PathBuf> {
+        let dir = std::path::PathBuf::from(std::env::var_os("OJ_TANSTACK_CANARY_FIXTURE")?);
+        assert!(
+            dir.is_absolute()
+                && dir
+                    .join("node_modules/@tanstack/react-start/package.json")
+                    .is_file(),
+            "OJ_TANSTACK_CANARY_FIXTURE={} is not an installed Start app",
+            dir.display()
+        );
+        Some(dir.canonicalize().unwrap())
+    }
+
+    /// The splitter the Start app at `root` installs, run over `inputs`
+    /// beside oj's: the differences, after one line summing the run up
+    /// (`canary: ...` for the canary fixture). A canary whose router-plugin
+    /// the gate does not admit has its differences printed and none
+    /// returned: oj does not follow that splitter.
+    fn installed_package_parity(
+        root: &std::path::Path,
+        canary: bool,
+        inputs: &[(String, String)],
+    ) -> Vec<String> {
         let groups: [(&str, Groupings); 3] = [
             ("1-default", default_groupings()),
             (
@@ -4457,29 +4691,6 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
             ("server-build", Side::Server, false),
         ];
 
-        // The inputs: the plugin's fixtures by their file name, the apps'
-        // route files by their path.
-        let fixtures = fixtures_dir().join("code-splitter/test-files/react");
-        let mut inputs: Vec<(String, String)> = Vec::new();
-        let mut names: Vec<String> = std::fs::read_dir(&fixtures)
-            .expect("fixtures")
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        for name in &names {
-            inputs.push((
-                name.clone(),
-                std::fs::read_to_string(fixtures.join(name)).unwrap(),
-            ));
-        }
-        let fixture_count = inputs.len();
-        inputs.extend(app_route_files(&repo));
-        assert!(
-            inputs.len() > fixture_count,
-            "no app route files under {}",
-            repo.display()
-        );
-
         struct Job<'a> {
             config: usize,
             group: usize,
@@ -4489,7 +4700,7 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
         let mut json: Vec<serde_json::Value> = Vec::new();
         for (c, (_, side, dev)) in configs.iter().enumerate() {
             for (g, (_, groupings)) in groups.iter().enumerate() {
-                for input in &inputs {
+                for input in inputs {
                     let (id, code) = input;
                     // The generator's id of the route, as Start's plugin hands
                     // it to the compile (`/__root` for the root route).
@@ -4529,6 +4740,7 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
             .join("tests/installed_splitter/compile.mjs");
         let mut child = std::process::Command::new("node")
             .arg(&driver)
+            .arg(root)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
@@ -4544,17 +4756,24 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
         let out = child.wait_with_output().expect("node output");
         assert!(
             out.status.success(),
-            "{} failed: {}",
+            "{} failed on {}: {}",
             driver.display(),
+            root.display(),
             out.status
         );
-        let results: Vec<serde_json::Value> =
+        let output: serde_json::Value =
             serde_json::from_slice(&out.stdout).expect("the driver's JSON");
+        let versions = &output["versions"];
+        let installed = |name: &str| versions[name].as_str().unwrap_or("?").to_string();
+        let results = output["results"].as_array().expect("the driver's results");
         assert_eq!(results.len(), jobs.len());
 
         let mut failures: Vec<String> = Vec::new();
         let mut checked = 0;
-        for (job, result) in jobs.iter().zip(&results) {
+        let mut divergences = 0;
+        let mut compiled_alone = 0;
+        let mut threw: HashSet<&str> = HashSet::new();
+        for (job, result) in jobs.iter().zip(results) {
             let (config_name, side, dev) = configs[job.config];
             let (group_name, groupings) = &groups[job.group];
             let (id, code) = job.input;
@@ -4565,13 +4784,25 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
                 is_route: true,
                 groupings: Some(groupings),
             };
+            let stem = id.rsplit_once('.').map_or(id.as_str(), |(stem, _)| stem);
             let reference = split_module(code, id, module);
             if let Some(error) = result.get("error").and_then(|e| e.as_str()) {
                 checked += 1;
                 match reference {
                     Err(_) => {}
+                    Ok(_) if package_throws_on(id) => {
+                        threw.insert(id);
+                        compiled_alone += 1;
+                        if let Err(e) = sound_without_the_package(code, id, module, groupings) {
+                            failures.push(format!(
+                                "{label}: the package throws ({error}), \
+                                 oj's output is unsound: {e}"
+                            ));
+                        }
+                    }
                     Ok(_) => failures.push(format!(
-                        "{label} (reference): the package throws, oj compiles\n--- package\n{error}"
+                        "{label} (reference): the package throws, oj compiles\n\
+                         --- package\n{error}"
                     )),
                 }
                 continue;
@@ -4592,17 +4823,22 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
                 (None, None) => {}
                 (Some(expected), Some(actual)) => {
                     if let Err(e) = exact(expected, actual, id) {
-                        failures.push(format!("{label} (reference): {e}"));
+                        if corpus_divergence(stem, "reference", expected, actual, id) {
+                            divergences += 1;
+                        } else {
+                            failures.push(format!("{label} (reference): {e}"));
+                        }
                     }
                 }
                 (None, Some(actual)) => failures.push(format!(
-                    "{label} (reference): the package leaves the module alone, oj changes it\n--- oj\n{actual}"
+                    "{label} (reference): the package leaves the module alone, oj changes it\n\
+                     --- oj\n{actual}"
                 )),
                 (Some(expected), None) => failures.push(format!(
-                    "{label} (reference): oj leaves the module alone, the package changes it\n--- package\n{expected}"
+                    "{label} (reference): oj leaves the module alone, the package changes it\n\
+                     --- package\n{expected}"
                 )),
             }
-            let stem = id.rsplit_once('.').map_or(id.as_str(), |(stem, _)| stem);
             for (ident, expected) in result["virtual"].as_object().unwrap() {
                 let expected = expected.as_str().unwrap();
                 let split = format!("{id}?{SPLIT_QUERY}={ident}");
@@ -4611,7 +4847,10 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
                     .unwrap_or_default();
                 checked += 1;
                 if let Err(e) = exact(expected, &actual, id) {
-                    if known_divergence(group_name, stem, ident, expected, &actual) {
+                    if known_divergence(group_name, stem, ident, expected, &actual)
+                        || corpus_divergence(stem, ident, expected, &actual, id)
+                    {
+                        divergences += 1;
                         continue;
                     }
                     failures.push(format!("{label}?{SPLIT_QUERY}={ident} (virtual): {e}"));
@@ -4624,29 +4863,133 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
                 (None, None) => {}
                 (Some(expected), Some(actual)) => {
                     if let Err(e) = exact(expected, &actual, id) {
-                        failures.push(format!("{label}?{SHARED_QUERY}=1 (shared): {e}"));
+                        if corpus_divergence(stem, "shared", expected, &actual, id) {
+                            divergences += 1;
+                        } else {
+                            failures.push(format!("{label}?{SHARED_QUERY}=1 (shared): {e}"));
+                        }
                     }
                 }
                 (None, Some(actual)) => failures.push(format!(
-                    "{label}?{SHARED_QUERY}=1 (shared): the package shares nothing, oj does\n--- oj\n{actual}"
+                    "{label}?{SHARED_QUERY}=1 (shared): the package shares nothing, oj does\n\
+                     --- oj\n{actual}"
                 )),
                 (Some(expected), None) => failures.push(format!(
-                    "{label}?{SHARED_QUERY}=1 (shared): oj shares nothing, the package does\n--- package\n{expected}"
+                    "{label}?{SHARED_QUERY}=1 (shared): oj shares nothing, the package does\n\
+                     --- package\n{expected}"
                 )),
             }
         }
-        eprintln!(
-            "{checked} outputs checked against the installed package over {} inputs, {} differ",
+        // A `.throws.` mark the package no longer earns is stale: the input
+        // is one to compare.
+        for (id, _) in inputs {
+            if package_throws_on(id) && !threw.contains(id.as_str()) {
+                failures.push(format!(
+                    "{id}: marked as a route file the package throws on, but the package \
+                     compiled it under every configuration"
+                ));
+            }
+        }
+        let summary = format!(
+            "@tanstack/router-plugin {} (react-start {}, start-plugin-core {}): {checked} outputs \
+             over {} inputs, {} differ, {divergences} listed divergences, {compiled_alone} \
+             compiles where the package throws",
+            installed("@tanstack/router-plugin"),
+            installed("@tanstack/react-start"),
+            installed("@tanstack/start-plugin-core"),
             inputs.len(),
             failures.len()
         );
+        let followed = !canary || inside_split_gate(&installed("@tanstack/router-plugin"));
+        if canary {
+            let gate = format!(
+                "the gate (1.{}.{SPLIT_GATE_FIRST_PATCH} through 1.{})",
+                SPLIT_GATE_MINORS.start(),
+                SPLIT_GATE_MINORS.end()
+            );
+            let verdict = if !followed {
+                format!(
+                    "outside {gate}: not followed; {} of {checked} differ",
+                    failures.len()
+                )
+            } else if failures.is_empty() {
+                format!("inside {gate}: same")
+            } else {
+                format!("inside {gate}: differs")
+            };
+            eprintln!("canary: {summary}: {verdict}");
+        } else {
+            eprintln!("{summary}");
+        }
         for f in &failures {
             eprintln!("\n==== {f}");
         }
+        if followed {
+            failures
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn the_splitter_matches_the_installed_package() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let repo = repo.canonicalize().unwrap_or(repo);
+        let required = std::env::var_os("OJ_REQUIRE_FIXTURES").is_some();
+        let pinned = repo.join("e2e/fixtures/start-config-package");
+        let installed = pinned.join("node_modules/@tanstack/router-plugin/package.json");
+        let node = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !installed.is_file() || !node {
+            let why = if node {
+                format!("no install at {}", installed.display())
+            } else {
+                "no node on PATH".to_string()
+            };
+            assert!(
+                !required,
+                "the installed splitter parity test cannot run: {why}"
+            );
+            eprintln!("skipped: {why} (npm ci --prefix e2e/fixtures/start-config-package)");
+            return;
+        }
+
+        // The inputs: the plugin's fixtures by their file name, the apps'
+        // route files by their path, the corpus by `corpus/<name>`.
+        let fixtures = fixtures_dir().join("code-splitter/test-files/react");
+        let mut inputs: Vec<(String, String)> = Vec::new();
+        let mut names: Vec<String> = std::fs::read_dir(&fixtures)
+            .expect("fixtures")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in &names {
+            inputs.push((
+                name.clone(),
+                std::fs::read_to_string(fixtures.join(name)).unwrap(),
+            ));
+        }
+        let fixture_count = inputs.len();
+        inputs.extend(app_route_files(&repo));
+        assert!(
+            inputs.len() > fixture_count,
+            "no app route files under {}",
+            repo.display()
+        );
+        inputs.extend(corpus_inputs());
+
+        let mut failures = installed_package_parity(&pinned, false, &inputs);
+        let pinned_failures = failures.len();
+        if let Some(canary) = canary_fixture() {
+            failures.extend(installed_package_parity(&canary, true, &inputs));
+        }
         assert!(
             failures.is_empty(),
-            "{} of {checked} outputs differ from the installed @tanstack/router-plugin",
-            failures.len()
+            "{pinned_failures} outputs differ from the installed @tanstack/router-plugin, {} \
+             from the canary's",
+            failures.len() - pinned_failures
         );
     }
 }
