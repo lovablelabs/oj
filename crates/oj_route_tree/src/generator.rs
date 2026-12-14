@@ -492,6 +492,7 @@ fn process_route_node_file(
     }
     match out.result {
         TransformResult::NoRouteExport => {
+            warnings.push(no_route_export_warning(&node.full_path, config));
             skipped.push(node.full_path.clone());
             Ok(false)
         }
@@ -539,6 +540,34 @@ fn extra_lines(line: &str, config: &Config) -> Result<Vec<Item>> {
 }
 
 /// `validateRouteParams`: a warning per param whose name is no identifier.
+/// The package's warning for a route file that exports no `Route`
+/// (generator.ts `processRouteNodeFile`): the file, the rename that would
+/// have it ignored and the pattern option, with the config's current values.
+fn no_route_export_warning(full_path: &str, config: &Config) -> String {
+    let (dir, name) = match full_path.rfind('/') {
+        Some(i) => (&full_path[..i], &full_path[i + 1..]),
+        None => ("", full_path),
+    };
+    let prefix = &config.route_file_ignore_prefix;
+    let suggested = if dir.is_empty() {
+        format!("{prefix}{name}")
+    } else {
+        format!("{dir}/{prefix}{name}")
+    };
+    let pattern = match &config.route_file_ignore_pattern {
+        Some(pattern) if !pattern.is_empty() => format!("\"{pattern}\""),
+        _ => "undefined".to_string(),
+    };
+    format!(
+        "Warning: Route file \"{full_path}\" does not export a Route. This file will not be \
+         included in the route tree.\n\nIf this file is not intended to be a route, you can \
+         exclude it using one of these options:\n  1. Rename the file to \"{suggested}\" \
+         (prefix with \"{prefix}\")\n  2. Use 'routeFileIgnorePattern' in your config to \
+         match this file\n\nCurrent configuration:\n  routeFileIgnorePrefix: \
+         \"{prefix}\"\n  routeFileIgnorePattern: {pattern}"
+    )
+}
+
 fn validate_route_params(route_path: &str, file_path: &str, warnings: &mut Vec<String>) {
     if !route_path.contains('$') {
         return;
@@ -1690,6 +1719,49 @@ mod tests {
         };
         assert!(path.ends_with("/about.tsx"));
         assert!(text.contains("createFileRoute('/about')"));
+    }
+
+    /// A route file that exports no Route is left out with the package's
+    /// warning: the file, the rename under the ignore prefix, the pattern
+    /// option, and the config's values of both.
+    #[test]
+    fn a_file_exporting_no_route_is_warned_about_as_the_package_warns() {
+        let (_dir, root) = app(&[
+            ("__root.tsx", ROOT),
+            ("index.tsx", &route("/", "")),
+            ("util.ts", "export const helper = 1\n"),
+        ]);
+        let output = run_app(&root, json!({})).unwrap();
+        let util = format!("{root}/src/routes/util.ts");
+        assert_eq!(output.skipped_no_route, vec![util.clone()]);
+        assert_eq!(
+            output.warnings,
+            vec![format!(
+                "Warning: Route file \"{util}\" does not export a Route. This file will not be \
+                 included in the route tree.\n\nIf this file is not intended to be a route, you \
+                 can exclude it using one of these options:\n  1. Rename the file to \
+                 \"{root}/src/routes/-util.ts\" (prefix with \"-\")\n  2. Use \
+                 'routeFileIgnorePattern' in your config to match this file\n\nCurrent \
+                 configuration:\n  routeFileIgnorePrefix: \"-\"\n  routeFileIgnorePattern: \
+                 undefined"
+            )]
+        );
+        let output = run_app(
+            &root,
+            json!({ "routeFileIgnorePrefix": "~", "routeFileIgnorePattern": "\\.test\\." }),
+        )
+        .unwrap();
+        let [warning] = output.warnings.as_slice() else {
+            panic!("{:?}", output.warnings);
+        };
+        assert!(
+            warning.contains(&format!(
+                "Rename the file to \"{root}/src/routes/~util.ts\" (prefix with \"~\")"
+            )) && warning.ends_with(
+                "routeFileIgnorePrefix: \"~\"\n  routeFileIgnorePattern: \"\\.test\\.\""
+            ),
+            "{warning}"
+        );
     }
 
     const START_FOOTER: &str = "import type { getRouter } from './router'\n\

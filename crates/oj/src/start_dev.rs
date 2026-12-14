@@ -3065,7 +3065,7 @@ const SERVER_FN_RESOLVER_SHAPE: &str = "providers:tss-serverfn-split;ids:sha256(
 
 /// What oj's own route tree generator writes (`oj_route_tree`), which the
 /// generate script's output is one with; bumped when either changes shape.
-const ROUTE_TREE_GENERATOR_SHAPE: &str = "oj_route_tree:router-generator-1.168";
+const ROUTE_TREE_GENERATOR_SHAPE: &str = "oj_route_tree:router-generator-1.167.41-1.168.0";
 
 fn codegen_store(
     root: &Path,
@@ -3386,9 +3386,11 @@ fn installed_router_generator_version(root: &Path) -> Option<String> {
 }
 
 /// The router-generator 1.x minors whose output oj's generator writes: the
-/// port follows the package from 1.167, and was checked against 1.168's
-/// output last. A later minor gets the package's generator until the port
-/// is checked against it: run the crate's parity fixtures
+/// port follows 1.167.41 (the copy at the router monorepo's v1.168.43 tag,
+/// whose fixtures the parity tests run) and 1.168.0, the one 1.168 release,
+/// which renames a helper of the full-path check and writes the same. A
+/// minor before or after gets the package's generator until the port is
+/// checked against it: run the crate's parity fixtures
 /// (`crates/oj_route_tree/tests/parity.rs`) over that version's checkout,
 /// port what changed, then raise the upper bound here and bump
 /// `ROUTE_TREE_GENERATOR_SHAPE`.
@@ -3561,14 +3563,24 @@ fn write_native_route_tree(
     }
     write(manifest, &output.manifest().to_string())?;
     write(client, &client_tree)?;
+    // The package's warnings (a route file that exports no Route among
+    // them, each with the file and the remedies), then the line that says
+    // the tree is generated, with the count of files left out; none of it
+    // under `disableLogging`, which silences the package's logger.
     for warning in native_route_tree_warnings(&output, config) {
         eprintln!("{warning}");
     }
+    if config.disable_logging {
+        return Ok(());
+    }
     let skipped = output.skipped_no_route.len();
     if skipped > 0 {
+        let routes_dir = Path::new(&config.routes_directory);
+        let routes_dir = routes_dir.strip_prefix(root).unwrap_or(routes_dir);
         eprintln!(
-            "{}: route tree generated ({skipped} file(s) under src/routes export no Route, skipped)",
-            oj_server::oj_brand()
+            "{}: route tree generated ({skipped} file(s) under {} export no Route, skipped)",
+            oj_server::oj_brand(),
+            routes_dir.display()
         );
     } else {
         eprintln!("{}: route tree generated", oj_server::oj_brand());

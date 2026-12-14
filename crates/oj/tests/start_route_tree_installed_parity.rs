@@ -544,16 +544,30 @@ fn ojs_generator_writes_what_the_installed_router_generator_writes() {
                     None => their_warnings.push(without_root(message, &job.package_root)),
                 }
             }
-            let mut our_skipped: Vec<String> = output
+            // oj's warnings go through the same split; the skipped list it
+            // keeps beside them names the same files.
+            let mut our_skipped: Vec<String> = Vec::new();
+            let mut our_warnings: Vec<String> = Vec::new();
+            for message in &output.warnings {
+                match no_route.captures(message) {
+                    Some(c) => our_skipped.push(without_root(&c[1], &job.oj_root)),
+                    None => our_warnings.push(without_root(message, &job.oj_root)),
+                }
+            }
+            let mut listed: Vec<String> = output
                 .skipped_no_route
                 .iter()
                 .map(|p| without_root(p, &job.oj_root))
                 .collect();
-            let our_warnings: Vec<String> = output
-                .warnings
-                .iter()
-                .map(|w| without_root(w, &job.oj_root))
-                .collect();
+            listed.sort();
+            let mut warned = our_skipped.clone();
+            warned.sort();
+            if listed != warned {
+                same = false;
+                failures.push(format!(
+                    "{id}: oj's skipped list and its warnings name different files:\n  list: {listed:?}\n  warned: {warned:?}"
+                ));
+            }
             their_skipped.sort();
             our_skipped.sort();
             if their_skipped != our_skipped {
