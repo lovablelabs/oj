@@ -568,8 +568,10 @@ struct ServerState {
     // A dep goes through plugin `load` only when its path matches one of these
     // (the plugins' own object-form load `filter.id` patterns).
     dep_load_res: Vec<plugins::HookFilter>,
-    // A relative or absolute import is offered to plugin `resolveId` before oj's
-    // resolver when it matches one of these (object-form resolveId `filter.id`).
+    // A relative or absolute import is offered to the plugins' `resolveId`,
+    // in Vite's order around oj's resolver (`pre` hooks before it, the rest
+    // when it finds nothing), when it matches one of these (object-form
+    // resolveId `filter.id`).
     resolve_id_res: Vec<plugins::HookFilter>,
     /// A plugin hooks `transformIndexHtml`: dev pages run the host's transform,
     /// its hooks interleaved with Vite's; otherwise oj's native one (dev_html).
@@ -640,6 +642,12 @@ impl ServerState {
     /// A function-form `load` on a `pre` plugin (lovable-tagger's) is offered
     /// every id, as under Vite.
     pub(crate) fn svg_may_be_componentized(&self, file: &Path) -> bool {
+        self.svg_id_may_be_componentized(&file.to_string_lossy())
+    }
+
+    /// [`Self::svg_may_be_componentized`] for a module id as the hooks'
+    /// filters see it: the file with its query (`/abs/icon.svg?react-component`).
+    pub(crate) fn svg_id_may_be_componentized(&self, id: &str) -> bool {
         if self.plugins_have_transform {
             return true;
         }
@@ -647,7 +655,7 @@ impl ServerState {
             && self
                 .plugins
                 .as_ref()
-                .is_some_and(|host| host.hook_wants_load_before_asset(&file.to_string_lossy()))
+                .is_some_and(|host| host.hook_wants_load_before_asset(id))
     }
 
     /// [`Self::svg_may_be_componentized`] for a served url (the importer's

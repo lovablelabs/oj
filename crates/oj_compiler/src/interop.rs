@@ -25,15 +25,45 @@ pub fn bare_import_specifiers(source: &str) -> Vec<String> {
     })
 }
 
-/// The relative and root-absolute specifiers this source may import
-/// (`./x`, `../x`, `/src/x`), scanned as [`bare_import_specifiers`] scans
-/// the bare ones: what a plugin's `resolveId` may claim ahead of the
-/// server's own resolution. Over-collection is harmless here too (the
-/// server asks the plugins, which decline).
-pub fn path_import_specifiers(source: &str) -> Vec<String> {
-    literal_specifiers(source, |spec| {
-        spec.starts_with('.') || spec.starts_with('/')
-    })
+/// The literal specifiers this source may import, read off the text in one
+/// pass (as [`bare_import_specifiers`] reads the bare ones): what the
+/// server asks the plugins' `resolveId` about ahead of a compile.
+/// Over-collection is harmless (the plugins decline).
+#[derive(Default)]
+pub struct ImportLiterals {
+    /// The bare specifiers (`react`, `virtual:x`), distinct, in order of
+    /// first appearance.
+    pub bare: Vec<String>,
+    /// The relative and root-absolute ones (`./x`, `../x`, `/src/x`), the same.
+    pub paths: Vec<String>,
+    /// Every specifier was read as written: no literal carries an escape,
+    /// whose value only the parser knows.
+    pub complete: bool,
+}
+
+pub fn import_literals(source: &str) -> ImportLiterals {
+    let mut out = ImportLiterals {
+        complete: true,
+        ..ImportLiterals::default()
+    };
+    each_import_literal(source, |found| {
+        match found {
+            Found::Literal(spec) if spec.starts_with('.') || spec.starts_with('/') => {
+                push_distinct(&mut out.paths, spec);
+            }
+            Found::Literal(spec) if !spec.is_empty() => push_distinct(&mut out.bare, spec),
+            Found::Literal(_) => {}
+            Found::Escaped => out.complete = false,
+        }
+        false
+    });
+    out
+}
+
+fn push_distinct(out: &mut Vec<String>, spec: &str) {
+    if !out.iter().any(|o| o == spec) {
+        out.push(spec.to_string());
+    }
 }
 
 /// The distinct literal specifiers of `source` that `keep` admits, in order
@@ -42,8 +72,8 @@ fn literal_specifiers(source: &str, keep: impl Fn(&str) -> bool) -> Vec<String> 
     let mut out: Vec<String> = Vec::new();
     each_import_literal(source, |found| {
         if let Found::Literal(spec) = found {
-            if keep(spec) && !out.iter().any(|o| o == spec) {
-                out.push(spec.to_string());
+            if keep(spec) {
+                push_distinct(&mut out, spec);
             }
         }
         false

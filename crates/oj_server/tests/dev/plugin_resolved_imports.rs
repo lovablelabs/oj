@@ -23,10 +23,10 @@ use regex::Regex;
 use crate::alias_order::ViteDev;
 use crate::{App, INDEX_HTML};
 
-/// The urls a served module imports (`from "..."` and `import("...")`), in
-/// order.
+/// The urls a served module imports (`from "..."`, `import "..."` and
+/// `import("...")`), in order.
 fn import_urls(js: &str) -> Vec<String> {
-    let re = Regex::new(r#"(?:from|import\()\s*"([^"]+)""#).unwrap();
+    let re = Regex::new(r#"(?:from|import\(?)\s*"([^"]+)""#).unwrap();
     re.captures_iter(js).map(|c| c[1].to_string()).collect()
 }
 
@@ -277,5 +277,156 @@ async fn the_urls_are_the_ones_vite_dev_writes() {
                 "{config}: {path} imports under oj and under vite"
             );
         }
+    }
+}
+
+/// Vite's import analysis rethrows a resolveId hook's error and fails the
+/// transform. oj's compile cannot ask again, so the import goes to the
+/// request-time url, whose response carries the error; the file's other
+/// imports of the kind are resolved there too, as before, and still load.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_that_throws_leaves_the_import_to_the_request_which_reports_it() {
+    let plugins = r#"export default [{
+  name: "thrower",
+  enforce: "pre",
+  resolveId: {
+    filter: { id: [/^\.\/boom$/, /^boom-bare$/, /^\.\/fine\.js$/] },
+    handler(source) {
+      if (source.startsWith("./fine")) return null;
+      throw new Error("kaboom in " + source);
+    },
+  },
+}];
+"#;
+    let app = App::new(&[
+        ("package.json", r#"{"name":"thrower","version":"1.0.0"}"#),
+        ("index.html", INDEX_HTML),
+        ("oj.plugins.mjs", plugins),
+        (
+            "src/main.js",
+            "import { fine } from \"./fine.js\";\nimport \"./boom\";\nimport \"boom-bare\";\nwindow.__fine = fine;\n",
+        ),
+        ("src/fine.js", "export const fine = \"FINE\";\n"),
+    ]);
+    let server = app.serve().await;
+    let main = server.text("/src/main.js").await;
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let request_time_url = |name: &str| {
+        let prefix = format!("/@id/{}?importer=", hex(name));
+        import_urls(&main)
+            .into_iter()
+            .find(|url| url.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("no request-time url for {name}:\n{main}"))
+    };
+    // The request resolves the declined import as before: a redirect to the
+    // file's own url.
+    let res = server.get(&request_time_url("./fine.js")).await;
+    assert_eq!(res.status, 307, "{main}\n{}", res.body);
+    let location = res.headers["location"].to_str().unwrap().to_string();
+    let fine = server.text(&location).await;
+    assert!(fine.contains("FINE"), "{location}\n{fine}");
+    for name in ["./boom", "boom-bare"] {
+        let url = request_time_url(name);
+        let res = server.get(&url).await;
+        assert_eq!(res.status, 500, "{name}: {url}\n{}", res.body);
+        assert!(
+            res.body.contains("kaboom in"),
+            "{name}: the response carries the hook's error:\n{}",
+            res.body
+        );
+    }
+}
+
+/// An answer naming a style or an asset is marked as oj marks its own
+/// resolution of the same file (`?import`, `?url`), as Vite's import
+/// analysis marks every import that is neither JS nor CSS `?import`
+/// whoever resolved it: the url the page imports is never the bare url an
+/// `<img src>` or `<link>` fetches.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_naming_a_style_or_an_asset_is_marked_as_an_own_import_is() {
+    let plugins = r#"import { dirname, resolve } from "node:path";
+
+export default [{
+  name: "brand",
+  enforce: "pre",
+  resolveId: {
+    filter: { id: /^\.\/brand\.(css|svg)$/ },
+    handler(source, importer) {
+      const real = source.endsWith(".css") ? "theme.css" : "logo.svg";
+      return resolve(dirname(importer), real);
+    },
+  },
+}];
+"#;
+    let app = App::new(&[
+        ("package.json", r#"{"name":"brand","version":"1.0.0"}"#),
+        ("index.html", INDEX_HTML),
+        ("oj.plugins.mjs", plugins),
+        (
+            "src/main.js",
+            "import \"./theme.css\";\nimport \"./brand.css\";\n\
+             import logo from \"./logo.svg\";\nimport brand from \"./brand.svg\";\n\
+             window.__logos = [logo, brand];\n",
+        ),
+        ("src/theme.css", "body { color: red }\n"),
+        (
+            "src/logo.svg",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n",
+        ),
+    ]);
+    let server = app.serve().await;
+    let main = server.text("/src/main.js").await;
+    let urls = import_urls(&main);
+    assert_eq!(urls.len(), 4, "{main}");
+    assert_eq!(urls[0], urls[1], "one url for the sheet:\n{main}");
+    assert_eq!(urls[2], urls[3], "one url for the svg:\n{main}");
+    assert!(
+        urls[1].contains('?'),
+        "the sheet's import is marked: {main}"
+    );
+    assert!(urls[3].contains('?'), "the svg's import is marked: {main}");
+}
+
+/// vite:resolve answers an import that is already a filesystem path (the
+/// form a transform injects), `/@fs/` or bare, so a hook after it never
+/// sees one; oj's resolver is that resolver here.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_absolute_filesystem_path_is_the_core_resolvers_not_a_later_hooks() {
+    let plugins = r#"export default [{
+  name: "never",
+  resolveId: {
+    filter: { id: /x\.js$/ },
+    handler() { return "\0virtual:never"; },
+  },
+  load(id) {
+    if (id === "\0virtual:never") return "export const x = 'WRONG';\n";
+  },
+}];
+"#;
+    let app = App::new(&[
+        ("package.json", r#"{"name":"abs","version":"1.0.0"}"#),
+        ("index.html", INDEX_HTML),
+        ("oj.plugins.mjs", plugins),
+        ("src/x.js", "export const x = \"RIGHT\";\n"),
+    ]);
+    let x = app.root.join("src/x.js");
+    app.write(&[(
+        "src/main.js",
+        &format!(
+            "import {{ x as a }} from \"{0}\";\nimport {{ x as b }} from \"/@fs{0}\";\nwindow.__x = [a, b];\n",
+            x.display()
+        ),
+    )]);
+    let server = app.serve().await;
+    let main = server.text("/src/main.js").await;
+    let urls = import_urls(&main);
+    assert_eq!(urls.len(), 2, "{main}");
+    for url in &urls {
+        assert!(
+            !url.contains("/@presolve/") && !url.contains("/@id/"),
+            "{main}"
+        );
+        let module = server.text(url).await;
+        assert!(module.contains("RIGHT"), "{url}\n{module}");
     }
 }
