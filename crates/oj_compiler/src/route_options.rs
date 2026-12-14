@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, BindingPattern, CallExpression, Declaration, Expression, ObjectExpression,
-    ObjectPropertyKind, PropertyKey, Statement, VariableDeclarator,
+    ObjectPropertyKind, PropertyKey, PropertyKind, Statement, VariableDeclarator,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -94,6 +94,11 @@ impl<'a> Visit<'a> for FileRouteProps {
                                 let ObjectPropertyKind::ObjectProperty(p) = prop else {
                                     return None;
                                 };
+                                // Babel's `isObjectProperty`: a method or an
+                                // accessor is an ObjectMethod, no prop.
+                                if p.method || p.kind != PropertyKind::Init {
+                                    return None;
+                                }
                                 match &p.key {
                                     _ if p.computed => None,
                                     PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
@@ -164,7 +169,7 @@ pub fn delete_route_options(code: &str, path: &str, deleted: &[&str]) -> Option<
 
 /// The spans to delete for `options`' `deleted` keys: each property with
 /// the comma after it (or, for the last one, the comma before it).
-fn deleted_property_spans(
+pub(crate) fn deleted_property_spans(
     options: &ObjectExpression<'_>,
     code: &str,
     deleted: &[&str],
@@ -175,6 +180,11 @@ fn deleted_property_spans(
         let ObjectPropertyKind::ObjectProperty(p) = prop else {
             continue;
         };
+        // t.isObjectProperty: a method or accessor form (`headers() {}`)
+        // is an ObjectMethod to Babel, never deleted.
+        if !crate::route_split::is_value_property(p) {
+            continue;
+        }
         // getObjectPropertyKeyName: a non-computed identifier or string key.
         let name = match &p.key {
             _ if p.computed => None,
@@ -380,9 +390,21 @@ mod tests {
         assert_eq!(only("{ \"server\": {} }"), Some(true));
         assert_eq!(only("{ server: {}, component: Page }"), Some(false));
         assert_eq!(only("{ component: Page }"), Some(false));
-        // Keys the generator does not count: computed ones and spreads.
+        // Keys the generator does not count: computed ones and spreads, and
+        // (Babel's `isObjectProperty`) methods and accessors.
         assert_eq!(only("{ [\"server\"]: {} }"), Some(false));
         assert_eq!(only("{ server: {}, ...rest }"), Some(true));
+        assert_eq!(only("{ server: {}, headers() { return {} } }"), Some(true));
+        assert_eq!(
+            only("{ server: {}, async loader({ params }) {} }"),
+            Some(true)
+        );
+        assert_eq!(
+            only("{ server: {}, get component() { return Page } }"),
+            Some(true)
+        );
+        assert_eq!(only("{ server: {}, set x(v) {} }"), Some(true));
+        assert_eq!(only("{ headers() { return {} } }"), Some(false));
         // Options that are not an object literal give no props.
         assert_eq!(only("options"), Some(false));
         let lazy = "export const Route = createLazyFileRoute(\"/x\")({ server: {} });\n";

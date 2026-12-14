@@ -70,6 +70,8 @@ pub(crate) struct EngineModuleLoader {
     /// [`crate::EngineConfig::code_cache_dir`]). Host-served modules are
     /// never cached: they are virtual and change within a session.
     pub code_cache: Option<Arc<FsCodeCache>>,
+    /// The packages oj stands in for on this engine (see [`crate::StandIns`]).
+    pub stand_ins: crate::StandIns,
 }
 
 impl EngineModuleLoader {
@@ -157,7 +159,11 @@ impl ModuleLoader for EngineModuleLoader {
         if let Some(code) = deno_path_util::url_to_file_path(&specifier)
             .ok()
             .and_then(|path| {
-                crate::stand_ins::source_for(&path.to_string_lossy(), crate::stand_ins::Format::Esm)
+                crate::stand_ins::source_for(
+                    &path.to_string_lossy(),
+                    crate::stand_ins::Format::Esm,
+                    &self.stand_ins,
+                )
             })
         {
             return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
@@ -283,6 +289,8 @@ impl ModuleLoader for EngineModuleLoader {
 pub(crate) struct EngineRequireLoader {
     pub cjs_tracker: CjsTrackerRc<DenoInNpmPackageChecker, Sys>,
     pub sys: Sys,
+    /// The packages oj stands in for on this engine (see [`crate::StandIns`]).
+    pub stand_ins: crate::StandIns,
 }
 
 impl NodeRequireLoader for EngineRequireLoader {
@@ -301,6 +309,7 @@ impl NodeRequireLoader for EngineRequireLoader {
         if let Some(code) = crate::stand_ins::source_for(
             &path.to_string_lossy(),
             crate::stand_ins::Format::CommonJs,
+            &self.stand_ins,
         ) {
             return Ok(code.into());
         }

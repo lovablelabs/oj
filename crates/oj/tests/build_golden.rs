@@ -263,6 +263,67 @@ fn server_known_gaps(case: &str, mut tree: BTreeMap<String, Vec<u8>>) -> BTreeMa
     tree
 }
 
+/// Cases built in development mode, where React's dev transform writes each
+/// element's line and column into the code (`jsxDEV`'s source). Under Vite
+/// a route the splitter compiled carries the lines of the splitter's
+/// reprint (Babel's generator prints the route again, every statement on a
+/// line of its own); oj's splitter rewrites the route's text in place, so
+/// its chunks carry the route file's own lines. The positions are compared
+/// by presence: `lineNumber:N,columnNumber:N`.
+const DEV_SOURCE_POSITIONS: &[&str] = &["start-dev-env", "start-dev-mode-build"];
+
+/// `tree` with every `jsxDEV` source position of a [`DEV_SOURCE_POSITIONS`]
+/// case's scripts masked.
+fn dev_source_positions(
+    case: &str,
+    mut tree: BTreeMap<String, Vec<u8>>,
+) -> BTreeMap<String, Vec<u8>> {
+    if !DEV_SOURCE_POSITIONS.contains(&case) {
+        return tree;
+    }
+    for (path, bytes) in tree.iter_mut() {
+        if path.ends_with(".js") {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                *bytes = mask_source_positions(text).into_bytes();
+            }
+        }
+    }
+    tree
+}
+
+/// `lineNumber:12,columnNumber:7` → `lineNumber:N,columnNumber:N`.
+fn mask_source_positions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("lineNumber:") {
+        let (head, tail) = rest.split_at(at + "lineNumber:".len());
+        out.push_str(head);
+        let line = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+        match line.strip_prefix(",columnNumber:") {
+            Some(after) if line.len() < tail.len() => {
+                let column = after.trim_start_matches(|c: char| c.is_ascii_digit());
+                if column.len() < after.len() {
+                    out.push_str("N,columnNumber:N");
+                    rest = column;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[test]
+fn masks_jsx_dev_source_positions() {
+    assert_eq!(
+        mask_source_positions("a({fileName:f,lineNumber:12,columnNumber:7},this);lineNumber:x;lineNumber:3,columnNumber:"),
+        "a({fileName:f,lineNumber:N,columnNumber:N},this);lineNumber:x;lineNumber:3,columnNumber:"
+    );
+}
+
 /// `tree` with every source map's content replaced by a marker, for the
 /// [`MAPS_BY_PRESENCE`] cases.
 fn maps_by_presence(case: &str, mut tree: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
@@ -810,7 +871,10 @@ fn check(case: &str) {
         case,
         tree(&expected_dir, Path::new("/nonexistent-golden-root")),
     );
-    let mut expected = server_known_gaps(case, maps_by_presence(case, expected_full.clone()));
+    let mut expected = dev_source_positions(
+        case,
+        server_known_gaps(case, maps_by_presence(case, expected_full.clone())),
+    );
     expected.remove("VITE_VERSION");
     check_prerendered_pages(case, "the recording", &expected);
     let overlay = tempfile::tempdir().unwrap();
@@ -825,7 +889,10 @@ fn check(case: &str) {
     }
     run(&mut oj);
     let actual_full = scoped(case, tree(&root.join("dist"), &root));
-    let actual = server_known_gaps(case, maps_by_presence(case, actual_full.clone()));
+    let actual = dev_source_positions(
+        case,
+        server_known_gaps(case, maps_by_presence(case, actual_full.clone())),
+    );
     check_prerendered_pages(case, "oj's build", &actual);
 
     let mut report = String::new();

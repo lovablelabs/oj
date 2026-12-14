@@ -225,6 +225,16 @@ pub(crate) async fn ensure_module_as(
         }
         None => (source, None),
     };
+    // Start's compiler (`tanstack-start-core::server-fn:client`, an
+    // `enforce: 'pre'` plugin ahead of the app's own) on a module the browser
+    // imports by its source path, outside oj's client bundle, where no host
+    // runs Start's plugins: the app's modules and the packages' alike (Start's
+    // own client code keeps its server side behind `createIsomorphicFn`).
+    let source = if state.start_native_compile && !is_stylesheet {
+        start_client_compile(&state.root, file, source)?
+    } else {
+        source
+    };
     // The StyleX plugin is `enforce: 'pre'`: it compiles the module's own
     // source, ahead of the app's transforms and oj's CJS-interop rewrite (off
     // the async workers: a large module's compile is real work).
@@ -841,6 +851,55 @@ pub(crate) async fn plugin_transform(
     plugin_transform_phase(state, file, transform_id, source, is_dep, None).await
 }
 
+/// TanStack Start's client compile of a script module served by its source
+/// path, as the client bundle's `StartCodePlugin` (crates/oj) compiles it
+/// and as Start's own plugin would on the host: the environment functions
+/// (`createIsomorphicFn`, `createServerOnlyFn`, `createClientOnlyFn`,
+/// `createMiddleware`) for the client in any module, its packages included
+/// (Start's own `getStartOptions` reaches `node:async_hooks` on its server
+/// side alone), and in app code each server function's handler
+/// replaced by its RPC stub under oj's id (the dev resolver answers both
+/// oj's ids and Start's). Both rewrites keep the module's lines, so the
+/// compile's own map still holds. A module naming neither factory is
+/// returned as it came.
+fn start_client_compile(root: &Path, file: &Path, source: String) -> Result<String, String> {
+    let path = file.to_string_lossy().replace('\\', "/");
+    let script = Path::new(&path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            matches!(
+                e,
+                "js" | "jsx" | "ts" | "tsx" | "mjs" | "mts" | "cjs" | "cts"
+            )
+        });
+    if !script {
+        return Ok(source);
+    }
+    let mut code = source;
+    if oj_compiler::env_fns::has_factory_name(&code) {
+        if let Some(out) =
+            oj_compiler::env_fns::rewrite_env_fns(&code, &path, oj_compiler::env_fns::Env::Client)
+                .map_err(|e| format!("{path}: {e}"))?
+        {
+            code = out;
+        }
+    }
+    if !path.contains("/node_modules/") && oj_compiler::server_fns::may_declare(&code) {
+        let rel = file
+            .strip_prefix(root)
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path.clone());
+        let modules = oj_compiler::server_fns::FsModules::new(root);
+        if let Some(out) = oj_compiler::server_fns::rewrite_client(&code, &rel, &modules)
+            .map_err(|e| format!("{path}: {e}"))?
+        {
+            code = out;
+        }
+    }
+    Ok(code)
+}
+
 /// [`plugin_transform`] for one slot of a stylesheet's chain (`"pre"`,
 /// `"normal"` or `"post"`, around Vite's core CSS plugins), or the whole
 /// chain without one.
@@ -1036,9 +1095,12 @@ pub(crate) fn rewrite_sheet_urls(
     let resolve = state.css_resolve.as_ref();
     let alias = |spec: &str| resolve.alias_spec(spec);
     // The css url resolver probes no extensions (`extensions: []`): a file
-    // with another extension than the url's is not what it names.
-    let package = |dir: &Path, spec: &str| {
-        let file = state.resolver.resolve(dir, spec).ok()?;
+    // with another extension than the url's is not what it names. The sheet
+    // is the importer, as Vite's css plugin resolves a url with the sheet's
+    // id: tsconfig `paths` judge it as they judge one (vite-tsconfig-paths
+    // maps nothing for a `.css` importer).
+    let package = |_dir: &Path, spec: &str| {
+        let file = state.resolver.resolve_from(sheet, spec).ok()?;
         (file.extension() == Path::new(spec).extension()).then_some(file)
     };
     crate::css_urls::CssUrls {

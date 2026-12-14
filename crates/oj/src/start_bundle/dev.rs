@@ -88,6 +88,11 @@ pub(crate) struct DevBundler {
     host_failed: std::sync::atomic::AtomicBool,
     /// Bumped by every batch that touched a style input.
     style_epoch: std::sync::atomic::AtomicU64,
+    /// Bumped by every batch that touched a `tsconfig.json`: the imports a
+    /// session resolved may name other files now (Vite's
+    /// `reloadOnTsconfigChange` drops every module graph), so the next run
+    /// resolves them all again on a fresh engine.
+    resolve_epoch: std::sync::atomic::AtomicU64,
     /// Pages that announced their runtime id, with their open sockets.
     clients: Mutex<PageSockets>,
     /// Whether an engine ever ran in this dev server: until one does, the
@@ -157,6 +162,7 @@ impl DevBundler {
             hot_enabled: std::sync::atomic::AtomicBool::new(hot_enabled),
             host_failed: std::sync::atomic::AtomicBool::new(false),
             style_epoch: std::sync::atomic::AtomicU64::new(0),
+            resolve_epoch: std::sync::atomic::AtomicU64::new(0),
             clients: Mutex::new(PageSockets::default()),
             engine_started: std::sync::atomic::AtomicBool::new(false),
             engine_reload: std::sync::atomic::AtomicU8::new(ENGINE_RELOAD_NONE),
@@ -335,12 +341,21 @@ impl DevBundler {
         self.style_epoch.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// A watch batch's changed paths: any style input moves the style epoch.
+    pub(crate) fn resolve_epoch(&self) -> u64 {
+        self.resolve_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A watch batch's changed paths: any style input moves the style epoch,
+    /// a `tsconfig.json` the resolution epoch.
     pub(crate) fn note_changes(&self, paths: &[PathBuf]) {
         // Any edit can change a sheet (Tailwind reads the sources).
         self.styles.dev_sheets_stale();
         if paths.iter().any(|p| crate::start_dev::is_style_input(p)) {
             self.style_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if paths.iter().any(|p| crate::start_dev::is_tsconfig_json(p)) {
+            self.resolve_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -837,6 +852,18 @@ impl DevBundler {
     /// The client environment's plugin host, spawned here when no bundle ran
     /// yet (one restored from cache): a page's `<link>` still goes through
     /// the client plugins.
+    /// The facts the bundle reads off its host, or off the config oj read
+    /// when it runs on none.
+    fn facts_of<'a>(
+        &self,
+        host: Option<&'a BundleHost>,
+    ) -> std::borrow::Cow<'a, super::facts::Facts> {
+        match host {
+            Some(h) => std::borrow::Cow::Borrowed(&h.facts),
+            None => std::borrow::Cow::Owned(super::facts::Facts::native(&self.start.config)),
+        }
+    }
+
     pub(crate) async fn plugin_host(&self) -> Option<Arc<oj_server::plugins::PluginHost>> {
         self.host()
             .await
@@ -954,7 +981,7 @@ impl DevBundler {
     pub(crate) async fn restart_due(&self) -> bool {
         // Read and let go of: a run that starts meanwhile is not kept
         // waiting for the plugin host below.
-        let (epoch, compiled, host_engine_then) = {
+        let (epoch, compiled, resolved, host_engine_then) = {
             let Ok(session) = self.session.try_lock() else {
                 return false;
             };
@@ -966,13 +993,14 @@ impl DevBundler {
                 live.styles
                     .compiled_sheets
                     .load(std::sync::atomic::Ordering::SeqCst),
+                live.resolve_epoch,
                 live.host_engine,
             )
         };
         let Ok(host) = self.host().await else {
             return false;
         };
-        let hot = self.hot_bundle() && host.is_none_or(|h| h.facts.server_hmr);
+        let hot = self.hot_bundle() && self.facts_of(host).server_hmr;
         let host_engine = match host {
             // A host found dead is respawned by the run, not by this
             // question, and its engine is then another.
@@ -983,6 +1011,7 @@ impl DevBundler {
         session_stale(
             hot,
             epoch != self.style_epoch() && compiled,
+            resolved != self.resolve_epoch(),
             host_engine_then,
             host_engine,
         )
@@ -1000,8 +1029,10 @@ impl DevBundler {
         // client (`NODE_ENV=production oj dev`) or `server.hmr: false`, nor
         // under the editor's full-reload HMR gate (every edit reloads there,
         // so pages never take a patch). A granular gate stays hot.
-        let hot = self.hot_bundle() && host.is_none_or(|h| h.facts.server_hmr);
+        let facts = self.facts_of(host);
+        let hot = self.hot_bundle() && facts.server_hmr;
         let epoch = self.style_epoch();
+        let resolved = self.resolve_epoch();
         // A style input moved: CSS modules and preprocessor sheets the
         // engine compiled predate the epoch, and a partial is no module of
         // its graph at all. A fresh engine compiles them anew. One that
@@ -1019,7 +1050,7 @@ impl DevBundler {
         };
         let stale = session
             .as_ref()
-            .is_some_and(|s| s.stale(hot, epoch, host_engine));
+            .is_some_and(|s| s.stale(hot, epoch, resolved, host_engine));
         if stale {
             if let Some(old) = session.take() {
                 old.close(&self.engine).await;
@@ -1080,9 +1111,7 @@ impl DevBundler {
                 &start.root,
                 &start.rolldown,
                 runtime,
-                host.map_or(Some(&serde_json::Value::Null), |h| {
-                    h.facts.server_watch.as_ref()
-                }),
+                facts.server_watch.as_ref(),
                 epoch,
                 Arc::clone(&self.hot),
                 declared,
@@ -1100,6 +1129,7 @@ impl DevBundler {
             self.owe_engine_reload(refresh, restart);
             let mut live = live;
             live.host_engine = host_engine;
+            live.resolve_epoch = resolved;
             *session = Some(live);
         }
         let live = session.as_ref().expect("a live session");
@@ -1189,11 +1219,12 @@ impl DevBundler {
     /// refresh transform and the wrapper (see `refresh`).
     fn parts(&self, host: Option<&BundleHost>, hot: bool) -> Result<SessionParts, BundleError> {
         let start = &self.start;
+        let facts = self.facts_of(host);
         let emit = Arc::new(EmitState::new(start.root.clone()));
         let css_urls = Arc::new(Mutex::new(super::assets::LinkedSheets::default()));
         let glob_scopes = Arc::new(Mutex::new(Vec::new()));
         let styles = Arc::new(DevStyleState::default());
-        let refresh = hot && host.is_some_and(|h| h.facts.react_refresh);
+        let refresh = hot && facts.react_refresh;
         let entry = start.cache.join("client-entry.tsx");
         // First, so each module's file is noted before anything reads it; a
         // bundle that starts over loads every module again.
@@ -1219,18 +1250,25 @@ impl DevBundler {
         plugins.push(Pluginable::new_shared(
             super::route_tree::ClientRouteTree::new(start),
         ));
+        if !facts.alias.is_empty() {
+            plugins.push(Pluginable::new_shared(AppAliasPlugin {
+                entries: facts.alias.clone(),
+            }));
+        }
+        // Start's import protection: the dev host's, else the dev server's
+        // own for a bundle on no host. Its virtual modules name the chunks
+        // they head (see `chunk_file_names`).
+        let mut chunk_filenames = None;
+        if let Some(ip) = host
+            .and_then(|h| h.host.import_protection())
+            .or_else(|| start.import_protection.clone())
+        {
+            plugins.push(Pluginable::new_shared(
+                super::import_protection::ImportProtectionPlugin(ip),
+            ));
+            chunk_filenames = Some(super::import_protection::chunk_file_names());
+        }
         if let Some(h) = host {
-            if !h.facts.alias.is_empty() {
-                plugins.push(Pluginable::new_shared(AppAliasPlugin {
-                    entries: h.facts.alias.clone(),
-                }));
-            }
-
-            if let Some(ip) = h.host.import_protection() {
-                plugins.push(Pluginable::new_shared(
-                    super::import_protection::ImportProtectionPlugin(ip),
-                ));
-            }
             let host_plugin = StartHostPlugin::new(
                 Arc::clone(&h.host),
                 h.ctx.clone(),
@@ -1260,9 +1298,10 @@ impl DevBundler {
             plugins.push(Pluginable::new_shared(
                 host_plugin.compiling(
                     StartCodePlugin::new(&start.root, CodeTarget::Client)
-                        .with_route_tree(start.route_tree())
-                        .with_alias(h.facts.alias.clone())
-                        .routes_split_in_host(true),
+                        .with_route_tree(start.route_tree(), start.route_import_extensions())
+                        .with_groupings(start.split_groupings())
+                        .routes_split_in_host(start.routes_split_in_host())
+                        .with_alias(h.facts.alias.clone()),
                 ),
             ));
         }
@@ -1272,7 +1311,9 @@ impl DevBundler {
         if matches!(
             oj_server::tsconfig_paths(&start.config),
             oj_resolver::TsconfigPaths::Plugin
+                | oj_resolver::TsconfigPaths::PluginStandIn
                 | oj_resolver::TsconfigPaths::PluginNative
+                | oj_resolver::TsconfigPaths::PluginStandInNative
                 | oj_resolver::TsconfigPaths::Neither
         ) {
             plugins.push(Pluginable::new_shared(
@@ -1288,8 +1329,11 @@ impl DevBundler {
         ));
         plugins.push(Pluginable::new_shared(
             StartCodePlugin::new(&start.root, CodeTarget::Client)
-                .with_route_tree(start.route_tree())
-                .with_alias(host.map(|h| h.facts.alias.clone()).unwrap_or_default())
+                .with_route_tree(start.route_tree(), start.route_import_extensions())
+                .with_groupings(start.split_groupings())
+                // On no host there is no splitter but oj's.
+                .routes_split_in_host(host.is_some() && start.routes_split_in_host())
+                .with_alias(facts.alias.clone())
                 .compiled_in_host(host.is_some())
                 .recording_globs(Arc::clone(&glob_scopes)),
         ));
@@ -1363,6 +1407,7 @@ impl DevBundler {
             }),
             format: Some(OutputFormat::Esm),
             banner: Some(self.client_banner(hot)),
+            chunk_filenames,
             code_splitting: policy.as_ref().and_then(|p| p.code_splitting.clone()),
             preserve_entry_signatures: Some(
                 policy
@@ -1488,8 +1533,8 @@ enum Told {
 
 impl HotSession {
     /// [`session_stale`] of this session, against the bundle as it is now:
-    /// hot or not, its style epoch, the plugin host's engine.
-    fn stale(&self, hot: bool, epoch: u64, host_engine: u64) -> bool {
+    /// hot or not, its style and resolution epochs, the plugin host's engine.
+    fn stale(&self, hot: bool, epoch: u64, resolved: u64, host_engine: u64) -> bool {
         session_stale(
             hot,
             self.epoch != epoch
@@ -1497,6 +1542,7 @@ impl HotSession {
                     .styles
                     .compiled_sheets
                     .load(std::sync::atomic::Ordering::SeqCst),
+            self.resolve_epoch != resolved,
             self.host_engine,
             host_engine,
         )
@@ -1560,10 +1606,17 @@ impl rolldown_plugin::Plugin for ResendModules {
 }
 
 /// Whether a hot session is done for: the bundle is no longer hot, a style
-/// input moved under sheets the session compiled, or the plugin host's
-/// engine is another than the one the session's hooks ran on.
-fn session_stale(hot: bool, styles_moved: bool, engine_then: u64, engine_now: u64) -> bool {
-    !hot || styles_moved || engine_then != engine_now
+/// input moved under sheets the session compiled, a `tsconfig.json` moved
+/// under the imports it resolved, or the plugin host's engine is another
+/// than the one the session's hooks ran on.
+fn session_stale(
+    hot: bool,
+    styles_moved: bool,
+    resolution_moved: bool,
+    engine_then: u64,
+    engine_now: u64,
+) -> bool {
+    !hot || styles_moved || resolution_moved || engine_then != engine_now
 }
 
 /// The app's client externals as a predicate over specifiers: strings,
@@ -1904,14 +1957,24 @@ pub(crate) mod tests {
     // respawn is whole again.
     #[test]
     fn a_hot_session_ends_with_the_engine_its_hooks_ran_on() {
-        assert!(!super::session_stale(true, false, 2, 2));
-        assert!(super::session_stale(true, false, 2, 3), "respawned");
+        assert!(!super::session_stale(true, false, false, 2, 2));
+        assert!(super::session_stale(true, false, false, 2, 3), "respawned");
         assert!(
-            super::session_stale(true, true, 2, 2),
+            super::session_stale(true, true, false, 2, 2),
             "a style input moved"
         );
-        assert!(super::session_stale(false, false, 2, 2), "no longer hot");
-        assert!(!super::session_stale(true, false, 0, 0), "no plugin host");
+        assert!(
+            super::session_stale(true, false, true, 2, 2),
+            "a tsconfig.json moved: the imports resolve again"
+        );
+        assert!(
+            super::session_stale(false, false, false, 2, 2),
+            "no longer hot"
+        );
+        assert!(
+            !super::session_stale(true, false, false, 0, 0),
+            "no plugin host"
+        );
     }
 
     use super::*;
@@ -2049,6 +2112,7 @@ pub(crate) mod tests {
             base: "/".into(),
             stylex: None,
             source_tags: None,
+            import_protection: None,
             rolldown: test_runtime(),
         }
     }

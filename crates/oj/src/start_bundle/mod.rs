@@ -60,6 +60,12 @@ pub(crate) struct StartConfig {
     /// Tag every JSX element of an app module with its source in the dev
     /// client bundle (see `oj_compiler::source_tags`).
     pub source_tags: Option<std::sync::Arc<oj_compiler::source_tags::SourceTags>>,
+    /// Start's import protection where a dev server checks the imports
+    /// itself (`oj_server::import_protection`): what a dev bundle on no
+    /// plugin host checks with, the same object as the server render's (one
+    /// on the dev server's host shares the host's). None for a build, whose
+    /// host runs Start's plugin.
+    pub import_protection: Option<std::sync::Arc<oj_server::import_protection::ImportProtection>>,
     /// The runtime the bundles run on (see `oj_server::rolldown_runtime`).
     pub rolldown: tokio::runtime::Handle,
 }
@@ -126,6 +132,32 @@ impl StartConfig {
     /// `router.generatedRouteTree`; see `oj_config::start_route_tree`).
     pub fn route_tree(&self) -> PathBuf {
         oj_config::start_route_tree(&self.config, &self.root)
+    }
+
+    /// How the generated tree spells a route file's import
+    /// (`tanstackStart({ router: { addExtensions } })`): what tells the
+    /// splitter a file is a route (`route_tree::RouteFiles`).
+    pub fn route_import_extensions(&self) -> oj_route_tree::AddExtensions {
+        route_tree::configured_add_extensions(&self.config)
+    }
+
+    /// The route splitter's configured groupings
+    /// (`tanstackStart({ router: { codeSplittingOptions: { defaultBehavior } } })`),
+    /// None for its default.
+    pub fn split_groupings(&self) -> Option<oj_compiler::route_split::Groupings> {
+        route_tree::configured_groupings(&self.config)
+    }
+
+    /// Whether the routes are split by Start's own splitter plugins on the
+    /// plugin host rather than by oj's: the config sets a splitter option
+    /// only they run (`codeSplittingOptions.splitBehavior`, a function, or
+    /// `compilerPlugins`), or the installed router-plugin is one oj's
+    /// splitter does not follow (`oj_server::plugins::start_routes_split_in_host`).
+    /// A host told so keeps those plugins and the router generator in
+    /// (plugin-host.mjs `startLeavesOut`); a bundle on no host splits with
+    /// oj's whatever this says.
+    pub fn routes_split_in_host(&self) -> bool {
+        oj_server::plugins::start_routes_split_in_host(&self.root, &self.config).is_some()
     }
 
     /// The app's own Start server entry (`tanstackStart({ server: { entry } })`),
@@ -713,6 +745,12 @@ pub(crate) const SERVER_FN_BASE: &str = "/_serverFn/";
 /// The client's route tree generate.mjs writes in the cache dir (see
 /// [`route_tree::ClientRouteTree`]).
 pub(crate) const CLIENT_ROUTE_TREE: &str = "route-tree.client.js";
+
+/// The routes manifest generate.mjs writes beside it: what Start's generator
+/// plugins leave on `globalThis` for its build plugins (the start-manifest
+/// plugin's `TSS_ROUTES_MANIFEST`, the prerender's `TSS_PRERENDABLE_PATHS`),
+/// which a build's plugin host sets from the file.
+pub(crate) const ROUTES_MANIFEST: &str = "routes-manifest.json";
 
 /// What the route generator said about the app's routes, while no
 /// generation of this dev server has made a tree of them: the client bundle

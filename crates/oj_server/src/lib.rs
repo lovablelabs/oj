@@ -341,6 +341,13 @@ pub fn is_tanstack_start_app(root: &Path) -> bool {
 
 type Defines = Vec<(String, String)>;
 
+/// The define under which Start's server render links its dev styles; see
+/// where a dev server folds its defines.
+const START_DEV_STYLES_DEFINES: [&str; 2] = [
+    "process.env.TSS_DEV_SSR_STYLES_ENABLED",
+    "import.meta.env.TSS_DEV_SSR_STYLES_ENABLED",
+];
+
 pub struct DevServer {
     pub root: PathBuf,
     pub port: Option<u16>,
@@ -495,6 +502,11 @@ struct ServerState {
     jsx: oj_compiler::JsxConfig,
     /// The config's `@stylexjs/unplugin`, run natively (see [`stylex`]).
     stylex: Option<Arc<oj_stylex::plugin::StylexPlugin>>,
+    /// A TanStack Start app whose plugin host runs none of Start's plugins
+    /// (it stands in for the package, or there is no host): Start's client
+    /// compile on a module served by its source path is oj's
+    /// (`start_client_compile`).
+    start_native_compile: bool,
     /// The last processed dev stylesheet and what it was built from.
     stylex_css: Mutex<Option<(stylex::SheetStamp, String)>>,
     /// The `import.meta.env` / `define` replacements every dev compile applies.
@@ -1325,6 +1337,8 @@ fn plugin_host_payload(
     format: PluginsFormat,
     is_start: bool,
     native_import_protection: bool,
+    start_plugin_stand_in: bool,
+    start_plugin_core: Option<&str>,
 ) -> String {
     let mut cfg = serde_json::json!({
         "config": {
@@ -1357,6 +1371,22 @@ fn plugin_host_payload(
         // oj checks Start's imports itself, so the host leaves Start's import
         // protection plugins out.
         "ojNativeImportProtection": native_import_protection,
+        // The host stands in for the Start plugin package (see
+        // `spawn_plugin_host`): a run it takes over gets the package's
+        // instances swapped for the stand-in's.
+        "ojStartPluginStandIn": start_plugin_stand_in,
+        // The installed `@tanstack/start-plugin-core`'s version while the
+        // host stands in: the stand-in's config hook follows the version
+        // where the package's own differ (oj_js
+        // stand_ins/tanstack-start-plugin.js `crawlRoot`).
+        "ojStartPluginCore": start_plugin_core,
+        // A Start config setting a splitter option only Start's own code
+        // splitter runs (`splitBehavior`, `compilerPlugins`), or an installed
+        // router-plugin whose splitter oj's does not follow
+        // (`plugins::start_routes_split_in_host`): the host keeps its
+        // splitter plugins and the router generator in, as before oj split
+        // routes itself.
+        "ojRoutesSplitInHost": is_start && plugins::start_routes_split_in_host(root, config).is_some(),
         // `--debug boot`: the host's own `[oj-phase]` lines.
         "bootPhases": oj_env::get().knobs.boot_phases,
         // What the command line set (`--port`, `--host`): Vite's CLI puts these in
@@ -1383,9 +1413,13 @@ async fn spawn_plugin_host(
     prewarm: Option<plugins::HostPrewarm>,
     keep_for_proxy: bool,
     is_start: bool,
+    start_plugin_stand_in: bool,
     boot_preseed: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> anyhow::Result<Option<Arc<PluginHost>>> {
     let label = &file.label;
+    if start_plugin_stand_in {
+        boot_phase("plugin host stands in for the Start plugin package");
+    }
     // Vite's createServer creates and inits every environment before its
     // configureServer hooks run, the ssr one included: the host's own init
     // opens the ssr container (the framework plugins oj reimplements left out
@@ -1398,6 +1432,7 @@ async fn spawn_plugin_host(
         prewarm,
         &[("ssr", is_start)],
         boot_preseed,
+        start_plugin_stand_in,
     )
     .await;
     // A config whose plugins cannot load fails the boot, as it fails Vite's
@@ -1623,8 +1658,11 @@ pub fn tsconfig_paths(config: &oj_config::OjConfig) -> oj_resolver::TsconfigPath
     let resolve = config.resolve.as_ref();
     let plugin = resolve.and_then(|r| r.tsconfig_paths_plugin) == Some(true);
     let native = resolve.and_then(|r| r.tsconfig_paths) == Some(true);
+    let stand_in = resolve.and_then(|r| r.tsconfig_paths_stand_in) == Some(true);
     match (plugin, native) {
+        (true, true) if stand_in => oj_resolver::TsconfigPaths::PluginStandInNative,
         (true, true) => oj_resolver::TsconfigPaths::PluginNative,
+        (true, false) if stand_in => oj_resolver::TsconfigPaths::PluginStandIn,
         (true, false) => oj_resolver::TsconfigPaths::Plugin,
         (false, true) => oj_resolver::TsconfigPaths::Native,
         (false, false) => oj_resolver::TsconfigPaths::Neither,
@@ -1638,6 +1676,32 @@ pub fn tsconfig_file(config: &oj_config::OjConfig) -> Option<PathBuf> {
         .as_ref()
         .and_then(|r| r.tsconfig_file.as_deref())
         .map(PathBuf::from)
+}
+
+/// vite-tsconfig-paths' `projects` option, as the config lists it, each
+/// relative to the root (for oj standing in for the plugin).
+pub fn tsconfig_projects(config: &oj_config::OjConfig) -> Option<Vec<PathBuf>> {
+    config
+        .resolve
+        .as_ref()
+        .and_then(|r| r.tsconfig_paths_projects.as_ref())
+        .map(|projects| projects.iter().map(PathBuf::from).collect())
+}
+
+/// One line per config file oj standing in for vite-tsconfig-paths dropped,
+/// in the plugin's words (it logs a tsconfig tsconfck cannot parse and goes
+/// on without it). Nothing where no stand-in runs. Called where the
+/// stand-in reads the files: at each resolver's construction and after a
+/// config change drops what it read; the resolvers of a root share one
+/// discovery, and each of its failures is printed once.
+pub fn report_tsconfig_errors(resolver: &OjResolver) {
+    for error in resolver.unreported_tsconfig_errors() {
+        eprintln!(
+            "[tsconfig-paths] An error occurred while parsing \"{}\": {}",
+            error.file.display(),
+            error.cause
+        );
+    }
 }
 
 /// The client environment's resolver, as the dev server builds it.
@@ -1654,6 +1718,7 @@ pub fn client_resolver(root: &Path, config: &oj_config::OjConfig) -> OjResolver 
             server: false,
             tsconfig_paths: tsconfig_paths(config),
             tsconfig_file: tsconfig_file(config),
+            tsconfig_projects: tsconfig_projects(config),
         },
     )
 }
@@ -1702,6 +1767,7 @@ pub(crate) fn environment_resolver(
             server,
             tsconfig_paths: tsconfig_paths(config),
             tsconfig_file: tsconfig_file(config),
+            tsconfig_projects: tsconfig_projects(config),
         },
     )
 }
@@ -1731,6 +1797,7 @@ pub fn ssr_resolver(root: &Path, config: &oj_config::OjConfig) -> OjResolver {
             server: true,
             tsconfig_paths: tsconfig_paths(config),
             tsconfig_file: tsconfig_file(config),
+            tsconfig_projects: tsconfig_projects(config),
         },
     )
 }
@@ -1755,6 +1822,7 @@ pub fn ssr_external_resolver(root: &Path, config: &oj_config::OjConfig) -> OjRes
             server: true,
             tsconfig_paths: oj_resolver::TsconfigPaths::Off,
             tsconfig_file: None,
+            tsconfig_projects: None,
         },
     )
 }
@@ -1840,6 +1908,7 @@ fn optimized_deps(
             needs_interop: oj_config::optimize_deps_needs_interop(config),
             tsconfig_paths: tsconfig_paths(config),
             tsconfig_file: tsconfig_file(config),
+            tsconfig_projects: tsconfig_projects(config),
         },
         host,
         rolldown,
@@ -2221,14 +2290,22 @@ impl DevServer {
                 .and_then(|b| b.assets_inline_limit_envs.as_ref())
                 .and_then(|e| e.as_object())
                 .is_some_and(|e| e.values().any(|v| v == "fn"));
+        // TanStack Start owns its module graph and SSR; oj runs the plugin host only
+        // for configureServer middleware, in start mode so lifecycle hooks are tolerated.
+        let is_start = is_tanstack_start_app(&root);
+        let import_protection = is_start
+            .then(|| import_protection::ImportProtection::for_dev(&root, &config))
+            .flatten();
         // Every plugin the config declares is one oj does natively (its
-        // React plugin, say): no host, and the prewarmed engine goes.
+        // React plugin, say; a Start app's whole list, once oj checks its
+        // imports itself): no host, and the prewarmed engine goes.
         let (plugin_file, prewarm) = match plugin_file {
             Some(f)
                 if f.format == PluginsFormat::Vite
                     && config.vite_active_plugins == Some(0)
                     && !proxy_needs_host
-                    && !inline_limit_fn =>
+                    && !inline_limit_fn
+                    && (!is_start || import_protection.is_some()) =>
             {
                 println!("  plugins: {} (none active; served natively)", f.label);
                 (None, None)
@@ -2261,13 +2338,26 @@ impl DevServer {
         let strict_port = oj_config::server_strict_port(&config);
         let host = resolve_host(self.host.as_deref().or(server_cfg.host.as_deref()));
         let proxy = proxy_table(&server_cfg);
+        // A Start dev server runs none of Start's plugin hooks on the host
+        // once oj checks the imports itself: the host loads Start's plugins
+        // by name, not the package. Unless the routes are split by Start's
+        // own splitter there (`ojRoutesSplitInHost`: the config's splitter
+        // options, or a router-plugin version oj's splitter does not
+        // follow): its hooks, and the router generator's, are the package's
+        // to run. And only for an installed plugin core whose plugin list
+        // the stand-in's is (oj_js's `START_PLUGIN_CORE_VERSIONS`, the
+        // versions it was checked against): the version the extraction
+        // recorded decides, so the first boot and a cached one agree.
+        let start_plugin_core = config
+            .vite_start_import_protection
+            .as_ref()
+            .and_then(|o| o.get("version"))
+            .and_then(|v| v.as_str());
+        let start_plugin_stand_in = is_start
+            && import_protection.is_some()
+            && start_plugin_core.is_some_and(oj_js::StandIns::covers_start_plugin_core)
+            && plugins::start_routes_split_in_host(&root, &config).is_none();
 
-        // TanStack Start owns its module graph and SSR; oj runs the plugin host only
-        // for configureServer middleware, in start mode so lifecycle hooks are tolerated.
-        let is_start = is_tanstack_start_app(&root);
-        let import_protection = is_start
-            .then(|| import_protection::ImportProtection::for_dev(&root, &config))
-            .flatten();
         let payload = plugin_host_payload(
             &root,
             &config,
@@ -2278,6 +2368,8 @@ impl DevServer {
             plugin_file.as_ref().map_or(PluginsFormat::Oj, |f| f.format),
             is_start,
             import_protection.is_some(),
+            start_plugin_stand_in,
+            start_plugin_core.filter(|_| start_plugin_stand_in),
         );
         // Optimizer quarantine: a cold deps cache would run Vite's dep optimizer (rolldown,
         // process-scoped native retention) inside oj; pre-seed in a one-shot child so the
@@ -2305,6 +2397,7 @@ impl DevServer {
                     prewarm,
                     proxy_needs_host || inline_limit_fn,
                     is_start,
+                    start_plugin_stand_in,
                     boot_preseed,
                 )
                 .await?
@@ -2320,14 +2413,16 @@ impl DevServer {
         // serves from (resolveConfig), so their edits reach everything below.
         // A run the host took over read the values before them: read again.
         let reread = match &plugin_host {
-            Some(host) => match host.resolved_values().await {
-                Some(values) => plugins::store_resolved_values(&root, &values),
-                // A host of its own resolve: what a kept run stored goes.
-                None => {
-                    plugins::forget_kept_run(&root);
-                    false
+            Some(host) => {
+                match host.resolved_values().await {
+                    Some(values) => plugins::store_resolved_values(&root, &values),
+                    // A host of its own resolve: what a kept run stored goes.
+                    None => {
+                        plugins::forget_kept_run(&root);
+                        false
+                    }
                 }
-            },
+            }
             None => false,
         };
         let config = if reread {
@@ -2414,6 +2509,19 @@ impl DevServer {
                 defines = folded;
             }
         }
+        // Start's server render links its dev styles
+        // (`/@tanstack-start/styles.css`) under the config's
+        // `TSS_DEV_SSR_STYLES_ENABLED` define, and only the dev-server plugin's
+        // own middleware answers that URL. On no host, and on a host that
+        // stands in for the package, nothing does: the define says so, and the
+        // page links no stylesheet that 404s (its CSS reaches it as oj's own
+        // sheets).
+        if is_start && (plugin_host.is_none() || start_plugin_stand_in) {
+            for key in START_DEV_STYLES_DEFINES {
+                defines.push((key.to_string(), "\"false\"".to_string()));
+            }
+            defines = oj_env::fold_env_keys_into_object(defines);
+        }
         // Built once from the final client defines and never replaced; nothing
         // compiles before this point. `environments.ssr.define` layers over the
         // shared define for SSR compiles only (Vite's per-environment define).
@@ -2444,6 +2552,7 @@ impl DevServer {
             None => oj_compiler::ImportMetaEnv::new(defines, ssr_defines),
         });
         let client_resolver = Arc::new(client_resolver(&root, &config));
+        report_tsconfig_errors(&client_resolver);
         let ssr_resolver = Arc::new(ssr_resolver(&root, &config));
         if let Some(host) = &plugin_host {
             host.set_import_meta_env(Arc::clone(&import_meta_env));
@@ -2702,6 +2811,7 @@ impl DevServer {
             jsx_overrides,
             jsx,
             stylex,
+            start_native_compile: is_start && (plugin_host.is_none() || start_plugin_stand_in),
             stylex_css: Mutex::new(None),
             import_meta_env,
             runtime_env,

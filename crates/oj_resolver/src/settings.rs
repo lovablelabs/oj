@@ -23,6 +23,11 @@ pub struct ResolveSettings {
     /// Vite's top-level `tsconfig` option: the one file its own resolver
     /// reads, in place of each importer's.
     pub tsconfig_file: Option<std::path::PathBuf>,
+    /// vite-tsconfig-paths' `projects` option, each relative to the root,
+    /// for oj standing in for the plugin: its projects are these files (a
+    /// directory names its tsconfig.json) and their references, with no
+    /// discovery. None: the plugin's discovery under the workspace root.
+    pub tsconfig_projects: Option<Vec<std::path::PathBuf>>,
 }
 
 /// The tsconfig Vite's own resolver uses (`resolve.tsconfigPaths`): the one

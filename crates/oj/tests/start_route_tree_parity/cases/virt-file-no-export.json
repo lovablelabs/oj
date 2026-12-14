@@ -1,0 +1,13 @@
+{
+  "expect": "error_differs",
+  "tsr": {
+    "virtualRouteConfig": "./routes.ts"
+  },
+  "root": false,
+  "routes": {
+    "root.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n"
+  },
+  "files": {
+    "routes.ts": "import { rootRoute } from '@tanstack/virtual-file-routes'\nexport const tree = rootRoute('root.tsx', [])\n"
+  }
+}

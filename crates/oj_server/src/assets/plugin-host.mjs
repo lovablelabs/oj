@@ -20,7 +20,7 @@ import { builtinModules, createRequire, isBuiltin } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, isAbsolute, join, posix, relative, resolve as pathResolve } from "node:path";
 import { foldIncludeSnapshot } from "./discovered-deps.mjs";
-import { appViteEntry, asNode, pluginContextMeta, startRouterGenerator } from "./vite-config-node.mjs";
+import { appViteEntry, asNode, packageDir, pluginContextMeta, startRouterGenerator } from "./vite-config-node.mjs";
 import {
   OJ_NATIVE_PLUGIN_NAMES,
   OJ_UNSUPPORTED_PLUGIN_NAMES,
@@ -396,6 +396,12 @@ process.on("unhandledRejection", (e) => {
 // themselves, so their config lifecycle hooks are tolerated per-plugin instead
 // of aborting the load, keeping the editor middleware (dev-server bridge) alive.
 const ojStartMode = initial.ojStartMode === true;
+// The installed Start plugin core's version while this host stands in for
+// the Start plugin package (`ojStartPluginStandIn`), for the stand-in
+// module (oj_js stand_ins/tanstack-start-plugin.js), whose config hook
+// follows the version where the package's own differ: set ahead of the
+// config's load, which imports the stand-in.
+if (typeof initial.ojStartPluginCore === "string") globalThis.__ojStartPluginCore = initial.ojStartPluginCore;
 // A Start bundle host backs the bundles of a Start build (client, server,
 // workers; the dev client bundle is a container of the dev server's host):
 // the bundler is rolldown in Rust, which drives this host's hooks, and a plugin's
@@ -417,16 +423,37 @@ if (ojStartMode && command === "build") installStylexHost();
 // run. A host of its own for either leaves them out; so does a container
 // opened for either on the dev server's host (openEnvironmentContainer).
 const startLeavesOutReimplemented = ojStartMode && (hostEnvName === "ssr" || ojBundleHost);
+// The app's `codeSplittingOptions` set `splitBehavior` (a function of the
+// route id) or `compilerPlugins` (hooks on the Babel AST of each route
+// compile): options only Start's own code splitter runs, so oj's stands
+// aside (StartCodePlugin `routes_split_in_host`) and this host keeps the
+// splitter trio and the router generator in, as under Vite.
+const routesSplitInHost = ojStartMode && initial.ojRoutesSplitInHost === true;
 // The framework plugins a Start host leaves out. A build keeps Start's
 // manifest plugins and its post-build plugin in (see isStartManifest,
-// isStartPostBuild).
+// isStartPostBuild); a host splitting the routes, the splitters and their
+// generator.
 function startLeavesOut(name) {
   if (command === "build" && (isStartManifest(name) || isStartPostBuild(name))) return false;
+  if (routesSplitInHost && isRouteSplitting(name)) return false;
   return isReimplemented(name);
 }
 
 const _ojTTY = process.stderr.isTTY && !process.env.NO_COLOR;
 const OJ = _ojTTY ? "\x1b[48;2;255;255;255m\x1b[1;38;2;42;51;212m oj \x1b[0m" : "oj";
+// What Start's router generator plugins leave on globalThis for its build
+// plugins (the start-manifest plugin reads TSS_ROUTES_MANIFEST, a prerender
+// TSS_PRERENDABLE_PATHS): oj's own generator run wrote them to a file
+// (start/generate.mjs), the generator plugin being one oj leaves out.
+if (ojStartMode && command === "build" && typeof initial.ojRoutesManifest === "string") {
+  try {
+    const { routes, prerenderable } = JSON.parse(readFileSync(initial.ojRoutesManifest, "utf8"));
+    if (routes) globalThis.TSS_ROUTES_MANIFEST = routes;
+    if (Array.isArray(prerenderable)) globalThis.TSS_PRERENDABLE_PATHS = prerenderable;
+  } catch (e) {
+    process.stderr.write(`${OJ} plugin host: the routes manifest could not be read: ${(e && e.message) || e}\n`);
+  }
+}
 
 // oj does not implement Vite's `experimental.bundledDev` (Rolldown bundled
 // client dev mode): oj bundles the client itself, so bundledDev is redundant
@@ -2010,7 +2037,11 @@ let userConfigDependencies = [];
 // engine for it (see vite-extract.mjs `keepForHost`): the config evaluated,
 // its config and configEnvironment hooks run once and recorded, as the host's
 // own resolve would have. The host takes it over instead of running them
-// again, as Vite's one resolveConfig serves its whole server.
+// again, as Vite's one resolveConfig serves its whole server. A host that
+// stands in for the Start plugin package finds the package's instances in
+// it (the stand-in replaces a module as the realm first loads it, never one
+// the extraction loaded): it takes the run over all the same, with those
+// instances swapped for the stand-in's shape (standInForStartPackage).
 let adoptedRun = null;
 function takeKeptRun() {
   const run = globalThis.__ojConfigRun;
@@ -2026,6 +2057,92 @@ function takeKeptRun() {
   if (real(run.configPath) !== real(pluginsPath)) return null;
   if (run.command !== env.command || run.mode !== env.mode) return null;
   return run;
+}
+// The Start plugin package's plugins in a run this host takes over while it
+// stands in for the package (`ojStartPluginStandIn`): the package's own
+// instances in the run's config (the framework's config plugin and the
+// plugin core's after it, as the file evaluated them, whether `plugins`
+// holds `tanstackStart()`'s array as one entry or spread into its own)
+// become what the stand-in module makes of `tanstackStart()` (oj_js
+// stand_ins/tanstack-start-plugin.js: the same plugins by name, enforce,
+// apply and applyToEnvironment, with no hooks but the load-env plugin's
+// configResolved), each swapped for its stand-in where it sits, in the
+// config's list and the resolved config's lists, so no other hook of the
+// package runs here, while the run's config and configEnvironment hooks,
+// the package's among them, count as run once, as in any run taken over.
+// The realm holds the package's module under the file's URL; under a query
+// of its own the file loads again, and the engine's loader serves the
+// stand-in for the file whatever its query (oj_js loader.rs). A package
+// whose list is not the stand-in's keeps its plugins, hooks and all, and the
+// host says so: oj switched the stand-in on for the installed plugin core's
+// version (oj_js stand_ins.rs `covers_start_plugin_core`), so the list is
+// known for it, and a package listing otherwise is not the version it says.
+const START_CORE_CONFIG = "tanstack-start-core:config";
+const START_LOAD_ENV = "tanstack-start-core:load-env";
+async function standInForStartPackage(run) {
+  const decline = (why) => process.stderr.write(`${OJ} plugin host: ${why}; the Start plugin package's plugins run\n`);
+  const plugins = run.config?.plugins;
+  const all = Array.isArray(plugins) ? await flattenPlugins(plugins) : [];
+  const nameOf = (p) => (typeof p?.name === "string" ? p.name : "");
+  const framework = all.map((p) => /^tanstack-([a-z]+)-start:config$/.exec(nameOf(p))?.[1]).find(Boolean);
+  const first = framework ? all.findIndex((p) => nameOf(p) === `tanstack-${framework}-start:config`) : -1;
+  if (first < 0 || !all.some((p) => nameOf(p) === START_CORE_CONFIG)) {
+    return decline("the Start plugin package's plugins are not among the config's");
+  }
+  const dir = packageDir(initial.config?.root ?? process.cwd(), `@tanstack/${framework}-start`);
+  let ours = null;
+  try {
+    const mod = await import(`${pathToFileURL(join(dir, "dist/esm/plugin/vite.js")).href}?oj-stand-in`);
+    ours = await flattenPlugins(typeof mod.tanstackStart === "function" ? mod.tanstackStart() : []);
+  } catch {
+    ours = null;
+  }
+  if (!ours?.length) return decline("the stand-in for the Start plugin package did not load");
+  // The stand-in's shape, and not the package's own module: name, enforce,
+  // apply and applyToEnvironment, plus the hooks the stand-in keeps: the two
+  // config plugins' config and configEnvironment, the load-env plugin's
+  // configResolved.
+  const own = new Set(["name", "enforce", "apply", "applyToEnvironment"]);
+  const kept = {
+    [START_CORE_CONFIG]: ["config"],
+    [`tanstack-${framework}-start:config`]: ["config", "configEnvironment"],
+    [START_LOAD_ENV]: ["configResolved"],
+  };
+  const standIn = (p) => Object.keys(p).every((key) => own.has(key) || kept[p.name]?.includes(key));
+  const theirs = all.slice(first, first + ours.length);
+  const same = theirs.length === ours.length && ours.every((p, i) => p?.name === theirs[i]?.name && standIn(p));
+  if (!same) return decline("the Start plugin package's list is not the stand-in's");
+  // The run's config was resolved with the package's config hooks, whose
+  // answers are in it (and in the run's records): the stand-in's own, for
+  // a host that resolves the config itself, would answer over them again.
+  for (const p of ours) {
+    delete p.config;
+    delete p.configEnvironment;
+  }
+  const stubs = new Map(theirs.map((p, i) => [p, ours[i]]));
+  // Each instance where it sits, the config's nested arrays walked (a
+  // promise among the entries holds its own, out of reach: nothing is
+  // swapped then, and the package runs whole rather than in part).
+  const walk = (list, found) => {
+    if (!Array.isArray(list)) return;
+    for (const entry of list) {
+      if (Array.isArray(entry)) walk(entry, found);
+      else if (stubs.has(entry)) found.add(entry);
+    }
+  };
+  const found = new Set();
+  walk(plugins, found);
+  if (found.size !== stubs.size) return decline("the Start plugin package's plugins are not all in the config's list");
+  const swap = (list) => {
+    if (!Array.isArray(list)) return;
+    for (let i = 0; i < list.length; i++) {
+      if (Array.isArray(list[i])) swap(list[i]);
+      else if (stubs.has(list[i])) list[i] = stubs.get(list[i]);
+    }
+  };
+  swap(plugins);
+  swap(run.resolved?.plugins);
+  for (const options of Object.values(run.resolved?.environments ?? {})) swap(options?.plugins);
 }
 // Whether Vite reads the resolved config at `path` after the configResolved
 // hooks ran (so an edit there takes effect) rather than having copied it
@@ -2393,6 +2510,7 @@ try {
   let userConfig = null;
   if (initial.pluginsFormat === "vite") {
     adoptedRun = takeKeptRun();
+    if (adoptedRun && initial.ojStartPluginStandIn === true) await standInForStartPackage(adoptedRun);
     if (adoptedRun) userConfigDependencies = adoptedRun.dependencies ?? [];
     const cfg = adoptedRun ? adoptedRun.config : await loadViteConfig(pluginsPath);
     userConfig = cfg && typeof cfg === "object" ? cfg : null;
@@ -3057,9 +3175,15 @@ async function runConfigResolved(list, resolved, container = main) {
 const IMPORT_PROTECTION = "tanstack-start-core:import-protection";
 const isImportProtection = (p) => typeof p?.name === "string" && p.name.startsWith(IMPORT_PROTECTION);
 const startConfigFilled = new WeakSet();
+// Whether Start's router generator runs on this host: its plugin with its
+// hooks, not the stand-in's hookless name (then oj generates the tree, and
+// importing the generator's package here would cost the boot what the
+// stand-in saves).
+const generatorRunsHere = (list) =>
+  list.some((p) => p?.name === "tanstack:router-generator" && !!hookFn(p, "configResolved"));
 async function fillStartConfigContext(list, resolved, ctx) {
-  if (!list.some((p) => isImportProtection(p) || isRouteSplitting(p?.name))) return;
-  if (list.some((p) => isRouteSplitting(p?.name))) await generateWithoutWriting();
+  if (!list.some((p) => isImportProtection(p)) && !generatorRunsHere(list)) return;
+  if (generatorRunsHere(list)) await generateWithoutWriting();
   const startConfig = allPlugins.find((p) => p?.name === "tanstack-start-core:config");
   const hook = startConfig && hookFn(startConfig, "config");
   if (!hook || startConfigFilled.has(startConfig)) return;
@@ -3074,10 +3198,11 @@ async function fillStartConfigContext(list, resolved, ctx) {
 // Start's code splitters split the routes its router generator found: the
 // generator's run (its configResolved and watchChange) fills their shared
 // route list. oj writes the route tree itself, once, before any host starts
-// (start/generate.mjs, with the same config), so the generator here reads the
-// routes and keeps its writes to itself: a second writer of the same files
-// would race the first one's. What it finds is that step's to report too
-// (a file that exports no Route), so its logger keeps errors alone.
+// (start_dev.rs generate_route_tree, with the same config), so the generator
+// here reads the routes and keeps its writes to itself: a second writer of
+// the same files would race the first one's. What it finds is that step's
+// to report too (a file that exports no Route), so its logger keeps errors
+// alone.
 let generatorQuiet = false;
 async function generateWithoutWriting() {
   if (generatorQuiet) return;

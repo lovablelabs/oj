@@ -1,0 +1,7 @@
+{
+  "expect": "error",
+  "routes": {
+    "(g).tsx": null,
+    "index.tsx": null
+  }
+}

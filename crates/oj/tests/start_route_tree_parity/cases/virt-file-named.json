@@ -1,0 +1,22 @@
+{
+  "expect": "same",
+  "tsr": {
+    "virtualRouteConfig": "./routes.ts"
+  },
+  "root": false,
+  "routes": {
+    "about.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "home.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "l/inside.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "l/layout.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "p/idx.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "p/p.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "phys/a.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "phys/b/c.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "phys/index.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "root.tsx": "import { createRootRoute, Outlet } from '@tanstack/react-router'\nexport const Route = createRootRoute({ component: () => <Outlet /> })\n"
+  },
+  "files": {
+    "routes.ts": "import { rootRoute, route, index, layout, physical } from '@tanstack/virtual-file-routes'\n\nexport const routes = rootRoute('root.tsx', [\n  index('home.tsx'),\n  route('/about', 'about.tsx'),\n  route('/p', 'p/p.tsx', [index('p/idx.tsx')]),\n  layout('l/layout.tsx', [route('/inside', 'l/inside.tsx')]),\n  physical('/phys', 'phys'),\n])\n"
+  }
+}

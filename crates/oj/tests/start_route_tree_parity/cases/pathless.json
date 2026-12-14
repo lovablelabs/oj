@@ -1,0 +1,19 @@
+{
+  "expect": "same",
+  "routes": {
+    "_auth.dashboard.tsx": null,
+    "_auth.tsx": null,
+    "_auth/_inner.tsx": null,
+    "_auth/_inner/deep.tsx": null,
+    "_auth/settings.tsx": null,
+    "_layout.index.tsx": null,
+    "_layout.tsx": null,
+    "_nofile.child.tsx": null,
+    "foo.tsx": null,
+    "foo_.bar.tsx": null,
+    "foo_.tsx": null,
+    "posts.$id.tsx": null,
+    "posts.tsx": null,
+    "posts_.$id.edit.tsx": null
+  }
+}

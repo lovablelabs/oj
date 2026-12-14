@@ -1,0 +1,20 @@
+{
+  "expect": "same",
+  "routes": {
+    "api.ts": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/api')({ server: { handlers: { GET: () => new Response('ok') } } })\n",
+    "api/$.ts": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/api/$')({ server: { handlers: { GET: () => new Response('ok') } } })\n",
+    "api/child.ts": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/api/child')({ server: { handlers: { GET: () => new Response('ok') } } })\n",
+    "api/child/leaf.ts": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/api/child/leaf')({ server: { handlers: { GET: () => new Response('ok') } } })\n",
+    "api/computed.ts": "import { createFileRoute } from '@tanstack/react-router'\nconst k = 'component'\nexport const Route = createFileRoute('/api/computed')({ server: { handlers: { GET: () => new Response('ok') } }, [k]: () => null })\n",
+    "api/getter.ts": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/api/getter')({ server: { handlers: { GET: () => new Response('ok') } }, get component() { return null } })\n",
+    "api/health.ts": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/api/health')({ server: { handlers: { GET: () => new Response('ok') } } })\n",
+    "api/method.ts": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/api/method')({ server: { handlers: { GET: () => new Response('ok') } }, loader() { return 1 } })\n",
+    "api/mixed.ts": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/api/mixed')({ server: { handlers: { GET: () => new Response('ok') } }, component: () => null })\n",
+    "api/parent.tsx": null,
+    "api/parent/sub.ts": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/api/parent/sub')({ server: { handlers: { GET: () => new Response('ok') } } })\n",
+    "api/spread.ts": "import { createFileRoute } from '@tanstack/react-router'\nconst extra = { component: () => null }\nexport const Route = createFileRoute('/api/spread')({ server: { handlers: { GET: () => new Response('ok') } }, ...extra })\n",
+    "api/stringkey.ts": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/api/stringkey')({ server: { handlers: { GET: () => new Response('ok') } }, 'component': () => null })\n",
+    "api/users.$id.ts": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/api/users/$id')({ server: { handlers: { GET: () => new Response('ok') } } })\n",
+    "api/var.ts": "import { createFileRoute } from '@tanstack/react-router'\nconst opts = { server: { handlers: { GET: () => new Response('ok') } } }\nexport const Route = createFileRoute('/api/var')(opts)\n"
+  }
+}

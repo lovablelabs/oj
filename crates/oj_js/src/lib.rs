@@ -62,6 +62,7 @@ pub use host::HostRequest;
 pub use host::HostRequests;
 pub use host::HostResolved;
 pub use host::ModuleHost;
+pub use stand_ins::StandIns;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -89,6 +90,10 @@ pub struct EngineConfig {
     /// can fan a GC over the engine. Long-lived engines set it; one-shots
     /// leave it out.
     pub registry: Option<EngineRegistry>,
+    /// The packages the engine stands in for beyond the always-on ones (see
+    /// [`StandIns`]); the switch stays shared with the engine's loaders, so
+    /// the owner can turn one on after the spawn.
+    pub stand_ins: StandIns,
 }
 
 impl EngineConfig {
@@ -99,6 +104,7 @@ impl EngineConfig {
             default_deadline: None,
             code_cache_dir: None,
             registry: None,
+            stand_ins: StandIns::default(),
         }
     }
 }

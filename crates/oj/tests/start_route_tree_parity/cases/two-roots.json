@@ -1,0 +1,8 @@
+{
+  "expect": "same",
+  "routes": {
+    "__root.component.tsx": "export const component = () => null\n",
+    "__root.lazy.tsx": null,
+    "index.tsx": null
+  }
+}

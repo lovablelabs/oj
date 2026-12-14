@@ -1,0 +1,8 @@
+{
+  "expect": "error",
+  "root": false,
+  "routes": {
+    "about.tsx": null,
+    "index.tsx": null
+  }
+}

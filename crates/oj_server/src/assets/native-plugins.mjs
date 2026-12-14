@@ -117,9 +117,12 @@ export function nativeByName(plugin, command) {
   return OJ_NATIVE_PLUGIN_NAMES.has(plugin && plugin.name) || (command === "serve" && isSourceTagsPlugin(plugin));
 }
 
-// Start's router plugin: the code splitter pair it adds per environment
-// (client and server, sharing one route list) and the router generator, whose
-// run fills that list (`routesByFile`, the files the route tree imports).
+// Start's router plugin: the code splitter trio it adds per environment
+// (reference, virtual and shared compiles, sharing one route list) and the
+// router generator, whose run fills that list (`routesByFile`, the files the
+// route tree imports). oj splits routes itself (oj_compiler::route_split)
+// and leaves them out, unless the config sets a splitter option only they
+// run (plugin-host.mjs `routesSplitInHost`).
 export function isRouteSplitting(name) {
   return typeof name === "string" && /^tanstack-router:code-splitter:|^tanstack:router-generator$/.test(name);
 }
@@ -133,9 +136,6 @@ export function isReimplemented(name) {
   // Start's import protection runs as Start ships it, except on a dev server
   // oj checks the imports of itself (plugin-host.mjs `nativeImportProtection`).
   if (name.startsWith("tanstack-start-core:import-protection")) return false;
-  // Nor have Start's route code splitters (one per environment), nor the
-  // router generator whose run gives them the routes to split.
-  if (isRouteSplitting(name)) return false;
   return name.startsWith("vite:") || /^tanstack[-:]/.test(name);
 }
 

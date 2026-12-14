@@ -40,9 +40,97 @@ pub fn start_route_tree(config: &OjConfig, root: &Path) -> PathBuf {
     }
 }
 
+/// The code splitter options the app sets that only Start's own splitter
+/// runs: a `splitBehavior` function (extraction records it as the word
+/// "function", a function being no data) and `compilerPlugins`, the hooks
+/// router-plugin calls on the Babel AST of each route it compiles. Empty
+/// for a config setting neither (`defaultBehavior` is data oj's splitter
+/// reads; `deleteNodes` and `addHmr` are Start's own).
+pub fn start_splitter_options_for_host(config: &OjConfig) -> Vec<&'static str> {
+    let Some(options) = config
+        .vite_start_router
+        .as_ref()
+        .and_then(|r| r.options.get("codeSplittingOptions"))
+        .and_then(|o| o.as_object())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if options.get("splitBehavior").is_some_and(|v| !v.is_null()) {
+        out.push("splitBehavior");
+    }
+    if options
+        .get("compilerPlugins")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+    {
+        out.push("compilerPlugins");
+    }
+    out
+}
+
+/// Whether a Start app's routes are split by Start's own code splitter
+/// plugins on the plugin host (the three `tanstack-router:code-splitter:*`
+/// plugins per environment and the router generator whose run lists their
+/// routes), as under Vite, rather than by oj's splitter: when the config
+/// sets a splitter option only they can run
+/// ([`start_splitter_options_for_host`]).
+pub fn start_routes_split_in_host(config: &OjConfig) -> bool {
+    !start_splitter_options_for_host(config).is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_router_options(options: serde_json::Value) -> OjConfig {
+        OjConfig {
+            vite_start_router: Some(StartRouterPaths {
+                routes_directory: "src/routes".into(),
+                generated_route_tree: "src/routeTree.gen.ts".into(),
+                options: options.as_object().cloned().unwrap_or_default(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    // A `splitBehavior` function (recorded as "function") and a non-empty
+    // `compilerPlugins` list send the routes to Start's splitter on the
+    // host; `defaultBehavior`, Start's own `deleteNodes` and `addHmr`, an
+    // empty list and a config with no recorded generator run do not.
+    #[test]
+    fn the_splitter_options_only_starts_splitter_runs_keep_it_on_the_host() {
+        assert!(start_splitter_options_for_host(&OjConfig::default()).is_empty());
+        assert!(!start_routes_split_in_host(&OjConfig::default()));
+        let data_only = with_router_options(serde_json::json!({
+            "codeSplittingOptions": {
+                "defaultBehavior": [["component"]],
+                "deleteNodes": ["ssr"],
+                "addHmr": true,
+                "compilerPlugins": []
+            }
+        }));
+        assert!(start_splitter_options_for_host(&data_only).is_empty());
+        assert!(!start_routes_split_in_host(&data_only));
+        let both = with_router_options(serde_json::json!({
+            "codeSplittingOptions": {
+                "splitBehavior": "function",
+                "compilerPlugins": [{ "name": "mine" }]
+            }
+        }));
+        assert_eq!(
+            start_splitter_options_for_host(&both),
+            ["splitBehavior", "compilerPlugins"]
+        );
+        assert!(start_routes_split_in_host(&both));
+        let plugins_only = with_router_options(serde_json::json!({
+            "codeSplittingOptions": { "compilerPlugins": [{}] }
+        }));
+        assert_eq!(
+            start_splitter_options_for_host(&plugins_only),
+            ["compilerPlugins"]
+        );
+    }
 
     #[test]
     fn start_defaults_without_a_recorded_generator_run() {

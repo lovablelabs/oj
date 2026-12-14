@@ -1,0 +1,8 @@
+{
+  "expect": "error",
+  "routes": {
+    "posts.index.tsx": null,
+    "posts.tsx": null,
+    "posts/index.tsx": null
+  }
+}

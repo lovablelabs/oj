@@ -35,7 +35,7 @@ use oj_js::HostModuleType;
 use oj_js::HostResolved;
 use oj_js::JsEngine;
 use oj_js::ModuleHost;
-use oj_server::import_protection::{self, Before, ImportProtection, Side};
+use oj_server::import_protection::{self, After, Before, ImportProtection, Mocked, Side};
 use oj_server::SsrBridge;
 use oj_server::StartResolution;
 
@@ -615,6 +615,52 @@ fn resolved_file(resolved: &HostResolved) -> Option<String> {
     }
 }
 
+/// What the server render does with an import protection violation.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Resolve as usual: the violation is not one Start's plugin would act
+    /// on here. A denied file resolved this way loads as its mock
+    /// (`load_id`, Start's self-denial transform).
+    Resolve,
+    /// The import fails with the violation.
+    Fail(String),
+    /// The import resolves to the mock, after its warnings are printed.
+    Mock(Mocked),
+}
+
+/// The server render's answer for an import with a violation: `outcome` is
+/// the violation's message under `"error"`, or the mock under `"mock"`.
+///
+/// Either stands for every import Vite's import analysis resolves through
+/// the plugins (`analyzed`, `SsrBridge::import_analyzed`): Start's plugin
+/// is an `enforce: "pre"` resolveId hook, and Vite's ssr import analysis
+/// resolves each import through the plugin container, a relative or
+/// `/`-rooted specifier as much as a bare one. Under `"error"` in serve the
+/// plugin never defers (`shouldDeferViolation`) and throws from the hook
+/// (`handleViolation`), which fails the import; under `"mock"` it warns and
+/// mocks. An import Vite externalizes ahead of the plugins keeps its
+/// resolution, and a denied file it names loads as its mock (`load_id`,
+/// Start's self-denial transform). The question takes a plain resolution
+/// and is asked only here, for the violation. A mock the render drops is
+/// withdrawn, so its warnings, recorded as reported when it was built, are
+/// printed the next time they come.
+fn verdict(
+    ip: &ImportProtection,
+    outcome: Result<Mocked, String>,
+    analyzed: impl FnOnce() -> bool,
+) -> Verdict {
+    if !analyzed() {
+        if let Ok(mocked) = outcome {
+            ip.withdraw(mocked);
+        }
+        return Verdict::Resolve;
+    }
+    match outcome {
+        Err(message) => Verdict::Fail(message),
+        Ok(mocked) => Verdict::Mock(mocked),
+    }
+}
+
 pub struct StartHost {
     bridge: SsrBridge,
     root: PathBuf,
@@ -634,9 +680,24 @@ pub struct StartHost {
     warned_schemes: Mutex<HashSet<String>>,
     /// Memoized CJS detection (package type per dir, ESM sniff per file).
     cjs: CjsCache,
+    /// The route files the generated route tree imports: the ones the
+    /// server's route splitter compiles.
+    route_files: crate::start_bundle::route_tree::RouteFiles,
+    /// The splitter's configured groupings (`codeSplittingOptions.
+    /// defaultBehavior`); None for its default.
+    groupings: Option<oj_compiler::route_split::Groupings>,
+    /// The plugin host runs Start's own route code splitter (the config
+    /// sets `splitBehavior` or `compilerPlugins`, which only it runs): the
+    /// server's modules are split by its plugins, after the compile.
+    routes_split_in_host: bool,
+    /// Start's import protection for a dev server on no plugin host (the
+    /// client bundle's too, see `StartConfig::import_protection`); one with
+    /// a host checks with the host's.
+    import_protection: Option<Arc<ImportProtection>>,
 }
 
 impl StartHost {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         root: PathBuf,
         cache: &Path,
@@ -645,9 +706,15 @@ impl StartHost {
         public_dir: Option<PathBuf>,
         inline_limit: u64,
         entries: &crate::start_bundle::StartEntries,
+        route_tree: PathBuf,
+        add_extensions: oj_route_tree::AddExtensions,
+        groupings: Option<oj_compiler::route_split::Groupings>,
+        routes_split_in_host: bool,
+        import_protection: Option<Arc<ImportProtection>>,
     ) -> Arc<StartHost> {
         let aliases = framework_aliases(cache, entries);
         Arc::new(StartHost {
+            import_protection,
             bridge,
             root,
             public_dir,
@@ -658,6 +725,10 @@ impl StartHost {
             plugins_started: tokio::sync::OnceCell::new(),
             warned_schemes: Mutex::new(HashSet::new()),
             cjs: CjsCache::default(),
+            route_files: crate::start_bundle::route_tree::RouteFiles::new(route_tree)
+                .with_add_extensions(add_extensions),
+            groupings,
+            routes_split_in_host,
         })
     }
 
@@ -683,9 +754,13 @@ impl StartHost {
     }
 
     /// Start's import protection, where oj checks imports itself: the one
-    /// the dev server's plugin host carries, which the client bundle shares.
+    /// the dev server's plugin host carries, or the dev server's own on no
+    /// host; the client bundle shares either.
     async fn import_protection(&self) -> Option<Arc<ImportProtection>> {
-        self.bridge.plugin_host().await?.import_protection()
+        match self.bridge.plugin_host().await {
+            Some(host) => host.import_protection(),
+            None => self.import_protection.clone(),
+        }
     }
 
     /// Import protection forgets what it learned about each changed file,
@@ -721,10 +796,11 @@ impl StartHost {
 
     /// [`resolve_unchecked`](Self::resolve_unchecked) under Start's import
     /// protection, on the server side. A marker import is its marker module.
-    /// A denied import fails with the violation where Start's plugin, an
-    /// `enforce: "pre"` resolveId hook, would have seen it: a specifier the
-    /// `pre` hooks get (see `SsrBridge::pre_hooks_see`). Any other resolves as
-    /// before, and a denied file it names loads as its mock (`load_id`).
+    /// A denied import fails with the violation, or resolves to its mock,
+    /// where Start's plugin would have seen it: any import the render's
+    /// import analysis resolves through the plugins (see [`verdict`]). One
+    /// Vite externalizes ahead of them resolves as before, and a denied file
+    /// it names loads as its mock (`load_id`).
     async fn resolve_inner(
         &self,
         importer: &str,
@@ -741,26 +817,56 @@ impl StartHost {
         if let Some(id) = import_protection::resolve_virtual(spec) {
             return own(id);
         }
-        let enforced = self.bridge.pre_hooks_see(&from, spec);
+        // Asked only for an import with a violation: the plain resolution
+        // it takes is work the rest of the imports skip.
+        let analyzed = || self.bridge.import_analyzed(&from, spec);
         // The wording a throwing resolveId hook fails an import with.
         let denied = |message: String| {
             format!(
                 "resolveId of {spec} from {from} failed: Error: [plugin:tanstack-start-core:import-protection] {message}"
             )
         };
+        let warn = crate::start_bundle::import_protection::warn;
         match ip.before_resolve(Side::Server, &from, spec) {
+            Before::Pass => self.resolve_unchecked(from, spec).await,
             Before::Virtual(id) => own(id),
-            Before::Denied(message) if enforced => Err(denied(message)),
-            Before::Pass | Before::Denied(_) => self.resolve_unchecked(from, spec).await,
-            Before::Check => {
-                let resolved = self.resolve_unchecked(from.clone(), spec).await?;
-                if let Some(file) = resolved.as_ref().and_then(resolved_file) {
-                    let checked = ip.after_resolve(Side::Server, &from, spec, &file);
-                    if enforced {
-                        checked.map_err(denied)?;
+            Before::Denied(message) => match verdict(&ip, Err(message), analyzed) {
+                Verdict::Fail(message) => Err(denied(message)),
+                Verdict::Resolve | Verdict::Mock(_) => self.resolve_unchecked(from, spec).await,
+            },
+            Before::Mocked(mocked) => match verdict(&ip, Ok(mocked), analyzed) {
+                Verdict::Mock(mocked) => {
+                    warn(&mocked.warnings);
+                    match mocked.id {
+                        Some(id) => own(id),
+                        None => self.resolve_unchecked(from, spec).await,
                     }
                 }
-                Ok(resolved)
+                Verdict::Fail(message) => Err(denied(message)),
+                Verdict::Resolve => self.resolve_unchecked(from, spec).await,
+            },
+            Before::Check => {
+                let resolved = self.resolve_unchecked(from.clone(), spec).await;
+                let file = resolved
+                    .as_ref()
+                    .ok()
+                    .and_then(|resolved| resolved.as_ref().and_then(resolved_file));
+                let checked = match ip.after_resolve(Side::Server, &from, spec, file.as_deref()) {
+                    Ok(After::Keep) => return resolved,
+                    Ok(After::Mocked(mocked)) => Ok(mocked),
+                    Err(message) => Err(message),
+                };
+                match verdict(&ip, checked, analyzed) {
+                    Verdict::Resolve => resolved,
+                    Verdict::Fail(message) => Err(denied(message)),
+                    Verdict::Mock(mocked) => {
+                        warn(&mocked.warnings);
+                        match mocked.id {
+                            Some(id) => own(id),
+                            None => resolved,
+                        }
+                    }
+                }
             }
         }
     }
@@ -1097,6 +1203,11 @@ impl StartHost {
         }
         self.ensure_plugins_started().await;
         let source = std::fs::read_to_string(&path).map_err(|e| format!("read {path_str}: {e}"))?;
+        // The module as the render read it, ahead of its imports' resolution:
+        // what a marker import of it is stamped with.
+        if let Some(ip) = self.import_protection().await {
+            ip.read(Side::Server, &path_str, &source);
+        }
         let code = self
             .bridge
             .transform_module(&path_str, source, false, true)
@@ -1279,9 +1390,36 @@ impl StartHost {
                 }
             },
         };
+        // The module as the render read it, ahead of its imports' resolution:
+        // what a marker import of it is stamped with, and what a change
+        // notification compares the file against: the file's own text, not
+        // what a plugin's load hook answered for it.
+        if let Some(ip) = self.import_protection().await {
+            let text: Option<std::borrow::Cow<'_, str>> = if from_plugin {
+                std::fs::read_to_string(&clean)
+                    .ok()
+                    .map(std::borrow::Cow::Owned)
+            } else {
+                Some(std::borrow::Cow::Borrowed(raw.as_str()))
+            };
+            if let Some(text) = text {
+                ip.read(Side::Server, &clean, &text);
+                // An app module marked client-only by its own marker import:
+                // its mock, as Start's self-denial serves a denied file, with
+                // the violations warned about (see `marker_self_denial`).
+                if !in_deps {
+                    if let Some(denial) = ip.marker_self_denial(Side::Server, &clean, &text) {
+                        crate::start_bundle::import_protection::warn(&denial.warnings);
+                        return Ok(js(denial.code));
+                    }
+                }
+            }
+        }
         let (raw, pre_tagged) = if !in_deps {
+            let root = self.root.to_string_lossy();
             let rel = clean
-                .strip_prefix(&format!("{}/", self.root.to_string_lossy()))
+                .strip_prefix(root.as_ref())
+                .and_then(|rest| rest.strip_prefix('/'))
                 .unwrap_or(&clean)
                 .to_string();
             let rewritten = |raw: String| -> Result<String, String> {
@@ -1292,12 +1430,35 @@ impl StartHost {
                 )
                 .map_err(|e| format!("{clean}: {e}"))?
                 .unwrap_or(raw);
-                Ok(oj_compiler::server_fns::rewrite_server(
+                let raw = oj_compiler::server_fns::rewrite_server(
                     &raw,
                     &rel,
                     &oj_compiler::server_fns::FsModules::new(&self.root),
                 )
-                .unwrap_or(raw))
+                .unwrap_or(raw);
+                // Start's server-side route splitter, after its compiler:
+                // a route file the generator lists imports its component
+                // lazily from `route.tsx?tsr-split=component`, which (and
+                // the shared `?tsr-shared=1`) compiles out of the same file.
+                // Where the host runs Start's own splitter
+                // (`routes_split_in_host`), its plugins do so after this
+                // compile, and the module leaves here whole.
+                if self.routes_split_in_host {
+                    return Ok(raw);
+                }
+                // The tree is read only for a module that can be a route
+                // (one naming a route factory): the split needs both.
+                let module = oj_compiler::route_split::Module {
+                    side: oj_compiler::route_split::Side::Server,
+                    dev: true,
+                    is_route: query.is_none()
+                        && oj_compiler::route_options::names_a_route_factory(&raw)
+                        && self.route_files.contains(Path::new(&clean)),
+                    groupings: self.groupings.as_ref(),
+                };
+                Ok(oj_compiler::route_split::split_module(&raw, id, module)
+                    .map_err(|e| format!("{id}: {e}"))?
+                    .unwrap_or(raw))
             };
             match self.bridge.source_tags() {
                 None => (rewritten(raw)?, false),
@@ -1305,11 +1466,21 @@ impl StartHost {
                 // ahead of Start's compiler, where a rewrite or a hosted
                 // transform reads the module at its positions; a module
                 // neither touches is tagged by the compile's own pass, on
-                // the AST it parses anyway (no second parse).
+                // the AST it parses anyway (no second parse). Whether a
+                // rewrite can touch the module is read off its text ahead
+                // of running one (the passes all start from a name the
+                // source holds, or from the id's split query), so the
+                // chain runs once, on the tagged text, and only where it
+                // can change something.
                 Some(tags) => {
-                    let out = rewritten(raw.clone())?;
-                    if out == raw && !self.bridge.wants_text_tags(id, &raw).await {
-                        (out, false)
+                    let may_rewrite = oj_compiler::env_fns::has_factory_name(&raw)
+                        || oj_compiler::server_fns::may_declare(&raw)
+                        || (!self.routes_split_in_host
+                            && (oj_compiler::route_options::names_a_route_factory(&raw)
+                                || oj_compiler::route_split::split_query_of(id).is_some()
+                                || oj_compiler::route_split::is_shared_id(id)));
+                    if !may_rewrite && !self.bridge.wants_text_tags(id, &raw).await {
+                        (raw, false)
                     } else {
                         let tagged =
                             oj_compiler::source_tags::tag_text(&raw, Path::new(&clean), &tags)
@@ -1649,6 +1820,11 @@ impl StartEngine {
         inline_limit: u64,
         init_env: Vec<(String, String)>,
         entries: &crate::start_bundle::StartEntries,
+        route_tree: PathBuf,
+        add_extensions: oj_route_tree::AddExtensions,
+        groupings: Option<oj_compiler::route_split::Groupings>,
+        routes_split_in_host: bool,
+        import_protection: Option<Arc<ImportProtection>>,
     ) -> anyhow::Result<StartEngine> {
         let bootstrap = cache.join("start-bootstrap.mjs");
         std::fs::write(&bootstrap, START_BOOTSTRAP_JS)?;
@@ -1660,6 +1836,11 @@ impl StartEngine {
             public_dir,
             inline_limit,
             entries,
+            route_tree,
+            add_extensions,
+            groupings,
+            routes_split_in_host,
+            import_protection,
         );
         let engine = spawn_engine(&root, &host)?;
         Ok(StartEngine {
@@ -2582,5 +2763,76 @@ mod tests {
         );
         assert_eq!(pkg_name_of_path("/a/node_modules/@acme"), None);
         assert_eq!(pkg_name_of_path("/a/src/x.ts"), None);
+    }
+
+    /// Start's defaults with the dev behavior given: `**/*.client.*` is
+    /// denied to the server.
+    fn import_protection(behavior: &str) -> (tempfile::TempDir, Arc<ImportProtection>) {
+        let dir = tempfile::tempdir().unwrap();
+        let options = serde_json::json!({
+            "version": "1.171.50",
+            "srcDirectory": "src",
+            "enabled": true,
+            "devBehavior": behavior,
+            "mockAccess": "error",
+            "onViolation": false,
+            "include": [],
+            "exclude": [],
+            "ignoreImporters": [],
+            "client": { "specifiers": null, "files": null, "excludeFiles": null },
+            "server": { "specifiers": null, "files": null, "excludeFiles": null },
+            "maxTraceDepth": null,
+        });
+        let ip = ImportProtection::native(dir.path(), Some(&options)).expect("native");
+        (dir, ip)
+    }
+
+    #[test]
+    fn a_violation_under_error_fails_every_import_the_plugins_analyze() {
+        // Whether the import is analyzed is asked once, for the violation
+        // alone. A relative import of a denied file is analyzed like a bare
+        // one: Start's hook throws for it, and the render fails.
+        let (dir, ip) = import_protection("error");
+        let root = dir.path().to_string_lossy().into_owned();
+        let a = format!("{root}/src/a.ts");
+        let b = format!("{root}/src/b.client.ts");
+        let message = ip
+            .after_resolve(Side::Server, &a, "./b.client", Some(&b))
+            .unwrap_err();
+        let asked = std::cell::Cell::new(0);
+        let analyzed = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        assert_eq!(
+            verdict(&ip, Err(message.clone()), analyzed),
+            Verdict::Fail(message.clone())
+        );
+        assert_eq!(asked.get(), 1);
+        // An import Vite externalizes ahead of the plugins resolves as
+        // usual: a denied file it names loads as its mock.
+        assert_eq!(verdict(&ip, Err(message), || false), Verdict::Resolve);
+    }
+
+    #[test]
+    fn a_mock_the_render_drops_is_warned_about_the_next_time() {
+        let (dir, ip) = import_protection("mock");
+        let root = dir.path().to_string_lossy().into_owned();
+        let a = format!("{root}/src/a.ts");
+        let b = format!("{root}/src/b.client.ts");
+        let check = || match ip.after_resolve(Side::Server, &a, "./b.client", Some(&b)) {
+            Ok(After::Mocked(mocked)) => mocked,
+            other => panic!("{other:?}"),
+        };
+        let mocked = check();
+        assert_eq!(mocked.warnings.len(), 1);
+        // Dropped unprinted (the import is not one the plugins analyze):
+        // the violation is not reported yet.
+        assert_eq!(verdict(&ip, Ok(mocked), || false), Verdict::Resolve);
+        let again = check();
+        assert_eq!(again.warnings.len(), 1, "{:?}", again.warnings);
+        // Printed: reported, so the next check is quiet.
+        assert!(matches!(verdict(&ip, Ok(again), || true), Verdict::Mock(_)));
+        assert!(check().warnings.is_empty());
     }
 }

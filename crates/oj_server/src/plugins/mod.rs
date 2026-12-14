@@ -203,11 +203,17 @@ pub fn plugin_source(root: &Path, config: Option<&Path>) -> Option<PluginSource>
 mod extract;
 mod hook_plan;
 mod host;
+pub(crate) mod route_split_gate;
 pub(crate) mod static_config;
 pub(crate) mod static_start_config;
 pub use self::extract::*;
 pub use self::hook_plan::*;
 pub use self::host::*;
+pub use route_split_gate::{
+    installed_router_plugin_version, native_route_split_version, start_routes_split_in_host,
+    NATIVE_ROUTE_SPLIT_FIRST_PATCH, NATIVE_ROUTE_SPLIT_MINORS,
+};
+pub use static_start_config::{start_router_generator, start_router_plugin};
 
 // Extraction contract through the REAL in-process engine: one V8 isolate per
 // case, serialized on one lock (env-knob tests must hold it too).

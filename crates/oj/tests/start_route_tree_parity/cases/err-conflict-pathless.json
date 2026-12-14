@@ -1,0 +1,9 @@
+{
+  "expect": "error",
+  "routes": {
+    "_l1.tsx": null,
+    "_l1/x.tsx": null,
+    "_l2.tsx": null,
+    "_l2/x.tsx": null
+  }
+}

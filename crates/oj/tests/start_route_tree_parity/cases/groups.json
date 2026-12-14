@@ -1,0 +1,16 @@
+{
+  "expect": "error",
+  "routes": {
+    "(app)/(nested)/deep.tsx": null,
+    "(app)/_layout.tsx": null,
+    "(app)/_layout/inside.tsx": null,
+    "(app)/dashboard.tsx": null,
+    "(g)/posts.tsx": null,
+    "(g)/posts/$id.tsx": null,
+    "(g)/posts/index.tsx": null,
+    "(marketing)/about.tsx": null,
+    "(marketing)/index.tsx": null,
+    "(x).flat.tsx": null,
+    "(x).tsx": null
+  }
+}

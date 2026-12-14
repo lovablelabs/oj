@@ -153,6 +153,40 @@ fn split_app(name: &str) -> Option<start_app::App> {
     Some(app)
 }
 
+/// Under `addExtensions: ".js"` the generated tree imports a route file as
+/// `./routes/map.js`; the splitter still knows the file for a route, so the
+/// map page's browser-only component stays out of the server's render and
+/// the home page renders.
+#[test]
+fn routes_split_under_a_string_add_extensions() {
+    let Some(app) = split_app("route-split-add-extensions") else {
+        return;
+    };
+    let root = &app.0;
+    let config_file = root.join("vite.config.ts");
+    let config = std::fs::read_to_string(&config_file).unwrap();
+    let call = "tanstackStart({ server: { entry: \"ssr-entry\" } }),";
+    assert!(
+        config.contains(call),
+        "the fixture's config changed shape:\n{config}"
+    );
+    std::fs::write(
+        &config_file,
+        config.replace(
+            call,
+            "tanstackStart({ server: { entry: \"ssr-entry\" }, router: { addExtensions: \".js\" } }),",
+        ),
+    )
+    .unwrap();
+    let dev = Server::oj_dev(root);
+    assert_pages_render(&dev);
+    let tree = std::fs::read_to_string(root.join("src/routeTree.gen.ts")).unwrap();
+    assert!(
+        tree.contains("from './routes/map.js'"),
+        "the tree does not import the route with the configured extension:\n{tree}"
+    );
+}
+
 /// The pages render on the server, the map page without its component.
 fn assert_pages_render(server: &Server) {
     let (status, body) = server.request("GET", "/", &[]);

@@ -23,6 +23,7 @@ oj_server.workspace = true
 oj_typecheck.workspace = true
 oj_js.workspace = true
 oj_stylex.workspace = true
+oj_route_tree.workspace = true
 url = "2"
 regex = "1.11"
 anyhow.workspace = true

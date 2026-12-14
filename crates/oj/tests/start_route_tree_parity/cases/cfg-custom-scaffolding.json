@@ -1,0 +1,12 @@
+{
+  "expect": "declined",
+  "tsr": {
+    "customScaffolding": {
+      "routeTemplate": "export const Route = createFileRoute('%%tsrPath%%')({})\n"
+    }
+  },
+  "routes": {
+    "index.tsx": null,
+    "about.tsx": null
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "expect": "error",
+  "routes": {
+    "(marketing)/index.tsx": null,
+    "index.tsx": null
+  }
+}

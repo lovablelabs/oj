@@ -1,0 +1,10 @@
+{
+  "expect": "error",
+  "tsr": {
+    "indexToken": "x",
+    "routeToken": "x"
+  },
+  "routes": {
+    "index.tsx": null
+  }
+}

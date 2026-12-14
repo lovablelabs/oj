@@ -1,0 +1,13 @@
+{
+  "expect": "same",
+  "routes": {
+    "__root.errorComponent.tsx": "export const errorComponent = () => null\n",
+    "__root.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "__root.loader.tsx": "export const loader = () => 1\n",
+    "__root.notFoundComponent.tsx": "export const notFoundComponent = () => null\n",
+    "index.component.tsx": "export const component = () => null\n",
+    "index.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "index.loader.tsx": "export const loader = () => 1\n",
+    "index.tsx": null
+  }
+}

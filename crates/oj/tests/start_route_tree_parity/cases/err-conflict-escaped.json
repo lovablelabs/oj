@@ -1,0 +1,7 @@
+{
+  "expect": "same",
+  "routes": {
+    "a.b.tsx": null,
+    "a[.]b.tsx": null
+  }
+}

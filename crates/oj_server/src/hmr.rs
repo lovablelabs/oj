@@ -1403,12 +1403,21 @@ pub(crate) fn drop_resolver_misses(
         .iter()
         .any(|p| tsconfig(p) || change_type(state, p, created) != "update")
     {
-        state.resolver.clear_cache();
-        state.require_resolver.clear_cache();
-        state.ssr_resolver.clear_cache();
-        state.ssr_external_resolver.clear_cache();
+        // Each resolver drops its own lookups; the tsconfig projects they
+        // share go only for a change that can reach them (a tsconfig, a
+        // file one leads to), and then the line about the configs the
+        // stand-in drops is due again (the plugin re-parses and logs on its
+        // watcher's tsconfig events alone).
+        let changed = || paths.iter().map(PathBuf::as_path);
+        let dropped = state.resolver.clear_cache_for(changed())
+            | state.require_resolver.clear_cache_for(changed())
+            | state.ssr_resolver.clear_cache_for(changed())
+            | state.ssr_external_resolver.clear_cache_for(changed());
         if let Some(host) = &state.plugins {
             host.clear_environment_resolvers();
+        }
+        if dropped {
+            crate::report_tsconfig_errors(&state.resolver);
         }
     }
 }

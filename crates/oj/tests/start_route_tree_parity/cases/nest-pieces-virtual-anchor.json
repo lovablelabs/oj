@@ -1,0 +1,21 @@
+{
+  "expect": "same",
+  "routes": {
+    "pc.vue": "<template><div/></template>\n",
+    "posts.$id.tsx": null,
+    "posts.component.tsx": "export const component = () => null\n",
+    "posts.index.tsx": null,
+    "posts.loader.tsx": "export const loader = () => 1\n",
+    "pv.component.vue": "<template><div/></template>\n",
+    "pv.tsx": null,
+    "u.errorComponent.tsx": "export const errorComponent = () => null\n",
+    "u.notFoundComponent.tsx": "export const notFoundComponent = () => null\n",
+    "u.pendingComponent.tsx": "export const pendingComponent = () => null\n",
+    "v.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "v.loader.tsx": "export const loader = () => 1\n",
+    "w/kid.tsx": null,
+    "w/route.component.tsx": "export const component = () => null\n",
+    "z/index.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "z/index.loader.tsx": "export const loader = () => 1\n"
+  }
+}

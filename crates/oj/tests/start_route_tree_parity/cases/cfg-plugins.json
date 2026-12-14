@@ -1,0 +1,10 @@
+{
+  "expect": "declined",
+  "tsr": {
+    "plugins": []
+  },
+  "routes": {
+    "index.tsx": null,
+    "about.tsx": null
+  }
+}

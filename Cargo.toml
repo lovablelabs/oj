@@ -14,6 +14,7 @@ members = [
     "crates/oj",
     "crates/oj_js",
     "crates/oj_stylex",
+    "crates/oj_route_tree",
     "crates/fru",
     "crates/oj_wasm",
     "crates/oj_deno_napi",
@@ -79,6 +80,7 @@ tsrs_vfs = { package = "oj_tsrs_vfs", version = "0.5.14", path = "crates/typeche
 # tsrs:end deps
 oj_js = { version = "0.5.14", path = "crates/oj_js" }
 oj_stylex = { version = "0.5.14", path = "crates/oj_stylex" }
+oj_route_tree = { version = "0.5.14", path = "crates/oj_route_tree" }
 
 # oj-maintained forks of deno_napi 0.190.0 and deno_runtime 0.267.0 (published
 # to crates.io under these names), carrying oj's napi finalizer-registry patch:
@@ -175,6 +177,7 @@ oj_diag = { opt-level = 3 }
 oj_env = { opt-level = 3 }
 oj_config = { opt-level = 3 }
 oj_stylex = { opt-level = 3 }
+oj_route_tree = { opt-level = 3 }
 fru = { opt-level = 3 }
 oj_js = { opt-level = 3 }
 oxc = { opt-level = 3 }

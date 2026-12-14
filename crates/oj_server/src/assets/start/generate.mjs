@@ -85,7 +85,7 @@ async function main(vars = process.env, shared = false) {
 }
 
 async function generate(root, vars, shared, skipped) {
-  const { Generator, getConfig } = await importPkg(root, "@tanstack/router-generator", [
+  const { Generator, getConfig, inferFullPath } = await importPkg(root, "@tanstack/router-generator", [
     "@tanstack/react-router",
     "@tanstack/react-start",
   ]);
@@ -98,7 +98,12 @@ async function generate(root, vars, shared, skipped) {
   // OJ_GENERATED_ROUTE_TREE), and the generator options Start's generator ran
   // with (OJ_ROUTER_OPTIONS, recorded at config extraction). The rest are
   // defaults under the file.
-  const { routeTreeFileFooter: appFooter = [], ...routerOptions } = JSON.parse(vars.OJ_ROUTER_OPTIONS || "{}");
+  // `codeSplittingOptions` is the code splitter's, read by oj's.
+  const {
+    routeTreeFileFooter: appFooter = [],
+    codeSplittingOptions: _splitter,
+    ...routerOptions
+  } = JSON.parse(vars.OJ_ROUTER_OPTIONS || "{}");
   const START_PATHS = {
     routesDirectory: vars.OJ_ROUTES_DIRECTORY || pathResolve(root, "src/routes"),
     generatedRouteTree: vars.OJ_GENERATED_ROUTE_TREE || pathResolve(root, "src/routeTree.gen.ts"),
@@ -205,6 +210,37 @@ async function generate(root, vars, shared, skipped) {
       if (told && !shared) process.exit(1);
     }
     throw e;
+  }
+  // What Start's generator plugins leave on globalThis for its build
+  // plugins (start-router-plugin/generator-plugins): the routes manifest
+  // the start-manifest plugin builds the server's manifest from
+  // (TSS_ROUTES_MANIFEST) and the paths a prerender discovers
+  // (TSS_PRERENDABLE_PATHS). Written as a file; a build's plugin host sets
+  // the globals from it.
+  if (vars.OJ_ROUTES_MANIFEST) {
+    const crawlingResult = await generator.getCrawlingResult();
+    if (crawlingResult) {
+      const { rootRouteNode, acc } = crawlingResult;
+      const routes = {
+        __root__: { filePath: rootRouteNode.fullPath, children: acc.routeTree.map((d) => d.routePath) },
+        ...Object.fromEntries(
+          acc.routeNodes.map((d) => [
+            d.routePath,
+            { filePath: d.fullPath, children: d.children?.map((child) => child.routePath) },
+          ]),
+        ),
+      };
+      const prerenderable = new Set(["/"]);
+      for (const route of acc.routeNodes) {
+        if (!route.routePath || route.isNonPath === true || route.routePath.includes("$")) continue;
+        if (!route.createFileRouteProps?.has("component")) continue;
+        prerenderable.add(inferFullPath(route));
+      }
+      writeFileSync(
+        vars.OJ_ROUTES_MANIFEST,
+        JSON.stringify({ routes, prerenderable: [...prerenderable].map((path) => ({ path })) }),
+      );
+    }
   }
   // The client's tree, as Start's `tanstack-start:route-tree-client-plugin`
   // loads it for the client environment: server-only subtrees pruned, no

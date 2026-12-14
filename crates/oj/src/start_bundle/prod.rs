@@ -342,10 +342,12 @@ fn client_plugins(
             .with_sheets(matches!(target, CodeTarget::Client).then(|| Arc::clone(emitter)))
             .compiling(
                 StartCodePlugin::new(&start.root, target.clone())
-                    .with_route_tree(start.route_tree())
+                    .with_route_tree(start.route_tree(), start.route_import_extensions())
+                    .with_groupings(start.split_groupings())
+                    .routes_split_in_host(start.routes_split_in_host())
                     .with_alias(h.facts.alias.clone())
                     .with_built_urls(Arc::clone(emitter), worker_chain.clone())
-                    .routes_split_in_host(true),
+                    .for_build(),
             )
             // vite:oxc at its slot: the module lowered and printed as a
             // build's rolldown prints it, between the "pre" plugins and
@@ -383,9 +385,12 @@ fn client_plugins(
     plugins.extend(crate::build::dedupe_plugin(&start.root, dedupe));
     plugins.push(Pluginable::new_shared(
         StartCodePlugin::new(&start.root, target)
-            .with_route_tree(start.route_tree())
+            .with_route_tree(start.route_tree(), start.route_import_extensions())
+            .with_groupings(start.split_groupings())
+            .routes_split_in_host(host.is_some() && start.routes_split_in_host())
             .with_alias(host.map(|h| h.facts.alias.clone()).unwrap_or_default())
             .with_built_urls(Arc::clone(emitter), worker_chain.clone())
+            .for_build()
             .compiled_in_host(host.is_some()),
     ));
     plugins.push(Pluginable::new_shared(
@@ -501,6 +506,7 @@ pub(crate) async fn build(
     out: BuildOutput,
 ) -> anyhow::Result<()> {
     let start = Arc::new(start);
+    super::route_tree::note_routes_split_in_host(&start.root, &start.config);
     let dist = out.out_dir.clone();
     // The client environment writes where Start's config hook declared
     // (`environments.client.build.outDir`, else `<outDir>/client`).
@@ -1003,8 +1009,11 @@ pub(crate) async fn build(
                     .with_sheets(server_emits_assets.then(|| Arc::clone(&server_emitter)))
                     .compiling(
                         StartCodePlugin::new(&start.root, CodeTarget::Server)
-                            .with_route_tree(start.route_tree())
-                            .with_alias(h.facts.alias.clone()),
+                            .with_route_tree(start.route_tree(), start.route_import_extensions())
+                            .with_groupings(start.split_groupings())
+                            .routes_split_in_host(start.routes_split_in_host())
+                            .with_alias(h.facts.alias.clone())
+                            .for_build(),
                     )
                     .lowering(
                         super::vite_transform::ViteTransform::new(
@@ -1030,13 +1039,16 @@ pub(crate) async fn build(
             ));
             plugins.push(Pluginable::new_shared(
                 StartCodePlugin::new(&start.root, CodeTarget::Server)
-                    .with_route_tree(start.route_tree())
+                    .with_route_tree(start.route_tree(), start.route_import_extensions())
+                    .with_groupings(start.split_groupings())
+                    .routes_split_in_host(server_host.is_some() && start.routes_split_in_host())
                     .with_alias(
                         server_host
                             .as_ref()
                             .map(|h| h.facts.alias.clone())
                             .unwrap_or_default(),
                     )
+                    .for_build()
                     .compiled_in_host(server_host.is_some()),
             ));
             plugins.push(Pluginable::new_shared(

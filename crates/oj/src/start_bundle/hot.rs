@@ -70,6 +70,9 @@ pub(crate) struct HotSession {
     /// The plugin host's engine the session's hooks run on
     /// (`PluginHost::engine_generation`), 0 without a host.
     pub host_engine: u64,
+    /// The resolution epoch (`DevBundler::resolve_epoch`) the session's
+    /// imports were resolved under.
+    pub resolve_epoch: u64,
     pub css_urls: Arc<Mutex<super::assets::LinkedSheets>>,
     pub glob_scopes: Arc<Mutex<Vec<GlobScope>>>,
     pub styles: Arc<DevStyleState>,
@@ -207,6 +210,7 @@ impl HotSession {
             engine,
             epoch,
             host_engine: 0,
+            resolve_epoch: 0,
             css_urls: parts.css_urls,
             glob_scopes: parts.glob_scopes,
             styles: parts.styles,
@@ -915,6 +919,8 @@ mod tests {
                     Pluginable::new_shared(WatchesTheFileBehindAQuery),
                     Pluginable::new_shared(
                         StartCodePlugin::new(&dir, CodeTarget::Client)
+                            .with_route_tree(start.route_tree(), start.route_import_extensions())
+                            .with_groupings(start.split_groupings())
                             .recording_globs(Arc::clone(&glob_scopes)),
                     ),
                     Pluginable::new_shared(StartAssetsPlugin::new(

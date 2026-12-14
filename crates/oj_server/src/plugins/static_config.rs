@@ -6,7 +6,8 @@
 //!
 //! The accepted shape is narrow on purpose: imports of `vite`'s
 //! `defineConfig`, `@vitejs/plugin-react`, `@stylexjs/unplugin`,
-//! `lovable-tagger`'s `componentTagger` and `path`, then `export default`
+//! `lovable-tagger`'s `componentTagger`, `@tanstack/react-start/plugin/vite`'s
+//! `tanstackStart`, `@tailwindcss/vite`, `vite-tsconfig-paths` and `path`, then `export default`
 //! of an object, of `defineConfig({...})`, or of a function of the config
 //! env (`({ mode, command }) => ({...})`, as `defineConfig`'s argument or
 //! bare) returning such an object, holding `plugins: [react(),
@@ -22,7 +23,9 @@
 //! Vite and plugin-react versions below (`vite8-react-serve.json`), with the
 //! root-dependent and config-dependent fields filled in;
 //! `crates/oj/tests/static_config_parity.rs` holds the two equal, under
-//! each of those versions.
+//! each of those versions. A config that lists `tanstackStart()` is a
+//! TanStack Start app's: it is read here and filled from the Start template
+//! by static_start_config ([`static_start_config::read_plain`]).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -35,6 +38,8 @@ use oxc_ast::ast::{
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use serde_json::{Map, Value};
+
+use super::static_start_config::StartOptions;
 
 const TEMPLATE: &str = include_str!("../assets/vite8-react-serve.json");
 
@@ -185,7 +190,12 @@ pub(super) fn config_load_fails(vite: &Path, real: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-fn read_static(root: &Path, vite: &Path, command: &str, mode: &str) -> Result<Value, String> {
+pub(super) fn read_static(
+    root: &Path,
+    vite: &Path,
+    command: &str,
+    mode: &str,
+) -> Result<Value, String> {
     let source =
         std::fs::read_to_string(vite).map_err(|e| format!("{} unreadable: {e}", vite.display()))?;
     read_source(root, vite, &source, command, mode)
@@ -219,12 +229,6 @@ fn read_source(
     {
         return Err("__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS is set".into());
     }
-    if let Some(reason) = toolchain_mismatch(
-        root,
-        &[("vite", VITE), ("@vitejs/plugin-react", PLUGIN_REACT)],
-    ) {
-        return Err(reason);
-    }
     let unreadable = |e: std::io::Error| format!("{} unreadable: {e}", vite.display());
     // Vite bundles the config from its real path, so `__dirname` and
     // `import.meta.dirname` are a symlinked config's target directory.
@@ -235,6 +239,22 @@ fn read_source(
     let config = read_config(source, &real, command, mode).ok_or(
         "config is outside the literal shape (a statement, key or value only evaluation reads)",
     )?;
+    // A Start app's config: the Start template, on its own toolchain.
+    if config.start.is_some() {
+        return super::static_start_config::read_plain(root, vite, &config);
+    }
+    if config.tailwind || config.tsconfig_paths {
+        return Err(
+            "tailwindcss() or tsConfigPaths() is listed without tanstackStart() (the template is a plain React app's)"
+                .into(),
+        );
+    }
+    if let Some(reason) = toolchain_mismatch(
+        root,
+        &[("vite", VITE), ("@vitejs/plugin-react", PLUGIN_REACT)],
+    ) {
+        return Err(reason);
+    }
     if !config.react {
         return Err("react() is not listed in plugins".into());
     }
@@ -315,6 +335,7 @@ fn read_source(
             Value::Null
         },
     );
+    fields.insert("reactRefresh".into(), Value::Bool(config.react));
     let _ = super::CONFIG_DEPS.set(vec![vite.to_path_buf()]);
     Ok(out)
 }
@@ -360,24 +381,35 @@ fn coding_agent<'a>(var: impl Fn(&str) -> Option<&'a str>) -> bool {
 }
 
 #[derive(Default)]
-struct LiteralConfig {
+pub(super) struct LiteralConfig {
     /// `react()` is listed: plugin-react's config hook is part of the template.
-    react: bool,
-    port: Option<u16>,
-    host: Option<String>,
-    alias: Map<String, Value>,
+    pub(super) react: bool,
+    pub(super) port: Option<u16>,
+    pub(super) host: Option<String>,
+    pub(super) alias: Map<String, Value>,
     /// `stylex.vite(options)`'s options, when the plugin is listed.
-    stylex: Option<Value>,
+    pub(super) stylex: Option<Value>,
     /// `componentTagger()` is listed in this serve: oj's own source tags.
-    tagger: bool,
+    pub(super) tagger: bool,
     /// `lovable-tagger` is imported, listed or not: the engine loads it.
-    tagger_imported: bool,
+    pub(super) tagger_imported: bool,
     /// `@stylexjs/unplugin` is imported, listed or not.
-    stylex_imported: bool,
+    pub(super) stylex_imported: bool,
     /// `server.hmr.overlay`.
-    hmr_overlay: Option<bool>,
+    pub(super) hmr_overlay: Option<bool>,
     /// `resolve.dedupe`.
-    dedupe: Vec<String>,
+    pub(super) dedupe: Vec<String>,
+    /// `tanstackStart()` is listed, with the options it was given: a
+    /// TanStack Start app, whose template static_start_config fills.
+    pub(super) start: Option<StartOptions>,
+    /// `tailwindcss()` (`@tailwindcss/vite`) is listed.
+    pub(super) tailwind: bool,
+    /// `tsConfigPaths()` (`vite-tsconfig-paths`) is listed, with no
+    /// option or a `projects` list alone.
+    pub(super) tsconfig_paths: bool,
+    /// The `projects` list `tsConfigPaths()` was given, as written (None
+    /// for the bare call: the plugin's discovery).
+    pub(super) tsconfig_paths_projects: Option<Vec<String>>,
 }
 
 /// The names a function config binds its `ConfigEnv` fields to
@@ -396,6 +428,9 @@ struct Bindings {
     stylex: Option<String>,
     tagger: Option<String>,
     path: Option<String>,
+    tanstack_start: Option<String>,
+    tailwind: Option<String>,
+    tsconfig_paths: Option<String>,
 }
 
 impl Bindings {
@@ -409,6 +444,9 @@ impl Bindings {
                 &self.stylex,
                 &self.tagger,
                 &self.path,
+                &self.tanstack_start,
+                &self.tailwind,
+                &self.tsconfig_paths,
             ]
             .into_iter()
             .flatten()
@@ -479,6 +517,21 @@ fn bind_import(
         }
         ("@stylexjs/unplugin", ImportDeclarationSpecifier::ImportDefaultSpecifier(_)) => {
             &mut bindings.stylex
+        }
+        ("@tanstack/react-start/plugin/vite", ImportDeclarationSpecifier::ImportSpecifier(s)) => {
+            let ModuleExportName::IdentifierName(name) = &s.imported else {
+                return None;
+            };
+            if name.name != "tanstackStart" {
+                return None;
+            }
+            &mut bindings.tanstack_start
+        }
+        ("@tailwindcss/vite", ImportDeclarationSpecifier::ImportDefaultSpecifier(_)) => {
+            &mut bindings.tailwind
+        }
+        ("vite-tsconfig-paths", ImportDeclarationSpecifier::ImportDefaultSpecifier(_)) => {
+            &mut bindings.tsconfig_paths
         }
         ("lovable-tagger", ImportDeclarationSpecifier::ImportSpecifier(s)) => {
             let ModuleExportName::IdentifierName(name) = &s.imported else {
@@ -797,6 +850,40 @@ fn read_plugins(
             config.tagger = listed;
             continue;
         }
+        if is_binding(&call.callee, &bindings.tanstack_start) {
+            if config.start.is_some() {
+                return None;
+            }
+            let options = match call.arguments.as_slice() {
+                [] => StartOptions::default(),
+                [Argument::ObjectExpression(obj)] => {
+                    super::static_start_config::read_start_options(obj)?
+                }
+                _ => return None,
+            };
+            if listed {
+                config.start = Some(options);
+            }
+            continue;
+        }
+        if is_binding(&call.callee, &bindings.tailwind) {
+            if !call.arguments.is_empty() || config.tailwind {
+                return None;
+            }
+            config.tailwind = listed;
+            continue;
+        }
+        if is_binding(&call.callee, &bindings.tsconfig_paths) {
+            let projects = tsconfig_paths_projects(call.arguments.as_slice())?;
+            if config.tsconfig_paths {
+                return None;
+            }
+            if listed {
+                config.tsconfig_paths = true;
+                config.tsconfig_paths_projects = projects;
+            }
+            continue;
+        }
         let Expression::StaticMemberExpression(member) = &call.callee else {
             return None;
         };
@@ -818,11 +905,37 @@ fn read_plugins(
     Some(())
 }
 
+/// `tsConfigPaths()`'s arguments the reader reads: none (Some(None): the
+/// plugin discovers its projects), or `{ projects: [...] }` alone with
+/// string literals (the projects, as written, which replace the plugin's
+/// discovery). Any other option: None.
+fn tsconfig_paths_projects(arguments: &[Argument]) -> Option<Option<Vec<String>>> {
+    match arguments {
+        [] => Some(None),
+        [Argument::ObjectExpression(obj)] => {
+            let props = properties(obj)?;
+            match props.as_slice() {
+                [(key, Expression::ArrayExpression(projects))] if key == "projects" => projects
+                    .elements
+                    .iter()
+                    .map(|element| match element.as_expression() {
+                        Some(Expression::StringLiteral(s)) => s.value.as_str().map(str::to_string),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<String>>>()
+                    .map(Some),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// A string `server.host` as Vite resolves it: `preview.host` inherits it,
 /// and getAdditionalAllowedHosts adds it once for the server and once for
 /// the preview to `server.allowedHosts` and `preview.allowedHosts`, which by
 /// default are one shared array, so each push lands in both.
-fn insert_host(fields: &mut Map<String, Value>, host: &str) -> Option<()> {
+pub(super) fn insert_host(fields: &mut Map<String, Value>, host: &str) -> Option<()> {
     let host = Value::String(host.to_string());
     let shared = Value::Array(vec![host.clone(); 4]);
     fields.insert("host".into(), host.clone());
@@ -958,7 +1071,7 @@ fn toolchain_mismatch(root: &Path, pinned: &[(&str, &[&str])]) -> Option<String>
 }
 
 /// `8.3.5`, `8.3.5 or 8.3.8`, `a, b or c`.
-fn one_of(versions: &[&str]) -> String {
+pub(super) fn one_of(versions: &[&str]) -> String {
     match versions {
         [] => String::new(),
         [one] => (*one).to_string(),
@@ -1534,6 +1647,104 @@ export default defineConfig(({ mode }) => ({
         )
         .unwrap();
         assert!(read_static(&root, &config, "serve", "development").is_ok());
+    }
+
+    /// A config that lists `tanstackStart()` is a Start app's: the plain
+    /// reader hands it to the Start reader (which here finds no Start
+    /// install), a Start plugin behind a false guard leaves a React app's
+    /// config, and the Start plugins' options outside the shape, or the
+    /// two plugins the Start reader knows listed without Start, decline.
+    #[test]
+    fn a_tanstack_start_config_is_the_start_readers() {
+        let (_dir, root) = react_root();
+        let config = root.join("vite.config.ts");
+        let read = |source: &str| {
+            std::fs::write(&config, source).unwrap();
+            read_static(&root, &config, "serve", "development")
+        };
+        let imports = "import { defineConfig } from \"vite\";\n\
+                       import { tanstackStart } from \"@tanstack/react-start/plugin/vite\";\n\
+                       import react from \"@vitejs/plugin-react\";\n\
+                       import tailwindcss from \"@tailwindcss/vite\";\n\
+                       import tsConfigPaths from \"vite-tsconfig-paths\";\n";
+        for plugins in [
+            "tanstackStart(), react()",
+            "tanstackStart({}), react()",
+            "tanstackStart({ server: { entry: \"server\" } }), react()",
+            "tanstackStart({ importProtection: { behavior: \"error\", client: { files: [\"**/server/**\"], specifiers: [\"server-only\"] } } }), react()",
+            "tsConfigPaths(), tailwindcss(), tanstackStart(), react()",
+            "tsConfigPaths({ projects: [\"./tsconfig.json\"] }), tanstackStart(), react()",
+            "tsConfigPaths({ projects: [\"./tsconfig.app.json\", \"./packages/lib\"] }), tanstackStart(), react()",
+        ] {
+            assert_eq!(
+                read(&format!(
+                    "{imports}export default defineConfig({{ plugins: [{plugins}] }});\n"
+                ))
+                .err()
+                .as_deref(),
+                Some("@tanstack/react-start not installed"),
+                "the Start reader's: [{plugins}]"
+            );
+        }
+        // Behind a guard that does not hold, Start is not listed: a React
+        // app's config, read here.
+        let out = read(&format!(
+            "{imports}export default defineConfig(({{ command }}) => ({{ plugins: [command === \"build\" && tanstackStart(), react()] }}));\n"
+        ))
+        .unwrap();
+        assert_eq!(out["activePlugins"], 0);
+        assert_eq!(out.get("startRouter"), None);
+        for plugins in [
+            "tanstackStart({ srcDirectory: \"app\" }), react()",
+            "tanstackStart({ importProtection: { behavior: \"warn\" } }), react()",
+            "tanstackStart({ importProtection: { behavior: { dev: \"error\" } } }), react()",
+            "tanstackStart({ importProtection: { client: { files: [/server/] } } }), react()",
+            "tanstackStart({ importProtection: { enabled: false } }), react()",
+            "tanstackStart({ server: { entry: \"../server\" } }), react()",
+            "tanstackStart(options), react()",
+            "tanstackStart(), tanstackStart(), react()",
+            "tsConfigPaths({ projects: [tsconfig] }), tanstackStart(), react()",
+            "tsConfigPaths({ projects: [\"./tsconfig.json\"], loose: true }), tanstackStart(), react()",
+            "tsConfigPaths({ root: \".\" }), tanstackStart(), react()",
+            "tailwindcss({}), tanstackStart(), react()",
+        ] {
+            assert!(
+                read(&format!(
+                    "{imports}export default defineConfig({{ plugins: [{plugins}] }});\n"
+                ))
+                .err()
+                .is_some_and(|r| r.starts_with("config is outside the literal shape")),
+                "must decline: [{plugins}]"
+            );
+        }
+        for plugins in ["tailwindcss(), react()", "tsConfigPaths(), react()"] {
+            assert!(
+                read(&format!(
+                    "{imports}export default defineConfig({{ plugins: [{plugins}] }});\n"
+                ))
+                .err()
+                .is_some_and(|r| r.starts_with(
+                    "tailwindcss() or tsConfigPaths() is listed without tanstackStart()"
+                )),
+                "must decline: [{plugins}]"
+            );
+        }
+        assert_eq!(
+            read(&format!(
+                "{imports}import stylex from \"@stylexjs/unplugin\";\nexport default defineConfig({{ plugins: [tanstackStart(), react()] }});\n"
+            ))
+            .err()
+            .as_deref(),
+            Some("@stylexjs/unplugin or lovable-tagger is imported beside tanstackStart() (the Start template is for neither)")
+        );
+        assert_eq!(
+            read(&format!(
+                "{imports}export default defineConfig({{ plugins: [tanstackStart()] }});\n"
+            ))
+            .err()
+            .as_deref(),
+            Some("react() is not listed in plugins")
+        );
     }
 
     /// The nearest `node_modules/<name>` is the package Node loads: one with no

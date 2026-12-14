@@ -1,0 +1,20 @@
+{
+  "expect": "error",
+  "routes": {
+    "[_1nd3x].tsx": null,
+    "[_]literal.tsx": null,
+    "[_]start/inner.tsx": null,
+    "[_r0ut3_].tsx": null,
+    "[index].tsx": null,
+    "[route].tsx": null,
+    "api.v[.]1.tsx": null,
+    "dash[-]x.tsx": null,
+    "esc.[a].tsx": null,
+    "escaped.[$]money.tsx": null,
+    "files.[.]json.tsx": null,
+    "foo.[lazy].tsx": null,
+    "foo.tsx": null,
+    "trail[_].tsx": null,
+    "weird.[(]paren.tsx": null
+  }
+}

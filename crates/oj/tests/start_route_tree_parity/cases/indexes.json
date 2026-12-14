@@ -1,0 +1,19 @@
+{
+  "expect": "same",
+  "routes": {
+    "about/index.lazy.tsx": null,
+    "about/index.tsx": null,
+    "blog.index.tsx": null,
+    "blog.tsx": null,
+    "blog/route.index.tsx": null,
+    "deep.index.tsx": null,
+    "deep/a.tsx": null,
+    "deep/a/b/c.tsx": null,
+    "deep/a/b/index.tsx": null,
+    "idx/index.component.tsx": null,
+    "idx/index.loader.tsx": null,
+    "index.tsx": null,
+    "posts/index.tsx": null,
+    "posts/route.tsx": null
+  }
+}

@@ -6325,6 +6325,7 @@ dependencies = [
  "oj_resolver",
  "oj_rolldown_dev",
  "oj_rolldown_fs_watcher",
+ "oj_route_tree",
  "oj_server",
  "oj_stylex",
  "oj_typecheck",
@@ -6734,6 +6735,24 @@ dependencies = [
  "rustc-hash 2.1.3",
  "tracing",
  "walkdir",
+]
+
+[[package]]
+name = "oj_route_tree"
+version = "0.5.14"
+dependencies = [
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_str",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "unicode-width",
 ]
 
 [[package]]

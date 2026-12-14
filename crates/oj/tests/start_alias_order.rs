@@ -298,18 +298,18 @@ export const Route = createFileRoute("/")({
 // render and the hydrated page take `src/x.ts`. oj's client bundle went
 // through rolldown's resolver, which takes the exact key first, so the page
 // hydrated with `src/a.ts`.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_client_takes_the_plugins_paths_order_like_the_server() {
-    let Some(app) = alias_app("paths-plugin") else {
-        return;
-    };
+/// The alias app with vite-tsconfig-paths listed ahead of `tanstackStart`
+/// (given `start_options`), an exact `@/x` key beside `@/*`, and a page
+/// importing `@/x`; None when the plugin is not installed in the fixture.
+fn paths_plugin_app(name: &str, start_options: &str) -> Option<start_app::App> {
+    let app = alias_app(name)?;
     let root = &app.0;
     if !root.join("node_modules/vite-tsconfig-paths").exists() {
         assert!(
             std::env::var_os("OJ_REQUIRE_FIXTURES").is_none(),
             "vite-tsconfig-paths is not installed in the fixture"
         );
-        return;
+        return None;
     }
     std::fs::write(root.join("src/routes/index.tsx"), PLUGIN_INDEX).unwrap();
     std::fs::write(root.join("src/a.ts"), "export const x = \"exact-key\";\n").unwrap();
@@ -321,17 +321,28 @@ async fn the_client_takes_the_plugins_paths_order_like_the_server() {
     .unwrap();
     std::fs::write(
         root.join("vite.plugin.config.ts"),
-        r#"import { tanstackStart } from "@tanstack/react-start/plugin/vite";
+        format!(
+            r#"import {{ tanstackStart }} from "@tanstack/react-start/plugin/vite";
 import react from "@vitejs/plugin-react";
 import tsConfigPaths from "vite-tsconfig-paths";
-import { defineConfig } from "vite";
+import {{ defineConfig }} from "vite";
 
-export default defineConfig({
-  plugins: [tsConfigPaths(), tanstackStart(), react()],
-});
-"#,
+export default defineConfig({{
+  plugins: [tsConfigPaths(), tanstackStart({start_options}), react()],
+}});
+"#
+        ),
     )
     .unwrap();
+    Some(app)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_client_takes_the_plugins_paths_order_like_the_server() {
+    let Some(app) = paths_plugin_app("paths-plugin", "") else {
+        return;
+    };
+    let root = &app.0;
     let config = "vite.plugin.config.ts";
     let vite = ViteDev::start(root, config);
     let theirs = server_who(&vite.get("/"));
@@ -355,6 +366,110 @@ export default defineConfig({
         let (who, errors) = hydrated_who(&dev.url("")).await;
         assert_eq!(who, "star", "oj dev: the hydrated page");
         assert_eq!(errors, Vec::<String>::new(), "oj dev: page errors");
+    }
+}
+
+// The same app with the hardened import protection boots with no plugin
+// host (the Rust reader reads the config, vite-tsconfig-paths listed): oj
+// stands in for the plugin, in its order, for the server render and the
+// client bundle. The premise is the test above's: `vite dev` renders "star".
+#[tokio::test(flavor = "multi_thread")]
+async fn the_plugins_paths_order_holds_with_no_plugin_host() {
+    let Some(app) = paths_plugin_app(
+        "paths-plugin-no-host",
+        "{ importProtection: { behavior: \"error\" } }",
+    ) else {
+        return;
+    };
+    let root = &app.0;
+    let config = "vite.plugin.config.ts";
+    let _ = std::fs::remove_dir_all(root.join(".oj-cache"));
+    let dev = Server::oj_dev_with_args(root, &["--config", config], &[]);
+    let (status, html) = dev.request("GET", "/", &[]);
+    assert_eq!(
+        (status, server_who(&html).as_deref()),
+        (200, Some("star")),
+        "oj dev on no host: the server render\n{}",
+        dev.output()
+    );
+    assert!(
+        dev.logs("(none active; served natively)"),
+        "a plugin host ran:\n{}",
+        dev.output()
+    );
+    if !browser::skip() {
+        let (who, errors) = hydrated_who(&dev.url("")).await;
+        assert_eq!(who, "star", "oj dev on no host: the hydrated page");
+        assert_eq!(
+            errors,
+            Vec::<String>::new(),
+            "oj dev on no host: page errors"
+        );
+    }
+}
+
+// Vite's reloadOnTsconfigChange: a `tsconfig.json` edit invalidates every
+// environment's module graph, so a module whose file did not change
+// resolves its imports again under the new `paths`. The server render and
+// the client bundle follow a new `@/*` target with the importer untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tsconfig_paths_edit_reaches_the_render_without_touching_the_importer() {
+    let Some(app) = paths_plugin_app(
+        "paths-plugin-tsconfig-edit",
+        "{ importProtection: { behavior: \"error\" } }",
+    ) else {
+        return;
+    };
+    let root = &app.0;
+    std::fs::create_dir_all(root.join("src/alt")).unwrap();
+    std::fs::write(
+        root.join("src/alt/x.ts"),
+        "export const x = \"alt-star\";\n",
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(root.join(".oj-cache"));
+    let dev = Server::oj_dev_with_args(root, &["--config", "vite.plugin.config.ts"], &[]);
+    let (status, html) = dev.request("GET", "/", &[]);
+    assert_eq!(
+        (status, server_who(&html).as_deref()),
+        (200, Some("star")),
+        "the server render before the edit\n{}",
+        dev.output()
+    );
+    std::fs::write(
+        root.join("tsconfig.json"),
+        concat!(
+            r#"{ "compilerOptions": { "jsx": "react-jsx", "module": "ESNext", "#,
+            r#""moduleResolution": "Bundler", "target": "ES2022", "strict": true, "#,
+            r#""skipLibCheck": true, "#,
+            r#""paths": { "@/x": ["./src/a.ts"], "@/*": ["./src/alt/*"] } } }"#
+        ),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut who = None;
+    while Instant::now() < deadline {
+        let (_, html) = dev.request("GET", "/", &[]);
+        who = server_who(&html);
+        if who.as_deref() == Some("alt-star") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert_eq!(
+        who.as_deref(),
+        Some("alt-star"),
+        "the server render after the tsconfig edit, importer untouched\n{}",
+        dev.output()
+    );
+    if !browser::skip() {
+        let (who, errors) = hydrated_who(&dev.url("")).await;
+        assert_eq!(who, "alt-star", "the hydrated page after the tsconfig edit");
+        assert_eq!(
+            errors,
+            Vec::<String>::new(),
+            "page errors after the tsconfig edit"
+        );
     }
 }
 

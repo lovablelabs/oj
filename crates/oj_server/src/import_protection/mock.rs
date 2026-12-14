@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Raphael Amorim
 
-//! The virtual modules of Start's import protection a dev server under
-//! `behavior: "error"` serves: the marker modules, and the mocks a
-//! self-denied file is replaced with. The module text is Start's
-//! (`import-protection/virtualModules.ts`).
+//! The virtual modules of Start's import protection a dev server serves: the
+//! marker modules, the mocks a self-denied file and a denied import under
+//! `behavior: "mock"` are replaced with, and the runtime they take the mock
+//! from. The module text is Start's (`import-protection/virtualModules.ts`).
 
 use base64::Engine;
 
@@ -12,6 +12,7 @@ use super::{MockAccess, Side, MARKER_PREFIX};
 
 const MOCK_MODULE_ID: &str = "tanstack-start-import-protection:mock";
 const MOCK_RUNTIME_PREFIX: &str = "tanstack-start-import-protection:mock-runtime:";
+const MOCK_EDGE_PREFIX: &str = "tanstack-start-import-protection:mock-edge:";
 /// Vite's browser-visible spelling of a `\0` id.
 const BROWSER_VIRTUAL_PREFIX: &str = "/@id/__x00__";
 
@@ -31,6 +32,7 @@ pub fn resolve_virtual(source: &str) -> Option<String> {
     let bare = source.strip_prefix('\0').unwrap_or(&source);
     let ours = bare == MOCK_MODULE_ID
         || bare.starts_with(MOCK_RUNTIME_PREFIX)
+        || bare.starts_with(MOCK_EDGE_PREFIX)
         || bare.starts_with(MARKER_PREFIX);
     ours.then(|| format!("\0{bare}"))
 }
@@ -44,13 +46,16 @@ pub fn load_virtual(id: &str) -> Option<String> {
     if let Some(payload) = bare.strip_prefix(MOCK_RUNTIME_PREFIX) {
         return Some(runtime_module(payload));
     }
+    if let Some(payload) = bare.strip_prefix(MOCK_EDGE_PREFIX) {
+        return Some(edge_module(payload));
+    }
     bare.starts_with(MARKER_PREFIX)
         .then(|| "export {}".to_string())
 }
 
-/// The module a self-denied file imports its mock from: the one that
-/// reports each access in the browser, or the silent one on the server and
-/// under `mockAccess: "off"`. Start's `mockRuntimeModuleIdFromViolation`.
+/// The module a self-denied file or a mock edge imports its mock from: the
+/// one that reports each access in the browser, or the silent one on the
+/// server and under `mockAccess: "off"`. Start's `mockRuntimeModuleIdFromViolation`.
 pub(super) fn runtime_id(side: Side, file: &str, specifier: &str, access: MockAccess) -> String {
     let mode = match access {
         MockAccess::Off => return MOCK_MODULE_ID.to_string(),
@@ -100,6 +105,42 @@ fn runtime_module(payload: &str) -> String {
         json(&text("specifier")),
     );
     mock_code(Some((&meta, mode)))
+}
+
+/// Start's `makeMockEdgeModuleId`: the mock a denied import resolves to
+/// under `behavior: "mock"`, with `exports` as its named exports and
+/// `runtime_id` the module it takes the mock from.
+pub(super) fn edge_id(exports: &[String], runtime_id: &str) -> String {
+    let payload = serde_json::json!({ "exports": exports, "runtimeId": runtime_id }).to_string();
+    format!(
+        "{MOCK_EDGE_PREFIX}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
+    )
+}
+
+/// Start's `loadMockEdgeModule`: the module a self-denied file becomes, for
+/// the names the edge carries.
+fn edge_module(payload: &str) -> String {
+    let payload: serde_json::Value = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let names: Vec<String> = payload
+        .get("exports")
+        .and_then(|list| list.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|name| name.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let runtime = payload
+        .get("runtimeId")
+        .and_then(|id| id.as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or(MOCK_MODULE_ID);
+    self_denial_module(&names, runtime)
 }
 
 /// Start's `isValidExportName`.
