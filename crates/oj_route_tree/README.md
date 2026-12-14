@@ -10,5 +10,5 @@ What the port does not cover comes back as `Error::Unsupported`, so a caller
 can run the package instead: scaffolding of empty route files, generator
 plugins and custom scaffolding templates, a virtual route module that is not
 statically evaluable. The package's own generator fixtures drive the parity
-test (`OJ_TANSTACK_ROUTER_TESTS` points at a checkout's
-`packages/router-plugin/tests`).
+test (the copy under `e2e/fixtures/tanstack-router-tests`, or a checkout's
+`packages/router-plugin/tests` that `OJ_TANSTACK_ROUTER_TESTS` names).

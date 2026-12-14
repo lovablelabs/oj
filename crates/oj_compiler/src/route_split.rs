@@ -3441,13 +3441,19 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
 
     // ---- Parity with TanStack's own fixtures ---------------------------------
     //
+    // The splitter runs over the plugin's own fixtures (the copy under
+    // e2e/fixtures/tanstack-router-tests, or the checkout
     // `OJ_TANSTACK_ROUTER_TESTS=<router repo>/packages/router-plugin/tests`
-    // runs the splitter over the plugin's fixtures and compares each output
-    // with its snapshot statement by statement, in order (printed by oxc on
-    // both sides, so formatting is no difference).
+    // names) and each output is compared with its snapshot statement by
+    // statement, in order (printed by oxc on both sides, so formatting is no
+    // difference).
 
-    fn fixtures_dir() -> Option<std::path::PathBuf> {
-        std::env::var_os("OJ_TANSTACK_ROUTER_TESTS").map(std::path::PathBuf::from)
+    fn fixtures_dir() -> std::path::PathBuf {
+        match std::env::var_os("OJ_TANSTACK_ROUTER_TESTS") {
+            Some(dir) => std::path::PathBuf::from(dir),
+            None => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../e2e/fixtures/tanstack-router-tests/router-plugin/tests"),
+        }
     }
 
     /// The statements of `code`, each printed by oxc, in order; the refresh
@@ -3517,10 +3523,12 @@ export const Route = createFileRoute('/x')({ component: () => <div>{note}</div> 
 
     #[test]
     fn the_splitter_matches_tanstacks_fixtures() {
-        let Some(dir) = fixtures_dir() else {
-            eprintln!("OJ_TANSTACK_ROUTER_TESTS unset: fixture parity skipped");
-            return;
-        };
+        let dir = fixtures_dir();
+        assert!(
+            dir.join("code-splitter/test-files/react").is_dir(),
+            "no router-plugin fixtures at {}",
+            dir.display()
+        );
         let groups: [(&str, Groupings); 3] = [
             ("1-default", default_groupings()),
             (

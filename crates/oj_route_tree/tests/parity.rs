@@ -3,19 +3,25 @@
 
 //! Parity with `@tanstack/router-generator`'s generator fixtures: every
 //! folder under its `tests/generator`, run the way `generator.test.ts` runs
-//! it, must produce the committed snapshot byte for byte. Needs a checkout
-//! of the router repository: `OJ_TANSTACK_ROUTER_TESTS` points at
-//! `packages/router-plugin/tests` (the splitter's fixtures), from which the
-//! generator's are found.
+//! it, must produce the committed snapshot byte for byte. The fixtures are
+//! the copy under e2e/fixtures/tanstack-router-tests, or those of the
+//! checkout `OJ_TANSTACK_ROUTER_TESTS` names (its
+//! `packages/router-plugin/tests`, the splitter's fixtures, from which the
+//! generator's are found).
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-fn fixtures_root() -> Option<PathBuf> {
-    let tests = std::env::var_os("OJ_TANSTACK_ROUTER_TESTS")?;
-    let root = Path::new(&tests).join("../../router-generator/tests/generator");
-    root.canonicalize().ok()
+fn fixtures_root() -> PathBuf {
+    let tests = match std::env::var_os("OJ_TANSTACK_ROUTER_TESTS") {
+        Some(dir) => PathBuf::from(dir),
+        None => Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../e2e/fixtures/tanstack-router-tests/router-plugin/tests"),
+    };
+    let root = tests.join("../../router-generator/tests/generator");
+    root.canonicalize()
+        .unwrap_or_else(|e| panic!("no router-generator fixtures at {}: {e}", root.display()))
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -269,13 +275,7 @@ fn first_difference(expected: &str, actual: &str) -> String {
 
 #[test]
 fn the_generator_matches_tanstacks_fixtures() {
-    let Some(root) = fixtures_root() else {
-        if std::env::var_os("OJ_REQUIRE_FIXTURES").is_some() {
-            panic!("OJ_TANSTACK_ROUTER_TESTS is not set");
-        }
-        eprintln!("OJ_TANSTACK_ROUTER_TESTS not set: skipping");
-        return;
-    };
+    let root = fixtures_root();
     let mut folders: Vec<String> = std::fs::read_dir(&root)
         .unwrap()
         .filter_map(|e| {
