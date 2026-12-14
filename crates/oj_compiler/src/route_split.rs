@@ -444,10 +444,13 @@ fn shared_bindings(parsed: &Parsed<'_>, groupings: &[Vec<SplitNode>]) -> Vec<Str
         return Vec::new();
     }
     let local_set: HashSet<&str> = local.iter().copied().collect();
+    // The first `createFileRoute` call, the one the reference and the split
+    // compiles take (a file with two splits the first; the plugin splits both
+    // and exports the last one's values under the first's names).
     let Some(options) = parsed
         .route_calls(&["createFileRoute"])
         .filter_map(|r| bindings.resolve_object(r.arg))
-        .next_back()
+        .next()
     else {
         return Vec::new();
     };
@@ -644,8 +647,13 @@ fn reference_module(parsed: &Parsed<'_>, opts: Reference<'_>) -> Result<Option<S
         *modified = true;
         // react-refresh-ignored-route-exports: the module's `Route` export
         // is no component, and an anchor keeps the module a refresh boundary.
+        // The block's `hot` is the module's next free name: the plugin
+        // declares `const hot` at the top level and fails the compile
+        // (`Duplicate declaration "hot"`) on a route that names `hot`
+        // itself; oj keeps the route's and declares another.
         let anchor = unique.take("TSRFastRefreshAnchor");
-        tail.push(ignored_exports_block(hmr.module_id, &anchor));
+        let hot = unique.take("hot");
+        tail.push(ignored_exports_block(hmr.module_id, &anchor, &hot));
         // react-refresh-route-components: an inline component of a kept
         // option is hoisted under a stable name, a lowercase local one
         // renamed, so refresh sees components.
@@ -1233,10 +1241,10 @@ const STABLE_ROUTE_OPTION_KEYS: [&str; 5] = [
     "notFoundComponent",
 ];
 
-fn ignored_exports_block(module_id: &str, anchor: &str) -> String {
+fn ignored_exports_block(module_id: &str, anchor: &str, hot: &str) -> String {
     let id = crate::json_string(module_id);
     format!(
-        "const hot = import.meta.hot\nif (hot && typeof window !== 'undefined') {{\n  hot.data ??= {{}}\n  const tsrReactRefresh = window.__TSR_REACT_REFRESH__ ??= (() => {{\n    const ignoredExportsById = new Map()\n    const previousGetIgnoredExports = window.__getReactRefreshIgnoredExports\n    window.__getReactRefreshIgnoredExports = (ctx) => {{\n      const ignoredExports = previousGetIgnoredExports?.(ctx) ?? []\n      const moduleIgnored = ignoredExportsById.get(ctx.id) ?? []\n      return [...ignoredExports, ...moduleIgnored]\n    }}\n    return {{\n      ignoredExportsById,\n    }}\n  }})()\n  tsrReactRefresh.ignoredExportsById.set({id}, ['Route'])\n}}\nexport function {anchor}() {{ return null }}"
+        "const {hot} = import.meta.hot\nif ({hot} && typeof window !== 'undefined') {{\n  {hot}.data ??= {{}}\n  const tsrReactRefresh = window.__TSR_REACT_REFRESH__ ??= (() => {{\n    const ignoredExportsById = new Map()\n    const previousGetIgnoredExports = window.__getReactRefreshIgnoredExports\n    window.__getReactRefreshIgnoredExports = (ctx) => {{\n      const ignoredExports = previousGetIgnoredExports?.(ctx) ?? []\n      const moduleIgnored = ignoredExportsById.get(ctx.id) ?? []\n      return [...ignoredExports, ...moduleIgnored]\n    }}\n    return {{\n      ignoredExportsById,\n    }}\n  }})()\n  tsrReactRefresh.ignoredExportsById.set({id}, ['Route'])\n}}\nexport function {anchor}() {{ return null }}"
     )
 }
 
@@ -2457,8 +2465,8 @@ impl Head {
     }
 }
 
-/// Where an unshifted statement goes: after the hashbang and the directive
-/// prologue (a `;` closes an unterminated directive first).
+/// Where an unshifted statement goes: after the hashbang's line and the
+/// directive prologue (a `;` closes an unterminated directive first).
 fn head_at(code: &str, program: &Program<'_>) -> Insert {
     if let Some(d) = program.directives.last() {
         let end = d.span.end as usize;
@@ -2469,9 +2477,23 @@ fn head_at(code: &str, program: &Program<'_>) -> Insert {
             prefix: if terminated { "" } else { ";" },
         };
     }
+    // A hashbang runs to its line's end: a statement put right after it
+    // would be part of the comment.
+    let Some(hashbang) = &program.hashbang else {
+        return Insert { at: 0, prefix: "" };
+    };
+    let end = hashbang.span.end as usize;
+    let rest = &code[end..];
+    let newline = if rest.starts_with("\r\n") {
+        2
+    } else if rest.starts_with(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        rest.chars().next().map_or(0, char::len_utf8)
+    } else {
+        0
+    };
     Insert {
-        at: program.hashbang.as_ref().map_or(0, |h| h.span.end as usize),
-        prefix: "",
+        at: end + newline,
+        prefix: if newline == 0 { "\n" } else { "" },
     }
 }
 
@@ -2881,6 +2903,124 @@ mod tests {
         )
     }
 
+    /// A route naming `hot` itself keeps its binding: the refresh block's
+    /// `hot` is the next free name (the plugin declares `const hot` at the
+    /// top level and fails such a route with `Duplicate declaration "hot"`).
+    #[test]
+    fn the_refresh_blocks_hot_steps_aside_for_the_routes_own() {
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+const hot = 1
+const hotData = 2
+export const Route = createFileRoute('/x')({
+  loader: () => hot + hotData,
+  component: () => <div>{hot}</div>,
+})
+"#;
+        let out = reference(code, true).unwrap();
+        parses(&out);
+        assert!(
+            out.contains("const hot2 = import.meta.hot\nif (hot2 && typeof window"),
+            "{out}"
+        );
+        assert!(out.contains("hot2.data ??= {}"), "{out}");
+        assert!(!out.contains("\nconst hot = import.meta.hot"), "{out}");
+        // `hot` is shared with the split component and imported back: one
+        // `hot` binding, the import.
+        assert!(
+            out.contains("import { hot } from 'route.tsx?tsr-shared=1'"),
+            "{out}"
+        );
+        assert!(!out.contains("const hot = 1"), "{out}");
+        // A route without one keeps the plugin's name.
+        let plain = reference(
+            r#"import { createFileRoute } from '@tanstack/react-router'
+export const Route = createFileRoute('/x')({ component: () => <div /> })
+"#,
+            true,
+        )
+        .unwrap();
+        assert!(plain.contains("const hot = import.meta.hot"), "{plain}");
+    }
+
+    /// A hashbang runs to its line's end: the head of a compile goes on
+    /// the next line, not into the comment.
+    #[test]
+    fn the_head_goes_after_a_hashbangs_line() {
+        let code = "#!/usr/bin/env node\nimport { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/x')({ component: () => <div /> })\n";
+        let out = reference(code, false).unwrap();
+        parses(&out);
+        let mut lines = out.lines();
+        assert_eq!(lines.next(), Some("#!/usr/bin/env node"));
+        let second = lines.next().unwrap();
+        assert!(
+            second.starts_with("const $$splitComponentImporter = "),
+            "{out}"
+        );
+        assert!(
+            second.ends_with("import { createFileRoute } from '@tanstack/react-router'"),
+            "the imports keep their line: {out}"
+        );
+        assert_eq!(out.lines().count(), code.lines().count(), "{out}");
+        // No line after the hashbang: the head gets one of its own.
+        let bare = "#!/usr/bin/env node";
+        assert_eq!(head_at(bare, &parse_for(bare)).at, bare.len());
+        let crlf = "#!/usr/bin/env node\r\nexport {}\r\n";
+        assert_eq!(
+            head_at(crlf, &parse_for(crlf)).at,
+            "#!/usr/bin/env node\r\n".len()
+        );
+    }
+
+    fn parse_for(code: &str) -> Program<'static> {
+        let allocator: &'static Allocator = Box::leak(Box::new(Allocator::default()));
+        let code: &'static str = Box::leak(code.to_string().into_boxed_str());
+        Parser::new(allocator, code, SourceType::tsx())
+            .parse()
+            .program
+    }
+
+    /// Two `createFileRoute` calls in one file: every compile takes the
+    /// first (the plugin splits both and exports the last call's values
+    /// under the first's names, so the first route renders the second's
+    /// component).
+    #[test]
+    fn two_route_calls_split_the_first_everywhere() {
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+const shared = 'x'
+export const Route = createFileRoute('/x')({
+  loader: () => shared,
+  component: () => <div>{shared}</div>,
+})
+export const Other = createFileRoute('/y')({ component: () => <div>y</div> })
+"#;
+        let groupings = default_groupings();
+        assert_eq!(
+            compute_shared_bindings(code, "route.tsx", &groupings),
+            ["shared"]
+        );
+        let out = reference(code, false).unwrap();
+        assert!(
+            out.contains("import { shared } from 'route.tsx?tsr-shared=1'"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "export const Other = createFileRoute('/y')({ component: () => <div>y</div> })"
+            ),
+            "{out}"
+        );
+        let split = compile_virtual(
+            code,
+            "route.tsx",
+            &[SplitNode::Component],
+            &["shared".to_string()],
+            false,
+        )
+        .unwrap();
+        assert!(split.contains("<div>{shared}</div>"), "{split}");
+        assert!(!split.contains("<div>y</div>"), "{split}");
+    }
+
     fn parses(code: &str) {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, code, SourceType::tsx()).parse();
@@ -3000,7 +3140,12 @@ export const Route = createFileRoute('/todos')({
         assert_eq!(shared, ["collection"]);
         let out = reference(code, false).unwrap();
         parses(&out);
-        assert!(out.starts_with("import { collection } from 'route.tsx?tsr-shared=1';const $$splitComponentImporter"), "{out}");
+        assert!(
+            out.starts_with(
+                "import { collection } from 'route.tsx?tsr-shared=1';const $$splitComponentImporter"
+            ),
+            "{out}"
+        );
         assert!(!out.contains("const collection ="), "{out}");
         let split = compile_virtual(
             code,

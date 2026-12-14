@@ -13,12 +13,21 @@ use std::path::Path;
 /// is checked statement by statement against 1.168.43's own snapshot
 /// fixtures (`oj_compiler::route_split::ported_tests`), and the refresh
 /// code it adds to a dev client's route calls `router._replaceRouteChunk`,
-/// which the router a 1.168 Start installs has. Another minor's splitter
-/// may write something else, or write for another router, so an app on one
+/// which the router a 1.168 Start installs has (from
+/// [`NATIVE_ROUTE_SPLIT_FIRST_PATCH`] on). Another minor's splitter may
+/// write something else, or write for another router, so an app on one
 /// keeps Start's splitter plugins on the plugin host. For a bump: refresh
 /// the fixture copy to the new version, port what changed, then raise the
 /// upper bound here.
 pub const NATIVE_ROUTE_SPLIT_MINORS: RangeInclusive<u64> = 168..=168;
+
+/// The first patch of the lowest minor the gate admits whose splitter the
+/// port follows: router-plugin 1.168.24 is where the refresh code's
+/// `router._replaceRouteChunk` and `_refreshRoute` arrived, with
+/// router-core 1.171.16; 1.168.0 to 1.168.23 write an older refresh block
+/// for a router without them, so an app on one keeps Start's splitter on
+/// the host. From 1.168.24 to 1.168.48 the splitter's sources are the same.
+pub const NATIVE_ROUTE_SPLIT_FIRST_PATCH: u64 = 24;
 
 /// The version of the `@tanstack/router-plugin` the Start plugin loads
 /// ([`super::start_router_plugin`]: the copy start-plugin-core imports),
@@ -34,23 +43,32 @@ pub fn installed_router_plugin_version(root: &Path) -> Option<String> {
 /// Whether oj's splitter writes what this router-plugin version's would.
 pub fn native_route_split_version(version: &str) -> bool {
     let mut parts = version.split(['.', '-']).map(|p| p.parse::<u64>().ok());
-    match (parts.next().flatten(), parts.next().flatten()) {
-        (Some(1), Some(minor)) => NATIVE_ROUTE_SPLIT_MINORS.contains(&minor),
+    match (
+        parts.next().flatten(),
+        parts.next().flatten(),
+        parts.next().flatten(),
+    ) {
+        (Some(1), Some(minor), Some(patch)) => {
+            NATIVE_ROUTE_SPLIT_MINORS.contains(&minor)
+                && (minor != *NATIVE_ROUTE_SPLIT_MINORS.start()
+                    || patch >= NATIVE_ROUTE_SPLIT_FIRST_PATCH)
+        }
         _ => false,
     }
 }
 
-/// The minors the gate admits, as a line says them: `1.168`, or `1.167
-/// through 1.168`.
+/// The versions the gate admits, as a line says them: `1.168.24 on`, or
+/// `1.167.24 through 1.168`.
 fn followed_minors() -> String {
     let (start, end) = (
         NATIVE_ROUTE_SPLIT_MINORS.start(),
         NATIVE_ROUTE_SPLIT_MINORS.end(),
     );
+    let first = NATIVE_ROUTE_SPLIT_FIRST_PATCH;
     if start == end {
-        format!("1.{start}")
+        format!("1.{start}.{first} on")
     } else {
-        format!("1.{start} through 1.{end}")
+        format!("1.{start}.{first} through 1.{end}")
     }
 }
 
@@ -129,8 +147,14 @@ mod tests {
 
     #[test]
     fn the_gate_reads_the_major_and_minor() {
-        assert!(native_route_split_version("1.168.0"));
+        assert!(native_route_split_version("1.168.24"));
         assert!(native_route_split_version("1.168.43"));
+        assert!(native_route_split_version("1.168.48"));
+        // 1.168.0 to 1.168.23 add a refresh block for a router without
+        // `_replaceRouteChunk` (router-core 1.171.15 and before).
+        assert!(!native_route_split_version("1.168.0"));
+        assert!(!native_route_split_version("1.168.23"));
+        assert!(!native_route_split_version("1.168"));
         assert!(native_route_split_version("1.168.99-beta.2"));
         assert!(!native_route_split_version("1.167.28"));
         assert!(!native_route_split_version("1.169.0"));
@@ -233,20 +257,12 @@ mod tests {
             "codeSplittingOptions": { "defaultBehavior": [["component"]] }
         }));
         assert_eq!(start_routes_split_in_host(&root, &data_only), None);
-        for (version, why) in [
-            (
-                "1.167.28",
-                "@tanstack/router-plugin 1.167.28 installed, oj's splitter follows 1.168",
-            ),
-            (
-                "1.170.2",
-                "@tanstack/router-plugin 1.170.2 installed, oj's splitter follows 1.170",
-            ),
-        ] {
+        for version in ["1.167.28", "1.168.23", "1.170.2"] {
             pkg(&plugin, "@tanstack/router-plugin", version);
-            let why = why
-                .replace("follows 1.170", &format!("follows {}", followed_minors()))
-                .replace("follows 1.168", &format!("follows {}", followed_minors()));
+            let why = format!(
+                "@tanstack/router-plugin {version} installed, oj's splitter follows {}",
+                followed_minors()
+            );
             assert_eq!(
                 start_routes_split_in_host(&root, &plain).as_deref(),
                 Some(why.as_str()),

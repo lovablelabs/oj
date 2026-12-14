@@ -132,15 +132,15 @@ fn the_fixtures_router_plugins_are_inside_the_native_split_gate() {
             eprintln!("skipping {fixture}: npm ci --prefix e2e/fixtures/{fixture}");
             continue;
         };
-        let (major, minor) = major_minor(&version);
         assert!(
-            major == 1 && gate.contains(&minor),
+            oj_server::plugins::native_route_split_version(&version),
             "e2e/fixtures/{fixture} installs @tanstack/router-plugin {version}, outside the \
-             1.{}..=1.{} gate of oj's route code splitter (NATIVE_ROUTE_SPLIT_MINORS in \
-             crates/oj_server/src/plugins/route_split_gate.rs): the Start tests would run \
-             Start's splitter on the plugin host instead; check the port against that \
-             version and raise the gate, or pin the fixture back",
+             1.{}.{}..=1.{} gate of oj's route code splitter (NATIVE_ROUTE_SPLIT_MINORS and \
+             NATIVE_ROUTE_SPLIT_FIRST_PATCH in crates/oj_server/src/plugins/route_split_gate.rs): \
+             the Start tests would run Start's splitter on the plugin host instead; check the \
+             port against that version and raise the gate, or pin the fixture back",
             gate.start(),
+            oj_server::plugins::NATIVE_ROUTE_SPLIT_FIRST_PATCH,
             gate.end()
         );
         checked.push((fixture, version));

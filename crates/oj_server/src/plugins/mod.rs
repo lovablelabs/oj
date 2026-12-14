@@ -211,7 +211,7 @@ pub use self::hook_plan::*;
 pub use self::host::*;
 pub use route_split_gate::{
     installed_router_plugin_version, native_route_split_version, start_routes_split_in_host,
-    NATIVE_ROUTE_SPLIT_MINORS,
+    NATIVE_ROUTE_SPLIT_FIRST_PATCH, NATIVE_ROUTE_SPLIT_MINORS,
 };
 pub use static_start_config::{start_router_generator, start_router_plugin};
 

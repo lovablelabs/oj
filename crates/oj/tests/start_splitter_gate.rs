@@ -112,11 +112,14 @@ fn app_with_router_plugin(name: &str, version: &str) -> Option<start_app::App> {
     Some(app)
 }
 
-/// A version outside the gate, below it: an app on an older Start.
+/// A version outside the gate, just below it: the last patch of the
+/// lowest admitted minor before the one the port follows (an app on an
+/// older Start, whose router lacks what the refresh code calls).
 fn older() -> String {
     format!(
-        "1.{}.0",
-        oj_server::plugins::NATIVE_ROUTE_SPLIT_MINORS.start() - 2
+        "1.{}.{}",
+        oj_server::plugins::NATIVE_ROUTE_SPLIT_MINORS.start(),
+        oj_server::plugins::NATIVE_ROUTE_SPLIT_FIRST_PATCH - 1
     )
 }
 
