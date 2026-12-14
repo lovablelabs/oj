@@ -1,0 +1,61 @@
+name: tanstack-canary
+
+# The parity tests check oj's ports of TanStack Start's dev-time pieces against
+# the packages the pinned fixtures install; this installs the latest release
+# beside them (e2e/scripts/tanstack-canary.sh) so a release that changes
+# behaviour is noticed before a fixture bump brings it in.
+on:
+  schedule:
+    # Mondays at 05:00 UTC, after nightly's 03:00 run.
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "@tanstack/react-start to install: a dist-tag or a version (latest when empty)"
+        required: false
+        default: ""
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  canary:
+    name: parity with the latest TanStack release
+    runs-on: ubuntu-latest-m-public
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Restores nothing useful and saves nothing: no job on main saves a debug
+      # test build, and one saved here would push main's caches past the
+      # repository's 10 GB limit (see ci.yml).
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      # The pinned installs the parity tests compare against beside the canary,
+      # as the unit job installs them; OJ_REQUIRE_FIXTURES below fails a test
+      # that would skip without them instead of passing unrun.
+      - name: install start-app fixture
+        run: npm ci --prefix e2e/fixtures/start-app
+      - name: install start-config-package fixture
+        run: npm ci --prefix e2e/fixtures/start-config-package
+      - name: install the latest TanStack release and run the parity tests against it
+        # `shell: bash` runs with pipefail, so the script's status survives the tee.
+        shell: bash
+        run: e2e/scripts/tanstack-canary.sh "$RUNNER_TEMP/tanstack-canary" 2>&1 | tee "$RUNNER_TEMP/tanstack-canary.log"
+        env:
+          OJ_TANSTACK_CANARY_VERSION: ${{ inputs.version }}
+          OJ_REQUIRE_FIXTURES: "1"
+      # The log and the install's lockfile: `npm ci` from it reproduces the tree
+      # the tests ran against.
+      - name: upload the log and the lockfile
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tanstack-canary
+          path: |
+            ${{ runner.temp }}/tanstack-canary.log
+            ${{ runner.temp }}/tanstack-canary/package.json
+            ${{ runner.temp }}/tanstack-canary/package-lock.json
