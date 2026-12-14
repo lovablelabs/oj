@@ -2256,7 +2256,7 @@ async fn rebundle_worker(
                 // was edited by hand: the generator rewrites its own file, as
                 // the router-generator plugin does for a change to it.
                 let tree_edited =
-                    changed.iter().any(|p| *p == routes.tree) && dev_tree.tree_edited(&routes.tree);
+                    changed.contains(&routes.tree) && dev_tree.tree_edited(&routes.tree);
                 if shape_flipped || stale || tree_edited {
                     // The generator's verdict on the routes, as the router
                     // plugin logs it under Vite: the tree of the last

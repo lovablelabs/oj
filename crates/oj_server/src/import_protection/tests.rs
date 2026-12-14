@@ -1341,3 +1341,196 @@ fn only_a_file_naming_a_marker_is_stamped() {
         "import { createServerFn } from \"@tanstack/react-start\";"
     ));
 }
+
+/// Under `"mock"`, a module whose own text imports the other side's marker
+/// is its mock where the side reads it, whatever the order of the
+/// resolves: an importer bound to the file ahead of its marker takes the
+/// mock through the file, the file's own import and that importer are
+/// warned about once (the marker import's own resolve has nothing left to
+/// say), and an importer checked after gets the mock edge.
+#[test]
+fn a_marked_module_is_its_own_mock_where_its_text_is_read() {
+    let app = mock_app(&[
+        ("src/a.ts", "import { db } from \"./db\";\ndb();\n"),
+        (
+            "src/db.ts",
+            "import \"@tanstack/react-start/server-only\";\nexport const db = () => 1;\nexport default db;\n",
+        ),
+        (
+            "src/b.ts",
+            "import { db } from \"./db\";\nexport const n = db();\n",
+        ),
+    ]);
+    let client = Side::Client;
+    let marker = "@tanstack/react-start/server-only";
+    let a = app.path("src/a.ts");
+    let b = app.path("src/b.ts");
+    let db = app.path("src/db.ts");
+    let code = std::fs::read_to_string(&db).unwrap();
+    // a reaches db before its marker is read: bound to the file.
+    assert_eq!(
+        app.ip.after_resolve(client, &a, "./db", Some(&db)).unwrap(),
+        After::Keep
+    );
+    app.ip.read(client, &db, &code);
+    let denial = app
+        .ip
+        .marker_self_denial(client, &db, &code)
+        .expect("the marked module is denied");
+    // The mock a denied file becomes, off the file's own runtime.
+    let runtime = mock::runtime_id(client, &db, app.ip.relative(&db), MockAccess::Error);
+    assert_eq!(
+        denial.code,
+        format!(
+            "import mock from {};\nexport const db = mock.db;\nexport default mock;\n",
+            Value::String(runtime)
+        )
+    );
+    // The file's own import, then (Start's retro-marker pass) the importer
+    // that reached it already.
+    assert_eq!(denial.warnings.len(), 2, "{:?}", denial.warnings);
+    assert!(
+        denial.warnings[0].contains("\n  Denied by marker: module is restricted to the opposite environment\n  Importer: src/db.ts:1:9\n  Import: \"@tanstack/react-start/server-only\"\n"),
+        "{}",
+        denial.warnings[0]
+    );
+    assert!(
+        denial.warnings[1].contains("\n  Denied by marker: module is restricted to the opposite environment\n  Importer: src/a.ts:2:1\n  Import: \"./db\"\n  Resolved: src/db.ts\n"),
+        "{}",
+        denial.warnings[1]
+    );
+    // Read again (the next bundle): the same mock, nothing new to warn about;
+    // nor has the marker import's own resolve, should it come.
+    let again = app.ip.marker_self_denial(client, &db, &code).unwrap();
+    assert_eq!(again.code, denial.code);
+    assert!(again.warnings.is_empty(), "{:?}", again.warnings);
+    let Before::Mocked(mocked) = app.ip.before_resolve(client, &db, marker) else {
+        panic!("not mocked");
+    };
+    assert!(mocked.warnings.is_empty(), "{:?}", mocked.warnings);
+    // An importer checked after the marker is read gets the mock edge.
+    let After::Mocked(edge) = app.ip.after_resolve(client, &b, "./db", Some(&db)).unwrap() else {
+        panic!("not mocked");
+    };
+    assert_eq!(
+        edge_payload(edge.id.as_deref().unwrap())["exports"],
+        serde_json::json!(["db"])
+    );
+    assert_eq!(edge.warnings.len(), 1);
+    // The marker was stamped with the file's text: the other side's change
+    // notification for the unchanged file keeps it.
+    app.ip.changed(Side::Server, &db);
+    assert!(matches!(
+        app.ip.after_resolve(client, &a, "./db", Some(&db)).unwrap(),
+        After::Mocked(_)
+    ));
+    // The server reads its own marker with no denial; a type-only import of
+    // the marker marks nothing; a module of no marker is left alone.
+    assert_eq!(app.ip.marker_self_denial(Side::Server, &db, &code), None);
+    assert_eq!(
+        app.ip.marker_self_denial(
+            client,
+            &db,
+            "import type { T } from \"@tanstack/react-start/server-only\";\nexport const db = 1;\n"
+        ),
+        None
+    );
+    assert_eq!(
+        app.ip
+            .marker_self_denial(client, &a, "import { db } from \"./db\";\ndb();\n"),
+        None
+    );
+    // Under `"error"` the marker import's own resolve fails the import, as
+    // Start's does: the module is read as written.
+    let errors = app_with(&lovable_options(), &[("src/db.ts", code.as_str())]);
+    let db = errors.path("src/db.ts");
+    assert_eq!(errors.ip.marker_self_denial(client, &db, &code), None);
+    assert!(matches!(
+        errors.ip.before_resolve(client, &db, marker),
+        Before::Denied(_)
+    ));
+}
+
+/// Under `"mock"`, a barrel that re-exports a denied file with `export *`
+/// gets an edge carrying the file's own names (what its self-denial module
+/// exports), so an importer of the barrel links on the mock's members
+/// where rolldown would fail the bundle for a name nothing exports. A
+/// denied specifier nothing resolves has no names to carry.
+#[test]
+fn under_mock_an_export_star_barrel_of_a_denied_file_carries_the_files_names() {
+    let app = mock_app(&[
+        (
+            "src/routes/index.tsx",
+            "import { db } from \"../lib/db-barrel\";\n\nexport const Index = () => <p>{db.name}</p>;\n",
+        ),
+        (
+            "src/lib/db-barrel.ts",
+            "export * from \"./db.server\";\nexport { query as q } from \"./db.server\";\n",
+        ),
+        (
+            "src/lib/db.server.ts",
+            "export const db = { name: \"db\" };\nexport function query() {\n  return 1;\n}\nexport default 1;\n",
+        ),
+        (
+            "src/lib/spec-barrel.ts",
+            "export * from \"@tanstack/react-start/server\";\n",
+        ),
+    ]);
+    let client = Side::Client;
+    let barrel = app.path("src/lib/db-barrel.ts");
+    let file = app.path("src/lib/db.server.ts");
+    let After::Mocked(mocked) = app
+        .ip
+        .after_resolve(client, &barrel, "./db.server", Some(&file))
+        .unwrap()
+    else {
+        panic!("not mocked");
+    };
+    assert_eq!(
+        edge_payload(mocked.id.as_deref().unwrap())["exports"],
+        serde_json::json!(["db", "query"])
+    );
+    let spec_barrel = app.path("src/lib/spec-barrel.ts");
+    let specifier = "@tanstack/react-start/server";
+    assert_eq!(
+        app.ip.before_resolve(client, &spec_barrel, specifier),
+        Before::Check
+    );
+    let After::Mocked(mocked) = app
+        .ip
+        .after_resolve(client, &spec_barrel, specifier, None)
+        .unwrap()
+    else {
+        panic!("not mocked");
+    };
+    assert_eq!(
+        edge_payload(mocked.id.as_deref().unwrap())["exports"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn the_marker_import_of_a_module_is_found_outside_type_only_imports() {
+    let path = Path::new("/app/src/x.ts");
+    let find = |code: &str| report::marker_import(code, path);
+    assert_eq!(
+        find("import \"@tanstack/react-start/server-only\";\nexport const x = 1;\n"),
+        Some((
+            Side::Server,
+            "@tanstack/react-start/server-only".to_string()
+        ))
+    );
+    assert_eq!(
+        find("import type { T } from \"@tanstack/solid-start/client-only\";\nexport * from \"@tanstack/solid-start/client-only\";\n"),
+        Some((Side::Client, "@tanstack/solid-start/client-only".to_string()))
+    );
+    assert_eq!(
+        find("import type { T } from \"@tanstack/react-start/server-only\";\n"),
+        None
+    );
+    assert_eq!(
+        find("import { createServerFn } from \"@tanstack/react-start\";\n"),
+        None
+    );
+    assert_eq!(find("import {"), None);
+}

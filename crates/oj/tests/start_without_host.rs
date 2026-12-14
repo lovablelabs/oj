@@ -602,6 +602,138 @@ fn a_plain_tanstack_start_config_boots_on_the_rust_reader() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Under Start's default `"mock"`, with no host: a denied file two routes
+/// import (its mock runtime hoisted into a chunk of its own, named short
+/// enough to write), a barrel that `export *`s it, a module marked
+/// server-only (its mock in the first bundle, not the second), and one
+/// marked client-only (its mock in the server render). Every page renders
+/// and the client bundle is served.
+#[test]
+fn under_mock_shared_mocks_barrels_and_marked_modules_bundle_and_render_with_no_host() {
+    let Some(root) = config_package_app("no-host-mock-shapes") else {
+        return;
+    };
+    std::fs::write(
+        root.join("vite.config.ts"),
+        "import { tanstackStart } from \"@tanstack/react-start/plugin/vite\";\n\
+         import react from \"@vitejs/plugin-react\";\n\
+         import { defineConfig } from \"vite\";\n\n\
+         export default defineConfig({\n  plugins: [tanstackStart(), react()],\n});\n",
+    )
+    .unwrap();
+    let lib = root.join("src/lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(
+        lib.join("db.server.ts"),
+        "export const db = { name: \"db-server-file\" };\nexport function query() {\n  return \"q\";\n}\n",
+    )
+    .unwrap();
+    std::fs::write(lib.join("db-barrel.ts"), "export * from \"./db.server\";\n").unwrap();
+    std::fs::write(
+        lib.join("marked-server.ts"),
+        "import \"@tanstack/react-start/server-only\";\nexport const marked = \"marked-server-value\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        lib.join("widget.ts"),
+        "import \"@tanstack/react-start/client-only\";\nexport const widget = \"widget-client-value\";\n",
+    )
+    .unwrap();
+    index_route(
+        &root,
+        "import { db } from \"../lib/db.server\";\nimport { query } from \"../lib/db-barrel\";\nimport { widget } from \"../lib/widget\";",
+        "",
+        "return <main id=\"fixture-home\">{db.name} {query()} {String(widget)}</main>;",
+    );
+    std::fs::write(
+        root.join("src/routes/other.tsx"),
+        "import { createFileRoute } from \"@tanstack/react-router\";\n\
+         import { db, query } from \"../lib/db.server\";\n\
+         import { marked } from \"../lib/marked-server\";\n\n\
+         export const Route = createFileRoute(\"/other\")({\n  component: Other,\n});\n\n\
+         function Other() {\n  return <main id=\"fixture-other\">{db.name} {query()} {marked}</main>;\n}\n",
+    )
+    .unwrap();
+    let server = Server::oj_dev_with(&root, &[("DEBUG", "oj:boot")]);
+    let (status, html) = server.request("GET", "/", &[]);
+    assert_eq!(status, 200, "{html}\n{}", server.output());
+    let text = html.replace("<!-- -->", "");
+    // The server reads the denied files and the barrel as written; the
+    // client-only module is its mock there.
+    assert!(
+        text.contains("<main id=\"fixture-home\">db-server-file q [import-protection mock]</main>"),
+        "{html}"
+    );
+    let (status, html) = server.request("GET", "/other", &[]);
+    assert_eq!(status, 200, "{html}\n{}", server.output());
+    assert!(
+        html.replace("<!-- -->", "")
+            .contains("<main id=\"fixture-other\">db-server-file q marked-server-value</main>"),
+        "{html}"
+    );
+    assert_no_host(&server);
+    let out = server.output();
+    assert!(
+        !out.contains("client bundle failed"),
+        "the client bundle failed:\n{out}"
+    );
+    // The bundle of the boot, not a rebuild: the marked module is mocked in
+    // the first one that reads it.
+    assert_eq!(out_count(&server, "oj: client bundled"), 1, "{out}");
+    let bundle = served_client_bundle(&server);
+    assert!(
+        !bundle.contains("marked-server-value") && !bundle.contains("db-server-file"),
+        "server code reached the client bundle ({} bytes):\n{out}",
+        bundle.len()
+    );
+    assert!(bundle.contains("widget-client-value"), "{out}");
+    let bound = |name: &str| {
+        bundle.lines().any(|line| {
+            line.trim_start().starts_with(&format!("const {name} = "))
+                && line.trim_end().ends_with(&format!(".{name};"))
+        })
+    };
+    for name in ["db", "query", "marked"] {
+        assert!(bound(name), "{name} is not bound off a mock:\n{out}");
+    }
+    // The runtime both routes share, written as a chunk of its own under a
+    // short name (`client-chunks.json` lists the bundle's files).
+    let index = root.join(".oj-cache/v1/start/client-chunks.json");
+    let index = std::fs::read_to_string(&index).unwrap_or_else(|e| panic!("{index:?}: {e}"));
+    let files: Vec<String> = serde_json::from_str::<serde_json::Value>(&index).unwrap()["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        files
+            .iter()
+            .any(|name| name.starts_with("import-protection-")),
+        "no import-protection chunk among {files:?}:\n{out}"
+    );
+    assert!(
+        files.iter().all(|name| name.len() < 255),
+        "a chunk name past the file system's limit: {files:?}"
+    );
+    // Each marked module is warned about once on the side it is denied to:
+    // by its own marker import where that side read the file ahead of the
+    // other (and Start's retro-marker pass names the importer that reached
+    // it), else by the importer's import, resolved to the mock edge.
+    let marker =
+        "  Denied by marker: module is restricted to the opposite environment\n  Importer: ";
+    let warned = |side: &str, file: &str| {
+        let env = format!("[import-protection] Import denied in {side} environment");
+        out.contains(&env)
+            && (out.contains(&format!("{marker}{file}:1:9\n"))
+                || out.contains(&format!("\n  Resolved: {file}\n")))
+    };
+    assert!(warned("client", "src/lib/marked-server.ts"), "{out}");
+    assert!(warned("server", "src/lib/widget.ts"), "{out}");
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// How many times the server's output has `needle`.
 fn out_count(dev: &Server, needle: &str) -> usize {
     dev.output().matches(needle).count()

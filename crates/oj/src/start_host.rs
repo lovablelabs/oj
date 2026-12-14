@@ -1395,12 +1395,24 @@ impl StartHost {
         // notification compares the file against: the file's own text, not
         // what a plugin's load hook answered for it.
         if let Some(ip) = self.import_protection().await {
-            if from_plugin {
-                if let Ok(text) = std::fs::read_to_string(&clean) {
-                    ip.read(Side::Server, &clean, &text);
-                }
+            let text: Option<std::borrow::Cow<'_, str>> = if from_plugin {
+                std::fs::read_to_string(&clean)
+                    .ok()
+                    .map(std::borrow::Cow::Owned)
             } else {
-                ip.read(Side::Server, &clean, &raw);
+                Some(std::borrow::Cow::Borrowed(raw.as_str()))
+            };
+            if let Some(text) = text {
+                ip.read(Side::Server, &clean, &text);
+                // An app module marked client-only by its own marker import:
+                // its mock, as Start's self-denial serves a denied file, with
+                // the violations warned about (see `marker_self_denial`).
+                if !in_deps {
+                    if let Some(denial) = ip.marker_self_denial(Side::Server, &clean, &text) {
+                        crate::start_bundle::import_protection::warn(&denial.warnings);
+                        return Ok(js(denial.code));
+                    }
+                }
             }
         }
         let (raw, pre_tagged) = if !in_deps {

@@ -765,13 +765,49 @@ pub(super) fn mock_exports(ip: &ImportProtection, v: &Violation<'_>) -> Option<V
     sources.extend(module.written_as(&sources, &ip.aliases));
     let mut found = None;
     for source in &sources {
-        match imported_names(&code, path, source) {
-            Some(names) if !names.is_empty() => return Some(names),
-            Some(names) => found.get_or_insert(names),
-            None => continue,
+        let Some(imported) = imports_of(&code, path, source) else {
+            continue;
         };
+        let mut names = imported.names;
+        // A barrel's `export *` passes on whatever the source exports:
+        // Start drops the statement (`rewriteDeniedImports`) and the
+        // barrel's importer fails in the browser for the name, one module
+        // at a time, where rolldown fails the whole bundle for a name no
+        // module exports (`MISSING_EXPORT`). The edge carries the denied
+        // file's own names (what its self-denial module exports), so the
+        // barrel passes the mock's members on and the bundle links. A
+        // specifier nothing resolves has no names to carry.
+        if imported.all {
+            if let Some(file) = v.resolved {
+                if let Ok(text) = std::fs::read_to_string(file) {
+                    names.extend(named_exports(&text, Path::new(file)));
+                    names.sort();
+                    names.dedup();
+                }
+            }
+        }
+        if !names.is_empty() {
+            return Some(names);
+        }
+        found.get_or_insert(names);
     }
     found
+}
+
+/// The first marker import in `code` (`@tanstack/<framework>-start/server-only`
+/// or `client-only`), outside a type-only import: the side it marks the
+/// module for, and the source as written. What Start learns of the file
+/// when the import resolves.
+pub(super) fn marker_import(code: &str, path: &Path) -> Option<(Side, String)> {
+    let allocator = Allocator::default();
+    let parsed = parse(&allocator, code, path);
+    if parsed.fatal_error {
+        return None;
+    }
+    imports(&parsed.program)
+        .sources
+        .into_iter()
+        .find_map(|(source, _)| super::marker_kind(&source).map(|side| (side, source)))
 }
 
 /// The names `source`'s module must export for the importer's code to link:
@@ -781,8 +817,20 @@ pub(super) fn mock_exports(ip: &ImportProtection, v: &Violation<'_>) -> Option<V
 /// not parse, or that names the source in no import or re-export statement
 /// (a dynamic `import()` is not one). An `export * from source` names
 /// nothing, as it does not to Start (its analysis records the source's
-/// location alone): the mock has no names for a barrel to pass on.
+/// location alone); [`mock_exports`] adds the source's own names for it.
+#[cfg(test)]
 pub(super) fn imported_names(code: &str, path: &Path, source: &str) -> Option<Vec<String>> {
+    imports_of(code, path, source).map(|imported| imported.names)
+}
+
+/// What an importer takes from one source: [`imported_names`], and whether
+/// it re-exports the whole of the source with `export *`.
+struct Imported {
+    names: Vec<String>,
+    all: bool,
+}
+
+fn imports_of(code: &str, path: &Path, source: &str) -> Option<Imported> {
     let allocator = Allocator::default();
     let parsed = parse(&allocator, code, path);
     if parsed.fatal_error {
@@ -790,6 +838,7 @@ pub(super) fn imported_names(code: &str, path: &Path, source: &str) -> Option<Ve
     }
     let mut names: Vec<String> = Vec::new();
     let mut named = false;
+    let mut all = false;
     // The locals of the default and namespace imports of the source.
     let mut objects: Vec<String> = Vec::new();
     for statement in &parsed.program.body {
@@ -832,6 +881,7 @@ pub(super) fn imported_names(code: &str, path: &Path, source: &str) -> Option<Ve
                 if text(&decl.source) == source && !decl.export_kind.is_type() =>
             {
                 named = true;
+                all = true;
             }
             _ => {}
         }
@@ -849,7 +899,7 @@ pub(super) fn imported_names(code: &str, path: &Path, source: &str) -> Option<Ve
     names.retain(|n| n != "default" && !n.is_empty());
     names.sort();
     names.dedup();
-    Some(names)
+    Some(Imported { names, all })
 }
 
 /// The properties read off the default and namespace imports of a source,

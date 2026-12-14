@@ -37,6 +37,9 @@ use serde_json::Value;
 
 pub use mock::{load_virtual, resolve_virtual};
 
+/// What every module id of import protection's own starts with, after the
+/// `\0`: the marker modules, the mocks and their runtimes.
+pub const VIRTUAL_PREFIX: &str = "tanstack-start-import-protection:";
 const MARKER_PREFIX: &str = "tanstack-start-import-protection:marker:";
 const FRAMEWORKS: [&str; 3] = ["react", "solid", "vue"];
 
@@ -60,6 +63,13 @@ impl Side {
         match self {
             Side::Client => 0,
             Side::Server => 1,
+        }
+    }
+
+    fn other(self) -> Side {
+        match self {
+            Side::Client => Side::Server,
+            Side::Server => Side::Client,
         }
     }
 }
@@ -250,6 +260,16 @@ pub enum Before {
     /// A marker import on the other side under `behavior: "mock"`: the
     /// marker module, warned about.
     Mocked(Mocked),
+}
+
+/// What [`ImportProtection::marker_self_denial`] replaces a module with:
+/// its mock, and the warnings of the violations seen for the first time
+/// (the file's own marker import, and the importers that reached the file
+/// ahead of its marker).
+#[derive(Debug, PartialEq, Eq)]
+pub struct SelfDenial {
+    pub code: String,
+    pub warnings: Vec<String>,
 }
 
 /// What [`ImportProtection::after_resolve`] says about a resolved import.
@@ -527,6 +547,92 @@ impl ImportProtection {
             .insert(id.to_string());
     }
 
+    /// Records that `file` imports the marker of `marker` (Start's
+    /// `fileMarkerKind`), stamped with the file's text as `side` read it.
+    fn set_marker(state: &mut State, side: Side, file: &str, marker: Side) {
+        let content = state.read[side.index()].get(file).copied();
+        state.markers.insert(
+            file.to_string(),
+            Marker {
+                side: marker,
+                content,
+            },
+        );
+    }
+
+    /// A marker of the other side in `file`, under `"mock"`: the marker is
+    /// recorded, the file's own import of it (`source`) is the violation,
+    /// and the import resolves to `id`. Start's retro-marker pass follows,
+    /// once per side for the file: the importers that reached this file
+    /// before its marker was read are violations too, with the file as they
+    /// resolved it (an importer outside the rules' scope is not checked).
+    /// Its key is recorded with the answer's: a caller that withdraws the
+    /// answer hands the pass back too.
+    fn mark(
+        &self,
+        mut state: std::sync::MutexGuard<'_, State>,
+        side: Side,
+        file: &str,
+        source: &str,
+        id: Option<String>,
+    ) -> Mocked {
+        Self::set_marker(&mut state, side, file, side.other());
+        let violation = report::Violation {
+            side,
+            kind: report::Kind::Marker,
+            importer: file,
+            specifier: source,
+            resolved: None,
+        };
+        let own = self.note(&mut state, &violation);
+        let retro_key = format!("retro-marker:{}:{file}", side.name());
+        let mut retro: Vec<(String, String, Noted)> = Vec::new();
+        let retro_key = state.seen.insert(retro_key.clone()).then(|| {
+            let importers = state.graphs[side.index()]
+                .reverse
+                .get(file)
+                .cloned()
+                .unwrap_or_default();
+            for (importer, specifier) in importers {
+                if specifier.is_empty() || !self.in_scope(&importer) {
+                    continue;
+                }
+                let violation = report::Violation {
+                    side,
+                    kind: report::Kind::Marker,
+                    importer: &importer,
+                    specifier: &specifier,
+                    resolved: Some(file),
+                };
+                if let Some(noted) = self.note(&mut state, &violation) {
+                    retro.push((importer, specifier, noted));
+                }
+            }
+            retro_key
+        });
+        drop(state);
+        let mut mocked = Mocked {
+            id,
+            warnings: Vec::new(),
+            reported: Vec::new(),
+        };
+        if let Some(noted) = own {
+            self.report(noted, &violation, &mut mocked);
+        }
+        for (importer, specifier, noted) in retro {
+            let violation = report::Violation {
+                side,
+                kind: report::Kind::Marker,
+                importer: &importer,
+                specifier: &specifier,
+                resolved: Some(file),
+            };
+            self.report(noted, &violation, &mut mocked);
+        }
+        mocked.reported.extend(retro_key);
+        mocked
+    }
+
     /// Start's resolveId up to its own `this.resolve`: marker imports and
     /// denied specifiers, for `source` as `importer` wrote it.
     pub fn before_resolve(&self, side: Side, importer: &str, source: &str) -> Before {
@@ -546,82 +652,24 @@ impl ImportProtection {
                     self.relative(&importer)
                 ));
             }
-            let content = state.read[side.index()].get(importer.as_ref()).copied();
-            state.markers.insert(
-                importer.to_string(),
-                Marker {
-                    side: marker,
-                    content,
-                },
-            );
             let id = format!("\0{MARKER_PREFIX}{}-only", marker.name());
             if marker != side {
-                let violation = report::Violation {
-                    side,
-                    kind: report::Kind::Marker,
-                    importer: &importer,
-                    specifier: source,
-                    resolved: None,
-                };
                 if self.behavior == Behavior::Error {
+                    Self::set_marker(&mut state, side, &importer, marker);
+                    let violation = report::Violation {
+                        side,
+                        kind: report::Kind::Marker,
+                        importer: &importer,
+                        specifier: source,
+                        resolved: None,
+                    };
                     let trace = self.trace(&state, &violation);
                     drop(state);
                     return Before::Denied(report::message(self, trace, &violation));
                 }
-                let own = self.note(&mut state, &violation);
-                // Start's retro-marker pass, once per side for the file: the
-                // importers that reached this file before its marker was
-                // read are violations too, with the file as they resolved
-                // it (an importer outside the rules' scope is not checked).
-                // Its key is recorded with the answer's: a caller that
-                // withdraws the answer hands the pass back too.
-                let retro_key = format!("retro-marker:{}:{importer}", side.name());
-                let mut retro: Vec<(String, String, Noted)> = Vec::new();
-                let retro_key = state.seen.insert(retro_key.clone()).then(|| {
-                    let importers = state.graphs[side.index()]
-                        .reverse
-                        .get(importer.as_ref())
-                        .cloned()
-                        .unwrap_or_default();
-                    for (file, specifier) in importers {
-                        if specifier.is_empty() || !self.in_scope(&file) {
-                            continue;
-                        }
-                        let violation = report::Violation {
-                            side,
-                            kind: report::Kind::Marker,
-                            importer: &file,
-                            specifier: &specifier,
-                            resolved: Some(&importer),
-                        };
-                        if let Some(noted) = self.note(&mut state, &violation) {
-                            retro.push((file, specifier, noted));
-                        }
-                    }
-                    retro_key
-                });
-                drop(state);
-                let mut mocked = Mocked {
-                    id: Some(id),
-                    warnings: Vec::new(),
-                    reported: Vec::new(),
-                };
-                if let Some(noted) = own {
-                    self.report(noted, &violation, &mut mocked);
-                }
-                for (file, specifier, noted) in retro {
-                    let violation = report::Violation {
-                        side,
-                        kind: report::Kind::Marker,
-                        importer: &file,
-                        specifier: &specifier,
-                        resolved: Some(&importer),
-                    };
-                    self.report(noted, &violation, &mut mocked);
-                }
-                mocked.reported.extend(retro_key);
-                return Before::Mocked(mocked);
+                return Before::Mocked(self.mark(state, side, &importer, source, Some(id)));
             }
+            Self::set_marker(&mut state, side, &importer, marker);
             return Before::Virtual(id);
         }
         if !self.in_scope(&importer) {
@@ -866,6 +914,52 @@ impl ImportProtection {
         let names = report::named_exports(code, Path::new(file.as_ref()));
         let runtime = mock::runtime_id(side, &file, self.relative(&file), self.mock_access);
         Some(mock::self_denial_module(&names, &runtime))
+    }
+
+    /// The self-denial of a module `side` reads whose own text imports the
+    /// other side's marker, under `"mock"`: the same mock a denied file
+    /// becomes, with the marker recorded and the violations warned about as
+    /// the marker import's own resolve would have them
+    /// ([`before_resolve`](Self::before_resolve)).
+    ///
+    /// Start learns a marker when the marked file's marker import resolves,
+    /// after the file's importers were bound to the real file; its client
+    /// environment gets away with it because the server one has read the
+    /// file first. oj's client bundle runs ahead of any render (the boot's,
+    /// and every rebundle on a change), so the module is mocked where its
+    /// text is read, whatever the order of the resolves: an importer bound
+    /// to the file gets the mock, and one checked later gets the mock edge.
+    /// `code` is the module's own text, read for its marker import and the
+    /// names it exports; a file read already (both markers in it, a marker
+    /// of `side`'s own, a module not a script) is None, left as it is.
+    pub fn marker_self_denial(&self, side: Side, id: &str, code: &str) -> Option<SelfDenial> {
+        if self.behavior != Behavior::Mock || id.starts_with('\0') || !names_a_marker(code) {
+            return None;
+        }
+        let file = normalize_id(id);
+        if !is_script(&file) {
+            return None;
+        }
+        let path = Path::new(file.as_ref());
+        let (marker, source) = report::marker_import(code, path)?;
+        if marker == side {
+            return None;
+        }
+        let state = self.state();
+        if state
+            .markers
+            .get(file.as_ref())
+            .is_some_and(|m| m.side != marker)
+        {
+            return None;
+        }
+        let mocked = self.mark(state, side, &file, &source, None);
+        let names = report::named_exports(code, path);
+        let runtime = mock::runtime_id(side, &file, self.relative(&file), self.mock_access);
+        Some(SelfDenial {
+            code: mock::self_denial_module(&names, &runtime),
+            warnings: mocked.warnings,
+        })
     }
 
     /// `side` read `file` as `code`, ahead of resolving its imports: what a

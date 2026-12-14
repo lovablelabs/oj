@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use oj_server::import_protection::{self, After, Before, ImportProtection, Side};
-use rolldown_common::ModuleType;
+use rolldown_common::{ChunkFilenamesOutputOption, ModuleType, RollupPreRenderedChunk};
 use rolldown_plugin::{
     HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
     HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage,
@@ -32,6 +32,45 @@ pub(crate) fn warn(warnings: &[String]) {
     for warning in warnings {
         import_protection::print_warning(warning);
     }
+}
+
+/// `output.chunkFileNames` for a dev bundle under import protection.
+/// rolldown names a chunk of no entry after its last module, and a module
+/// of import protection's own carries its payload in its id (the mock
+/// runtime's importer and specifier, a mock edge's names, in base64):
+/// hundreds of characters, past what a file name may hold. One of them
+/// heads a chunk when two route chunks share it (the runtime of one denied
+/// file both import, hoisted out of both), and writing the bundle fails
+/// with the name. Such a chunk is `import-protection-[hash].js`; every
+/// other keeps rolldown's own pattern.
+pub(crate) fn chunk_file_names() -> ChunkFilenamesOutputOption {
+    ChunkFilenamesOutputOption::Fn(Arc::new(|chunk: &RollupPreRenderedChunk| {
+        let own = chunk
+            .name
+            .contains(import_protection::VIRTUAL_PREFIX.trim_end_matches(':'));
+        Box::pin(async move {
+            Ok(if own {
+                "import-protection-[hash].js".to_string()
+            } else {
+                "[name]-[hash].js".to_string()
+            })
+        })
+    }))
+}
+
+/// Whether `id` is a file of the app's own import protection reads the
+/// text of: not a virtual module, and not a package's (one that imports a
+/// marker is a rare thing, and a file that does not change).
+fn app_file(id: &str) -> Option<&str> {
+    if id.starts_with('\0')
+        || id.starts_with("virtual:")
+        || rolldown_common::is_lazy_proxy(id)
+        || id.contains("/node_modules/")
+    {
+        return None;
+    }
+    let file = id.split(['?', '#']).next().unwrap_or(id);
+    import_protection::is_script(file).then_some(file)
 }
 
 impl Plugin for ImportProtectionPlugin {
@@ -130,35 +169,38 @@ impl Plugin for ImportProtectionPlugin {
         // here and not in `transform`, whose code the pre-group transforms
         // (the source tags, StyleX) have already rewritten.
         // A package's file is not read for it: one that imports a marker
-        // (a rare thing, and a file that does not change) goes unstamped,
-        // and its marker is cleared and read again on a change like any
-        // file's whose stamp is missing.
-        if !args.id.starts_with('\0')
-            && !args.id.starts_with("virtual:")
-            && !rolldown_common::is_lazy_proxy(args.id)
-            && !args.id.contains("/node_modules/")
-        {
-            let file = args.id.split(['?', '#']).next().unwrap_or(args.id);
-            if import_protection::is_script(file) {
-                if let Ok(text) = std::fs::read_to_string(file) {
-                    self.0.read(Side::Client, file, &text);
-                }
+        // goes unstamped, and its marker is cleared and read again on a
+        // change like any file's whose stamp is missing.
+        if let Some(file) = app_file(args.id) {
+            if let Ok(text) = std::fs::read_to_string(file) {
+                self.0.read(Side::Client, file, &text);
             }
         }
         Ok(None)
     }
 
+    /// Start's self-denial: a file denied to the client is its mock, and so
+    /// is one marked server-only by its own marker import, whatever the
+    /// order the bundle resolved the imports in (the importers bound to the
+    /// file ahead of its marker take the mock through it).
     async fn transform(
         &self,
         _ctx: SharedTransformPluginContext,
         args: &HookTransformArgs<'_>,
     ) -> HookTransformReturn {
-        Ok(self
-            .0
-            .self_denial(Side::Client, args.id, args.code)
-            .map(|code| HookTransformOutput {
-                code: Some(code),
-                ..Default::default()
-            }))
+        let replaced = |code: String| HookTransformOutput {
+            code: Some(code),
+            ..Default::default()
+        };
+        if let Some(code) = self.0.self_denial(Side::Client, args.id, args.code) {
+            return Ok(Some(replaced(code)));
+        }
+        if app_file(args.id).is_some() {
+            if let Some(denial) = self.0.marker_self_denial(Side::Client, args.id, args.code) {
+                warn(&denial.warnings);
+                return Ok(Some(replaced(denial.code)));
+            }
+        }
+        Ok(None)
     }
 }

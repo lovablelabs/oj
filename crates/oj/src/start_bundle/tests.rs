@@ -2814,7 +2814,7 @@ async fn a_tagged_modules_marker_is_stamped_with_the_files_text() {
         ),
         (
             "src/entry.tsx",
-            "import { Db } from \"./db\";\nconsole.log(<Db />);\n",
+            "import { Db } from \"./db\";\nexport const App = () => <p><Db /></p>;\n",
         ),
         (
             "src/db.tsx",
@@ -2847,7 +2847,13 @@ async fn a_tagged_modules_marker_is_stamped_with_the_files_text() {
     let code = bundle(&app, "src/entry.tsx", plugins).await.unwrap();
     assert!(
         code.contains("data-tsd-source"),
-        "the component was not tagged:\n{code}"
+        "the entry was not tagged:\n{code}"
+    );
+    // The marked module is its mock in the client bundle (its marker read
+    // where its text is), the entry's tags the source tags plugin's.
+    assert!(
+        !code.contains("<p>db</p>") && !code.contains("\"db\""),
+        "the marked module's own code was bundled:\n{code}"
     );
     let entry = app.dir.join("src/entry.tsx").to_string_lossy().into_owned();
     let db = app.dir.join("src/db.tsx").to_string_lossy().into_owned();
@@ -2908,6 +2914,210 @@ async fn under_mock_an_importer_of_a_denied_export_star_barrel_links_on_the_mock
         .unwrap_or_else(|err| panic!("the importer did not link on the mock: {err}"));
     // `const db = mock.db;` of the edge, with the mock's default inlined by
     // the bundler (`(__createMock("mock")).db`).
+    assert!(
+        code.lines()
+            .any(|line| line.starts_with("const db = ") && line.ends_with(".db;")),
+        "the name is not read off the mock:\n{code}"
+    );
+    assert!(
+        !code.contains("real-db"),
+        "the denied file's own code was bundled:\n{code}"
+    );
+}
+
+/// Start's defaults under `"mock"` for the bundle tests below.
+fn mock_options() -> serde_json::Value {
+    serde_json::json!({
+        "version": "1.171.49",
+        "srcDirectory": "src",
+        "enabled": true,
+        "devBehavior": "mock",
+        "mockAccess": "error",
+        "onViolation": false,
+        "include": [],
+        "exclude": [],
+        "ignoreImporters": [],
+        "client": { "specifiers": null, "files": null, "excludeFiles": null },
+        "server": { "specifiers": null, "files": null, "excludeFiles": null },
+        "maxTraceDepth": null,
+    })
+}
+
+fn mock_plugins(app: &App) -> Vec<SharedPluginable> {
+    use oj_server::import_protection::ImportProtection;
+    let ip = ImportProtection::native(&app.dir, Some(&mock_options()))
+        .expect("native import protection");
+    vec![Pluginable::new_shared(
+        super::import_protection::ImportProtectionPlugin(ip),
+    )]
+}
+
+/// Under `"mock"`, a denied file two chunks import: the mock runtime both
+/// take their mock from is hoisted into a chunk of its own, which rolldown
+/// names after the runtime's id (its payload in base64, hundreds of
+/// characters). The dev bundle's `chunkFileNames` gives it a name the file
+/// system takes, and the bundle writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn under_mock_a_runtime_two_chunks_share_is_written_under_a_short_name() {
+    let app = App::new(&[
+        (
+            "package.json",
+            r#"{"name":"two-chunks","private":true,"type":"module"}"#,
+        ),
+        (
+            "src/entry.ts",
+            "export const pages = [() => import(\"./a\"), () => import(\"./b\")];\n",
+        ),
+        (
+            "src/a.ts",
+            "import { db } from \"./db.server\";\nexport const a = db.name;\n",
+        ),
+        (
+            "src/b.ts",
+            "import { db, query } from \"./db.server\";\nexport const b = db.name + query();\n",
+        ),
+        (
+            "src/db.server.ts",
+            "export const db = { name: \"db-server-file\" };\nexport function query() {\n  return \"q\";\n}\n",
+        ),
+    ]);
+    let out = app.dir.join("out");
+    let options = BundlerOptions {
+        input: Some(vec![InputItem {
+            name: Some("entry".into()),
+            import: app.dir.join("src/entry.ts").to_string_lossy().into_owned(),
+        }]),
+        cwd: Some(app.dir.clone()),
+        dir: Some(out.to_string_lossy().into_owned()),
+        platform: Some(Platform::Browser),
+        format: Some(OutputFormat::Esm),
+        chunk_filenames: Some(super::import_protection::chunk_file_names()),
+        ..Default::default()
+    };
+    let mut bundler = BundlerBuilder::default()
+        .with_plugins(mock_plugins(&app))
+        .with_options(options)
+        .build()
+        .unwrap();
+    let written = bundler
+        .write()
+        .await
+        .unwrap_or_else(|errs| panic!("the bundle did not write: {errs:?}"));
+    let _ = bundler.close().await;
+    let chunks: Vec<&rolldown_common::OutputChunk> = written
+        .assets
+        .iter()
+        .filter_map(|o| match o {
+            rolldown_common::Output::Chunk(c) => Some(c.as_ref()),
+            _ => None,
+        })
+        .collect();
+    for chunk in &chunks {
+        assert!(
+            chunk.filename.len() < 255,
+            "a chunk name past the file system's limit: {}",
+            chunk.filename
+        );
+        assert!(
+            out.join(chunk.filename.as_str()).is_file(),
+            "{} was not written",
+            chunk.filename
+        );
+    }
+    let runtime = chunks
+        .iter()
+        .find(|c| c.code.contains("function __createMock(name)"))
+        .expect("the mock runtime is in the bundle");
+    assert!(
+        runtime.filename.starts_with("import-protection-") && runtime.filename.ends_with(".js"),
+        "the runtime's chunk is named {}",
+        runtime.filename
+    );
+    // The route chunks keep rolldown's own names.
+    let routes: Vec<&&rolldown_common::OutputChunk> = chunks
+        .iter()
+        .filter(|c| c.filename.starts_with("a-") || c.filename.starts_with("b-"))
+        .collect();
+    assert_eq!(
+        routes.len(),
+        2,
+        "{:?}",
+        chunks.iter().map(|c| &c.filename).collect::<Vec<_>>()
+    );
+    for route in routes {
+        assert!(
+            route.imports.iter().any(|i| i == &runtime.filename),
+            "{} does not import the runtime chunk {}: {:?}",
+            route.filename,
+            runtime.filename,
+            route.imports
+        );
+        assert!(!route.code.contains("db-server-file"), "{}", route.code);
+    }
+}
+
+/// Under `"mock"`, a module marked server-only by its own marker import is
+/// its mock in the first bundle that reads it, though its importer was
+/// bound to the file ahead of the marker: the real export never reaches
+/// the client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_only_marked_module_is_its_mock_in_the_first_bundle() {
+    let app = App::new(&[
+        (
+            "package.json",
+            r#"{"name":"marked","private":true,"type":"module"}"#,
+        ),
+        (
+            "src/entry.ts",
+            "import { marked } from \"./marked-server\";\nconsole.log(marked);\n",
+        ),
+        (
+            "src/marked-server.ts",
+            "import \"@tanstack/react-start/server-only\";\nexport const marked = \"marked-server-value\";\n",
+        ),
+    ]);
+    let code = bundle(&app, "src/entry.ts", mock_plugins(&app))
+        .await
+        .unwrap_or_else(|err| panic!("the bundle failed: {err}"));
+    assert!(
+        !code.contains("marked-server-value"),
+        "the marked module's own code reached the client bundle:\n{code}"
+    );
+    assert!(
+        code.lines()
+            .any(|line| line.starts_with("const marked = ") && line.ends_with(".marked;")),
+        "the name is not read off the mock:\n{code}"
+    );
+    assert!(
+        code.contains("function __createMock(name)"),
+        "the mock runtime is not in the bundle:\n{code}"
+    );
+}
+
+/// Under `"mock"`, a barrel that `export *`s a denied file: the edge the
+/// barrel gets carries the file's own names, so the route that imports one
+/// of them through the barrel links on the mock, where an edge of no names
+/// fails the whole bundle (`MISSING_EXPORT`).
+#[tokio::test(flavor = "multi_thread")]
+async fn under_mock_a_barrels_export_star_of_a_denied_file_links_on_the_files_names() {
+    let app = App::new(&[
+        (
+            "package.json",
+            r#"{"name":"barrel","private":true,"type":"module"}"#,
+        ),
+        (
+            "src/entry.ts",
+            "import { db } from \"./db-barrel\";\nconsole.log(db.name);\n",
+        ),
+        ("src/db-barrel.ts", "export * from \"./db.server\";\n"),
+        (
+            "src/db.server.ts",
+            "export const db = { name: \"real-db\" };\n",
+        ),
+    ]);
+    let code = bundle(&app, "src/entry.ts", mock_plugins(&app))
+        .await
+        .unwrap_or_else(|err| panic!("the barrel's importer did not link on the mock: {err}"));
     assert!(
         code.lines()
             .any(|line| line.starts_with("const db = ") && line.ends_with(".db;")),
