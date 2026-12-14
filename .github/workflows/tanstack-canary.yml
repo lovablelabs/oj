@@ -34,13 +34,15 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-      # The pinned installs the parity tests compare against beside the canary,
-      # as the unit job installs them; OJ_REQUIRE_FIXTURES below fails a test
+      # The three Start fixtures the parity and gate tests read beside the
+      # canary, as the unit job installs them; OJ_REQUIRE_FIXTURES below fails a test
       # that would skip without them instead of passing unrun.
       - name: install start-app fixture
         run: npm ci --prefix e2e/fixtures/start-app
       - name: install start-config-package fixture
         run: npm ci --prefix e2e/fixtures/start-config-package
+      - name: install start-stylex-app fixture
+        run: npm ci --prefix e2e/fixtures/start-stylex-app
       - name: install the latest TanStack release and run the parity tests against it
         # `shell: bash` runs with pipefail, so the script's status survives the tee.
         shell: bash
