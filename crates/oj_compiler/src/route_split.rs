@@ -34,7 +34,7 @@ use oxc_ast::ast::{
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
-use oxc_parser::Parser;
+use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 
@@ -454,7 +454,13 @@ fn shared_bindings(parsed: &Parsed<'_>, groupings: &[Vec<SplitNode>]) -> Vec<Str
     else {
         return Vec::new();
     };
-    let group_of = |key: &str| -> i32 {
+    // An option's group: -1 for one kept in the route module, so what it
+    // shares with a split one is shared. A value oj keeps where the plugin
+    // throws ([`is_unsplittable_value`]) is kept.
+    let group_of = |prop: &ObjectProperty<'_>, key: &str| -> i32 {
+        if is_unsplittable_value(&prop.value, &bindings) {
+            return -1;
+        }
         SplitNode::parse(key)
             .and_then(|n| groupings.iter().position(|g| g.contains(&n)))
             .map_or(-1, |i| i as i32)
@@ -467,7 +473,7 @@ fn shared_bindings(parsed: &Parsed<'_>, groupings: &[Vec<SplitNode>]) -> Vec<Str
         if key == "codeSplitGroupings" || is_undefined(&prop.value) {
             continue;
         }
-        match group_of(key) {
+        match group_of(prop, key) {
             -1 => has_kept = true,
             g => {
                 present.insert(g);
@@ -499,7 +505,7 @@ fn shared_bindings(parsed: &Parsed<'_>, groupings: &[Vec<SplitNode>]) -> Vec<Str
         if key == "codeSplitGroupings" {
             continue;
         }
-        let group = group_of(key);
+        let group = group_of(prop, key);
         let mut all: Vec<&str> = refs.module_refs_in(prop.value.span(), &local_set);
         expand_transitively(&mut all, &graph);
         for name in all {
@@ -625,6 +631,7 @@ fn reference_module(parsed: &Parsed<'_>, opts: Reference<'_>) -> Result<Option<S
             && !deleted.contains(key)
             && group_of(key).is_some()
             && !is_fallback_value(&prop.value)
+            && !is_unsplittable_value(&prop.value, &bindings)
             && !matches!(&prop.value, Expression::Identifier(id) if bindings.has_export(id.name.as_str()))
     };
 
@@ -743,7 +750,7 @@ fn reference_module(parsed: &Parsed<'_>, opts: Reference<'_>) -> Result<Option<S
         }
         let Some(group) = group_of(key) else { continue };
         let node = SplitNode::parse(key).expect("a grouped key is a split node");
-        if is_fallback_value(&prop.value) {
+        if is_fallback_value(&prop.value) || is_unsplittable_value(&prop.value, &bindings) {
             continue;
         }
         let url = split_id(file, group);
@@ -1002,7 +1009,7 @@ fn virtual_module(
             let Some(node) = SplitNode::parse(key) else {
                 continue;
             };
-            if is_undefined(&prop.value) {
+            if is_undefined(&prop.value) || is_unsplittable_value(&prop.value, &bindings) {
                 continue;
             }
             if let Expression::Identifier(id) = &prop.value {
@@ -1067,7 +1074,13 @@ fn virtual_module(
                     Expression::BooleanLiteral(_) | Expression::NullLiteral(_) => continue,
                     _ => {}
                 }
-                let span = value_span(code, prop);
+                // `component: Foo as any`: the plugin takes what is under
+                // the assertion, one level of it (`Foo as any as FC` keeps
+                // `Foo as any`; `null as any` is no fallback, `null` moves).
+                let span = match value {
+                    Expression::TSAsExpression(assertion) => assertion.expression.span(),
+                    _ => value_span(code, prop),
+                };
                 let (s, e) = (span.start as usize, span.end as usize);
                 tail_text.push_str("const ");
                 tail_text.push_str(target.local());
@@ -1379,7 +1392,15 @@ impl<'a> Parsed<'a> {
 fn parse<'a>(allocator: &'a Allocator, code: &'a str, path: &str) -> Option<Program<'a>> {
     let source_type = SourceType::from_path(path.split('?').next().unwrap_or(path))
         .unwrap_or_else(|_| SourceType::tsx());
-    let parsed = Parser::new(allocator, code, source_type).parse();
+    // Babel, which the plugin parses with, has no node for a parenthesis:
+    // `component: (Comp)` is the identifier to every check here, `(null)`
+    // the fallback value, `(() => ...)` the function the client hoists.
+    let parsed = Parser::new(allocator, code, source_type)
+        .with_options(ParseOptions {
+            preserve_parens: false,
+            ..ParseOptions::default()
+        })
+        .parse();
     (!parsed.fatal_error).then_some(parsed.program)
 }
 
@@ -1427,6 +1448,24 @@ fn is_fallback_value(value: &Expression<'_>) -> bool {
         value,
         Expression::BooleanLiteral(_) | Expression::NullLiteral(_)
     ) || is_undefined(value)
+}
+
+/// A value the plugin's split compile throws on (`Unexpected splitNode
+/// type`): a class, declared or inline, a `satisfies` or `!` assertion, a
+/// `<T>` one (an `as` it sees through, see [`virtual_module`]). oj keeps
+/// such an option in place, as it keeps a fallback value, so the route
+/// file's own exports survive.
+fn is_unsplittable_value(value: &Expression<'_>, bindings: &Bindings<'_>) -> bool {
+    match value {
+        Expression::ClassExpression(_)
+        | Expression::TSSatisfiesExpression(_)
+        | Expression::TSNonNullExpression(_)
+        | Expression::TSTypeAssertion(_) => true,
+        Expression::Identifier(id) => {
+            matches!(bindings.get(id.name.as_str()), Some(Binding::Class { .. }))
+        }
+        _ => false,
+    }
 }
 
 /// The span a property's value occupies in the text: a shorthand
@@ -2874,6 +2913,364 @@ fn directives_of_empty(code: &str, program: &Program<'_>) -> Option<String> {
         edits.blank(d.span.start as usize, end + semi);
     }
     Some(edits.apply(code).0)
+}
+
+/// Three shapes of a split value the installed router-plugin (1.168.43)
+/// treats otherwise than this port did, found by running
+/// `tests/installed_splitter/compile.mjs` and oj over the same route files:
+/// a class as a component (the package throws `Unexpected splitNode type
+/// ☝️: ClassDeclaration`, as it does on `satisfies` and `!`), an `as`
+/// assertion (the package exports what is under it), parentheses (Babel
+/// has no node for them). Each expectation is what the script prints for
+/// the input, modulo Babel's reformatting; from the repository root, with
+/// the input in route.tsx:
+///
+/// ```text
+/// printf '[{"code":%s,"id":"route.tsx","routeId":"/x",
+///   "deleteNodes":["ssr","server","headers"],"addHmr":false,"production":true}]' \
+///   "$(jq -Rs . < route.tsx)" | node crates/oj_compiler/tests/installed_splitter/compile.mjs
+/// ```
+///
+/// (`"addHmr":true,"production":false` for the client's dev compile.)
+#[cfg(test)]
+mod parity_fix_tests {
+    use super::*;
+
+    fn client(dev: bool) -> Module<'static> {
+        Module {
+            side: Side::Client,
+            dev,
+            is_route: true,
+            groupings: None,
+        }
+    }
+
+    /// The client's reference compile of `code` as route.tsx.
+    fn reference(code: &str, dev: bool) -> Option<String> {
+        split_module(code, "route.tsx", client(dev)).unwrap()
+    }
+
+    /// The client's split module of `code` for `node`'s group.
+    fn split(code: &str, node: SplitNode, dev: bool) -> Option<String> {
+        split_module(code, &split_id("route.tsx", &[node]), client(dev)).unwrap()
+    }
+
+    fn parses(code: &str) {
+        let allocator = Allocator::default();
+        assert!(
+            parse(&allocator, code, "route.tsx").is_some(),
+            "does not parse:\n{code}"
+        );
+    }
+
+    /// `export class ErrView ...; errorComponent: ErrView`: the package's
+    /// reference compile removes the class (its `hasExport` knows no
+    /// class), its split compile throws on the ClassDeclaration. This port
+    /// moved the class to the split module, and the route file's `ErrView`
+    /// export with it. Now the option stays in place with its class, as a
+    /// fallback value stays, and the other options split as before.
+    #[test]
+    fn a_class_component_keeps_its_option_and_its_export() {
+        let code = r#"import * as React from 'react'
+import { createFileRoute } from '@tanstack/react-router'
+export class ErrView extends React.Component {
+  render() { return <p>err</p> }
+}
+export const Route = createFileRoute('/x')({
+  errorComponent: ErrView,
+  component: () => <div />,
+})
+"#;
+        for dev in [false, true] {
+            let out = reference(code, dev).expect("the component splits");
+            parses(&out);
+            assert!(
+                out.contains("export class ErrView extends React.Component {"),
+                "{out}"
+            );
+            assert!(out.contains("errorComponent: ErrView,"), "{out}");
+            assert!(!out.contains("$$splitErrorComponentImporter"), "{out}");
+            assert!(!out.contains("console.warn"), "{out}");
+            assert!(out.contains("import * as React from 'react'"), "{out}");
+            if !dev {
+                assert_eq!(out.lines().count(), code.lines().count(), "{out}");
+                assert!(
+                    out.contains(
+                        "component: lazyRouteComponent($$splitComponentImporter, 'component'),"
+                    ),
+                    "{out}"
+                );
+            }
+        }
+        let err = split(code, SplitNode::ErrorComponent, false).unwrap();
+        parses(&err);
+        assert!(!err.contains("as errorComponent"), "{err}");
+        let comp = split(code, SplitNode::Component, false).unwrap();
+        assert!(
+            comp.contains(
+                "const SplitComponent = () => <div />;\nexport { SplitComponent as component };"
+            ),
+            "{comp}"
+        );
+    }
+
+    /// A class alone, declared or inline, leaves the module as it is (the
+    /// package throws on either).
+    #[test]
+    fn a_class_value_is_not_split() {
+        let declared = r#"import * as React from 'react'
+import { createFileRoute } from '@tanstack/react-router'
+class ErrView extends React.Component {
+  render() { return <p>err</p> }
+}
+export const Route = createFileRoute('/x')({
+  errorComponent: ErrView,
+})
+"#;
+        let inline = r#"import * as React from 'react'
+import { createFileRoute } from '@tanstack/react-router'
+export const Route = createFileRoute('/x')({
+  component: class extends React.Component {
+    render() { return <p>c</p> }
+  },
+})
+"#;
+        for code in [declared, inline] {
+            assert_eq!(reference(code, false), None, "{code}");
+            let dev = reference(code, true).expect("the refresh pieces");
+            assert!(dev.contains("extends React.Component {"), "{dev}");
+            assert!(!dev.contains("Importer"), "{dev}");
+            for node in [SplitNode::Component, SplitNode::ErrorComponent] {
+                let out = split(code, node, false).unwrap();
+                parses(&out);
+                assert!(!out.contains("Component }"), "{out}");
+            }
+        }
+    }
+
+    /// A class kept in the route module is a kept option to the shared
+    /// bindings: what it shares with a split option of the same group
+    /// moves to the shared module instead of being initialized twice.
+    #[test]
+    fn a_kept_class_shares_with_its_own_group() {
+        let code = r#"import * as React from 'react'
+import { createFileRoute } from '@tanstack/react-router'
+const fmt = (s: string) => s.trim()
+class ErrView extends React.Component {
+  render() { return <p>{fmt('err')}</p> }
+}
+export const Route = createFileRoute('/x')({
+  errorComponent: ErrView,
+  component: () => <div>{fmt('x')}</div>,
+})
+"#;
+        let one_group = vec![vec![SplitNode::Component, SplitNode::ErrorComponent]];
+        assert_eq!(
+            compute_shared_bindings(code, "route.tsx", &one_group),
+            vec!["fmt".to_string()]
+        );
+        let module = Module {
+            groupings: Some(&one_group),
+            ..client(false)
+        };
+        let out = split_module(code, "route.tsx", module).unwrap().unwrap();
+        parses(&out);
+        assert!(
+            out.contains("import { fmt } from 'route.tsx?tsr-shared=1';"),
+            "{out}"
+        );
+        assert!(
+            out.contains("class ErrView extends React.Component {"),
+            "{out}"
+        );
+        assert!(!out.contains("const fmt"), "{out}");
+    }
+
+    /// `component: Foo as any`: the package's split compile exports what
+    /// is under the assertion, one level of it, `Foo`'s declaration kept
+    /// where it is (the value is no identifier to it: nothing removed, no
+    /// export check). The port kept the assertion on the copy.
+    #[test]
+    fn an_as_assertion_comes_off_the_split_value() {
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+const Foo = () => <div />
+export const Route = createFileRoute('/x')({
+  component: Foo as any,
+})
+"#;
+        let out = reference(code, false).unwrap();
+        assert!(
+            out.contains("component: lazyRouteComponent($$splitComponentImporter, 'component'),"),
+            "{out}"
+        );
+        assert!(!out.contains("const Foo"), "{out}");
+        let comp = split(code, SplitNode::Component, false).unwrap();
+        assert!(comp.contains("const Foo = () => <div />"), "{comp}");
+        assert!(
+            comp.contains("const SplitComponent = Foo;\nexport { SplitComponent as component };"),
+            "{comp}"
+        );
+
+        // One level: `Foo as any as React.FC` keeps `Foo as any`.
+        let nested = code.replace("Foo as any,", "(Foo as any) as React.FC,");
+        let comp = split(&nested, SplitNode::Component, false).unwrap();
+        assert!(
+            comp.contains("const SplitComponent = Foo as any;"),
+            "{comp}"
+        );
+
+        // An exported `Foo` under an assertion splits all the same (the
+        // package checks exports on an identifier alone); the split module
+        // imports it back from the route module.
+        let exported = code.replace("const Foo", "export const Foo");
+        let out = reference(&exported, false).unwrap();
+        assert!(out.contains("export const Foo = () => <div />"), "{out}");
+        assert!(!out.contains("console.warn"), "{out}");
+        let comp = split(&exported, SplitNode::Component, false).unwrap();
+        assert!(comp.contains("import { Foo } from 'route.tsx';"), "{comp}");
+        assert!(comp.contains("const SplitComponent = Foo;"), "{comp}");
+
+        // `null as any` is no fallback value: `null` moves.
+        let null = code.replace("Foo as any,", "null as any,");
+        let out = reference(&null, false).unwrap();
+        assert!(out.contains("component: lazyRouteComponent("), "{out}");
+        let comp = split(&null, SplitNode::Component, false).unwrap();
+        assert!(
+            comp.contains("const SplitComponent = null;\nexport { SplitComponent as component };"),
+            "{comp}"
+        );
+    }
+
+    /// `component: Foo satisfies React.FC`, `component: Foo!`: the package
+    /// throws (`Unexpected splitNode type ☝️: TSSatisfiesExpression`,
+    /// `TSNonNullExpression`); oj keeps the option where it is.
+    #[test]
+    fn satisfies_and_non_null_values_stay_in_place() {
+        for value in ["Foo satisfies React.FC", "Foo!"] {
+            let code = format!(
+                "import * as React from 'react'\n\
+                 import {{ createFileRoute }} from '@tanstack/react-router'\n\
+                 const Foo = () => <div />\n\
+                 export const Route = createFileRoute('/x')({{\n  component: {value},\n}})\n"
+            );
+            assert_eq!(reference(&code, false), None, "{value}");
+            let dev = reference(&code, true).expect("the refresh pieces");
+            assert!(dev.contains(&format!("component: {value},")), "{dev}");
+            assert!(dev.contains("const Foo = () => <div />"), "{dev}");
+            assert!(!dev.contains("$$splitComponentImporter"), "{dev}");
+            let comp = split(&code, SplitNode::Component, false).unwrap();
+            parses(&comp);
+            assert!(!comp.contains("as component"), "{comp}");
+        }
+    }
+
+    /// Babel has no node for parentheses: `component: (Comp)` is the
+    /// identifier (its declaration moves, an exported one is not split),
+    /// `(null)` the fallback value, `(({...}))` the options object. The port
+    /// split `(null)` into a lazy component of `null` and exported a copy
+    /// of `(Comp)`.
+    #[test]
+    fn parentheses_around_a_value_are_seen_through() {
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+const Comp = () => <div />
+export const Route = createFileRoute('/x')({
+  component: (Comp),
+})
+"#;
+        let out = reference(code, false).unwrap();
+        assert!(!out.contains("const Comp"), "{out}");
+        assert!(
+            out.contains("component: (lazyRouteComponent($$splitComponentImporter, 'component')),"),
+            "{out}"
+        );
+        let comp = split(code, SplitNode::Component, false).unwrap();
+        assert!(comp.contains("const Comp = () => <div />"), "{comp}");
+        assert!(comp.contains("export { Comp as component };"), "{comp}");
+        assert!(!comp.contains("SplitComponent"), "{comp}");
+
+        let exported = code.replace("const Comp", "export const Comp");
+        assert_eq!(reference(&exported, false), None);
+        let dev = reference(&exported, true).unwrap();
+        assert!(
+            dev.contains("console.warn(") && dev.contains("- Comp"),
+            "{dev}"
+        );
+        assert!(dev.contains("component: (Comp),"), "{dev}");
+        assert!(!dev.contains("Importer"), "{dev}");
+
+        let fallbacks = r#"import { createFileRoute } from '@tanstack/react-router'
+export const Route = createFileRoute('/x')({
+  component: (null),
+  errorComponent: (undefined),
+  notFoundComponent: (false),
+  loader: () => 1,
+})
+"#;
+        assert_eq!(reference(fallbacks, false), None);
+        assert_eq!(
+            compute_shared_bindings(fallbacks, "route.tsx", &default_groupings()),
+            Vec::<String>::new()
+        );
+
+        let options = code.replace(
+            "({\n  component: (Comp),\n})",
+            "(({\n  component: Comp,\n}))",
+        );
+        let out = reference(&options, false).unwrap();
+        assert!(out.contains("component: lazyRouteComponent("), "{out}");
+    }
+
+    /// The client's refresh plugin reads through them too: `(pending)` is
+    /// the local it renames, `(() => ...)` the function it hoists, and the
+    /// split module's lowercase function in parentheses gets the stable
+    /// name.
+    #[test]
+    fn the_refresh_pieces_see_through_parentheses() {
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+const pending = () => <p />
+export const Route = createFileRoute('/x')({
+  pendingComponent: (pending),
+  shellComponent: (() => pending()),
+  component: () => <div />,
+})
+"#;
+        let out = reference(code, true).unwrap();
+        parses(&out);
+        assert!(
+            out.contains("const TSRPendingComponent = () => <p />"),
+            "{out}"
+        );
+        assert!(
+            out.contains("pendingComponent: (TSRPendingComponent),"),
+            "{out}"
+        );
+        assert!(
+            out.contains("shellComponent: (TSRShellComponent),"),
+            "{out}"
+        );
+        assert!(
+            out.contains("const TSRShellComponent = () => TSRPendingComponent();"),
+            "{out}"
+        );
+
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+function comp() { return <div /> }
+export const Route = createFileRoute('/x')({
+  component: ((comp)),
+})
+"#;
+        let comp = split(code, SplitNode::Component, true).unwrap();
+        assert!(
+            comp.contains("function SplitComponent() { return <div /> }"),
+            "{comp}"
+        );
+        assert!(
+            comp.contains("export { SplitComponent as component };"),
+            "{comp}"
+        );
+        let comp = split(code, SplitNode::Component, false).unwrap();
+        assert!(comp.contains("export { comp as component };"), "{comp}");
+    }
 }
 
 #[cfg(test)]
