@@ -502,6 +502,11 @@ struct ServerState {
     jsx: oj_compiler::JsxConfig,
     /// The config's `@stylexjs/unplugin`, run natively (see [`stylex`]).
     stylex: Option<Arc<oj_stylex::plugin::StylexPlugin>>,
+    /// A TanStack Start app whose plugin host runs none of Start's plugins
+    /// (it stands in for the package, or there is no host): Start's client
+    /// compile on a module served by its source path is oj's
+    /// (`start_client_compile`).
+    start_native_compile: bool,
     /// The last processed dev stylesheet and what it was built from.
     stylex_css: Mutex<Option<(stylex::SheetStamp, String)>>,
     /// The `import.meta.env` / `define` replacements every dev compile applies.
@@ -1332,6 +1337,7 @@ fn plugin_host_payload(
     format: PluginsFormat,
     is_start: bool,
     native_import_protection: bool,
+    start_plugin_stand_in: bool,
 ) -> String {
     let mut cfg = serde_json::json!({
         "config": {
@@ -1364,6 +1370,10 @@ fn plugin_host_payload(
         // oj checks Start's imports itself, so the host leaves Start's import
         // protection plugins out.
         "ojNativeImportProtection": native_import_protection,
+        // The host stands in for the Start plugin package (see
+        // `spawn_plugin_host`): a run it takes over gets the package's
+        // instances swapped for the stand-in's.
+        "ojStartPluginStandIn": start_plugin_stand_in,
         // A Start config setting a splitter option only Start's own code
         // splitter runs (`splitBehavior`, `compilerPlugins`): the host keeps
         // its splitter plugins and the router generator in, as before oj
@@ -2304,6 +2314,14 @@ impl DevServer {
         let strict_port = oj_config::server_strict_port(&config);
         let host = resolve_host(self.host.as_deref().or(server_cfg.host.as_deref()));
         let proxy = proxy_table(&server_cfg);
+        // A Start dev server runs none of Start's plugin hooks on the host
+        // once oj checks the imports itself: the host loads Start's plugins
+        // by name, not the package. Unless the routes are split by Start's
+        // own splitter there (`ojRoutesSplitInHost`): its hooks, and the
+        // router generator's, are the package's to run.
+        let start_plugin_stand_in = is_start
+            && import_protection.is_some()
+            && !oj_config::start_routes_split_in_host(&config);
 
         let payload = plugin_host_payload(
             &root,
@@ -2315,6 +2333,7 @@ impl DevServer {
             plugin_file.as_ref().map_or(PluginsFormat::Oj, |f| f.format),
             is_start,
             import_protection.is_some(),
+            start_plugin_stand_in,
         );
         // Optimizer quarantine: a cold deps cache would run Vite's dep optimizer (rolldown,
         // process-scoped native retention) inside oj; pre-seed in a one-shot child so the
@@ -2332,14 +2351,6 @@ impl DevServer {
         // A realm the config already ran in without a run to take over is
         // no host's: a fresh engine then.
         let prewarm = prewarm.filter(|_| plugins::host_engine_reusable(&root, "serve", &dev_mode));
-        // A Start dev server runs none of Start's plugin hooks on the host
-        // once oj checks the imports itself: the host loads Start's plugins
-        // by name, not the package. Unless the routes are split by Start's
-        // own splitter there (`ojRoutesSplitInHost`): its hooks, and the
-        // router generator's, are the package's to run.
-        let start_plugin_stand_in = is_start
-            && import_protection.is_some()
-            && !oj_config::start_routes_split_in_host(&config);
         let plugin_host = match &plugin_file {
             Some(file) => {
                 spawn_plugin_host(
@@ -2367,17 +2378,7 @@ impl DevServer {
         // A run the host took over read the values before them: read again.
         let reread = match &plugin_host {
             Some(host) => {
-                let values = match host.resolved_values().await {
-                    // A host of its own resolve over a run its engine kept
-                    // (it stands in for the Start plugin package): its
-                    // hooks' edits, read into values on that engine.
-                    Some(values) => match values.get("__edits") {
-                        Some(edits) => plugins::kept_run_values_after_config_resolved(&root, edits),
-                        None => Some(values),
-                    },
-                    None => None,
-                };
-                match values {
+                match host.resolved_values().await {
                     Some(values) => plugins::store_resolved_values(&root, &values),
                     // A host of its own resolve: what a kept run stored goes.
                     None => {
@@ -2773,6 +2774,7 @@ impl DevServer {
             jsx_overrides,
             jsx,
             stylex,
+            start_native_compile: is_start && (plugin_host.is_none() || start_plugin_stand_in),
             stylex_css: Mutex::new(None),
             import_meta_env,
             runtime_env,

@@ -10,9 +10,10 @@
 //! `@tanstack/react-start/plugin/vite`, still lists Start's plugins by name
 //! (its compile phases and its environment containers go by them), and the
 //! app serves, renders and splits its routes as before. A config the
-//! extractor evaluated on the host's prewarmed engine gets the same
-//! hookless list on a fresh engine, as its cached boot does. Skips without
-//! the fixture's install unless `OJ_REQUIRE_FIXTURES` is set.
+//! extractor evaluated on the host's prewarmed engine, with the real
+//! package, gets the same hookless list: the host takes that run over, the
+//! package's instances swapped for the stand-in's shape. Skips without the
+//! fixture's install unless `OJ_REQUIRE_FIXTURES` is set.
 
 #[allow(dead_code)]
 mod start_app;
@@ -81,20 +82,23 @@ fn content_type(headers: &[(String, String)]) -> String {
 }
 
 /// A config outside the Rust reader's shape goes to the extractor, which
-/// evaluates it on the host's prewarmed engine with Start's real plugins.
-/// The host stands in all the same: it does not take that run over (the
-/// package's instances, hooks and all, are the run's plugins, and the
-/// stand-in cannot replace a module the realm already loaded) and starts on
-/// a fresh engine, so the first boot runs none of Start's hooks, exactly as
-/// the next boot on the cached config does not: the same plugin list, and
-/// Start's dev-server plugin's styles middleware (its configureServer, which
-/// answers `/@tanstack-start/styles.css` with CSS) answers on neither.
+/// evaluates it on the host's prewarmed engine with Start's real plugins
+/// (the stand-in replaces a module as the realm first loads it, never one
+/// it holds). The host stands in all the same: it takes that run over, as
+/// Vite's one resolveConfig serves its whole server, with the package's
+/// instances in it swapped for the stand-in's hookless shape, so the first
+/// boot runs none of Start's hooks, exactly as the next boot on the cached
+/// config does not: the same plugin list, and Start's dev-server plugin's
+/// styles middleware (its configureServer, which answers
+/// `/@tanstack-start/styles.css` with CSS) answers on neither. The config's
+/// own work happens once per boot, as under Vite: the file evaluated once,
+/// each plugin factory called once, `config`, `configEnvironment` and
+/// `configResolved` run once each (a spy plugin counts).
 ///
 /// The extraction read the config's values with the configResolved hooks
-/// hidden (the host that takes a run over runs them); the fresh host runs
-/// them on its own resolve, and what they change reaches the values all the
-/// same, on the first boot and the cached one: a plugin's configResolved
-/// adds a define, and the render has it.
+/// hidden; the host runs them and reads the values again, so what they
+/// change reaches the values on the first boot and the cached one: a
+/// plugin's configResolved adds a define, and the render has it.
 #[test]
 fn the_first_boot_over_an_extracted_config_stands_in_as_the_cached_one_does() {
     let Some(root) = config_package_app("stand-in-extracted") else {
@@ -108,12 +112,28 @@ fn the_first_boot_over_an_extracted_config_stands_in_as_the_cached_one_does() {
     // `nitro: false` is the package's own option, one the reader declines.
     let config = root.join("vite.config.ts");
     let text = std::fs::read_to_string(&config).unwrap();
+    let spy_log = root.join("spy.log");
+    let spy = format!(
+        r#"import fs from "node:fs";
+const spyLog = (line: string) => fs.appendFileSync({spy_log:?}, line + "\n");
+spyLog("file");
+const spy = () => {{
+  spyLog("factory");
+  return {{
+    name: "spy",
+    config() {{ spyLog("config"); }},
+    configEnvironment(name: string) {{ spyLog(`configEnvironment ${{name}}`); }},
+    configResolved() {{ spyLog("configResolved"); }},
+  }};
+}};
+"#
+    );
     let outside = text.replace(
         "export default defineConfig({",
-        "export default defineConfig({\n  nitro: false,\n  vite: {\n    plugins: [\n      {\n        name: \"test:config-resolved\",\n        configResolved(config) {\n          config.define.__OJ_FROM_CONFIG_RESOLVED__ = JSON.stringify(\"from configResolved\");\n          config.optimizeDeps.exclude.push(\"test-excluded-dep\");\n        },\n      },\n    ],\n  },",
+        "export default defineConfig({\n  nitro: false,\n  vite: {\n    plugins: [\n      spy(),\n      {\n        name: \"test:config-resolved\",\n        configResolved(config) {\n          config.define.__OJ_FROM_CONFIG_RESOLVED__ = JSON.stringify(\"from configResolved\");\n          config.optimizeDeps.exclude.push(\"test-excluded-dep\");\n        },\n      },\n    ],\n  },",
     );
     assert_ne!(outside, text);
-    std::fs::write(&config, outside).unwrap();
+    std::fs::write(&config, format!("{spy}{outside}")).unwrap();
     let index = root.join("src/routes/index.tsx");
     let text = std::fs::read_to_string(&index).unwrap();
     let defined = text.replace(
@@ -129,14 +149,11 @@ fn the_first_boot_over_an_extracted_config_stands_in_as_the_cached_one_does() {
     let mut listed = Vec::new();
     // One port for both boots: the cached extraction is keyed by it.
     let port = start_app::free_port();
-    for (boot, extraction, fresh_engine) in [
-        (
-            "the first boot",
-            "vite-extract cache miss (engine ran)",
-            true,
-        ),
-        ("the cached boot", "vite-extract cache hit", false),
+    for (boot, extraction) in [
+        ("the first boot", "vite-extract cache miss (engine ran)"),
+        ("the cached boot", "vite-extract cache hit"),
     ] {
+        let _ = std::fs::remove_file(&spy_log);
         let server = Server::oj_dev_port(&root, port, &[], &[("DEBUG", "oj:boot")]);
         let (status, html) = server.request("GET", "/", &[]);
         assert_eq!(status, 200, "{boot}: {html}\n{}", server.output());
@@ -149,13 +166,6 @@ fn the_first_boot_over_an_extracted_config_stands_in_as_the_cached_one_does() {
             "{boot}: the define a configResolved hook added did not reach the render:\n{html}"
         );
         let output = server.output();
-        // The first boot read them on the run's engine; the cached boot
-        // reads them from the store.
-        assert_eq!(
-            output.contains("vite config values read again on the kept run's engine"),
-            fresh_engine,
-            "{boot}: the values read again:\n{output}"
-        );
         assert!(
             output.contains(extraction),
             "{boot}: {extraction}:\n{output}"
@@ -177,14 +187,33 @@ fn the_first_boot_over_an_extracted_config_stands_in_as_the_cached_one_does() {
             "{boot}: the page links Start's dev styles, which the stand-in does not \
              serve:\n{html}"
         );
-        let fresh = "plugin host on a fresh engine: the prewarmed one ran the Start plugin package";
-        assert_eq!(
-            output.contains(fresh),
-            fresh_engine,
-            "{boot}: {fresh:?}:\n{output}"
-        );
         listed.push(active_plugins_line(&output));
         drop(server);
+        // The config's work once, as Vite's one resolveConfig does it: on the
+        // first boot the extraction's run, taken over; on the cached boot
+        // the host's own resolve.
+        let mut counts = std::collections::BTreeMap::new();
+        for line in std::fs::read_to_string(&spy_log)
+            .unwrap_or_default()
+            .lines()
+        {
+            *counts.entry(line.to_string()).or_insert(0) += 1;
+        }
+        assert_eq!(
+            counts,
+            [
+                ("file", 1),
+                ("factory", 1),
+                ("config", 1),
+                ("configEnvironment client", 1),
+                ("configEnvironment ssr", 1),
+                ("configResolved", 1),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+            "{boot}: the spy's counts\n{output}"
+        );
         // The hook's in-place push reached the stored values around what the
         // Start plugin package put in the list, which the stand-in host's
         // own resolve never had.

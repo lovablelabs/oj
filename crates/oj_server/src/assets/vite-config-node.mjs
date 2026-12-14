@@ -52,7 +52,7 @@ export function pluginContextMeta(vite) {
 }
 
 // The package `name` as Node resolves it from `fromDir` (its real directory).
-function packageDir(fromDir, name) {
+export function packageDir(fromDir, name) {
   for (let dir = fromDir; ; dir = dirname(dir)) {
     const candidate = join(dir, "node_modules", name);
     if (existsSync(join(candidate, "package.json"))) return realpathSync(candidate);

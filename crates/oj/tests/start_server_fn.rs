@@ -139,6 +139,17 @@ async fn renders_and_calls(label: &str, server: &Server) {
         }
         page.close().await;
     }
+    // The module by its source path is Start's client compile of it: the
+    // handler is its RPC stub, and nothing of the server side (the middleware
+    // imports `@tanstack/react-start/server`) reaches the browser.
+    if label == "dev" {
+        let (status, body) = server.request("GET", "/src/server/guarded.functions.ts", &[]);
+        assert!(
+            status == 200 && body.contains("createClientRpc") && !body.contains("guarded-${"),
+            "{label}: the source-path module served {status}:\n{body}\n{}",
+            server.output()
+        );
+    }
     // Start's Vite dev id for the same function resolves to it in dev; a
     // build, like a Vite build, does not know it.
     let id = oj_compiler::server_fns::vite_dev_server_fn_id(

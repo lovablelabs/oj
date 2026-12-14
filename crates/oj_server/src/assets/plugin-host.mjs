@@ -20,7 +20,7 @@ import { builtinModules, createRequire, isBuiltin } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, isAbsolute, join, posix, relative, resolve as pathResolve } from "node:path";
 import { foldIncludeSnapshot } from "./discovered-deps.mjs";
-import { appViteEntry, asNode, pluginContextMeta, startRouterGenerator } from "./vite-config-node.mjs";
+import { appViteEntry, asNode, packageDir, pluginContextMeta, startRouterGenerator } from "./vite-config-node.mjs";
 import {
   OJ_NATIVE_PLUGIN_NAMES,
   OJ_UNSUPPORTED_PLUGIN_NAMES,
@@ -2032,10 +2032,10 @@ let userConfigDependencies = [];
 // its config and configEnvironment hooks run once and recorded, as the host's
 // own resolve would have. The host takes it over instead of running them
 // again, as Vite's one resolveConfig serves its whole server. A host that
-// stands in for the Start plugin package never finds one: the run's plugins
-// are the package's instances, hooks and all, so such a host boots on a
-// fresh engine instead (host.rs spawn_dev) and resolves the config itself,
-// as it does on a cached one.
+// stands in for the Start plugin package finds the package's instances in
+// it (the stand-in replaces a module as the realm first loads it, never one
+// the extraction loaded): it takes the run over all the same, with those
+// instances swapped for the stand-in's shape (standInForStartPackage).
 let adoptedRun = null;
 function takeKeptRun() {
   const run = globalThis.__ojConfigRun;
@@ -2051,6 +2051,60 @@ function takeKeptRun() {
   if (real(run.configPath) !== real(pluginsPath)) return null;
   if (run.command !== env.command || run.mode !== env.mode) return null;
   return run;
+}
+// The Start plugin package's plugins in a run this host takes over while it
+// stands in for the package (`ojStartPluginStandIn`): the package's own array
+// in the run's config (the one holding `tanstack-start-core:config`, as the
+// file evaluated it) becomes what the stand-in module makes of
+// `tanstackStart()` (oj_js stand_ins/tanstack-start-plugin.js: the same
+// plugins by name, enforce, apply and applyToEnvironment, with no hooks),
+// and the resolved config's lists swap each instance for its stand-in, so no
+// hook of the package runs here, while the run's config and
+// configEnvironment hooks, the package's among them, count as run once, as
+// in any run taken over. The realm holds the package's module under the
+// file's URL; under a query of its own the file loads again, and the engine's
+// loader serves the stand-in for the file whatever its query (oj_js
+// loader.rs). A package whose list is not the stand-in's (a version the
+// stand-in was not checked against) keeps its plugins, hooks and all.
+const START_CORE_CONFIG = "tanstack-start-core:config";
+async function standInForStartPackage(run) {
+  const plugins = run.config?.plugins;
+  if (!Array.isArray(plugins)) return;
+  const holds = (value) => (Array.isArray(value) ? value.some(holds) : value?.name === START_CORE_CONFIG);
+  const at = plugins.findIndex((entry) => Array.isArray(entry) && holds(entry));
+  if (at < 0) return;
+  const theirs = await flattenPlugins(plugins[at]);
+  const framework = theirs
+    .map((p) => /^tanstack-([a-z]+)-start:config$/.exec(typeof p?.name === "string" ? p.name : "")?.[1])
+    .find(Boolean);
+  const dir = framework ? packageDir(initial.config?.root ?? process.cwd(), `@tanstack/${framework}-start`) : null;
+  if (!dir) return;
+  const own = new Set(["name", "enforce", "apply", "applyToEnvironment"]);
+  let ours = null;
+  try {
+    const mod = await import(`${pathToFileURL(join(dir, "dist/esm/plugin/vite.js")).href}?oj-stand-in`);
+    ours = await flattenPlugins(typeof mod.tanstackStart === "function" ? mod.tanstackStart() : []);
+  } catch {
+    ours = null;
+  }
+  const same =
+    ours &&
+    ours.length === theirs.length &&
+    ours.every((p, i) => p?.name === theirs[i]?.name && Object.keys(p).every((key) => own.has(key)));
+  if (!same) {
+    process.stderr.write(
+      `${OJ} plugin host: the Start plugin package's list is not the stand-in's; the package's plugins run\n`,
+    );
+    return;
+  }
+  plugins[at] = ours;
+  const stubs = new Map(theirs.map((p, i) => [p, ours[i]]));
+  const swap = (list) => {
+    if (!Array.isArray(list)) return;
+    for (let i = 0; i < list.length; i++) if (stubs.has(list[i])) list[i] = stubs.get(list[i]);
+  };
+  swap(run.resolved?.plugins);
+  for (const options of Object.values(run.resolved?.environments ?? {})) swap(options?.plugins);
 }
 // Whether Vite reads the resolved config at `path` after the configResolved
 // hooks ran (so an edit there takes effect) rather than having copied it
@@ -2418,6 +2472,7 @@ try {
   let userConfig = null;
   if (initial.pluginsFormat === "vite") {
     adoptedRun = takeKeptRun();
+    if (adoptedRun && initial.ojStartPluginStandIn === true) await standInForStartPackage(adoptedRun);
     if (adoptedRun) userConfigDependencies = adoptedRun.dependencies ?? [];
     const cfg = adoptedRun ? adoptedRun.config : await loadViteConfig(pluginsPath);
     userConfig = cfg && typeof cfg === "object" ? cfg : null;
@@ -3082,9 +3137,15 @@ async function runConfigResolved(list, resolved, container = main) {
 const IMPORT_PROTECTION = "tanstack-start-core:import-protection";
 const isImportProtection = (p) => typeof p?.name === "string" && p.name.startsWith(IMPORT_PROTECTION);
 const startConfigFilled = new WeakSet();
+// Whether Start's router generator runs on this host: its plugin with its
+// hooks, not the stand-in's hookless name (then oj generates the tree, and
+// importing the generator's package here would cost the boot what the
+// stand-in saves).
+const generatorRunsHere = (list) =>
+  list.some((p) => p?.name === "tanstack:router-generator" && !!hookFn(p, "configResolved"));
 async function fillStartConfigContext(list, resolved, ctx) {
-  if (!list.some((p) => isImportProtection(p) || isRouteSplitting(p?.name))) return;
-  if (list.some((p) => isRouteSplitting(p?.name))) await generateWithoutWriting();
+  if (!list.some((p) => isImportProtection(p)) && !generatorRunsHere(list)) return;
+  if (generatorRunsHere(list)) await generateWithoutWriting();
   const startConfig = allPlugins.find((p) => p?.name === "tanstack-start-core:config");
   const hook = startConfig && hookFn(startConfig, "config");
   if (!hook || startConfigFilled.has(startConfig)) return;
@@ -8544,32 +8605,11 @@ async function run(hook, args, c) {
     // values before them: those edits land on a copy of its resolved config
     // taken before the hooks, and the values are read off that again.
     const run = adoptedRun;
-    if (!configResolvedBase) return null;
+    if (!run?.valuesOf || !run.pristine || !configResolvedBase) return null;
     const now = main.resolvedConfig;
     const edits = editsOf(configResolvedBase, now).filter(([path]) =>
       readAfterConfigResolved(path, (key) => now[key] !== configResolvedRefs[key]),
     );
-    if (!run?.valuesOf || !run.pristine) {
-      // A host of its own resolve: the run its engine kept, if any, was not
-      // taken over (this host stands in for the Start plugin package the
-      // run evaluated and boots on a fresh engine). The edits go back to
-      // that engine, which applies them to the run's resolved config and
-      // reads the values again (`keptRunValues` in vite-extract.mjs); a
-      // removed key travels as `{ __deleted: true }`, an in-place array edit
-      // as what went in around the array the hook saw (`__around`), replayed
-      // around the run's own array, which holds what the Start plugin
-      // package put there (`optimizeDeps` entries this host never saw).
-      return JSON.stringify({
-        __edits: edits.map(([path, value]) => [
-          path,
-          value === DELETED
-            ? { __deleted: true }
-            : value instanceof Wrapped
-              ? { __around: { head: plainCopy(value.head), tail: plainCopy(value.tail) } }
-              : value,
-        ]),
-      });
-    }
     const values = await run.valuesOf(applyEdits(plainCopy(run.pristine), edits), { quiet: true });
     // An env variable set in place (`config.env.X`): Vite's define plugin
     // reads config.env as it starts, so it is `import.meta.env.X`.

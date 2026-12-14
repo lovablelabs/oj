@@ -2399,55 +2399,6 @@ export async function extract(input) {
   return out;
 }
 
-// A host that could not take the kept run over (it stands in for the Start
-// plugin package the run evaluated, and boots on a fresh engine) ran the
-// configResolved hooks on its own resolve: `input.edits`, what they changed
-// (`resolvedValues` in plugin-host.mjs: [path, value] pairs, a removed key
-// as `{ __deleted: true }`, an in-place array edit as `{ __around: { head,
-// tail } }`, what went in around the array the hook saw), applied to this
-// run's resolved config, and the values read off that again, as they are
-// for a host that takes a run over. The array edit goes around this run's
-// own array (plugin-host.mjs `applyEdits`): what the Start plugin package
-// put there, which that host's resolve never had, stays.
-export async function keptRunValues(input) {
-  const run = globalThis.__ojConfigRun;
-  globalThis.__ojConfigRun = undefined;
-  if (!run || typeof run.valuesOf !== "function" || !run.resolved) return null;
-  const deleted = (value) => !!value && typeof value === "object" && value.__deleted === true;
-  const around = (value) =>
-    !!value && typeof value === "object" && !!value.__around && typeof value.__around === "object"
-      ? value.__around
-      : null;
-  const list = (v) => (Array.isArray(v) ? v : []);
-  const edits = Array.isArray(input?.edits) ? input.edits.filter(([path]) => Array.isArray(path) && path.length) : [];
-  const config = hostCopy(run.resolved);
-  for (const [path, value] of edits) {
-    let at = config;
-    for (const key of path.slice(0, -1)) {
-      if (!at[key] || typeof at[key] !== "object") at[key] = {};
-      at = at[key];
-    }
-    const last = path[path.length - 1];
-    const wrapped = around(value);
-    if (deleted(value)) delete at[last];
-    else if (wrapped) at[last] = [...list(wrapped.head), ...list(at[last]), ...list(wrapped.tail)];
-    else at[last] = value;
-  }
-  let values;
-  try {
-    values = await run.valuesOf(config, { quiet: true });
-  } catch {
-    return null;
-  }
-  // An env variable set in place (`config.env.X`): Vite's define plugin
-  // reads config.env as it starts, so it is `import.meta.env.X`.
-  for (const [path, value] of edits) {
-    if (path[0] !== "env" || path.length !== 2 || deleted(value)) continue;
-    values.define = { ...(values.define ?? {}), [`import.meta.env.${path[1]}`]: JSON.stringify(value) };
-  }
-  return values;
-}
-
 async function extractValues(input) {
   configPath = String(input.vite);
   appRoot = String(input.root);
