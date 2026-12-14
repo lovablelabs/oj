@@ -4501,3 +4501,215 @@ mod splice_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod substitution_tests {
+    use super::*;
+
+    fn rule(class_name: &str, ltr: &str, rtl: Option<&str>, priority: f64) -> StylexRule {
+        StylexRule {
+            class_name: class_name.into(),
+            ltr: ltr.into(),
+            rtl: rtl.map(Into::into),
+            const_key: None,
+            const_val: None,
+            priority,
+        }
+    }
+
+    fn constant(key: &str, value: &str) -> StylexRule {
+        StylexRule {
+            class_name: key.into(),
+            ltr: "".into(),
+            rtl: None,
+            const_key: Some(key.into()),
+            const_val: Some(Box::new(serde_json::Value::String(value.to_string()))),
+            priority: 0.0,
+        }
+    }
+
+    fn substitute_each(text: &str, consts: &[PreparedConst]) -> Option<String> {
+        let mut out = None;
+        for c in consts {
+            c.substitute(text, &mut out);
+        }
+        out
+    }
+
+    /// The texts substitution meets: a constant's reference and its key-rewrite needle,
+    /// alone, in longer names, after extra dashes, beside other variables, or with neither.
+    fn substitution_texts(names: &[&str]) -> Vec<String> {
+        let mut texts = vec![
+            String::new(),
+            "-".to_owned(),
+            "--".to_owned(),
+            "---".to_owned(),
+            ".x{color:red}".to_owned(),
+            ".x{margin:-1px}".to_owned(),
+            ".x{color:var(--other)}".to_owned(),
+            ".x{--other:1px}".to_owned(),
+            ".x{width:calc(100% - var(--other))}".to_owned(),
+            ".x{content:\"--\"}".to_owned(),
+            format!(".x{{content:\"{}\"}}", "-".repeat(5_000)),
+        ];
+        for name in names {
+            for text in [
+                format!(".x{{color:var(--{name})}}"),
+                format!(".x{{color:var(--{name}x)}}"),
+                format!(".x{{color:var(-{name})}}"),
+                format!(".x{{color:var(---{name})}}"),
+                format!(".x{{--{name}:1px}}"),
+                format!(".x{{---{name}:1px}}"),
+                format!(".x{{--{name}x:1px}}"),
+                format!(".x{{--{name} :1px}}"),
+                format!(".x{{x--{name}:1px}}"),
+                format!(".x{{--{name}"),
+                format!(".x{{margin:var(--other) var(--{name}) var(--{name})}}"),
+                format!(".x{{--{name}:var(--{name})}}"),
+                format!(".x{{{}{name}:1px}}", "-".repeat(5_000)),
+                format!(
+                    ".x{{content:\"{}\";color:var(--{name})}}",
+                    "-".repeat(5_000)
+                ),
+            ] {
+                texts.push(text);
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn substitution_skips_only_texts_that_name_no_constant() {
+        let long = "n".repeat(5_000);
+        let names = ["a", "ab", "a-b", "x1abc", long.as_str()];
+        let mut decls: Vec<ConstDecl> = names
+            .iter()
+            .map(|name| {
+                (
+                    Arc::from(*name),
+                    ConstVal::from_json(&serde_json::json!("var(--target, 1px)")),
+                )
+            })
+            .collect();
+        decls.push((
+            Arc::from("plain"),
+            ConstVal::from_json(&serde_json::json!("12px")),
+        ));
+        let prepared = prepare_consts(&decls);
+        assert!(prepared.irregular.is_empty());
+        let texts = substitution_texts(&[names.as_slice(), &["plain"]].concat());
+        let mut changed = 0;
+        for text in &texts {
+            let expected = substitute_each(text, &prepared.consts);
+            changed += usize::from(expected.is_some());
+            assert_eq!(substitute_consts(text, &prepared), expected, "{text:?}");
+        }
+        assert!(
+            changed > names.len() * 4,
+            "the texts reach every substitution"
+        );
+        // Texts naming only other variables find no active constant.
+        for text in [".x{color:red}", ".x{color:var(--other)}", ".x{--ax:1px}"] {
+            assert_eq!(prepared.next_active(text, 0), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_constant_name_that_could_end_early_goes_to_irregular() {
+        for name in ["a:b", "a)b", "", "a b"] {
+            let prepared = prepare_consts(&[(
+                Arc::from(name),
+                ConstVal::from_json(&serde_json::json!("var(--target, 1px)")),
+            )]);
+            assert!(prepared.by_name.is_empty(), "{name:?}");
+            assert_eq!(prepared.irregular, vec![0], "{name:?}");
+            for text in [
+                format!(".x{{color:var(--{name})}}"),
+                format!(".x{{--{name}:1px}}"),
+                ".x{color:red}".to_owned(),
+            ] {
+                assert_eq!(
+                    substitute_consts(&text, &prepared),
+                    substitute_each(&text, &prepared.consts),
+                    "{name:?} / {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_sheet_substitutes_rule_by_rule_and_assembles_like_the_registry() {
+        // A seeded corpus shaped like an app's: most rules name no constant, some name
+        // one by reference or as a declared key, some carry rtl, across priority bands.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut rules: Vec<StylexRule> = (0..300)
+            .map(|i| {
+                let value = match i % 3 {
+                    0 => format!("var(--target{i}, {i}px)"),
+                    1 => format!("{i}px"),
+                    _ => format!("var(--k{})", (i + 1) % 300),
+                };
+                constant(&format!("k{i}"), &value)
+            })
+            .collect();
+        for i in 0..20_000 {
+            let class = format!("x{i}");
+            let k = next(300);
+            let body = match next(8) {
+                0 => format!("color:var(--k{k})"),
+                1 => format!("--k{k}:{i}px"),
+                2 => format!("margin:var(--other{k}) var(--k{k}x)"),
+                3 => format!("width:calc(100% - var(--k{k}))"),
+                _ => format!("padding:{}px", next(64)),
+            };
+            let rtl = (next(10) == 0).then(|| format!(".{class}{{{body};direction:rtl}}"));
+            let priority = [1000.0, 3000.0, 3000.5, 4000.0][next(4) as usize];
+            rules.push(rule(
+                &class,
+                &format!(".{class}{{{body}}}"),
+                rtl.as_deref(),
+                priority,
+            ));
+        }
+        let consts =
+            collect_resolved_consts(rules.iter().filter(|r| is_const_rule(r)).map(const_decl))
+                .unwrap();
+        let prepared = prepare_consts(&consts);
+        let mut named = 0;
+        for text in rules
+            .iter()
+            .flat_map(|r| std::iter::once(&*r.ltr).chain(r.rtl.as_deref()))
+        {
+            let expected = substitute_each(text, &prepared.consts);
+            named += usize::from(expected.is_some());
+            assert_eq!(substitute_consts(text, &prepared), expected, "{text:?}");
+        }
+        assert!(named > 5_000, "{named} texts name a constant");
+        for cfg in [
+            AssembleConfig::default(),
+            AssembleConfig {
+                use_layers: LayersConfig::On {
+                    before: Vec::new(),
+                    after: Vec::new(),
+                    prefix: None,
+                },
+                ..AssembleConfig::default()
+            },
+        ] {
+            let mut registry = RuleRegistry::new();
+            for (at, chunk) in rules.chunks(500).enumerate() {
+                registry.set_file_rules(&format!("{at:03}.ts"), chunk.to_vec());
+            }
+            assert_eq!(
+                registry.emit(&cfg).map(|css| css.to_string()),
+                assemble(&rules, &cfg)
+            );
+        }
+    }
+}
