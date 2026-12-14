@@ -126,11 +126,18 @@ fn tsconfig_paths_resolve_with_no_host_as_the_plugin_resolves_them() {
         "export const tilde = \"hello through tsconfig paths\";\n",
     )
     .unwrap();
+    // An asset import through the mapping keeps its query, as the plugin
+    // re-attaches it: `?raw` reaches the bundle's asset step on both sides.
+    std::fs::write(
+        root.join("src/lib/note.txt"),
+        "raw text through tsconfig paths",
+    )
+    .unwrap();
     index_route(
         &root,
-        "import { tilde } from \"~/lib/tilde\";",
+        "import { tilde } from \"~/lib/tilde\";\nimport note from \"~/lib/note.txt?raw\";",
         "",
-        "return <main id=\"fixture-home\">{tilde}</main>;",
+        "return <main id=\"fixture-home\">{tilde} {note}</main>;",
     );
     let tsconfig = std::fs::read_to_string(root.join("tsconfig.json")).unwrap();
     assert!(
@@ -146,11 +153,21 @@ fn tsconfig_paths_resolve_with_no_host_as_the_plugin_resolves_them() {
             "{name}: the server render resolved ~/lib/tilde:\n{html}\n{}",
             server.output()
         );
+        assert!(
+            html.contains("raw text through tsconfig paths"),
+            "{name}: the server render kept the ?raw query on ~/lib/note.txt:\n{html}\n{}",
+            server.output()
+        );
         assert_no_host(&server);
         let bundle = served_client_bundle(&server);
         assert!(
             bundle.contains("hello through tsconfig paths"),
             "{name}: the client bundle resolved ~/lib/tilde ({} bytes)",
+            bundle.len()
+        );
+        assert!(
+            bundle.contains("raw text through tsconfig paths"),
+            "{name}: the client bundle kept the ?raw query on ~/lib/note.txt ({} bytes)",
             bundle.len()
         );
     };

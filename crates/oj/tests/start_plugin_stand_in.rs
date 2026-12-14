@@ -110,7 +110,7 @@ fn the_first_boot_over_an_extracted_config_stands_in_as_the_cached_one_does() {
     let text = std::fs::read_to_string(&config).unwrap();
     let outside = text.replace(
         "export default defineConfig({",
-        "export default defineConfig({\n  nitro: false,\n  vite: {\n    plugins: [\n      {\n        name: \"test:config-resolved\",\n        configResolved(config) {\n          config.define.__OJ_FROM_CONFIG_RESOLVED__ = JSON.stringify(\"from configResolved\");\n        },\n      },\n    ],\n  },",
+        "export default defineConfig({\n  nitro: false,\n  vite: {\n    plugins: [\n      {\n        name: \"test:config-resolved\",\n        configResolved(config) {\n          config.define.__OJ_FROM_CONFIG_RESOLVED__ = JSON.stringify(\"from configResolved\");\n          config.optimizeDeps.exclude.push(\"test-excluded-dep\");\n        },\n      },\n    ],\n  },",
     );
     assert_ne!(outside, text);
     std::fs::write(&config, outside).unwrap();
@@ -185,7 +185,46 @@ fn the_first_boot_over_an_extracted_config_stands_in_as_the_cached_one_does() {
         );
         listed.push(active_plugins_line(&output));
         drop(server);
+        // The hook's in-place push reached the stored values around what the
+        // Start plugin package put in the list, which the stand-in host's
+        // own resolve never had.
+        let exclude = stored_optimize_deps_exclude(&root);
+        assert!(
+            exclude.iter().any(|e| e == "test-excluded-dep"),
+            "{boot}: the hook's push reached the stored values: {exclude:?}"
+        );
+        assert!(
+            exclude.iter().any(|e| e == "@tanstack/react-start"),
+            "{boot}: the Start plugin package's own exclude stayed beside the hook's push: {exclude:?}"
+        );
     }
     assert_eq!(listed[0], listed[1], "the same plugins on both boots");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `optimizeDeps.exclude` of the extraction the store holds for the app
+/// (its newest entry: a hash line, then the extraction's JSON, whose
+/// `output` is the values' JSON text).
+fn stored_optimize_deps_exclude(root: &std::path::Path) -> Vec<String> {
+    let dir = root.join(".oj-cache/v1/config-extract");
+    let mut entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .collect();
+    entries.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+    let newest = entries.last().expect("a stored extraction").path();
+    let text = std::fs::read_to_string(&newest).unwrap();
+    let json = &text[text.find('{').expect("the extraction's JSON")..];
+    let entry: serde_json::Value = serde_json::from_str(json).unwrap();
+    let output = entry["output"].as_str().expect("the values' JSON text");
+    let values: serde_json::Value = serde_json::from_str(output).unwrap();
+    values["optimizeDeps"]["exclude"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
 }

@@ -480,8 +480,9 @@ async function recordStartRouterPaths() {
 // as Start's generator resolved them: the route tree generation passes them
 // inline, as Start does. oj owns `target`, `plugins` and `autoCodeSplitting`.
 // `codeSplittingOptions` is the code splitter's (router-plugin's config.ts),
-// on the same config: its `defaultBehavior` is data for oj's splitter (a
-// `splitBehavior` function drops out of the JSON form).
+// on the same config: its `defaultBehavior` is data for oj's splitter; a
+// `splitBehavior` function, which drops out of the JSON form, is recorded
+// as the word "function", so the Rust side can say it is not honored.
 const START_ROUTER_OPTIONS = [
   "virtualRouteConfig",
   "routeFilePrefix",
@@ -516,6 +517,9 @@ function startRouterOptions(c) {
         if (data !== undefined) options[k] = data;
       } catch {}
     }
+  }
+  if (typeof c.codeSplittingOptions?.splitBehavior === "function") {
+    options.codeSplittingOptions = { ...(options.codeSplittingOptions ?? {}), splitBehavior: "function" };
   }
   // Start's footer (route-tree-footer.js) is its declare-module block, then
   // the app's own `routeTreeFileFooter`: the app's part is kept.
@@ -2264,12 +2268,13 @@ async function hasEditorHmrGate(raw) {
   }
 }
 
-// Whether the config lists @vitejs/plugin-react (its refresh plugin): a Start
-// dev bundle on no plugin host wires Fast Refresh itself.
+// Whether the config lists @vitejs/plugin-react (its refresh plugin) or
+// @vitejs/plugin-react-swc (whose one transform plugin does the refresh):
+// a Start dev bundle on no plugin host wires Fast Refresh itself.
 async function hasReactRefresh(raw) {
   if (!raw) return false;
   try {
-    return (await flattenPlugins(raw.plugins)).some((p) => p?.name === "vite:react-refresh");
+    return (await flattenPlugins(raw.plugins)).some((p) => p?.name === "vite:react-refresh" || p?.name === "vite:react-swc");
   } catch {
     return false;
   }
@@ -2396,13 +2401,20 @@ export async function extract(input) {
 // plugin package the run evaluated, and boots on a fresh engine) ran the
 // configResolved hooks on its own resolve: `input.edits`, what they changed
 // (`resolvedValues` in plugin-host.mjs: [path, value] pairs, a removed key
-// as `{ __deleted: true }`), applied to this run's resolved config, and the
-// values read off that again, as they are for a host that takes a run over.
+// as `{ __deleted: true }`, an in-place array edit as `{ __around: { head,
+// tail } }`, what went in around the array the hook saw), applied to this
+// run's resolved config, and the values read off that again, as they are
+// for a host that takes a run over. The array edit goes around this run's
+// own array (plugin-host.mjs `applyEdits`): what the Start plugin package
+// put there, which that host's resolve never had, stays.
 export async function keptRunValues(input) {
   const run = globalThis.__ojConfigRun;
   globalThis.__ojConfigRun = undefined;
   if (!run || typeof run.valuesOf !== "function" || !run.resolved) return null;
   const deleted = (value) => !!value && typeof value === "object" && value.__deleted === true;
+  const around = (value) =>
+    !!value && typeof value === "object" && !!value.__around && typeof value.__around === "object" ? value.__around : null;
+  const list = (v) => (Array.isArray(v) ? v : []);
   const edits = Array.isArray(input?.edits) ? input.edits.filter(([path]) => Array.isArray(path) && path.length) : [];
   const config = hostCopy(run.resolved);
   for (const [path, value] of edits) {
@@ -2412,7 +2424,9 @@ export async function keptRunValues(input) {
       at = at[key];
     }
     const last = path[path.length - 1];
+    const wrapped = around(value);
     if (deleted(value)) delete at[last];
+    else if (wrapped) at[last] = [...list(wrapped.head), ...list(at[last]), ...list(wrapped.tail)];
     else at[last] = value;
   }
   let values;

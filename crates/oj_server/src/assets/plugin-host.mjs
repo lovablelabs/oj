@@ -8473,13 +8473,18 @@ async function run(hook, args, c) {
       // run evaluated and boots on a fresh engine). The edits go back to
       // that engine, which applies them to the run's resolved config and
       // reads the values again (`keptRunValues` in vite-extract.mjs); a
-      // removed key travels as `{ __deleted: true }`, an array edit as the
-      // whole array.
-      const valueAt = (path) => path.reduce((at, key) => (at == null ? undefined : at[key]), now);
+      // removed key travels as `{ __deleted: true }`, an in-place array edit
+      // as what went in around the array the hook saw (`__around`), replayed
+      // around the run's own array, which holds what the Start plugin
+      // package put there (`optimizeDeps` entries this host never saw).
       return JSON.stringify({
         __edits: edits.map(([path, value]) => [
           path,
-          value === DELETED ? { __deleted: true } : value instanceof Wrapped ? plainCopy(valueAt(path)) : value,
+          value === DELETED
+            ? { __deleted: true }
+            : value instanceof Wrapped
+              ? { __around: { head: plainCopy(value.head), tail: plainCopy(value.tail) } }
+              : value,
         ]),
       });
     }

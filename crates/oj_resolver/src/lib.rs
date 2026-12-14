@@ -397,7 +397,10 @@ impl OjResolver {
             self.tsconfig_paths,
             TsconfigPaths::PluginStandIn | TsconfigPaths::PluginStandInNative
         ) {
-            if let Some(mapped) = self.plugin_mapping(dir, Some(file), id) {
+            // The query goes back on the file, as the plugin re-attaches it
+            // (`resolvedId += query`): an asset import's `?raw` or `?url`
+            // reaches the bundle's asset step.
+            if let Some(mapped) = self.plugin_mapping(dir, Some(file), specifier) {
                 return TsconfigAnswer::File(mapped);
             }
             if self.tsconfig_paths == TsconfigPaths::PluginStandInNative {
@@ -1884,7 +1887,8 @@ mod tests {
         );
         assert_eq!(
             stand_in.tsconfig_answer(&m, "@/x?raw", false),
-            File(src.join("x.ts"))
+            File(PathBuf::from(format!("{}?raw", src.join("x.ts").display()))),
+            "the query stays on the file, as the plugin re-attaches it"
         );
         assert_eq!(stand_in.tsconfig_answer(&m, "react", false), Bundler);
         assert_eq!(
@@ -2461,7 +2465,10 @@ mod tests {
         );
         assert_eq!(
             stand_in.tsconfig_answer(&m, "events?raw", false),
-            TsconfigAnswer::File(root.join("src/events.ts"))
+            TsconfigAnswer::File(PathBuf::from(format!(
+                "{}?raw",
+                root.join("src/events.ts").display()
+            )))
         );
     }
 
