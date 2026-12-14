@@ -70,6 +70,9 @@ impl Plugin for ClientRouteTree {
 #[derive(Debug)]
 pub(crate) struct RouteFiles {
     tree: PathBuf,
+    /// How the generator spells a route file's import (`addExtensions`):
+    /// its stem, its name, or its stem with the configured extension.
+    add_extensions: oj_route_tree::AddExtensions,
     /// The tree's imports (as written), by the text they were read from.
     files: std::sync::Mutex<Option<(String, HashSet<PathBuf>)>>,
 }
@@ -78,8 +81,15 @@ impl RouteFiles {
     pub fn new(tree: PathBuf) -> Self {
         Self {
             tree,
+            add_extensions: oj_route_tree::AddExtensions::Strip,
             files: std::sync::Mutex::new(None),
         }
+    }
+
+    /// With the config's `addExtensions` (`configured_add_extensions`).
+    pub fn with_add_extensions(mut self, add_extensions: oj_route_tree::AddExtensions) -> Self {
+        self.add_extensions = add_extensions;
+        self
     }
 
     /// Whether `file` is a route the generator knows: one the tree imports.
@@ -95,12 +105,15 @@ impl RouteFiles {
             let files = route_tree_imports(&self.tree, &text);
             *cache = Some((text, files));
         }
-        // The generator imports a route by its file name less the last
-        // extension (`./routes/docs.js` for docs.js.tsx), or with it under
-        // a config that keeps extensions (`./routes/docs.js.tsx`).
-        cache.as_ref().is_some_and(|(_, files)| {
-            files.contains(file) || files.contains(&file.with_extension(""))
-        })
+        // The import the generator writes for this file (its `removeExt`):
+        // the name less its last extension (`./routes/docs.js` for
+        // docs.js.tsx), the name whole under `addExtensions: true`, or the
+        // name with the configured extension in place of its own
+        // (`./routes/posts.js` for posts.tsx under `addExtensions: ".js"`).
+        let import = oj_route_tree::remove_ext(&file.to_string_lossy(), &self.add_extensions);
+        cache
+            .as_ref()
+            .is_some_and(|(_, files)| files.contains(Path::new(&import)))
     }
 }
 
@@ -132,6 +145,31 @@ fn route_tree_imports(tree: &Path, text: &str) -> HashSet<PathBuf> {
             Some(normalize(&path))
         })
         .collect()
+}
+
+/// The config's `addExtensions` (`tanstackStart({ router: { addExtensions } })`,
+/// read as the generator's config schema reads it: `false` or unset strips
+/// a route file's extension from its import in the tree, `true` keeps it,
+/// a string replaces it, with a leading dot added when it has none).
+pub(crate) fn configured_add_extensions(
+    config: &oj_config::OjConfig,
+) -> oj_route_tree::AddExtensions {
+    use oj_route_tree::AddExtensions;
+    match config
+        .vite_start_router
+        .as_ref()
+        .and_then(|r| r.options.get("addExtensions"))
+    {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => {
+            AddExtensions::Strip
+        }
+        Some(serde_json::Value::String(s)) => AddExtensions::Ext(if s.starts_with('.') {
+            s.clone()
+        } else {
+            format!(".{s}")
+        }),
+        Some(_) => AddExtensions::Keep,
+    }
 }
 
 /// `path` with its `..` and `.` components resolved lexically.
@@ -320,23 +358,109 @@ mod tests {
             "a route the rewritten tree dropped"
         );
         // A route file with a dot in its name is imported by its stem
-        // (`docs.js` for docs.js.tsx), one under a config keeping extensions
-        // by its name: both are routes, and docs.tsx is not one.
-        std::fs::write(
-            &tree,
-            "import { Route as D } from './routes/docs.js'\nimport { Route as P } from './routes/posts.tsx'\n",
-        )
-        .unwrap();
+        // (`docs.js` for docs.js.tsx): a route, and docs.tsx is not one.
+        std::fs::write(&tree, "import { Route as D } from './routes/docs.js'\n").unwrap();
         assert!(
             files.contains(&dir.join("src/routes/docs.js.tsx")),
             "a dotted name"
         );
-        assert!(
-            files.contains(&dir.join("src/routes/posts.tsx")),
-            "an extension kept"
-        );
         assert!(!files.contains(&dir.join("src/routes/docs.tsx")));
-        assert!(!files.contains(&dir.join("src/routes/posts.js")));
+        assert!(
+            !files.contains(&dir.join("src/routes/docs.js")),
+            "no such import either"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A route file is matched by the import the generator writes for it
+    // under the config's `addExtensions`: the name whole under `true`, the
+    // stem with the configured extension under a string (`posts.js` for
+    // posts.tsx, `docs.js.js` for docs.js.tsx).
+    #[test]
+    fn route_files_follow_add_extensions() {
+        use oj_route_tree::AddExtensions;
+        let dir = std::env::temp_dir().join(format!("oj-route-files-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/routes")).unwrap();
+        let tree = dir.join("src/routeTree.gen.ts");
+        std::fs::write(
+            &tree,
+            "import { Route as P } from './routes/posts.js'\nimport { Route as D } from './routes/docs.js.js'\n",
+        )
+        .unwrap();
+        let js =
+            RouteFiles::new(tree.clone()).with_add_extensions(AddExtensions::Ext(".js".into()));
+        assert!(
+            js.contains(&dir.join("src/routes/posts.tsx")),
+            "posts.tsx is posts.js"
+        );
+        assert!(
+            js.contains(&dir.join("src/routes/docs.js.tsx")),
+            "docs.js.tsx is docs.js.js"
+        );
+        assert!(
+            !js.contains(&dir.join("src/routes/docs.tsx")),
+            "docs.tsx would be docs.js"
+        );
+        assert!(
+            !js.contains(&dir.join("src/routes/posts")),
+            "no extension to replace"
+        );
+        let strip = RouteFiles::new(tree.clone());
+        assert!(
+            !strip.contains(&dir.join("src/routes/posts.tsx")),
+            "posts.tsx is posts"
+        );
+        std::fs::write(&tree, "import { Route as P } from './routes/posts.tsx'\n").unwrap();
+        let keep = RouteFiles::new(tree.clone()).with_add_extensions(AddExtensions::Keep);
+        assert!(keep.contains(&dir.join("src/routes/posts.tsx")));
+        assert!(!keep.contains(&dir.join("src/routes/posts.ts")));
+        assert!(
+            !strip.contains(&dir.join("src/routes/posts.tsx")),
+            "the name is no stem"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The config's `addExtensions` as the generator's schema reads it.
+    #[test]
+    fn the_configured_add_extensions_follow_the_generators_schema() {
+        use oj_route_tree::AddExtensions;
+        let with = |options: serde_json::Value| {
+            configured_add_extensions(&oj_config::OjConfig {
+                vite_start_router: Some(oj_config::StartRouterPaths {
+                    routes_directory: "src/routes".into(),
+                    generated_route_tree: "src/routeTree.gen.ts".into(),
+                    options: options.as_object().cloned().unwrap_or_default(),
+                }),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            configured_add_extensions(&oj_config::OjConfig::default()),
+            AddExtensions::Strip
+        );
+        assert_eq!(with(serde_json::json!({})), AddExtensions::Strip);
+        assert_eq!(
+            with(serde_json::json!({ "addExtensions": null })),
+            AddExtensions::Strip
+        );
+        assert_eq!(
+            with(serde_json::json!({ "addExtensions": false })),
+            AddExtensions::Strip
+        );
+        assert_eq!(
+            with(serde_json::json!({ "addExtensions": true })),
+            AddExtensions::Keep
+        );
+        assert_eq!(
+            with(serde_json::json!({ "addExtensions": ".js" })),
+            AddExtensions::Ext(".js".into())
+        );
+        assert_eq!(
+            with(serde_json::json!({ "addExtensions": "jsx" })),
+            AddExtensions::Ext(".jsx".into()),
+            "the schema adds the dot"
+        );
     }
 }

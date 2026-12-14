@@ -134,6 +134,13 @@ impl StartConfig {
         oj_config::start_route_tree(&self.config, &self.root)
     }
 
+    /// How the generated tree spells a route file's import
+    /// (`tanstackStart({ router: { addExtensions } })`): what tells the
+    /// splitter a file is a route (`route_tree::RouteFiles`).
+    pub fn route_import_extensions(&self) -> oj_route_tree::AddExtensions {
+        route_tree::configured_add_extensions(&self.config)
+    }
+
     /// The route splitter's configured groupings
     /// (`tanstackStart({ router: { codeSplittingOptions: { defaultBehavior } } })`),
     /// None for its default.

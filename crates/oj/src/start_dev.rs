@@ -655,6 +655,7 @@ pub async fn start_dev(
             init_env,
             &crate::start_bundle::StartEntries::resolve(&config, &root),
             oj_config::start_route_tree(&config, &root),
+            crate::start_bundle::route_tree::configured_add_extensions(&config),
             crate::start_bundle::route_tree::configured_groupings(&config),
             routes_split_in_host,
             import_protection,

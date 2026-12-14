@@ -712,6 +712,7 @@ impl StartHost {
         inline_limit: u64,
         entries: &crate::start_bundle::StartEntries,
         route_tree: PathBuf,
+        add_extensions: oj_route_tree::AddExtensions,
         groupings: Option<oj_compiler::route_split::Groupings>,
         routes_split_in_host: bool,
         import_protection: Option<Arc<ImportProtection>>,
@@ -729,7 +730,8 @@ impl StartHost {
             plugins_started: tokio::sync::OnceCell::new(),
             warned_schemes: Mutex::new(HashSet::new()),
             cjs: CjsCache::default(),
-            route_files: crate::start_bundle::route_tree::RouteFiles::new(route_tree),
+            route_files: crate::start_bundle::route_tree::RouteFiles::new(route_tree)
+                .with_add_extensions(add_extensions),
             groupings,
             routes_split_in_host,
         })
@@ -1796,6 +1798,7 @@ impl StartEngine {
         init_env: Vec<(String, String)>,
         entries: &crate::start_bundle::StartEntries,
         route_tree: PathBuf,
+        add_extensions: oj_route_tree::AddExtensions,
         groupings: Option<oj_compiler::route_split::Groupings>,
         routes_split_in_host: bool,
         import_protection: Option<Arc<ImportProtection>>,
@@ -1811,6 +1814,7 @@ impl StartEngine {
             inline_limit,
             entries,
             route_tree,
+            add_extensions,
             groupings,
             routes_split_in_host,
             import_protection,

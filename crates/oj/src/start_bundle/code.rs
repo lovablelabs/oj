@@ -122,8 +122,13 @@ impl StartCodePlugin {
     }
 
     /// The route tree the app's Start generates, when not Start's default.
-    pub fn with_route_tree(mut self, tree: PathBuf) -> Self {
-        self.route_files = super::route_tree::RouteFiles::new(tree);
+    pub fn with_route_tree(
+        mut self,
+        tree: PathBuf,
+        add_extensions: oj_route_tree::AddExtensions,
+    ) -> Self {
+        self.route_files =
+            super::route_tree::RouteFiles::new(tree).with_add_extensions(add_extensions);
         self
     }
 

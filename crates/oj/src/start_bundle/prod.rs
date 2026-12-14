@@ -342,7 +342,7 @@ fn client_plugins(
             .with_sheets(matches!(target, CodeTarget::Client).then(|| Arc::clone(emitter)))
             .compiling(
                 StartCodePlugin::new(&start.root, target.clone())
-                    .with_route_tree(start.route_tree())
+                    .with_route_tree(start.route_tree(), start.route_import_extensions())
                     .with_groupings(start.split_groupings())
                     .routes_split_in_host(start.routes_split_in_host())
                     .with_alias(h.facts.alias.clone())
@@ -385,7 +385,7 @@ fn client_plugins(
     plugins.extend(crate::build::dedupe_plugin(&start.root, dedupe));
     plugins.push(Pluginable::new_shared(
         StartCodePlugin::new(&start.root, target)
-            .with_route_tree(start.route_tree())
+            .with_route_tree(start.route_tree(), start.route_import_extensions())
             .with_groupings(start.split_groupings())
             .routes_split_in_host(host.is_some() && start.routes_split_in_host())
             .with_alias(host.map(|h| h.facts.alias.clone()).unwrap_or_default())
@@ -1009,7 +1009,7 @@ pub(crate) async fn build(
                     .with_sheets(server_emits_assets.then(|| Arc::clone(&server_emitter)))
                     .compiling(
                         StartCodePlugin::new(&start.root, CodeTarget::Server)
-                            .with_route_tree(start.route_tree())
+                            .with_route_tree(start.route_tree(), start.route_import_extensions())
                             .with_groupings(start.split_groupings())
                             .routes_split_in_host(start.routes_split_in_host())
                             .with_alias(h.facts.alias.clone())
@@ -1039,7 +1039,7 @@ pub(crate) async fn build(
             ));
             plugins.push(Pluginable::new_shared(
                 StartCodePlugin::new(&start.root, CodeTarget::Server)
-                    .with_route_tree(start.route_tree())
+                    .with_route_tree(start.route_tree(), start.route_import_extensions())
                     .with_groupings(start.split_groupings())
                     .routes_split_in_host(server_host.is_some() && start.routes_split_in_host())
                     .with_alias(

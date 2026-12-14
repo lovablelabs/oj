@@ -26,6 +26,7 @@ mod virtual_routes;
 
 pub use config::Config;
 pub use generator::{Failure, Output, generate};
+pub use paths::{AddExtensions, remove_ext};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
