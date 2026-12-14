@@ -93,7 +93,8 @@ pub struct TsconfigError {
 pub(crate) struct StandIn {
     root: PathBuf,
     /// The plugin's `projects` option as the files it names, resolved
-    /// against the root (a directory names its tsconfig.json); None
+    /// against the root (a directory names its tsconfig.json), each once in
+    /// written order (the plugin reads its list through a `Set`); None
     /// discovers them.
     projects: Option<Vec<PathBuf>>,
     /// The projects, read on the first mapping and dropped by
@@ -113,17 +114,21 @@ impl StandIn {
         static SHARED: LazyLock<Mutex<HashMap<Key, Weak<StandIn>>>> =
             LazyLock::new(Default::default);
         let projects = projects.map(|projects| {
-            projects
-                .iter()
-                .map(|project| {
-                    let file = if ends_with_json(project) {
-                        project.clone()
-                    } else {
-                        project.join("tsconfig.json")
-                    };
-                    root.normalize_with(file)
-                })
-                .collect::<Vec<PathBuf>>()
+            let mut files: Vec<PathBuf> = Vec::with_capacity(projects.len());
+            for project in projects {
+                let file = if ends_with_json(project) {
+                    project.clone()
+                } else {
+                    project.join("tsconfig.json")
+                };
+                let file = root.normalize_with(file);
+                // Two spellings of one file (`./a`, `./a/tsconfig.json`)
+                // name one project.
+                if !files.contains(&file) {
+                    files.push(file);
+                }
+            }
+            files
         });
         let key = (root.to_path_buf(), projects);
         let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -361,13 +366,15 @@ impl Discovered {
     /// `with_references`: a discovered config or a `projects` entry comes
     /// with them, a reference without. A config that does not parse is no
     /// project; one whose reference does not parse is none as a project
-    /// (tsconfck's parse of it fails on the reference) but still one as
-    /// another's reference (parsed as far as its `extends`). Each failure is
-    /// recorded once (the plugin logs the error and goes on). `loaded` holds
-    /// every file tried: a file first reached as a reference and then found
-    /// as a project loads its references then, so what is filed does not
-    /// depend on the order the files come in (with the plugin it depends on
-    /// which parse finishes first).
+    /// (tsconfck's parse of it fails on the reference, and keeps failing
+    /// however often it is asked for) but still one as another's reference
+    /// (parsed as far as its `extends`). Each failure is recorded once (the
+    /// plugin logs the error and goes on). `loaded` holds every file tried,
+    /// with its parse: a file is read once per discovery whether it comes
+    /// up as a project, as a reference or as both, and a file first reached
+    /// as a reference and then found as a project loads its references
+    /// then, so what is filed does not depend on the order the files come
+    /// in (with the plugin it depends on which parse finishes first).
     fn load_project(
         &mut self,
         file: &Path,
@@ -376,32 +383,37 @@ impl Discovered {
         loaded: &mut HashMap<PathBuf, Tried>,
     ) -> Option<String> {
         let mut tried = loaded.get(file).cloned().unwrap_or_default();
-        if let Some(cause) = &tried.chain {
-            return Some(cause.clone());
+        if with_references {
+            if let Some(Some(cause)) = &tried.references {
+                return Some(cause.clone());
+            }
         }
         let references_due = with_references && tried.references.is_none();
         if tried.projected && !references_due {
-            return None;
+            return tried.failed().cloned();
         }
         if references_due {
-            // On record before the references load: a cycle through them
-            // ends here.
             tried.references = Some(None);
-            loaded.insert(file.to_path_buf(), tried.clone());
         }
-        self.touched.insert(file.to_path_buf());
-        let chain = match extends_chain(file, packages, &mut self.touched) {
+        let chain = match tried.chain_of(file, packages, &mut self.touched) {
             Ok(chain) => chain,
             Err(cause) => {
-                tried.chain = Some(cause.clone());
+                if !tried.projected {
+                    tried.projected = true;
+                    self.failures.push(TsconfigError {
+                        file: file.to_path_buf(),
+                        cause: cause.clone(),
+                    });
+                }
                 loaded.insert(file.to_path_buf(), tried);
-                self.failures.push(TsconfigError {
-                    file: file.to_path_buf(),
-                    cause: cause.clone(),
-                });
                 return Some(cause);
             }
         };
+        if references_due {
+            // On record, parse included, before the references load: a
+            // reference to the file itself finds it tried.
+            loaded.insert(file.to_path_buf(), tried.clone());
+        }
         let failed_reference = if references_due {
             self.load_references(&chain, packages, loaded).err()
         } else {
@@ -451,13 +463,10 @@ impl Discovered {
             })
             .collect();
         for reference in &references {
-            let failed = match loaded.get(reference) {
-                Some(tried) => tried.chain.clone(),
-                None => extends_chain(reference, packages, &mut self.touched).err(),
-            };
-            if let Some(cause) = failed {
-                return Err(cause);
-            }
+            // The parse stays on record for the load below and for the
+            // file's own turn as a project.
+            let tried = loaded.entry(reference.clone()).or_default();
+            tried.chain_of(reference, packages, &mut self.touched)?;
         }
         for reference in references {
             self.load_project(&reference, false, packages, loaded);
@@ -469,15 +478,39 @@ impl Discovered {
 /// What loading a config file came to so far ([`Discovered::load_project`]).
 #[derive(Clone, Default)]
 struct Tried {
-    /// The file, or a base its `extends` leads to, does not parse: the
-    /// cause, which fails it as a project and as a reference alike.
-    chain: Option<String>,
-    /// Whether the project step ran with a sound chain (filed under its
-    /// directory where it has `paths` or a `baseUrl`).
+    /// The file with the configs its `extends` leads to, parsed once per
+    /// discovery, or why tsconfck's parse of it fails (an unreadable file,
+    /// a base that does not resolve), which fails it as a project and as a
+    /// reference alike; None before any load read it.
+    chain: Option<Result<Arc<[Raw]>, String>>,
+    /// Whether the project step ran: filed under its directory where it
+    /// has `paths` or a `baseUrl`, or its parse failure recorded.
     projected: bool,
     /// Whether its references were tried (a project's are, a reference's
     /// are not), and the failure of one.
     references: Option<Option<String>>,
+}
+
+impl Tried {
+    /// The file's chain, read now if no load read it yet.
+    fn chain_of(
+        &mut self,
+        file: &Path,
+        packages: &Resolver,
+        touched: &mut HashSet<PathBuf>,
+    ) -> Result<Arc<[Raw]>, String> {
+        self.chain
+            .get_or_insert_with(|| extends_chain(file, packages, touched).map(Arc::from))
+            .clone()
+    }
+
+    /// Why the file's parse failed, where it did.
+    fn failed(&self) -> Option<&String> {
+        match &self.chain {
+            Some(Err(cause)) => Some(cause),
+            _ => None,
+        }
+    }
 }
 
 /// tsconfck's `findAll`: every config file under `dir`, `node_modules` and
@@ -1331,5 +1364,83 @@ mod tests {
         ] {
             assert_eq!(join_posix(a, b), joined, "join({a:?}, {b:?})");
         }
+    }
+
+    /// A project tree from `(file, body)` pairs.
+    fn tree(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for (file, body) in files {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        (tmp, root)
+    }
+
+    // tsconfck's parse of a solution fails on a missing reference every
+    // time: a second load of the file as a project, when the references
+    // are no longer due, is no project either, and the failure is on
+    // record once.
+    #[test]
+    fn a_config_whose_reference_failed_stays_no_project_on_a_second_load() {
+        let (_tmp, root) = tree(&[(
+            "tsconfig.json",
+            concat!(
+                r#"{ "references": [{ "path": "./missing.json" }], "#,
+                r#""compilerOptions": { "paths": { "@/*": ["./src/*"] } } }"#
+            ),
+        )]);
+        let packages = Resolver::new(oxc_resolver::ResolveOptions::default());
+        let file = root.join("tsconfig.json");
+        let mut discovered = Discovered::default();
+        let mut loaded = HashMap::new();
+        let first = discovered.load_project(&file, true, &packages, &mut loaded);
+        let cause = first.expect("the missing reference fails the solution");
+        assert_eq!(
+            discovered.load_project(&file, true, &packages, &mut loaded),
+            Some(cause),
+            "and keeps failing it"
+        );
+        assert!(discovered.by_dir.is_empty(), "never a project");
+        assert_eq!(discovered.failures.len(), 1, "{:?}", discovered.failures);
+    }
+
+    // A discovery reads each config once: a reference parsed for its
+    // solution serves its own turn as a project, even once the file is
+    // gone from disk.
+    #[test]
+    fn a_reference_is_parsed_once_for_its_solution_and_its_own_turn() {
+        let (_tmp, root) = tree(&[
+            (
+                "tsconfig.json",
+                r#"{ "files": [], "references": [{ "path": "./app" }] }"#,
+            ),
+            (
+                "app/tsconfig.json",
+                r#"{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }"#,
+            ),
+        ]);
+        let packages = Resolver::new(oxc_resolver::ResolveOptions::default());
+        let app = root.join("app/tsconfig.json");
+        let mut discovered = Discovered::default();
+        let mut loaded = HashMap::new();
+        assert_eq!(
+            discovered.load_project(&root.join("tsconfig.json"), true, &packages, &mut loaded),
+            None
+        );
+        assert_eq!(
+            discovered.by_dir[&root.join("app")].len(),
+            1,
+            "the reference is filed under its directory"
+        );
+        std::fs::remove_file(&app).unwrap();
+        assert_eq!(
+            discovered.load_project(&app, true, &packages, &mut loaded),
+            None,
+            "its own turn reads nothing"
+        );
+        assert!(discovered.failures.is_empty(), "{:?}", discovered.failures);
+        assert_eq!(discovered.by_dir[&root.join("app")].len(), 1, "filed once");
     }
 }

@@ -1338,6 +1338,7 @@ fn plugin_host_payload(
     is_start: bool,
     native_import_protection: bool,
     start_plugin_stand_in: bool,
+    start_plugin_core: Option<&str>,
 ) -> String {
     let mut cfg = serde_json::json!({
         "config": {
@@ -1374,6 +1375,11 @@ fn plugin_host_payload(
         // `spawn_plugin_host`): a run it takes over gets the package's
         // instances swapped for the stand-in's.
         "ojStartPluginStandIn": start_plugin_stand_in,
+        // The installed `@tanstack/start-plugin-core`'s version while the
+        // host stands in: the stand-in's config hook follows the version
+        // where the package's own differ (oj_js
+        // stand_ins/tanstack-start-plugin.js `crawlRoot`).
+        "ojStartPluginCore": start_plugin_core,
         // A Start config setting a splitter option only Start's own code
         // splitter runs (`splitBehavior`, `compilerPlugins`), or an installed
         // router-plugin whose splitter oj's does not follow
@@ -2342,15 +2348,14 @@ impl DevServer {
         // the stand-in's is (oj_js's `START_PLUGIN_CORE_VERSIONS`, the
         // versions it was checked against): the version the extraction
         // recorded decides, so the first boot and a cached one agree.
-        let start_plugin_core_covered = config
+        let start_plugin_core = config
             .vite_start_import_protection
             .as_ref()
             .and_then(|o| o.get("version"))
-            .and_then(|v| v.as_str())
-            .is_some_and(oj_js::StandIns::covers_start_plugin_core);
+            .and_then(|v| v.as_str());
         let start_plugin_stand_in = is_start
             && import_protection.is_some()
-            && start_plugin_core_covered
+            && start_plugin_core.is_some_and(oj_js::StandIns::covers_start_plugin_core)
             && plugins::start_routes_split_in_host(&root, &config).is_none();
 
         let payload = plugin_host_payload(
@@ -2364,6 +2369,7 @@ impl DevServer {
             is_start,
             import_protection.is_some(),
             start_plugin_stand_in,
+            start_plugin_core.filter(|_| start_plugin_stand_in),
         );
         // Optimizer quarantine: a cold deps cache would run Vite's dep optimizer (rolldown,
         // process-scoped native retention) inside oj; pre-seed in a one-shot child so the

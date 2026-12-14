@@ -930,8 +930,12 @@ impl ImportProtection {
     /// text is read, whatever the order of the resolves: an importer bound
     /// to the file gets the mock, and one checked later gets the mock edge.
     /// `code` is the module's own text, read for its marker import and the
-    /// names it exports; a file read already (both markers in it, a marker
-    /// of `side`'s own, a module not a script) is None, left as it is.
+    /// names it exports; a file read already, a marker of `side`'s own or
+    /// a module not a script is None, left as it is. So is a module
+    /// importing both markers, whichever is first: its mock would carry no
+    /// import for the second marker's resolve to refuse (the denial Start
+    /// gives it on either side), so the module stays as written and that
+    /// resolve refuses it.
     pub fn marker_self_denial(&self, side: Side, id: &str, code: &str) -> Option<SelfDenial> {
         if self.behavior != Behavior::Mock || id.starts_with('\0') || !names_a_marker(code) {
             return None;
@@ -941,7 +945,9 @@ impl ImportProtection {
             return None;
         }
         let path = Path::new(file.as_ref());
-        let (marker, source) = report::marker_import(code, path)?;
+        let Some(report::Markers::One(marker, source)) = report::marker_import(code, path) else {
+            return None;
+        };
         if marker == side {
             return None;
         }

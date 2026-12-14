@@ -182,8 +182,12 @@ impl VersionGraph {
 
     /// The walk behind both: how many records it dropped, and the ids of the
     /// changed files it started from: every record whose file's mtime moved,
-    /// and every record of a file in `named`.
+    /// and every record of a file in `named`; with a `tsconfig.json` in
+    /// `named`, every record there is.
     fn invalidate_seeded(&self, named: &HashSet<PathBuf>) -> (usize, Vec<String>) {
+        if named.iter().any(|p| is_tsconfig_json(p)) {
+            return self.invalidate_every();
+        }
         // The seed scan stats every recorded file; do that OUTSIDE the lock,
         // so resolves never queue behind hundreds of filesystem calls. A
         // module that loads between snapshot and walk is caught by the next
@@ -204,10 +208,9 @@ impl VersionGraph {
             named.contains(file)
                 || std::fs::canonicalize(file).is_ok_and(|real| named.contains(&real))
         };
-        let every = named.iter().any(|p| is_tsconfig_json(p));
         let seeds: Vec<String> = recorded
             .into_iter()
-            .filter(|(id, mtime)| every || mtime_of(id) != *mtime || is_named(id))
+            .filter(|(id, mtime)| mtime_of(id) != *mtime || is_named(id))
             .map(|(id, _)| id)
             .collect();
         let mut stack = seeds.clone();
@@ -223,6 +226,27 @@ impl VersionGraph {
         }
         graph.stale += dropped;
         (dropped, seeds)
+    }
+
+    /// Every record dropped under one lock acquisition, no file stat'ed and
+    /// no snapshot ahead of the drop: a module recorded while the batch is
+    /// handled resolved its imports under the old `paths`, and goes with the
+    /// rest (Vite's `invalidateAll` leaves no such module behind either).
+    fn invalidate_every(&self) -> (usize, Vec<String>) {
+        let mut graph = self.graph.lock().unwrap();
+        let graph = &mut *graph;
+        let mut dropped = Vec::with_capacity(graph.recs.len());
+        for (id, _) in graph.recs.drain() {
+            match graph.versions.get_mut(&id) {
+                Some(version) => *version += 1,
+                None => {
+                    graph.versions.insert(id.clone(), 1);
+                }
+            }
+            dropped.push(id);
+        }
+        graph.stale += dropped.len();
+        (dropped.len(), dropped)
     }
 
     pub(crate) fn should_respawn(&self) -> bool {
@@ -806,6 +830,53 @@ mod tests {
             graph.version_of(&page.to_string_lossy()) > before,
             "the next specifier is new"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The tsconfig batch asks no file whether it moved: a record with no
+    // file behind it (an edge recorded ahead of the load, a module whose
+    // file is gone), which an ordinary batch would keep as unchanged, goes
+    // with the rest, as does one recorded just ahead of the batch; the
+    // batch still hits where it names a recorded module beside the tsconfig,
+    // and the dropped records count toward the respawn.
+    #[test]
+    fn a_tsconfig_batch_drops_the_records_it_never_stats() {
+        let dir = std::env::temp_dir().join(format!("oj-vgraph-unstat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (page, gone) = (dir.join("page.tsx"), dir.join("gone.tsx"));
+        std::fs::write(&page, "1").unwrap();
+        std::fs::write(&gone, "1").unwrap();
+        let graph = VersionGraph::default();
+        let page_id = page.to_string_lossy().into_owned();
+        let gone_id = gone.to_string_lossy().into_owned();
+        let _ = graph.edge_specifier(&page_id, "entry".into());
+        graph.record_loaded(&page_id);
+        graph.record_loaded(&gone_id);
+        std::fs::remove_file(&gone).unwrap();
+        // An edge only: no load, no mtime.
+        let _ = graph.edge_specifier("virtual:late", page_id.clone());
+        assert_eq!(
+            graph.invalidate_for(&[dir.join("other.tsx")]),
+            (1, false),
+            "an ordinary batch drops the file that moved and keeps the edge"
+        );
+        let _ = graph.edge_specifier(&page_id, "entry".into());
+        graph.record_loaded(&page_id);
+        let late = graph.version_of("virtual:late");
+        assert_eq!(
+            graph.invalidate_for(&[dir.join("tsconfig.json"), page.clone()]),
+            (2, true),
+            "the tsconfig batch drops the edge and the re-recorded page, and hits the page"
+        );
+        assert_eq!(graph.version_of("virtual:late"), late + 1);
+        assert!(!graph
+            .graph
+            .lock()
+            .unwrap()
+            .recs
+            .contains_key("virtual:late"));
+        assert_eq!(graph.graph.lock().unwrap().stale, 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

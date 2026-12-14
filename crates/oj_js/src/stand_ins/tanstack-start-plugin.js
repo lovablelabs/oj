@@ -178,8 +178,8 @@ async function crawlFrameworkPkgs(root, startPackageName) {
   const noExternal = [];
   const paths = new Map();
   const jsons = new Map();
-  const once = (cache, key, load) => {
-    if (!cache.has(key)) cache.set(key, load());
+  const once = (cache, key, read) => {
+    if (!cache.has(key)) cache.set(key, read());
     return cache.get(key);
   };
   const isFrameworkPkg = (json) => {
@@ -247,6 +247,28 @@ async function findDepPkgJsonPath(dep, parent) {
   return undefined;
 }
 
+// The installed `@tanstack/start-plugin-core`'s version, from the host that
+// switched the stand-in on (plugin-host.mjs puts oj's `ojStartPluginCore`
+// here before the config loads), as major, minor and patch; none where no
+// host says, and the newest covered version's choices hold.
+function pluginCoreVersion() {
+  const version = globalThis.__ojStartPluginCore;
+  if (typeof version !== "string") return undefined;
+  const parts = version.split(/[.-]/, 3).map(Number);
+  return parts.length === 3 && parts.every(Number.isInteger) ? parts : undefined;
+}
+const pluginCoreBelow = (major, minor, patch) => {
+  const v = pluginCoreVersion();
+  return !!v && (v[0] < major || (v[0] === major && (v[1] < minor || (v[1] === minor && v[2] < patch))));
+};
+// vitefu's crawl root as each plugin core's config hook passes it (its
+// vite/plugin.js): the working directory, which a dev server's is, up to
+// 1.171.57; the config's root, resolved and real, from 1.172.0.
+function crawlRoot(viteConfig) {
+  const fromRoot = viteConfig.root && !pluginCoreBelow(1, 172, 0);
+  return realpathSync(fromRoot ? resolve(viteConfig.root) : process.cwd());
+}
+
 // A define of planning.js's defineReplaceEnv: the value for `process.env.X`
 // and `import.meta.env.X`.
 function defineReplaceEnv(key, value) {
@@ -262,9 +284,8 @@ function defineReplaceEnv(key, value) {
 // the app that reads the resolved config on this host sees what it sees
 // under Vite. (The package's 1.171.34 to 1.171.50 give each environment's
 // build `rollupOptions` beside `rolldownOptions`, the same object; Vite 8
-// resolves either to both. The crawl's root is the config's, resolved, as
-// 1.172.0 takes it; the earlier ones take the working directory, which a
-// dev server's is.) The hook's other work, the dev base rewrite's flag, is
+// resolves either to both. The crawl's root is the installed version's own,
+// see `crawlRoot`.) The hook's other work, the dev base rewrite's flag, is
 // for a hook the stand-in has not.
 function coreConfigPlugin(options) {
   const config = startConfig(options);
@@ -278,10 +299,7 @@ function coreConfigPlugin(options) {
       const routerBasepath = deriveRouterBasepath(config.router.basepath, publicBase);
       const serverFnBase = joinPaths(["/", routerBasepath, config.serverFns.base, "/"]);
       const entries = resolveEntries(root, config);
-      const crawled = await crawlFrameworkPkgs(
-        realpathSync(viteConfig.root ? resolve(viteConfig.root) : process.cwd()),
-        `@tanstack/${FRAMEWORK}-start`,
-      );
+      const crawled = await crawlFrameworkPkgs(crawlRoot(viteConfig), `@tanstack/${FRAMEWORK}-start`);
       const serverBuild = viteConfig.environments?.[SERVER]?.build;
       const serverInput = (serverBuild?.rolldownOptions ?? serverBuild?.rollupOptions)?.input ?? entries.server;
       const serve = command === "serve";

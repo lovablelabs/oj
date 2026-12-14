@@ -184,7 +184,7 @@ mod tests {
         switched.set_start_plugin(true);
         let code = source_for_with(react, Format::Esm, &switched).unwrap();
         assert!(code.contains("const FRAMEWORK = \"react\";"));
-        assert!(code.contains("export function tanstackStart()"));
+        assert!(code.contains("export function tanstackStart(options)"));
         assert!(code.contains("\"tanstack-start-core::server-fn:client\""));
         let solid = "/app/node_modules/.pnpm/@tanstack+solid-start@1.170.0/node_modules/@tanstack/solid-start/dist/esm/plugin/vite.js";
         assert!(source_for_with(solid, Format::Esm, &switched)
@@ -211,13 +211,19 @@ mod tests {
         assert!(source_for_with(react, Format::CommonJs, &switched).is_none());
     }
 
-    /// The stand-in's plugins carry no hook but the load-env plugin's
-    /// configResolved, the package's own line (start-plugin-core
-    /// vite/load-env-plugin/plugin.js), so the app's plugins on the host
-    /// read the `.env` files' values from `process.env` as under the
-    /// package.
+    /// The stand-in's plugins carry the hooks the app's plugins on the host
+    /// read the effects of, and no other: the core config plugin's `config`
+    /// and the framework config plugin's `configEnvironment` (one per
+    /// framework branch), which shape the resolved config as the package's
+    /// do, and the load-env plugin's configResolved, the package's own line
+    /// (start-plugin-core vite/load-env-plugin/plugin.js), so the app's
+    /// plugins read the `.env` files' values from `process.env` as under
+    /// the package. The core config hook crawls the framework packages from
+    /// where the installed plugin core does, by the version the host hands
+    /// the stand-in: the working directory below 1.172.0, the config's root
+    /// from it on.
     #[test]
-    fn the_start_plugin_stand_in_keeps_the_load_env_hook_alone() {
+    fn the_start_plugin_stand_in_keeps_the_config_hooks_and_the_load_env_hook_alone() {
         let switched = StandIns::default();
         switched.set_start_plugin(true);
         let code = source_for_with(
@@ -231,6 +237,10 @@ mod tests {
             code.contains("Object.assign(process.env, loadEnv(config.mode, config.root, \"\"));")
         );
         assert_eq!(code.matches("configResolved(").count(), 1);
+        assert_eq!(code.matches("async config(viteConfig").count(), 1);
+        assert_eq!(code.matches("configEnvironment(").count(), 2);
+        // The core plugin's `config` and the Solid branch's, no other.
+        assert_eq!(code.matches("config(").count(), 2);
         // The other plugins are shape alone: `plugin(..)` makes them, and
         // only the load-env entry adds to what it makes.
         assert!(code.contains("...plugin(\"tanstack-start-core:load-env\", \"pre\"),"));
@@ -239,10 +249,18 @@ mod tests {
             "transform(",
             "resolveId(",
             "load(",
-            "config(",
+            "buildStart(",
+            "hotUpdate(",
         ] {
             assert!(!code.contains(hook), "{hook} in the stand-in");
         }
+        assert!(code.contains("const version = globalThis.__ojStartPluginCore;"));
+        assert!(code.contains("const fromRoot = viteConfig.root && !pluginCoreBelow(1, 172, 0);"));
+        assert!(code
+            .contains("return realpathSync(fromRoot ? resolve(viteConfig.root) : process.cwd());"));
+        assert!(code.contains(
+            "await crawlFrameworkPkgs(crawlRoot(viteConfig), `@tanstack/${FRAMEWORK}-start`);"
+        ));
     }
 
     /// The owner switches the stand-in on for the plugin cores whose list

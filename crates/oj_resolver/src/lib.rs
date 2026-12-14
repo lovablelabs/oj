@@ -2413,6 +2413,41 @@ mod tests {
         );
     }
 
+    // The plugin reads its `projects` option through a `Set`: two spellings
+    // of one file (the directory, the file) name one project, which a
+    // missing reference fails once and for good, never on the second
+    // spelling's turn; and the resolvers of either list share one stand-in.
+    #[test]
+    fn two_spellings_of_a_project_name_it_once() {
+        let (_tmp, root) = tree(&[
+            ("package.json", "{}"),
+            (
+                "b/tsconfig.json",
+                concat!(
+                    r#"{ "references": [{ "path": "./missing.json" }], "#,
+                    r#""compilerOptions": { "paths": { "@b/*": ["./src/*"] } } }"#
+                ),
+            ),
+            ("b/src/m.ts", ""),
+            ("b/src/x.ts", ""),
+        ]);
+        let twice = stand_in_with_projects(&root, &["./b", "./b/tsconfig.json"]);
+        let once = stand_in_with_projects(&root, &["./b"]);
+        assert!(
+            std::sync::Arc::ptr_eq(&twice.stand_in, &once.stand_in),
+            "one list of files, one stand-in"
+        );
+        assert!(
+            twice
+                .resolve_from(&root.join("b/src/m.ts"), "@b/x")
+                .is_err(),
+            "a config whose reference is missing is no project"
+        );
+        let errors = twice.tsconfig_errors();
+        assert_eq!(errors.len(), 1, "its parse fails once: {errors:?}");
+        assert_eq!(errors[0].file, root.join("b/tsconfig.json"));
+    }
+
     // Every resolver of a root shares the stand-in's discovery, and a clear
     // for a change drops it only when the change can reach a config: an
     // edit of the tsconfig, cleared through one resolver, is what the other

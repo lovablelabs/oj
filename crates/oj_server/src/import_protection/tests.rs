@@ -1511,18 +1511,22 @@ fn under_mock_an_export_star_barrel_of_a_denied_file_carries_the_files_names() {
 
 #[test]
 fn the_marker_import_of_a_module_is_found_outside_type_only_imports() {
+    use report::Markers;
     let path = Path::new("/app/src/x.ts");
     let find = |code: &str| report::marker_import(code, path);
     assert_eq!(
         find("import \"@tanstack/react-start/server-only\";\nexport const x = 1;\n"),
-        Some((
+        Some(Markers::One(
             Side::Server,
             "@tanstack/react-start/server-only".to_string()
         ))
     );
     assert_eq!(
         find("import type { T } from \"@tanstack/solid-start/client-only\";\nexport * from \"@tanstack/solid-start/client-only\";\n"),
-        Some((Side::Client, "@tanstack/solid-start/client-only".to_string()))
+        Some(Markers::One(
+            Side::Client,
+            "@tanstack/solid-start/client-only".to_string()
+        ))
     );
     assert_eq!(
         find("import type { T } from \"@tanstack/react-start/server-only\";\n"),
@@ -1533,4 +1537,66 @@ fn the_marker_import_of_a_module_is_found_outside_type_only_imports() {
         None
     );
     assert_eq!(find("import {"), None);
+    // Both markers, in either order and however imported, are both; the
+    // same marker twice is the one.
+    assert_eq!(
+        find("import \"@tanstack/react-start/server-only\";\nimport \"@tanstack/react-start/client-only\";\n"),
+        Some(Markers::Both)
+    );
+    assert_eq!(
+        find("import \"@tanstack/react-start/client-only\";\nexport * from \"@tanstack/react-start/server-only\";\n"),
+        Some(Markers::Both)
+    );
+    assert_eq!(
+        find("import \"@tanstack/react-start/server-only\";\nimport \"@tanstack/react-start/server-only\";\n"),
+        Some(Markers::One(
+            Side::Server,
+            "@tanstack/react-start/server-only".to_string()
+        ))
+    );
+}
+
+/// A module importing both markers is refused on each side, whichever
+/// marker is first, as Start refuses it: the second marker import's resolve
+/// is the denial. Under `"mock"` the module is no self-denial of its own
+/// (its mock would carry no import for that resolve to refuse), so the
+/// denial reaches the side that reads the other side's marker first too.
+/// Under `"error"` the other side's marker is refused as it is imported,
+/// as Start's resolveId refuses it: as the file's violation when it is
+/// first, as the second marker when it is second.
+#[test]
+fn a_module_importing_both_markers_is_refused_on_each_side_whichever_marker_is_first() {
+    const SERVER: &str = "@tanstack/react-start/server-only";
+    const CLIENT: &str = "@tanstack/react-start/client-only";
+    let both = "[import-protection] File \"src/x.ts\" has both server-only and client-only markers. This is not allowed.";
+    for mock in [true, false] {
+        for side in [Side::Client, Side::Server] {
+            for (first, second) in [(SERVER, CLIENT), (CLIENT, SERVER)] {
+                let code =
+                    format!("import \"{first}\";\nimport \"{second}\";\nexport const x = 1;\n");
+                let files = [("src/x.ts", code.as_str())];
+                let app = if mock { mock_app(&files) } else { app(&files) };
+                let x = app.path("src/x.ts");
+                let case = format!("mock {mock}, {} reads {first} first", side.name());
+                app.ip.read(side, &x, &code);
+                assert_eq!(app.ip.marker_self_denial(side, &x, &code), None, "{case}");
+                let own_first = marker_kind(first) == Some(side);
+                match app.ip.before_resolve(side, &x, first) {
+                    Before::Virtual(_) => assert!(own_first, "{case}"),
+                    Before::Mocked(_) => assert!(mock && !own_first, "{case}"),
+                    Before::Denied(message) => {
+                        assert!(!mock && !own_first, "{case}: {message}");
+                        assert!(message.contains("Denied by marker"), "{case}: {message}");
+                        continue;
+                    }
+                    other => panic!("{case}: {other:?}"),
+                }
+                assert_eq!(
+                    app.ip.before_resolve(side, &x, second),
+                    Before::Denied(both.into()),
+                    "{case}"
+                );
+            }
+        }
+    }
 }

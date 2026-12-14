@@ -10,7 +10,8 @@
 //! unrelated change, the old one otherwise) and the client never saw it; an
 //! edit that left the tree unparsable gave 500 on every page until a route
 //! file changed. The tree is now regenerated when it reads other than the
-//! generator wrote it, and the server graphs drop the module.
+//! generator wrote it, and the server graphs drop the module; oj's own write
+//! of the tree, after a route change, is no edit and no second rebuild.
 
 #[allow(dead_code)]
 mod start_app;
@@ -196,4 +197,85 @@ fn an_unparsable_edit_of_the_generated_tree_recovers() {
     a_tree_edit_is_regenerated("tree-broken", |tree| {
         format!("{tree}\nexport const brokenByHand = {{\n")
     });
+}
+
+/// How many batches the server rebuilt for, as its console counts them.
+fn rebuilds(output: &str) -> usize {
+    output.matches("oj start: rebuilding for").count()
+}
+
+/// The server's output once it has not grown for three seconds.
+fn settled(dev: &Server) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last = dev.output();
+    loop {
+        std::thread::sleep(Duration::from_secs(3));
+        let now = dev.output();
+        if now.len() == last.len() || Instant::now() > deadline {
+            return now;
+        }
+        last = now;
+    }
+}
+
+// The tree oj writes after a route change is its own write, not an edit:
+// the route's one rebuild and one reload, none for the tree's event that
+// follows them. Told behind the generation that wrote the tree, however
+// long it ran: here the package's generator runs (a router option oj's
+// generator does not take), a child process whose run outlasts the
+// watcher's settle window, so a verdict taken at the event would hold the
+// new tree against the previous generation's and rebuild again.
+#[test]
+fn the_trees_own_write_after_a_route_change_is_no_second_rebuild() {
+    let Some(app) = routed_app("tree-own-write") else {
+        return;
+    };
+    let root = &app.0;
+    let oj_takes = r#"tanstackStart({ importProtection: { behavior: "error" } })"#;
+    let package_takes = r#"tanstackStart({ importProtection: { behavior: "error" }, router: { customScaffolding: {} } })"#;
+    std::fs::write(
+        root.join("vite.config.ts"),
+        CONFIG.replacen(oj_takes, package_takes, 1),
+    )
+    .unwrap();
+    let dev = Server::oj_dev(root);
+    assert!(renders(&dev, "/about", "about-marker"), "{}", dev.output());
+    assert!(
+        dev.logs("route tree by @tanstack/router-generator"),
+        "oj's generator took the app:\n{}",
+        dev.output()
+    );
+    // An edit the server reacts to, written again until it does: from then
+    // on the watcher is armed, and the next write is one batch of its own.
+    let about = root.join("src/routes/about.tsx");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        std::fs::write(&about, route("/about", "about-armed")).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        if dev.request("GET", "/about", &[]).1.contains("about-armed") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the edit never rendered:\n{}",
+            dev.output()
+        );
+    }
+    let before = settled(&dev);
+    std::fs::write(
+        root.join("src/routes/contact.tsx"),
+        route("/contact", "contact-marker"),
+    )
+    .unwrap();
+    assert!(
+        renders(&dev, "/contact", "contact-marker"),
+        "{}",
+        dev.output()
+    );
+    let tree = std::fs::read_to_string(root.join("src/routeTree.gen.ts")).unwrap();
+    assert!(tree.contains("path: '/contact'"), "{tree}");
+    let since = settled(&dev)[before.len()..].to_string();
+    assert_eq!(rebuilds(&since), 1, "{since}");
+    assert_eq!(since.matches(", reloading").count(), 1, "{since}");
+    assert!(!dev.output().contains("panicked"), "{}", dev.output());
 }

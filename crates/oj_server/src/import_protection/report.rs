@@ -794,20 +794,39 @@ pub(super) fn mock_exports(ip: &ImportProtection, v: &Violation<'_>) -> Option<V
     found
 }
 
-/// The first marker import in `code` (`@tanstack/<framework>-start/server-only`
-/// or `client-only`), outside a type-only import: the side it marks the
-/// module for, and the source as written. What Start learns of the file
-/// when the import resolves.
-pub(super) fn marker_import(code: &str, path: &Path) -> Option<(Side, String)> {
+/// What a module's own text imports of Start's markers
+/// (`@tanstack/<framework>-start/server-only` or `client-only`), outside
+/// type-only imports: what Start learns of the file as the imports resolve.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Markers {
+    /// One side's marker (as often as it likes): the side it marks the
+    /// module for, and the first import's source as written.
+    One(Side, String),
+    /// Both sides' markers, in either order: a file Start refuses on
+    /// either side as the second marker's import resolves.
+    Both,
+}
+
+/// The marker imports in `code` (see [`Markers`]), None for a module that
+/// imports no marker or does not parse.
+pub(super) fn marker_import(code: &str, path: &Path) -> Option<Markers> {
     let allocator = Allocator::default();
     let parsed = parse(&allocator, code, path);
     if parsed.fatal_error {
         return None;
     }
-    imports(&parsed.program)
-        .sources
-        .into_iter()
-        .find_map(|(source, _)| super::marker_kind(&source).map(|side| (side, source)))
+    let mut first: Option<(Side, String)> = None;
+    for (source, _) in imports(&parsed.program).sources {
+        let Some(side) = super::marker_kind(&source) else {
+            continue;
+        };
+        match &first {
+            Some((marked, _)) if *marked != side => return Some(Markers::Both),
+            Some(_) => {}
+            None => first = Some((side, source)),
+        }
+    }
+    first.map(|(side, source)| Markers::One(side, source))
 }
 
 /// The names `source`'s module must export for the importer's code to link:

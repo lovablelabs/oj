@@ -1528,6 +1528,11 @@ struct PendingRebundle {
     /// A runner document is about to hand pages the bundle that edits left
     /// stale (`bundle_deferred`): rebundle whatever the paths say.
     force: bool,
+    /// The watcher told of this run: the editor has its progress frame, the
+    /// gate holds its paths, a flush landing now is a run's to apply. Not
+    /// so for the generated tree's own event queued alone, which the worker
+    /// announces itself when the tree was edited and drops otherwise.
+    announced: bool,
     /// Signalled once this run completes.
     done: Vec<tokio::sync::oneshot::Sender<()>>,
 }
@@ -2060,11 +2065,26 @@ fn spawn_start_watcher(
             // it no longer reads as the generator wrote it (a hand edit): the
             // batch regenerates it and the server graphs drop the module, as
             // the router-generator plugin runs on its own file under Vite.
-            let relevant = paths.iter().any(|p| watch_relevant(p))
-                || paths
-                    .iter()
-                    .any(|p| *p == state.routes.tree && state.route_tree.tree_edited(p));
-            if !relevant {
+            // Which of the two an event for the tree is, the rebundle worker
+            // tells (`without_own_tree_write`): it runs the generations, and
+            // this thread's settle window can end before the one that wrote
+            // the tree has recorded it. So the tree alone is queued for the
+            // worker's look, with no hold, frame or invalidate, which the
+            // worker takes up when the tree was edited.
+            if !paths.iter().any(|p| watch_relevant(p)) {
+                if paths.contains(&state.routes.tree) && state.route_tree.tree_recorded() {
+                    let mut slot = pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let run = slot.get_or_insert_with(PendingRebundle::default);
+                    if run.paths.is_empty() {
+                        batch += 1;
+                        run.batch = batch;
+                    }
+                    run.paths.insert(state.routes.tree.clone());
+                    drop(slot);
+                    wake.notify_one();
+                }
                 continue;
             }
             // The gate holds at the watcher event, as plain dev does
@@ -2132,6 +2152,7 @@ fn spawn_start_watcher(
                 run.invalidates.extend(early_invalidate);
                 run.invalidates.extend(invalidate);
                 run.batch = batch;
+                run.announced = true;
                 run.done.extend(boot_done.take());
             }
             wake.notify_one();
@@ -2185,7 +2206,55 @@ async fn rebundle_worker(
             wake.notified().await;
             continue;
         };
-        let paths: Vec<PathBuf> = run.paths.into_iter().collect();
+        let mut paths: Vec<PathBuf> = run.paths.into_iter().collect();
+        // The generated tree's own event, decided here, behind the
+        // generation that wrote it: oj's write is left out of the batch, a
+        // hand edit stays in it and regenerates below.
+        let tree_edited = if paths.contains(&routes.tree) {
+            let dev_tree = Arc::clone(&state.route_tree);
+            let tree = routes.tree.clone();
+            let mut had = std::mem::take(&mut paths);
+            let (edited, kept) = tokio::task::spawn_blocking(move || {
+                let edited = without_own_tree_write(&mut had, &tree, &dev_tree);
+                (edited, had)
+            })
+            .await
+            .unwrap_or_default();
+            paths = kept;
+            edited
+        } else {
+            false
+        };
+        // Nothing of the batch is a change (oj's tree write alone): no run,
+        // nothing for the pages, the server graphs or the editor. What the
+        // batch carries is still answered.
+        if paths.is_empty() && run.globbed.is_empty() && !run.force {
+            for handle in run.invalidates {
+                let _ = handle.await;
+            }
+            let more = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some();
+            if state.flush_timing.run_ended(more) {
+                release_gate_flush(&state);
+            }
+            for done in run.done {
+                let _ = done.send(());
+            }
+            continue;
+        }
+        // A hand edit of the tree queued alone: told of now, as the watcher
+        // tells of a batch at its event.
+        if tree_edited && !run.announced {
+            state.flush_timing.watcher_change();
+            if let Some(gate) = state.gate.as_ref() {
+                gate.hold_reload(std::slice::from_ref(&routes.tree));
+            }
+            let _ = state.ws_tx.send(oj_server::update_progress_frame(
+                run.batch, "watch", 0, 0, None, false,
+            ));
+        }
         // The server graphs' changed files: the batch's, and the glob
         // importers its created and deleted files re-expand.
         let served: Vec<PathBuf> = paths.iter().chain(run.globbed.iter()).cloned().collect();
@@ -2253,10 +2322,9 @@ async fn rebundle_worker(
                 // Stale: the route files moved, or the last generation failed
                 // and anything under the directory did (the fix need change
                 // neither the set of routes nor a shape). Or the tree itself
-                // was edited by hand: the generator rewrites its own file, as
-                // the router-generator plugin does for a change to it.
-                let tree_edited =
-                    changed.contains(&routes.tree) && dev_tree.tree_edited(&routes.tree);
+                // was edited by hand (`tree_edited`, read at the head of the
+                // run): the generator rewrites its own file, as the
+                // router-generator plugin does for a change to it.
                 if shape_flipped || stale || tree_edited {
                     // The generator's verdict on the routes, as the router
                     // plugin logs it under Vite: the tree of the last
@@ -3023,7 +3091,7 @@ pub async fn start_build(
         let (r, c) = (root.clone(), cache.clone());
         let routes = RoutePaths::of(&config, &root);
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let declined = generate_route_tree(&r, &routes, &c, &gen_env, false, None)?;
+            let declined = generate_route_tree(&r, &routes, &c, &gen_env, false, None)?.declined;
             if let Some(line) = package_generator_news(&mut None, declined.as_deref()) {
                 println!("{line}");
             }
@@ -3353,13 +3421,19 @@ struct DevRouteTreeStatus {
     tree_hash: Option<u64>,
 }
 
-/// The hash of a file's bytes, `None` when it cannot be read.
+/// The hash of a file's bytes, `None` when it cannot be read: the same
+/// hash [`bytes_hash`] gives the text written to it.
 fn file_hash(path: &Path) -> Option<u64> {
+    Some(bytes_hash(&std::fs::read(path).ok()?))
+}
+
+/// The hash a tree's bytes are recorded under, from the text as written or
+/// as read back.
+fn bytes_hash(bytes: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
-    let bytes = std::fs::read(path).ok()?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
-    Some(hasher.finish())
+    hasher.finish()
 }
 
 /// How the routes directory, as the rebundle worker lists it, stands to the
@@ -3412,7 +3486,9 @@ impl DevRouteTree {
     /// which the router-generator plugin answers by running its generator
     /// on its own tree file (`isFileRelevantForRouteTreeGeneration`) and
     /// rewriting it. Never before a generation, and never for oj's own
-    /// writes, whose text is what is recorded.
+    /// writes, whose text is what is recorded. Reads the tree: for the
+    /// rebundle worker, which runs the generations and so holds the tree
+    /// against the one that just finished.
     fn tree_edited(&self, tree: &Path) -> bool {
         let recorded = self
             .status
@@ -3421,6 +3497,35 @@ impl DevRouteTree {
             .tree_hash;
         recorded.is_some_and(|recorded| file_hash(tree) != Some(recorded))
     }
+
+    /// Whether a generation has recorded the tree, so that an event for it
+    /// is worth the worker's look. No file is read: the watcher thread asks
+    /// per event.
+    fn tree_recorded(&self) -> bool {
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tree_hash
+            .is_some()
+    }
+}
+
+/// A batch's paths with the generated tree's own event told apart: oj's
+/// write of the tree, whose bytes are the ones the last generation recorded,
+/// is no change and is taken out; a tree reading otherwise (a hand edit)
+/// stays, and is reported. The watcher cannot tell the two apart: its
+/// settle window can end before the generation that wrote the tree has
+/// recorded it, and the previous generation's hash would read every write
+/// of oj's own as an edit.
+fn without_own_tree_write(paths: &mut Vec<PathBuf>, tree: &Path, dev: &DevRouteTree) -> bool {
+    let Some(at) = paths.iter().position(|p| p == tree) else {
+        return false;
+    };
+    if dev.tree_edited(tree) {
+        return true;
+    }
+    paths.swap_remove(at);
+    false
 }
 
 /// What moved under the routes directory between `then`, the state a
@@ -3490,15 +3595,16 @@ fn generate_dev_route_tree(
         .err()
         .and_then(|e| e.downcast_ref::<RouteTreeError>());
     status.generated_from = Some((before, refused.is_some()));
-    if let Ok(declined) = &result {
+    if let Ok(generation) = &result {
         status.generated = true;
         // The tree as this generation (or the cache's restore) left it: a
         // tree that later reads otherwise was edited by hand.
-        status.tree_hash = file_hash(&routes.tree);
+        status.tree_hash = generation.tree_hash;
         *refusal = None;
-        if let Some(line) =
-            package_generator_news(&mut status.package_generator, declined.as_deref())
-        {
+        if let Some(line) = package_generator_news(
+            &mut status.package_generator,
+            generation.declined.as_deref(),
+        ) {
             println!("{line}");
         }
     } else if let Some(RouteTreeError(said)) = refused {
@@ -3788,8 +3894,11 @@ fn native_route_tree_warnings<'a>(
 /// (the generator's own temp directory, which the watcher leaves alone),
 /// renamed into place, so no reader (the server render reading the tree for
 /// its route list, the bundler loading the client tree) sees a file half
-/// written. A rename the filesystem refuses (the target on another mount)
-/// falls back to a temp file beside the target.
+/// written. The file takes the target's mode and owner, as the package's
+/// does. A rename the filesystem refuses (the target on another mount) is
+/// tried again from a temp directory beside the target
+/// ([`write_whole_fallback_dir`]), on the target's mount and as unwatched;
+/// no temp file outlives a step that failed.
 fn write_whole(root: &Path, path: &Path, text: &str) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -3797,37 +3906,77 @@ fn write_whole(root: &Path, path: &Path, text: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let stamp = format!(
-        "{}-{}",
+    let tmp_name = format!(
+        "oj-{}-{}-{name}",
         std::process::id(),
         SERIAL.fetch_add(1, Ordering::Relaxed)
     );
-    let tmp_dir = root.join(".tanstack").join("tmp");
-    std::fs::create_dir_all(&tmp_dir)?;
-    let tmp = tmp_dir.join(format!("oj-{stamp}-{name}"));
-    std::fs::write(&tmp, text)?;
-    if std::fs::rename(&tmp, path).is_ok() {
+    let staged = |dir: &Path| -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join(&tmp_name);
+        std::fs::write(&tmp, text)
+            .and_then(|()| keep_mode_and_owner(path, &tmp))
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })
+    };
+    let Err(first) = staged(&root.join(".tanstack").join("tmp")) else {
         return Ok(());
+    };
+    let Some(fallback) = write_whole_fallback_dir(path) else {
+        return Err(first);
+    };
+    let written = staged(&fallback);
+    // Left as found: no directory of oj's stays beside the target.
+    let _ = std::fs::remove_dir(&fallback);
+    if let Some(parent) = fallback.parent() {
+        let _ = std::fs::remove_dir(parent);
     }
-    let _ = std::fs::remove_file(&tmp);
-    let beside = path.with_file_name(format!(".{name}.oj-{stamp}.tmp"));
-    std::fs::write(&beside, text)?;
-    std::fs::rename(&beside, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&beside);
-    })
+    written
+}
+
+/// Where [`write_whole`] stages its file when the root's temp directory is
+/// on another mount than `target`: `.tanstack/tmp` beside the target, a
+/// path the watcher ignores for its `.tanstack` component (`watch_relevant`)
+/// and the generator's crawl for its leading dot. `None` for a target with
+/// no parent.
+fn write_whole_fallback_dir(target: &Path) -> Option<PathBuf> {
+    Some(target.parent()?.join(".tanstack").join("tmp"))
+}
+
+/// The target's mode and owner carried to the file about to take its place,
+/// as the package's `safeFileWrite` carries them (`chmod` and `chown` on its
+/// temp file before the rename); no target, nothing to carry. An owner this
+/// process may not set stays unset, as the package goes on past that
+/// failure.
+fn keep_mode_and_owner(target: &Path, tmp: &Path) -> std::io::Result<()> {
+    let Ok(meta) = std::fs::metadata(target) else {
+        return Ok(());
+    };
+    std::fs::set_permissions(tmp, meta.permissions())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = std::os::unix::fs::chown(tmp, Some(meta.uid()), Some(meta.gid()));
+    }
+    Ok(())
 }
 
 /// Runs oj's generator and writes what the generate script would: the route
 /// files whose `createFileRoute` call it brought in line (a failed run's
 /// too, as the package writes each before it fails), the tree (when it
-/// changed), the client's pruned tree and the routes manifest. The
-/// generator's own errors come back as `oj_route_tree::Error`.
+/// changed), the client's pruned tree and the routes manifest. Answers the
+/// hash of the tree's text, taken from the text itself: what the file reads
+/// as once the other outputs are written is not what oj wrote when an edit
+/// lands meanwhile. The generator's own errors come back as
+/// `oj_route_tree::Error`.
 fn write_native_route_tree(
     root: &Path,
     config: &oj_route_tree::Config,
     client: &Path,
     manifest: &Path,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     let write = |path: &Path, text: &str| -> anyhow::Result<()> {
         write_whole(root, path, text)
             .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))
@@ -3851,6 +4000,7 @@ fn write_native_route_tree(
         write(Path::new(path), text)?;
     }
     let tree = Path::new(&config.generated_route_tree);
+    let tree_hash = bytes_hash(output.route_tree.as_bytes());
     if std::fs::read_to_string(tree).ok().as_deref() != Some(output.route_tree.as_str()) {
         write(tree, &output.route_tree)?;
     }
@@ -3872,7 +4022,7 @@ fn write_native_route_tree(
         eprintln!("{warning}");
     }
     if config.disable_logging {
-        return Ok(());
+        return Ok(tree_hash);
     }
     let skipped = output.skipped_no_route.len();
     if skipped > 0 {
@@ -3886,7 +4036,19 @@ fn write_native_route_tree(
     } else {
         eprintln!("{}: route tree generated", oj_server::oj_brand());
     }
-    Ok(())
+    Ok(tree_hash)
+}
+
+/// What a generation left behind.
+struct GeneratedTree {
+    /// Why the package's generator ran (`None`: oj's did, or the cache's
+    /// restore), for the console.
+    declined: Option<String>,
+    /// The tree's text as the generation left it, hashed ([`bytes_hash`]):
+    /// from the text oj's generator wrote, or read back right after the
+    /// package's generator or the cache's restore wrote the file, before the
+    /// other outputs are persisted (`None`: it cannot be read).
+    tree_hash: Option<u64>,
 }
 
 /// Generates the route tree and the client's. `keep_client_tree`: a failed
@@ -3902,7 +4064,7 @@ fn generate_route_tree(
     script_env: &[(String, String)],
     keep_client_tree: bool,
     engine: Option<&oj_js::JsEngine>,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<GeneratedTree> {
     // The client's pruned tree (generate.mjs), beside the generated one.
     let client = cache.join(crate::start_bundle::CLIENT_ROUTE_TREE);
     let manifest = cache.join(crate::start_bundle::ROUTES_MANIFEST);
@@ -3982,7 +4144,10 @@ fn generate_route_tree(
                     stats.elapsed_ms
                 );
                 // A restored tree says nothing of a generator: none ran.
-                return Ok(None);
+                return Ok(GeneratedTree {
+                    declined: None,
+                    tree_hash: file_hash(dest),
+                });
             }
             Err(miss) => println!("  oj start: route tree cache miss ({miss})"),
         }
@@ -4013,11 +4178,14 @@ fn generate_route_tree(
     // with the reason (`declined`) for the caller to say.
     let declined = match cached_native_route_tree_config(root, routes) {
         Ok(config) => match write_native_route_tree(root, &config, &client, &manifest) {
-            Ok(()) => {
+            Ok(tree_hash) => {
                 if !routes.virtual_tree() {
                     store.persist(&inputs, &outputs);
                 }
-                return Ok(None);
+                return Ok(GeneratedTree {
+                    declined: None,
+                    tree_hash: Some(tree_hash),
+                });
             }
             Err(e) => match e.downcast_ref::<oj_route_tree::Error>() {
                 Some(oj_route_tree::Error::Route(said)) => {
@@ -4039,10 +4207,17 @@ fn generate_route_tree(
             Err(_) => e,
         });
     }
+    // Read as the script left it, ahead of the persist (which hashes every
+    // route file): the window for an edit to be taken as the generated text
+    // is the script's exit alone.
+    let tree_hash = file_hash(dest);
     if !routes.virtual_tree() {
         store.persist(&inputs, &outputs);
     }
-    Ok(Some(declined))
+    Ok(GeneratedTree {
+        declined: Some(declined),
+        tree_hash,
+    })
 }
 
 /// Dev and build resolvers differ (`dev` adds Start's dev ids), so each is
@@ -11353,24 +11528,125 @@ mod native_route_tree_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // The target's mode carries over to the file renamed into its place, as
+    // the package's `safeFileWrite` carries it: a tree readable by its owner
+    // alone stays so.
+    #[test]
+    fn a_target_keeps_its_mode_when_written_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("oj-write-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tree = root.join("src/routeTree.gen.ts");
+        write_whole(&root, &tree, "one\n").unwrap();
+        std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_whole(&root, &tree, "two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&tree).unwrap(), "two\n");
+        assert_eq!(
+            std::fs::metadata(&tree).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the write took the temp file's mode"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // A temp file the root's temp directory cannot stage (the target on
+    // another mount) goes under a `.tanstack` directory beside the target:
+    // a path the watcher ignores, gone again once the file is in place.
+    #[test]
+    fn the_fallback_temp_file_is_one_the_watcher_ignores() {
+        let routes = Path::new("/app/src/routes");
+        let dir = write_whole_fallback_dir(&routes.join("about.tsx")).unwrap();
+        assert_eq!(dir, routes.join(".tanstack/tmp"));
+        assert!(!watch_relevant(&dir.join("oj-1-2-about.tsx")));
+        assert!(!watch_relevant(&dir.join("oj-1-3-routeTree.gen.ts")));
+        // Provoked where the box has a second mount to put the target on.
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("oj-write-mount-{}", std::process::id()));
+        let other = Path::new("/dev/shm");
+        let same_mount = |a: &Path, b: &Path| {
+            std::fs::metadata(a).map(|m| m.dev()).ok() == std::fs::metadata(b).map(|m| m.dev()).ok()
+        };
+        if !other.is_dir() || same_mount(other, &std::env::temp_dir()) {
+            return;
+        }
+        let far = other.join(format!("oj-write-mount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&far);
+        let tree = far.join("src/routeTree.gen.ts");
+        write_whole(&root, &tree, "one\n").unwrap();
+        std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_whole(&root, &tree, "two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&tree).unwrap(), "two\n");
+        assert_eq!(
+            std::fs::metadata(&tree).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the fallback took the temp file's mode"
+        );
+        assert_eq!(
+            std::fs::read_dir(tree.parent().unwrap()).unwrap().count(),
+            1,
+            "something was left beside the tree"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&far);
+    }
+
     // A tree that reads other than the last generation left it was edited
     // by hand; the same bytes again (oj's own write, a restore) were not,
-    // and nothing counts before a generation recorded the tree.
+    // and nothing counts before a generation recorded the tree. The tree is
+    // recorded from the text written, and read back for the comparison.
     #[test]
     fn a_tree_reading_other_than_generated_counts_as_edited() {
         let root = std::env::temp_dir().join(format!("oj-tree-edited-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("src")).unwrap();
         let tree = root.join("src/routeTree.gen.ts");
-        std::fs::write(&tree, "export const routeTree = 1\n").unwrap();
+        let generated = "export const routeTree = 1\n";
+        std::fs::write(&tree, generated).unwrap();
         let dev = DevRouteTree::default();
+        assert!(!dev.tree_recorded(), "before any generation");
         assert!(!dev.tree_edited(&tree), "before any generation");
-        dev.status.lock().unwrap().tree_hash = file_hash(&tree);
+        dev.status.lock().unwrap().tree_hash = Some(bytes_hash(generated.as_bytes()));
+        assert!(dev.tree_recorded());
         assert!(!dev.tree_edited(&tree), "as generated");
         std::fs::write(&tree, "export const routeTree = 2\n").unwrap();
         assert!(dev.tree_edited(&tree), "edited by hand");
-        std::fs::write(&tree, "export const routeTree = 1\n").unwrap();
+        std::fs::write(&tree, generated).unwrap();
         assert!(!dev.tree_edited(&tree), "the generated bytes again");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The worker's batch keeps the tree's own event only for a hand edit:
+    // oj's write of the tree (the bytes the generation recorded) is no change
+    // and leaves the batch, whatever else the batch names.
+    #[test]
+    fn the_workers_batch_keeps_the_tree_only_when_it_was_edited() {
+        let root = std::env::temp_dir().join(format!("oj-tree-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src/routes")).unwrap();
+        let tree = root.join("src/routeTree.gen.ts");
+        let about = root.join("src/routes/about.tsx");
+        let generated = "export const routeTree = 1\n";
+        std::fs::write(&tree, generated).unwrap();
+        let dev = DevRouteTree::default();
+        let mut paths = vec![tree.clone()];
+        assert!(!without_own_tree_write(&mut paths, &tree, &dev));
+        assert!(paths.is_empty(), "before any generation: {paths:?}");
+        dev.status.lock().unwrap().tree_hash = Some(bytes_hash(generated.as_bytes()));
+        let mut paths = vec![tree.clone(), about.clone()];
+        assert!(!without_own_tree_write(&mut paths, &tree, &dev));
+        assert_eq!(
+            paths,
+            vec![about.clone()],
+            "oj's own write stayed in the batch"
+        );
+        let mut paths = vec![about.clone()];
+        assert!(!without_own_tree_write(&mut paths, &tree, &dev));
+        assert_eq!(paths, vec![about], "a batch without the tree changed");
+        std::fs::write(&tree, "export const routeTree = 2\n").unwrap();
+        let mut paths = vec![tree.clone()];
+        assert!(without_own_tree_write(&mut paths, &tree, &dev));
+        assert_eq!(paths, vec![tree], "the hand edit left the batch");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

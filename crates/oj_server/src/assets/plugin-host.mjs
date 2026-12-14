@@ -396,6 +396,12 @@ process.on("unhandledRejection", (e) => {
 // themselves, so their config lifecycle hooks are tolerated per-plugin instead
 // of aborting the load, keeping the editor middleware (dev-server bridge) alive.
 const ojStartMode = initial.ojStartMode === true;
+// The installed Start plugin core's version while this host stands in for
+// the Start plugin package (`ojStartPluginStandIn`), for the stand-in
+// module (oj_js stand_ins/tanstack-start-plugin.js), whose config hook
+// follows the version where the package's own differ: set ahead of the
+// config's load, which imports the stand-in.
+if (typeof initial.ojStartPluginCore === "string") globalThis.__ojStartPluginCore = initial.ojStartPluginCore;
 // A Start bundle host backs the bundles of a Start build (client, server,
 // workers; the dev client bundle is a container of the dev server's host):
 // the bundler is rolldown in Rust, which drives this host's hooks, and a plugin's
