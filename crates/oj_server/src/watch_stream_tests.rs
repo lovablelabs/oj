@@ -713,3 +713,80 @@ fn a_stream_that_fails_to_start_is_retried_cleanly() {
     fs.write(&ws.join("pkg10/x.ts"));
     assert_eq!(received(&rx), [ws.join("pkg10/x.ts")]);
 }
+
+#[test]
+fn a_renamed_file_is_created_in_the_settled_feed() {
+    let (_tmp, root) = tree(["notes".to_string()]);
+    let staged = root.join("staged.txt");
+    let target = root.join("notes/new.txt");
+    std::fs::write(&staged, "new note").unwrap();
+    std::fs::rename(&staged, &target).unwrap();
+    let event = notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Name(
+        notify::event::RenameMode::Both,
+    )))
+    .add_path(staged.clone())
+    .add_path(target.clone());
+    let mut batch = Batch::default();
+    assert!(batch.add(&mut ContentChanges::new(), &event));
+    let feed = WatchFeed::default();
+    let settled = feed.subscribe_settled();
+    feed.publish_settled(&batch.paths.into_iter().collect::<Vec<_>>(), &batch.created);
+    let events: Vec<_> = settled.try_iter().collect();
+    assert!(events
+        .iter()
+        .any(|ev| ev.kind.is_remove() && ev.paths == [staged.clone()]));
+    assert!(events
+        .iter()
+        .any(|ev| ev.kind.is_create() && ev.paths == [target.clone()]));
+}
+
+// A load's watch file outside the root: its directory goes to the watcher
+// thread and is answered once taken up; inside the root nothing is sent; a
+// watcher thread that is gone leaves the file unwatched, never the load failed.
+#[test]
+fn a_watch_file_before_a_load_registers_its_directory_or_nothing() {
+    let (_tmp, root) = tree(["src".to_string()]);
+    let (_elsewhere, outside) = tree(["dep".to_string()]);
+    let file = outside.join("dep/label.txt");
+    std::fs::write(&file, "1").unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<WatchMsg>();
+    assert_eq!(
+        watch_file_before_load(&root, &tx, &root.join("src/a.ts")),
+        None
+    );
+    assert_eq!(
+        watch_file_before_load(&root, &tx, &outside.join("node_modules/pkg/a.js")),
+        None
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "inside the root or node_modules, nothing is sent"
+    );
+
+    let worker = std::thread::spawn(move || match rx.recv() {
+        Ok(WatchMsg::Dir(dir, Some(ack))) => {
+            ack.send(true).unwrap();
+            dir
+        }
+        _ => panic!("the watcher thread heard no directory with an ack"),
+    });
+    assert_eq!(
+        watch_file_before_load(&root, &tx, &file),
+        Some(outside.join("dep"))
+    );
+    assert_eq!(worker.join().unwrap(), outside.join("dep"));
+
+    // The thread could not watch the directory: nothing to remember.
+    let (tx, rx) = std::sync::mpsc::channel::<WatchMsg>();
+    let refusing = std::thread::spawn(move || match rx.recv() {
+        Ok(WatchMsg::Dir(_, Some(ack))) => ack.send(false).unwrap(),
+        _ => panic!("the watcher thread heard no directory with an ack"),
+    });
+    assert_eq!(watch_file_before_load(&root, &tx, &file), None);
+    refusing.join().unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<WatchMsg>();
+    drop(rx);
+    assert_eq!(watch_file_before_load(&root, &tx, &file), None);
+}

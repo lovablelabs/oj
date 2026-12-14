@@ -1053,7 +1053,7 @@ fn watch_feed_drops_excluded_paths_and_dropped_subscribers() {
         "all-ignored, cache-dir and config-temp events are not delivered"
     );
     assert_eq!(
-        feed.0.lock().unwrap().len(),
+        feed.raw.lock().unwrap().len(),
         1,
         "the dropped receiver is pruned"
     );

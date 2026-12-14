@@ -30,7 +30,10 @@ use std::process::Command;
 use std::time::Duration;
 
 use browser::Page;
+use futures_util::StreamExt;
 use start_app::{app, Server};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
 
 const ROOT: &str = r#"import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
 
@@ -665,12 +668,43 @@ async fn a_server_route_added_in_dev_stays_out_of_the_client() {
     let Some(app) = file_routed("route-worker-added") else {
         return;
     };
-    let dev = Server::oj_dev(&app.0);
+    let dev = Server::oj_dev_with(&app.0, &[("DEBUG", "oj:boot")]);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !dev.output().contains("revalidate complete") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the boot revalidation never finished\n{}", dev.output()));
     let (status, _) = dev.request("GET", "/@oj-start/client-entry.js", &[]);
     assert_eq!(status, 200, "the client entry\n{}", dev.output());
-    let mark = dev.output().len();
+    let mut request = format!("ws://127.0.0.1:{}/", dev.port)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Sec-WebSocket-Protocol", "vite-hmr".parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     write_worker(&app.0);
-    rebuilt_for(&dev, "jobs-worker.ts", mark).await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(Ok(message)) = socket.next().await {
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let Ok(frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if frame["event"] == "lovable:update-progress"
+                && frame["data"]["trigger"] == "watch"
+                && frame["data"]["done"] == true
+            {
+                return;
+            }
+        }
+        panic!("the editor socket closed before the rebuild finished");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the rebuild never finished\n{}", dev.output()));
     assert_worker_stays_out_of_the_client(&dev);
 }
 

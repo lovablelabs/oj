@@ -312,7 +312,14 @@ const PREWARM_RELOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// reload sent from here doubled the run's own, or passed the gate's hold
 /// the event was about to take. So: wait until the watcher is caught up,
 /// give the OS its delivery latency, and ask again while that holds.
-async fn watcher_covers(timing: &crate::start_reloads::FlushTiming) -> bool {
+async fn watcher_covers(
+    timing: &crate::start_reloads::FlushTiming,
+    feed: &oj_server::WatchFeed,
+) -> bool {
+    // The Start watcher reads the settled feed: an edit the server's
+    // watcher thread holds, or that is at the plugin hooks, is not on it
+    // yet, and an empty feed says nothing until those are through.
+    let caught_up = || timing.watcher_caught_up() && !feed.is_settling();
     let deadline = tokio::time::Instant::now() + PREWARM_RELOAD_WAIT;
     loop {
         // Checked every turn: a feed that goes busy within each grace would
@@ -320,12 +327,12 @@ async fn watcher_covers(timing: &crate::start_reloads::FlushTiming) -> bool {
         if tokio::time::Instant::now() >= deadline {
             return timing.runs_cover_reloads();
         }
-        if !timing.watcher_caught_up() {
+        if !caught_up() {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             continue;
         }
         tokio::time::sleep(PREWARM_RELOAD_GRACE).await;
-        if timing.watcher_caught_up() {
+        if caught_up() {
             return timing.runs_cover_reloads();
         }
     }
@@ -405,7 +412,7 @@ pub async fn start_dev(
             // Subscribed the moment the server (and its watcher) exists, not
             // after the client bundle joins: an edit landing during the rest
             // of boot queues for the Start watcher instead of being lost.
-            let watch_rx = built.watch_feed.subscribe();
+            let watch_rx = built.watch_feed.subscribe_settled();
             anyhow::Ok((built, watch_rx))
         }
     });
@@ -675,6 +682,7 @@ pub async fn start_dev(
         let engine = Arc::clone(&engine);
         let reloads = Arc::clone(&reloads);
         let flush_timing = Arc::clone(&flush_timing);
+        let watch_feed = built.watch_feed.clone();
         let warm_host = built.plugin_host.clone();
         tokio::spawn(async move {
             if cf_hint {
@@ -761,7 +769,7 @@ pub async fn start_dev(
             // the bundle from before the edit. The watcher may not have
             // read that edit yet (`watcher_covers` waits for it to).
             if engine.revalidate().await {
-                if watcher_covers(&flush_timing).await {
+                if watcher_covers(&flush_timing, &watch_feed).await {
                     oj_server::boot_phase(
                         "revalidate: stale modules, reload left to the watcher's run",
                     );
@@ -1993,17 +2001,8 @@ fn spawn_start_watcher(
                     Err(_) => break,
                 }
             };
-            // A request can arrive milliseconds after a save: invalidate the
-            // worker environments on the first raw event, before the settle
-            // window and the rebuild, so a fast follow-up document is not
-            // rendered from stale modules. The settled batch is invalidated
-            // again below; the host dedups by content identity, so the repeat
-            // send only costs work when a write landed inside the settle
-            // window and actually changed content. The OS watcher's own
-            // delivery latency is the remaining, unclosable window. The
-            // handle is kept: the host's reply says whether a worker graph
-            // matched, and the dedup means the settled send alone can read
-            // as a miss for a change this early send already carried.
+            // Invalidate workers after the plugin hooks, before waiting for
+            // more settled changes. The host dedups the later send by content.
             let early_invalidate = spawn_mw_invalidate(&rt, &state, &paths, &created);
             // The boot batch is queued at once; later events are the next one's.
             if let Some(known) = known.as_mut() {
