@@ -215,8 +215,7 @@ const spy = () => {{
             "{boot}: the spy's counts\n{output}"
         );
         // The hook's in-place push reached the stored values around what the
-        // Start plugin package put in the list, which the stand-in host's
-        // own resolve never had.
+        // Start plugin package put in the list.
         let exclude = stored_optimize_deps_exclude(&root);
         assert!(
             exclude.iter().any(|e| e == "test-excluded-dep"),
@@ -448,4 +447,193 @@ fn the_host_stands_in_for_a_start_plugin_package_spread_into_the_plugins_list() 
         !html.contains("@tanstack-start/styles.css"),
         "the page links Start's dev styles, which the stand-in does not serve:\n{html}"
     );
+}
+
+/// A plugin that writes what it reads of the resolved config in its
+/// configResolved: the values Start's config plugins shape (the app type,
+/// the two environments' entries, output directories, dependency lists and
+/// defines, the server libraries bundled, the entry aliases, the builder)
+/// and Vite's around them, keys sorted, to `__OUT__`. Not the plugin list
+/// (Vite's own plugins are in its resolve, oj's in the host's) and not the
+/// server options (the port is each boot's).
+const CONFIG_VIEW_PLUGIN: &str = r#"
+import fs from "node:fs";
+const sorted = (v) =>
+  Array.isArray(v)
+    ? v.map(sorted)
+    : v && typeof v === "object" && !(v instanceof RegExp)
+      ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])]))
+      : v instanceof RegExp
+        ? String(v)
+        : v;
+const configView = () => ({
+  name: "fixture-config-view",
+  configResolved(config) {
+    const environment = (e) => ({
+      consumer: e.consumer,
+      resolve: { dedupe: e.resolve?.dedupe, noExternal: e.resolve?.noExternal, external: e.resolve?.external },
+      optimizeDeps: {
+        include: e.optimizeDeps?.include,
+        exclude: e.optimizeDeps?.exclude,
+        entries: e.optimizeDeps?.entries,
+        noDiscovery: e.optimizeDeps?.noDiscovery,
+      },
+      define: e.define,
+      build: {
+        input: e.build?.rolldownOptions?.input,
+        rollupInput: e.build?.rollupOptions?.input,
+        ssr: e.build?.ssr,
+        outDir: e.build?.outDir,
+        copyPublicDir: e.build?.copyPublicDir,
+        commonjsInclude: e.build?.commonjsOptions?.include,
+      },
+    });
+    const view = {
+      command: config.command,
+      mode: config.mode,
+      appType: config.appType,
+      base: config.base,
+      root: config.root,
+      env: config.env,
+      define: config.define,
+      alias: (config.resolve?.alias ?? []).map((a) => [String(a.find), a.replacement]),
+      dedupe: config.resolve?.dedupe,
+      ssr: { noExternal: config.ssr?.noExternal, external: config.ssr?.external },
+      optimizeDeps: {
+        include: config.optimizeDeps?.include,
+        exclude: config.optimizeDeps?.exclude,
+        entries: config.optimizeDeps?.entries,
+      },
+      builder: config.builder ? { sharedPlugins: config.builder.sharedPlugins } : null,
+      environments: Object.fromEntries(
+        Object.entries(config.environments ?? {}).map(([name, e]) => [name, environment(e)]),
+      ),
+    };
+    fs.writeFileSync("__OUT__", JSON.stringify(sorted(view), null, 2));
+  },
+});
+"#;
+
+/// What a plugin of the app reads of the resolved config on the host, once
+/// written by [`CONFIG_VIEW_PLUGIN`] and taken (the next boot writes its
+/// own).
+fn take_config_view(root: &std::path::Path) -> serde_json::Value {
+    let path = root.join("config-view.json");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("the plugin's configResolved wrote {}: {e}", path.display()));
+    std::fs::remove_file(&path).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// The view Vite's own resolve gives the plugin: the fixture's Vite run under
+/// `node` over the same config, as `vite dev` resolves it. None, after
+/// saying so, where no `node` runs.
+fn vite_config_view(root: &std::path::Path) -> Option<serde_json::Value> {
+    let script = root.join("vite-config-view.mjs");
+    std::fs::write(
+        &script,
+        "import { resolveConfig } from \"vite\";\n\
+         await resolveConfig({ root: process.cwd(), logLevel: \"silent\" }, \"serve\", \
+         \"development\", \"development\");\n",
+    )
+    .unwrap();
+    let output = match std::process::Command::new("node")
+        .arg(&script)
+        .current_dir(root)
+        .output()
+    {
+        Ok(output) => output,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping the comparison with Vite's own resolve: no node on PATH");
+            return None;
+        }
+        Err(e) => panic!("node: {e}"),
+    };
+    assert!(
+        output.status.success(),
+        "node {}: {}\n{}",
+        script.display(),
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    Some(take_config_view(root))
+}
+
+/// Start's two config plugins shape the resolved config every plugin of the
+/// app reads (`tanstack-start-core:config` sets the app type, the client and
+/// ssr environments with their entries and output directories, the server
+/// libraries to bundle, the entry aliases, the `TSS_*` defines and the
+/// builder; the framework's adds its dedupe and dependency lists). On the
+/// first boot the host takes the extraction's run over, resolved with the
+/// package's hooks; on the cached boot the host resolves the config itself,
+/// with the stand-in's plugins, whose config hooks answer as the package's
+/// do: a plugin reading the resolved config sees the same on both boots, and
+/// what Vite's own resolve shows it.
+#[test]
+fn hosted_plugins_read_the_same_resolved_config_on_the_cached_boot_as_on_the_first() {
+    let Some(root) = config_package_app("stand-in-config-view") else {
+        return;
+    };
+    let config = root.join("vite.config.ts");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let out = root.join("config-view.json");
+    let plugin = CONFIG_VIEW_PLUGIN.replace("__OUT__", out.to_str().unwrap());
+    let edited = text.replace(
+        "export default defineConfig({",
+        "export default defineConfig({\n  vite: { plugins: [configView()] },",
+    );
+    assert_ne!(edited, text);
+    std::fs::write(&config, format!("{plugin}{edited}")).unwrap();
+    // One port for both boots: the cached extraction is keyed by it.
+    let port = start_app::free_port();
+    let mut views = Vec::new();
+    for (boot, extraction) in [
+        ("the first boot", "vite-extract cache miss (engine ran)"),
+        ("the cached boot", "vite-extract cache hit"),
+    ] {
+        let server = Server::oj_dev_port(&root, port, &[], &[("DEBUG", "oj:boot")]);
+        let (status, html) = server.request("GET", "/", &[]);
+        assert_eq!(status, 200, "{boot}: {html}\n{}", server.output());
+        let output = server.output();
+        assert!(
+            output.contains(extraction),
+            "{boot}: {extraction}:\n{output}"
+        );
+        assert!(
+            output.contains("plugin host stands in for the Start plugin package"),
+            "{boot}: the boot said so:\n{output}"
+        );
+        assert!(
+            !output.contains(PACKAGE_RUNS),
+            "{boot}: the host left the package's plugins to run:\n{output}"
+        );
+        drop(server);
+        views.push(take_config_view(&root));
+    }
+    let (first, cached) = (&views[0], &views[1]);
+    // The Start values are there, and not twice.
+    assert_eq!(cached["appType"], "custom");
+    assert_eq!(
+        cached["environments"]["client"]["define"]["import.meta.env.TSS_DEV_SERVER"],
+        "\"true\""
+    );
+    assert_eq!(
+        cached["environments"]["ssr"]["resolve"]["noExternal"][0],
+        "@tanstack/start**"
+    );
+    assert_eq!(
+        cached["environments"]["client"]["build"]["outDir"],
+        "dist/client"
+    );
+    assert_eq!(
+        first, cached,
+        "the view of the resolved config on the cached boot differs from the first boot's"
+    );
+    if let Some(vite) = vite_config_view(&root) {
+        assert_eq!(
+            cached, &vite,
+            "the view of the resolved config on the cached boot differs from Vite's own"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

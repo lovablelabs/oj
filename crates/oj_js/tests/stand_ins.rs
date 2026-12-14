@@ -3,8 +3,9 @@
 
 //! The Start plugin stand-in: while an engine's switch is on, an import of
 //! `@tanstack/<framework>-start/plugin/vite` gets oj's module (Start's
-//! plugins by name, enforce, apply and environment, no hooks) and the
-//! package's own code never runs; off, the package's module runs as
+//! plugins by name, enforce, apply and environment, with the config hooks
+//! that shape the resolved config and no other) and the package's own
+//! code never runs; off, the package's module runs as
 //! installed. The switch reaches an engine after its spawn, as a plugin
 //! host's does. The stand-in's list is the package's: checked against the
 //! installed one when the config package fixture
@@ -256,8 +257,10 @@ const STAND_IN: &[Listed] = &[
 ];
 
 /// The stand-in's list, plugin by plugin against [`STAND_IN`], with no hook
-/// on any of them but the load-env plugin's configResolved (the package's
-/// one line, which the app's plugins on the host count on).
+/// on any of them but the ones the app's plugins on the host count on: the
+/// two config plugins' `config` and `configEnvironment`, which shape the
+/// resolved config they read, and the load-env plugin's configResolved
+/// (the package's one line that fills `process.env`).
 fn assert_stand_in_list(list: &serde_json::Value) {
     let list = list.as_array().unwrap();
     let names: Vec<&str> = list.iter().map(|p| p["name"].as_str().unwrap()).collect();
@@ -275,10 +278,11 @@ fn assert_stand_in_list(list: &serde_json::Value) {
             assert_eq!(p["client"], serde_json::json!(client), "{name} in client");
             assert_eq!(p["ssr"], serde_json::json!(ssr), "{name} in ssr");
         }
-        let hooks: &[&str] = if *name == "tanstack-start-core:load-env" {
-            &["configResolved"]
-        } else {
-            &[]
+        let hooks: &[&str] = match *name {
+            "tanstack-react-start:config" => &["configEnvironment"],
+            "tanstack-start-core:config" => &["config"],
+            "tanstack-start-core:load-env" => &["configResolved"],
+            _ => &[],
         };
         assert_eq!(p["hooks"], serde_json::json!(hooks), "the hooks of {name}");
     }
@@ -297,7 +301,8 @@ async fn the_switch_on_at_spawn_serves_the_stand_in() {
 /// The stand-in against the installed package: the same plugins in the same
 /// order, each with the package's enforce, apply and applyToEnvironment (its
 /// verdict too, where the package's hook answers without its config). The
-/// package's plugins have hooks; the stand-in's have none but load-env's.
+/// package's plugins have hooks; the stand-in's have none but the config
+/// plugins' and load-env's, each a hook the package's plugin has.
 #[tokio::test]
 async fn the_stand_in_lists_what_the_installed_package_lists() {
     let Some(node_modules) = fixture_node_modules() else {
@@ -337,10 +342,17 @@ async fn the_stand_in_lists_what_the_installed_package_lists() {
                 );
             }
         }
+        let hooks = theirs["hooks"].as_array().unwrap();
         assert!(
-            !theirs["hooks"].as_array().unwrap().is_empty(),
+            !hooks.is_empty(),
             "the package's {name} has hooks the stand-in leaves out"
         );
+        for hook in ours["hooks"].as_array().unwrap() {
+            assert!(
+                hooks.contains(hook),
+                "the package's {name} has the hook {hook}"
+            );
+        }
     }
 }
 

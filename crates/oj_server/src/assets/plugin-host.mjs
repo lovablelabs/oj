@@ -2093,13 +2093,26 @@ async function standInForStartPackage(run) {
   }
   if (!ours?.length) return decline("the stand-in for the Start plugin package did not load");
   // The stand-in's shape, and not the package's own module: name, enforce,
-  // apply and applyToEnvironment, plus the load-env plugin's one hook.
+  // apply and applyToEnvironment, plus the hooks the stand-in keeps: the two
+  // config plugins' config and configEnvironment, the load-env plugin's
+  // configResolved.
   const own = new Set(["name", "enforce", "apply", "applyToEnvironment"]);
-  const standIn = (p) =>
-    Object.keys(p).every((key) => own.has(key) || (key === "configResolved" && p.name === START_LOAD_ENV));
+  const kept = {
+    [START_CORE_CONFIG]: ["config"],
+    [`tanstack-${framework}-start:config`]: ["config", "configEnvironment"],
+    [START_LOAD_ENV]: ["configResolved"],
+  };
+  const standIn = (p) => Object.keys(p).every((key) => own.has(key) || kept[p.name]?.includes(key));
   const theirs = all.slice(first, first + ours.length);
   const same = theirs.length === ours.length && ours.every((p, i) => p?.name === theirs[i]?.name && standIn(p));
   if (!same) return decline("the Start plugin package's list is not the stand-in's");
+  // The run's config was resolved with the package's config hooks, whose
+  // answers are in it (and in the run's records): the stand-in's own, for
+  // a host that resolves the config itself, would answer over them again.
+  for (const p of ours) {
+    delete p.config;
+    delete p.configEnvironment;
+  }
   const stubs = new Map(theirs.map((p, i) => [p, ours[i]]));
   // Each instance where it sits, the config's nested arrays walked (a
   // promise among the entries holds its own, out of reach: nothing is

@@ -16,7 +16,10 @@ const START_FRAMEWORKS: &[&str] = &["react", "solid"];
 /// The `@tanstack/start-plugin-core` versions whose `tanStackStartVite`
 /// list the Start plugin stand-in's is, as (major, minor, patch): every
 /// published 1.171.34 to 1.172.0 lists the same plugins in the same order
-/// (checked over the published packages), 1.173 adds one
+/// and their config plugins' config hooks return the same for a dev server
+/// (checked over the published packages; 1.171.51 drops the `rollupOptions`
+/// duplicate of each environment's `rolldownOptions`, which Vite 8 resolves
+/// alike), 1.173 adds one
 /// (`tanstack-start-core:test-run-router-entry`) and nests two, and 1.169
 /// names the entry plugin differently and has a dev-server plugin more.
 /// The owner switches the stand-in on for a plugin core in this range
@@ -41,9 +44,12 @@ pub struct StandIns {
 impl StandIns {
     /// Whether `@tanstack/<framework>-start/plugin/vite` is stood in for
     /// (stand_ins/tanstack-start-plugin.js): Start's Vite plugins by name,
-    /// enforce, apply and environment, with no hooks but the load-env
-    /// plugin's configResolved, for a dev server's plugin host that runs
-    /// none of the others. The list is the one the plugin cores of
+    /// enforce, apply and environment, with no hooks but the ones the
+    /// app's own plugins on the host read the effects of (the two config
+    /// plugins' config hooks, which shape the resolved config as the
+    /// package's do, and the load-env plugin's configResolved), for a dev
+    /// server's plugin host that runs none of the others. The list is the
+    /// one the plugin cores of
     /// `START_PLUGIN_CORE_VERSIONS` return; the owner switches it on for
     /// an installed plugin core in that range
     /// ([`Self::covers_start_plugin_core`]) and no other.
