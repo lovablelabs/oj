@@ -1527,9 +1527,9 @@ mod tests {
     use super::{
         applies, devtools_client_package, devtools_dependency, escape_glob_path, is_sandbox,
         plugin_count, read_config, supabase_ssr_define, LeavesOut, Packages, CONFIG_PACKAGE,
-        CONFIG_PACKAGE_VERSIONS, DEVTOOLS_VITE, PACKAGE_OPTIMIZE_INCLUDE, PLUGIN_REACT,
-        REACT_START, ROUTER_GENERATOR, ROUTER_PLUGIN, START_DEDUPE, START_PLUGIN_CORE,
-        TAILWIND_VITE, TSCONFIG_PATHS, VITE,
+        CONFIG_PACKAGE_VERSIONS, DEVTOOLS_VITE, PACKAGE_OPTIMIZE_INCLUDE, PLAIN_ROUTER_PLUGIN,
+        PLUGIN_REACT, REACT_START, ROUTER_GENERATOR, ROUTER_PLUGIN, START_DEDUPE,
+        START_PLUGIN_CORE, TAILWIND_VITE, TSCONFIG_PATHS, VITE,
     };
     use crate::plugins::static_config::read_static;
     use std::path::{Path, PathBuf};
@@ -1583,6 +1583,20 @@ mod tests {
 
     fn read(config: &str) -> Option<Option<String>> {
         read_config(config, Path::new("/app/vite.config.ts")).map(|c| c.server_entry)
+    }
+
+    // A config the Rust readers accept boots with no plugin host, where oj's
+    // splitter runs with no gate to send the routes to Start's: every
+    // router-plugin the readers pin must be one the splitter's port follows
+    // (`route_split_gate::NATIVE_ROUTE_SPLIT_MINORS`).
+    #[test]
+    fn the_pinned_router_plugins_are_inside_the_split_gate() {
+        for version in PLAIN_ROUTER_PLUGIN.iter().chain([&ROUTER_PLUGIN]) {
+            assert!(
+                super::super::route_split_gate::native_route_split_version(version),
+                "the readers pin @tanstack/router-plugin {version}, outside the splitter's gate"
+            );
+        }
     }
 
     #[test]

@@ -122,15 +122,17 @@ impl RouteFiles {
 /// `importRoutesUsingAbsolutePaths`), as written, made absolute, with no
 /// `..` or `.` left in them (a tree outside the routes directory imports
 /// `./../routes/x`; the bundler's ids carry none), so a route file's id
-/// matches by its stem or, under a config that keeps extensions, by its
-/// name. What looks like an extension is not stripped: `./routes/docs.js`
-/// is docs.js.tsx's stem, not docs.tsx's. A package import is no route.
+/// matches by the import the generator writes for it (`RouteFiles::contains`).
+/// What looks like an extension is not stripped: `./routes/docs.js` is
+/// docs.js.tsx's stem, not docs.tsx's. A package import is no route, nor a
+/// type import (the footer's `import type { getRouter }`): a route is a
+/// value the tree imports.
 fn route_tree_imports(tree: &Path, text: &str) -> HashSet<PathBuf> {
     let dir = tree.parent().unwrap_or(tree);
     text.lines()
         .filter_map(|line| {
             let line = line.trim();
-            if !line.starts_with("import ") {
+            if !line.starts_with("import ") || line.starts_with("import type ") {
                 return None;
             }
             let (_, rest) = line.rsplit_once(" from ")?;
@@ -285,6 +287,7 @@ mod tests {
             "import { Route as rootRouteImport } from './routes/__root'",
             "import { Route as ApiHookRouteImport } from './routes/api/public/hook'",
             "import { Route as ConsentRouteImport } from './routes/[.]well-known.consent'",
+            // The footer's type import is no route.
             "import type { getRouter } from './router.tsx'",
             // importRoutesUsingAbsolutePaths, and a tree outside the routes
             // directory (`./../`): what the bundler ids are, nothing more.
@@ -304,7 +307,6 @@ mod tests {
             "/app/src/routes/__root",
             "/app/src/routes/api/public/hook",
             "/app/src/routes/[.]well-known.consent",
-            "/app/src/router.tsx",
             "/app/src/routes/abs",
             "/app/src/routes/up",
             "/app/src/routes/dot",
@@ -313,7 +315,11 @@ mod tests {
         ] {
             assert!(files.contains(Path::new(want)), "{want}: {files:?}");
         }
-        assert_eq!(files.len(), 9, "{files:?}");
+        assert!(
+            !files.contains(Path::new("/app/src/router.tsx")),
+            "{files:?}"
+        );
+        assert_eq!(files.len(), 8, "{files:?}");
     }
 
     // A route file is one the tree on disk imports, re-read when the tree
