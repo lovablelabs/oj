@@ -23,10 +23,12 @@ use std::collections::{HashMap, HashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, BindingPattern, BindingProperty, Class, Declaration, ExportDefaultDeclarationKind,
-    Expression, Function, IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier,
-    ModuleExportName, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey,
-    PropertyKind, Statement, VariableDeclaration, VariableDeclarator,
+    Argument, ArrayAssignmentTarget, AssignmentExpression, AssignmentTarget,
+    AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingPattern, BindingProperty, Class,
+    Declaration, ExportDefaultDeclarationKind, Expression, Function, IdentifierReference,
+    ImportDeclaration, ImportDeclarationSpecifier, ModuleExportName, ObjectAssignmentTarget,
+    ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey, PropertyKind,
+    Statement, VariableDeclaration, VariableDeclarator,
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
@@ -605,37 +607,54 @@ pub fn compile_reference(
         // react-refresh-route-components: an inline component of a kept
         // option is hoisted under a stable name, a lowercase local one
         // renamed, so refresh sees components.
-        for prop in object_properties(options) {
-            let Some(key) = prop_key(prop) else { continue };
-            if !STABLE_ROUTE_OPTION_KEYS.contains(&key) || deleted.contains(key) || splits(prop) {
+        // The renames first, every hoist after them: a hoisted function's
+        // text is rendered with the renames inside it (`pendingComponent:
+        // pending, shellComponent: () => pending()` hoists a call of
+        // TSRPendingComponent), as Babel's `scope.rename` had changed the
+        // tree the hoist copies.
+        let stable_props = || {
+            object_properties(options).filter(|prop| {
+                prop_key(prop).is_some_and(|key| {
+                    STABLE_ROUTE_OPTION_KEYS.contains(&key)
+                        && !deleted.contains(key)
+                        && !splits(prop)
+                })
+            })
+        };
+        let stable_name = |prop: &ObjectProperty<'_>| {
+            let key = prop_key(prop).unwrap_or_default();
+            format!("TSR{}{}", key[..1].to_uppercase(), &key[1..])
+        };
+        for prop in stable_props() {
+            let Expression::Identifier(id) = &prop.value else {
+                continue;
+            };
+            let name = id.name.as_str();
+            if name.starts_with(|c: char| c.is_ascii_uppercase()) {
                 continue;
             }
-            let stable = format!("TSR{}{}", key[..1].to_uppercase(), &key[1..]);
-            match &prop.value {
-                Expression::Identifier(id) => {
-                    let name = id.name.as_str();
-                    if name.starts_with(|c: char| c.is_ascii_uppercase()) {
-                        continue;
-                    }
-                    if !bindings.is_local_declaration(name) {
-                        continue;
-                    }
-                    let to = unique.take(&stable);
-                    rename(&program, code, name, &to, edits);
-                    renamed.borrow_mut().push(name.to_string());
-                    *modified = true;
-                }
-                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
-                    let to = unique.take(&stable);
-                    before.push(format!(
-                        "const {to} = {};",
-                        code_of(code, prop.value.span())
-                    ));
-                    edits.replace_value(code, prop, &to);
-                    *modified = true;
-                }
-                _ => {}
+            if !bindings.is_local_declaration(name) {
+                continue;
             }
+            let to = unique.take(&stable_name(prop));
+            rename(&program, code, name, &to, edits);
+            renamed.borrow_mut().push(name.to_string());
+            *modified = true;
+        }
+        for prop in stable_props() {
+            if !matches!(
+                &prop.value,
+                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+            ) {
+                continue;
+            }
+            let to = unique.take(&stable_name(prop));
+            before.push(format!(
+                "const {to} = {};",
+                edits.rendered(code, prop.value.span())
+            ));
+            edits.replace_value(code, prop, &to);
+            *modified = true;
         }
         let route_id = match hmr.route_id {
             Some("/__root") => Some("__root__"),
@@ -1874,7 +1893,10 @@ impl RouteCalls {
 }
 
 /// Every identifier reference of the module, with the module-level symbol
-/// it resolves to.
+/// it resolves to. What an assignment writes (`x = 1`, `x += 1`,
+/// `[x] = xs`, `({ x } = o)`) is no reference, as Babel's `isReferenced`
+/// has it: a name a group only assigns is not that group's, so it is not
+/// shared on its account (an update, `x++`, reads it).
 struct References<'a> {
     /// (span, the module-level name it reads), in source order.
     refs: Vec<(Span, Option<&'a str>)>,
@@ -1885,19 +1907,30 @@ impl<'a> References<'a> {
         let semantic = SemanticBuilder::new().build(program).semantic;
         let scoping = semantic.scoping();
         let root = scoping.root_scope_id();
-        struct Spans(Vec<(Span, Option<oxc_syntax::reference::ReferenceId>)>);
+        #[derive(Default)]
+        struct Spans {
+            refs: Vec<(Span, Option<oxc_syntax::reference::ReferenceId>)>,
+            /// The starts of the identifiers an assignment writes.
+            targets: HashSet<u32>,
+        }
         impl<'a> Visit<'a> for Spans {
             fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
-                self.0.push((it.span, it.reference_id.get()));
+                self.refs.push((it.span, it.reference_id.get()));
+            }
+            fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+                assignment_targets(&it.left, &mut self.targets);
+                walk::walk_assignment_expression(self, it);
             }
         }
-        let mut spans = Spans(Vec::new());
+        let mut spans = Spans::default();
         spans.visit_program(program);
+        let targets = spans.targets;
         let mut refs: Vec<(Span, Option<&'a str>)> = spans
-            .0
+            .refs
             .into_iter()
             .map(|(span, rid)| {
                 let name = rid
+                    .filter(|_| !targets.contains(&span.start))
                     .and_then(|rid| scoping.get_reference(rid).symbol_id())
                     .filter(|&s| scoping.symbol_scope_id(s) == root)
                     .map(|_| code_of(code, span));
@@ -1924,6 +1957,62 @@ impl<'a> References<'a> {
             }
         }
         out
+    }
+}
+
+/// The identifiers `target` assigns to, through array and object patterns
+/// and defaults; a member expression's object is read, not assigned.
+fn assignment_targets(target: &AssignmentTarget<'_>, out: &mut HashSet<u32>) {
+    match target {
+        AssignmentTarget::AssignmentTargetIdentifier(id) => {
+            out.insert(id.span.start);
+        }
+        AssignmentTarget::ArrayAssignmentTarget(array) => array_assignment_targets(array, out),
+        AssignmentTarget::ObjectAssignmentTarget(object) => object_assignment_targets(object, out),
+        _ => {}
+    }
+}
+
+fn array_assignment_targets(array: &ArrayAssignmentTarget<'_>, out: &mut HashSet<u32>) {
+    for element in array.elements.iter().flatten() {
+        maybe_default_targets(element, out);
+    }
+    if let Some(rest) = &array.rest {
+        assignment_targets(&rest.target, out);
+    }
+}
+
+fn object_assignment_targets(object: &ObjectAssignmentTarget<'_>, out: &mut HashSet<u32>) {
+    for property in &object.properties {
+        match property {
+            AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                out.insert(p.binding.span.start);
+            }
+            AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                maybe_default_targets(&p.binding, out);
+            }
+        }
+    }
+    if let Some(rest) = &object.rest {
+        assignment_targets(&rest.target, out);
+    }
+}
+
+fn maybe_default_targets(element: &AssignmentTargetMaybeDefault<'_>, out: &mut HashSet<u32>) {
+    match element {
+        AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+            assignment_targets(&d.binding, out)
+        }
+        AssignmentTargetMaybeDefault::AssignmentTargetIdentifier(id) => {
+            out.insert(id.span.start);
+        }
+        AssignmentTargetMaybeDefault::ArrayAssignmentTarget(array) => {
+            array_assignment_targets(array, out)
+        }
+        AssignmentTargetMaybeDefault::ObjectAssignmentTarget(object) => {
+            object_assignment_targets(object, out)
+        }
+        _ => {}
     }
 }
 
@@ -2366,6 +2455,30 @@ impl Edits {
     }
 
     /// A property's value becomes `text` (`key: text` for a shorthand).
+    /// `span` of `code` with the replacements recorded inside it so far
+    /// applied (the renames of a function a hoist copies out).
+    fn rendered(&self, code: &str, span: Span) -> String {
+        let (start, end) = (span.start as usize, span.end as usize);
+        let mut inner: Vec<&Edit> = self
+            .list
+            .iter()
+            .filter(|e| e.start >= start && e.end <= end && e.start < e.end)
+            .collect();
+        inner.sort_by_key(|e| (e.start, std::cmp::Reverse(e.end)));
+        let mut out = String::new();
+        let mut at = start;
+        for e in inner {
+            if e.start < at {
+                continue;
+            }
+            out.push_str(&code[at..e.start]);
+            out.push_str(&e.text);
+            at = e.end;
+        }
+        out.push_str(&code[at..end]);
+        out
+    }
+
     fn replace_value(&mut self, code: &str, prop: &ObjectProperty<'_>, text: &str) {
         if prop.shorthand {
             let key = code_of(code, prop.key.span());
@@ -3053,6 +3166,101 @@ export const Route = createFileRoute('/x')({
     // compiler: `const TSRPendingComponent = ...; export { TSRPendingComponent
     // as pending };`, every name of a destructuring in the list, `as default`
     // for a default-exported function.
+    // compiler-helpers' `collectIdentifiersFromNode` takes a name only where
+    // Babel's `isReferenced` holds, so what a group assigns and never reads
+    // is not its reference: a `let` the loader reads and the component only
+    // writes is not shared (the reference keeps it in the file, the split
+    // component gets its own copy), where a shared copy would be assigned
+    // through an import, which no bundler takes. An update (`x++`) and a
+    // member assignment's object read the name.
+    #[test]
+    fn what_a_group_only_assigns_is_not_its_reference() {
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+let last: string | undefined
+let pair: [number, number] = [0, 0]
+let bag: { n: number } = { n: 0 }
+export const Route = createFileRoute('/a')({
+  loader: () => { if (last !== 'x') { last = 'x' } return last },
+  component: Comp,
+})
+function Comp() {
+  last = 'y'
+  last += '!'
+  ;[pair[0]] = [1]
+  ;({ n: bag.n } = { n: 2 })
+  return <div>{String(1)}</div>
+}
+"#;
+        let groupings = default_groupings();
+        assert_eq!(
+            compute_shared_bindings(code, "route.tsx", &groupings),
+            Vec::<String>::new(),
+            "no group reads a name another group reads"
+        );
+        let out = reference(code, false).unwrap();
+        parses(&out);
+        assert!(out.contains("\nlet last: string | undefined\n"), "{out}");
+        assert!(!out.contains("tsr-shared"), "{out}");
+
+        let code = r#"import { createFileRoute } from '@tanstack/react-router'
+let hits = 0
+let box = { n: 0 }
+export const Route = createFileRoute('/a')({
+  loader: () => hits + box.n,
+  component: Comp,
+})
+function Comp() { hits++; box.n = 1; return <div/> }
+"#;
+        let mut shared = compute_shared_bindings(code, "route.tsx", &groupings);
+        shared.sort();
+        assert_eq!(
+            shared,
+            ["box", "hits"],
+            "an update and a member assignment read the name"
+        );
+    }
+
+    // react-refresh-route-components renames a lowercase local, then hoists
+    // the inline functions: a hoisted function that calls the renamed one
+    // calls it by its new name, whichever option comes first.
+    #[test]
+    fn a_hoisted_function_carries_the_renames_inside_it() {
+        for code in [
+            r#"import { createFileRoute } from '@tanstack/react-router'
+
+const pending = () => <p>wait</p>
+
+export const Route = createFileRoute('/x')({
+  pendingComponent: pending,
+  shellComponent: () => <div>{pending()}</div>,
+  loader: () => 1,
+})
+"#,
+            r#"import { createFileRoute } from '@tanstack/react-router'
+
+const pending = () => <p>wait</p>
+
+export const Route = createFileRoute('/x')({
+  shellComponent: () => <div>{pending()}</div>,
+  pendingComponent: pending,
+  loader: () => 1,
+})
+"#,
+        ] {
+            let out = reference(code, true).unwrap();
+            parses(&out);
+            assert!(
+                out.contains("const TSRShellComponent = () => <div>{TSRPendingComponent()}</div>;"),
+                "{out}"
+            );
+            assert!(
+                out.contains("const TSRPendingComponent = () => <p>wait</p>"),
+                "{out}"
+            );
+            assert!(!out.contains("pending()"), "{out}");
+        }
+    }
+
     #[test]
     fn an_exported_declaration_renamed_is_split_off_its_export() {
         let code = r#"import { createFileRoute } from '@tanstack/react-router'
