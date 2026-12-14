@@ -408,6 +408,71 @@ async fn the_plugins_paths_order_holds_with_no_plugin_host() {
     }
 }
 
+// Vite's reloadOnTsconfigChange: a `tsconfig.json` edit invalidates every
+// environment's module graph, so a module whose file did not change
+// resolves its imports again under the new `paths`. The server render and
+// the client bundle follow a new `@/*` target with the importer untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tsconfig_paths_edit_reaches_the_render_without_touching_the_importer() {
+    let Some(app) = paths_plugin_app(
+        "paths-plugin-tsconfig-edit",
+        "{ importProtection: { behavior: \"error\" } }",
+    ) else {
+        return;
+    };
+    let root = &app.0;
+    std::fs::create_dir_all(root.join("src/alt")).unwrap();
+    std::fs::write(
+        root.join("src/alt/x.ts"),
+        "export const x = \"alt-star\";\n",
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(root.join(".oj-cache"));
+    let dev = Server::oj_dev_with_args(root, &["--config", "vite.plugin.config.ts"], &[]);
+    let (status, html) = dev.request("GET", "/", &[]);
+    assert_eq!(
+        (status, server_who(&html).as_deref()),
+        (200, Some("star")),
+        "the server render before the edit\n{}",
+        dev.output()
+    );
+    std::fs::write(
+        root.join("tsconfig.json"),
+        concat!(
+            r#"{ "compilerOptions": { "jsx": "react-jsx", "module": "ESNext", "#,
+            r#""moduleResolution": "Bundler", "target": "ES2022", "strict": true, "#,
+            r#""skipLibCheck": true, "#,
+            r#""paths": { "@/x": ["./src/a.ts"], "@/*": ["./src/alt/*"] } } }"#
+        ),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut who = None;
+    while Instant::now() < deadline {
+        let (_, html) = dev.request("GET", "/", &[]);
+        who = server_who(&html);
+        if who.as_deref() == Some("alt-star") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert_eq!(
+        who.as_deref(),
+        Some("alt-star"),
+        "the server render after the tsconfig edit, importer untouched\n{}",
+        dev.output()
+    );
+    if !browser::skip() {
+        let (who, errors) = hydrated_who(&dev.url("")).await;
+        assert_eq!(who, "alt-star", "the hydrated page after the tsconfig edit");
+        assert_eq!(
+            errors,
+            Vec::<String>::new(),
+            "page errors after the tsconfig edit"
+        );
+    }
+}
+
 /// The watcher events a plugin's listener heard, `event file-name` per line,
 /// for the files named `note*`.
 fn heard(log: &Path) -> Vec<String> {

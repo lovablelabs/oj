@@ -82,6 +82,12 @@ pub(crate) fn mtime_of(id: &str) -> Option<SystemTime> {
     std::fs::metadata(clean).and_then(|m| m.modified()).ok()
 }
 
+/// A file named `tsconfig.json`: the one Vite's `reloadOnTsconfigChange`
+/// takes (a `tsconfig.app.json` or an `extends` base reloads nothing).
+fn is_tsconfig_json(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "tsconfig.json")
+}
+
 /// The shared version-graph: module versions, importer edges and mtimes behind
 /// one lock, used by both module hosts (SSR and Start).
 #[derive(Default)]
@@ -155,6 +161,10 @@ impl VersionGraph {
     /// recorded file of `changed` is dropped whether or not its own bytes
     /// moved: a module whose `import.meta.glob` gained or lost a member is
     /// changed with its file untouched, and the batch names it for that.
+    /// A batch naming a `tsconfig.json` drops every record: Vite's
+    /// `reloadOnTsconfigChange` invalidates each environment's whole module
+    /// graph on one, as its `paths` may send an untouched module's imports
+    /// to other files.
     pub(crate) fn invalidate_for(&self, changed: &[PathBuf]) -> (usize, bool) {
         let spelled: HashSet<PathBuf> = changed
             .iter()
@@ -194,9 +204,10 @@ impl VersionGraph {
             named.contains(file)
                 || std::fs::canonicalize(file).is_ok_and(|real| named.contains(&real))
         };
+        let every = named.iter().any(|p| is_tsconfig_json(p));
         let seeds: Vec<String> = recorded
             .into_iter()
-            .filter(|(id, mtime)| mtime_of(id) != *mtime || is_named(id))
+            .filter(|(id, mtime)| every || mtime_of(id) != *mtime || is_named(id))
             .map(|(id, _)| id)
             .collect();
         let mut stack = seeds.clone();
@@ -757,6 +768,43 @@ mod tests {
             graph.invalidate_for(&[dir.join("never-loaded.md")]),
             (0, false),
             "a file no record stands for drops nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Vite's reloadOnTsconfigChange: a batch with a `tsconfig.json` drops
+    // every record, its file moved or not, so each module's imports resolve
+    // again under the new `paths`; the batch is no hit of its own (the
+    // tsconfig is no module), and a `tsconfig.app.json` is no such batch.
+    #[test]
+    fn a_tsconfig_in_the_batch_drops_every_record() {
+        let dir = std::env::temp_dir().join(format!("oj-vgraph-tsconfig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (page, lib) = (dir.join("page.tsx"), dir.join("lib.ts"));
+        for f in [&page, &lib] {
+            std::fs::write(f, "1").unwrap();
+        }
+        let graph = VersionGraph::default();
+        for f in [&page, &lib] {
+            let id = f.to_string_lossy().into_owned();
+            let _ = graph.edge_specifier(&id, "entry".into());
+            graph.record_loaded(&id);
+        }
+        assert_eq!(
+            graph.invalidate_for(&[dir.join("tsconfig.app.json")]),
+            (0, false),
+            "only a tsconfig.json reloads, as in Vite"
+        );
+        let before = graph.version_of(&page.to_string_lossy());
+        assert_eq!(
+            graph.invalidate_for(&[dir.join("tsconfig.json")]),
+            (2, false),
+            "every record goes, no file of the batch among them"
+        );
+        assert!(
+            graph.version_of(&page.to_string_lossy()) > before,
+            "the next specifier is new"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

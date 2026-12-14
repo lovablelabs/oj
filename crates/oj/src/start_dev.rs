@@ -2198,7 +2198,11 @@ async fn rebundle_worker(
         // acts on files its module graphs know). Regen checks still run below
         // either way: a server fn can live in a file the client never
         // imports, since the resolver scans all of src.
-        let needs_bundle = run.force || client_bundle_affected(&state, &paths);
+        // A `tsconfig.json` too: its `paths` may send the bundle's imports to
+        // other files (Vite's reloadOnTsconfigChange drops every module graph).
+        let needs_bundle = run.force
+            || client_bundle_affected(&state, &paths)
+            || paths.iter().any(|p| is_tsconfig_json(p));
         let inputs = client_inputs(&state, &paths);
         let pages_run_bundle = state.pages_run_bundle();
         let no_invalidates_sent = run.invalidates.is_empty();
@@ -4215,7 +4219,7 @@ fn server_fn_inputs_changed(root: &Path, cache: &Path, changed: &[PathBuf]) -> b
 /// A file Vite's `reloadOnTsconfigChange` reloads the page for: one named
 /// `tsconfig.json`, in whatever directory, and no other (a
 /// `tsconfig.app.json`, a `jsconfig.json`, a file a tsconfig extends).
-fn is_tsconfig_json(path: &Path) -> bool {
+pub(crate) fn is_tsconfig_json(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == "tsconfig.json")
 }
 

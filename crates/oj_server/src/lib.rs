@@ -1685,10 +1685,11 @@ pub fn tsconfig_projects(config: &oj_config::OjConfig) -> Option<Vec<PathBuf>> {
 /// One line per config file oj standing in for vite-tsconfig-paths dropped,
 /// in the plugin's words (it logs a tsconfig tsconfck cannot parse and goes
 /// on without it). Nothing where no stand-in runs. Called where the
-/// stand-in reads the files: at the resolver's construction and after a
-/// config change drops what it read.
+/// stand-in reads the files: at each resolver's construction and after a
+/// config change drops what it read; the resolvers of a root share one
+/// discovery, and each of its failures is printed once.
 pub fn report_tsconfig_errors(resolver: &OjResolver) {
-    for error in resolver.tsconfig_errors() {
+    for error in resolver.unreported_tsconfig_errors() {
         eprintln!(
             "[tsconfig-paths] An error occurred while parsing \"{}\": {}",
             error.file.display(),

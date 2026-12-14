@@ -227,6 +227,18 @@ impl OjResolver {
         self.stand_in.errors(&self.no_paths)
     }
 
+    /// [`Self::tsconfig_errors`] for the line the dev server prints: each
+    /// failure once per discovery, whichever resolver of the root asks first
+    /// (several are built per server, each reporting after its construction;
+    /// the plugin logs a parse failure once), and again once a config change
+    /// drops the discovery. Empty where no stand-in runs.
+    pub fn unreported_tsconfig_errors(&self) -> Vec<TsconfigError> {
+        if !self.stands_in() {
+            return Vec::new();
+        }
+        self.stand_in.unreported_errors(&self.no_paths)
+    }
+
     /// The first `resolve.alias` entry's rewrite of `specifier`, in the
     /// written order. A find takes the whole specifier or a prefix up to a
     /// `/`, as Vite's alias plugin matches (`matches` in @rollup/plugin-alias).
@@ -2292,6 +2304,113 @@ mod tests {
         let errors = listed.tsconfig_errors();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].file, root.join("tsconfig.node.json"));
+    }
+
+    // The line the dev server prints names a dropped config once per
+    // discovery, whichever resolver of the root asks first (each reports
+    // after its construction), and again once a config change drops the
+    // discovery; the list itself stays readable.
+    #[test]
+    fn a_dropped_config_is_reported_once_per_discovery() {
+        let (_tmp, root) = tree(&[
+            ("package.json", "{}"),
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }"#,
+            ),
+            ("bad/tsconfig.json", "{ not json"),
+            ("src/m.ts", ""),
+        ]);
+        let one = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        let other = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        let reported = one.unreported_tsconfig_errors();
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert_eq!(reported[0].file, root.join("bad/tsconfig.json"));
+        assert!(
+            other.unreported_tsconfig_errors().is_empty(),
+            "the other resolver of the root shares the discovery, reported once"
+        );
+        assert!(one.unreported_tsconfig_errors().is_empty());
+        assert_eq!(one.tsconfig_errors().len(), 1, "the list itself stays");
+        assert!(one.clear_cache_for([root.join("bad/tsconfig.json").as_path()]));
+        assert_eq!(
+            other.unreported_tsconfig_errors().len(),
+            1,
+            "due again once a change drops the discovery"
+        );
+        assert!(
+            moded(&root, TsconfigPaths::Plugin, &[])
+                .unreported_tsconfig_errors()
+                .is_empty(),
+            "no stand-in, nothing to report"
+        );
+    }
+
+    // A config found as a project and reached as another's reference files
+    // its own references whichever came first: with the plugin, what gets
+    // filed depends on which parse finishes first. A config whose own
+    // reference is missing is no project of its own but still one as a
+    // reference, as tsconfck parses a reference as far as its `extends`.
+    #[test]
+    fn a_discovered_config_files_its_references_whatever_the_order() {
+        let (_tmp, root) = tree(&[
+            ("package.json", "{}"),
+            (
+                "tsconfig.json",
+                concat!(
+                    r#"{ "files": [], "references": "#,
+                    r#"[{ "path": "./packages/a" }, { "path": "./packages/b" }] }"#
+                ),
+            ),
+            (
+                "packages/a/tsconfig.json",
+                r#"{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }"#,
+            ),
+            (
+                "packages/a/tsconfig.app.json",
+                concat!(
+                    r#"{ "include": ["src"], "#,
+                    r#""compilerOptions": { "paths": { "@a/*": ["./src/*"] } } }"#
+                ),
+            ),
+            ("packages/a/src/m.ts", ""),
+            ("packages/a/src/x.ts", ""),
+            (
+                "packages/b/tsconfig.json",
+                concat!(
+                    r#"{ "references": [{ "path": "./missing.json" }], "#,
+                    r#""compilerOptions": { "paths": { "@b/*": ["./src/*"] } } }"#
+                ),
+            ),
+            ("packages/b/src/m.ts", ""),
+            ("packages/b/src/x.ts", ""),
+        ]);
+        let a = root.join("packages/a/src/m.ts");
+        let b = root.join("packages/b/src/m.ts");
+        for projects in [
+            ["./tsconfig.json", "./packages/a", "./packages/b"],
+            ["./packages/b", "./packages/a", "./tsconfig.json"],
+        ] {
+            let stand_in = stand_in_with_projects(&root, &projects);
+            assert_eq!(
+                stand_in.resolve_from(&a, "@a/x").unwrap(),
+                root.join("packages/a/src/x.ts"),
+                "a's own reference, listed {projects:?}"
+            );
+            assert_eq!(
+                stand_in.resolve_from(&b, "@b/x").unwrap(),
+                root.join("packages/b/src/x.ts"),
+                "b as the root's reference, listed {projects:?}"
+            );
+            let errors = stand_in.tsconfig_errors();
+            assert_eq!(errors.len(), 1, "b's own parse fails once: {errors:?}");
+            assert_eq!(errors[0].file, root.join("packages/b/tsconfig.json"));
+        }
+        let discovered = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        assert_eq!(
+            discovered.resolve_from(&a, "@a/x").unwrap(),
+            root.join("packages/a/src/x.ts")
+        );
     }
 
     // Every resolver of a root shares the stand-in's discovery, and a clear
