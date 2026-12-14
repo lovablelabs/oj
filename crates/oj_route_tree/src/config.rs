@@ -234,7 +234,10 @@ impl Config {
             route_file_prefix: take_str(m, "routeFilePrefix")?,
             route_file_ignore_prefix: take_str(m, "routeFileIgnorePrefix")?
                 .unwrap_or_else(|| "-".into()),
-            route_file_ignore_pattern: take_str(m, "routeFileIgnorePattern")?,
+            // The package tests the option for truthiness: an empty pattern
+            // is none (where `new RegExp('')` would match every name).
+            route_file_ignore_pattern: take_str(m, "routeFileIgnorePattern")?
+                .filter(|p| !p.is_empty()),
             routes_directory: paths::resolve(config_directory, &routes_directory),
             generated_route_tree: paths::resolve(config_directory, &generated_route_tree),
             quote_style,
@@ -313,12 +316,36 @@ fn rust_flags(flags: &str) -> Result<String> {
 const JS_SPACE: &str =
     "\\t\\n\\x0B\\x0C\\r \\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF";
 
+/// The escaped letters JS gives a meaning without `u`; any other escaped
+/// letter is the letter itself (`\p` is `p`, `\A` is `A`), where the crate
+/// reads `\p{L}` as a Unicode class and `\A` as an anchor.
+const JS_ESCAPE_LETTERS: &str = "bBdDwWsSfnrtvcxuk";
+
+/// `{n}`, `{n,}` or `{n,m}` at the start of `rest`: the quantifier's text
+/// after the brace. Any other brace is a literal in JS without `u`, where
+/// the crate rejects it.
+fn quantifier(rest: &str) -> Option<&str> {
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let n = digits(rest);
+    if n == 0 {
+        return None;
+    }
+    let mut end = n;
+    if rest[end..].starts_with(',') {
+        end += 1;
+        end += digits(&rest[end..]);
+    }
+    rest[end..].starts_with('}').then(|| &rest[..end + 1])
+}
+
 /// A JS pattern (the generator compiles its patterns without the `u` flag)
 /// as the regex crate reads it: `\d`, `\w` and `\b` are ASCII in JS where
-/// the crate's are Unicode, `\s` is JS's own list, and inside a class `[`
-/// is a literal in JS where the crate opens a nested class. What the crate
-/// cannot say the same way (`\B`, a lookaround, a backreference) comes back
-/// from its parser as unsupported.
+/// the crate's are Unicode, `\s` is JS's own list, an escaped letter with
+/// no JS meaning is the letter, a brace that opens no quantifier is a
+/// literal, `[^]` is any character, and inside a class `[` is a literal in
+/// JS where the crate opens a nested class. What the crate cannot say the
+/// same way (`\B`, the empty class `[]`, a lookaround, a backreference)
+/// comes back as unsupported, from here or from its parser.
 fn translate(pattern: &str) -> Result<String> {
     let mut out = String::with_capacity(pattern.len() + 16);
     let mut chars = pattern.chars();
@@ -332,6 +359,9 @@ fn translate(pattern: &str) -> Result<String> {
                     )));
                 };
                 match (e, in_class) {
+                    (l, _) if l.is_ascii_alphabetic() && !JS_ESCAPE_LETTERS.contains(l) => {
+                        out.push(l);
+                    }
                     ('d', false) => out.push_str("[0-9]"),
                     ('d', true) => out.push_str("0-9"),
                     ('D', _) => out.push_str("[^0-9]"),
@@ -354,9 +384,29 @@ fn translate(pattern: &str) -> Result<String> {
                 }
             }
             '[' if !in_class => {
+                let rest = chars.as_str();
+                if rest.starts_with(']') {
+                    return Err(Error::Unsupported(format!(
+                        "regex {pattern:?} has an empty class, which matches nothing in JS"
+                    )));
+                }
+                if let Some(after) = rest.strip_prefix("^]") {
+                    out.push_str("(?s:.)");
+                    chars = after.chars();
+                    continue;
+                }
                 in_class = true;
                 out.push('[');
             }
+            '{' if !in_class => match quantifier(chars.as_str()) {
+                Some(q) => {
+                    out.push('{');
+                    out.push_str(q);
+                    chars = chars.as_str()[q.len()..].chars();
+                }
+                None => out.push_str("\\{"),
+            },
+            '}' if !in_class => out.push_str("\\}"),
             // Literal in a JS class; a nested class or a set operation here.
             '[' | '&' | '~' if in_class => {
                 out.push('\\');
@@ -472,6 +522,28 @@ mod tests {
             "a lookahead is unsupported"
         );
         assert!(compile(r"a\Bb", "", "test").is_err());
+    }
+
+    /// JS without `u` reads `\p{L}` as the letters `p{L}`, a brace that
+    /// opens no quantifier as a literal, `[^]` as any character and `[]` as
+    /// a class matching nothing; the crate reads each differently.
+    #[test]
+    fn js_identity_escapes_and_bare_braces_and_empty_classes() {
+        assert!(matches(r"\p{L}", "", "p{L}"));
+        assert!(!matches(r"\p{L}", "", "\u{e9}"));
+        assert!(matches(r"\pL", "", "pL"));
+        assert!(
+            matches(r"x\Ay", "", "xAy"),
+            "`\\A` is the letter, no anchor"
+        );
+        assert!(matches(r"a{2}", "", "aa"));
+        assert!(matches(r"a{1,}b{0,1}", "", "aab"));
+        assert!(matches(r"a{,2}", "", "a{,2}"));
+        assert!(matches(r"x}", "", "x}"));
+        assert!(matches(r"[{]", "", "{"));
+        assert!(matches(r"[^]x", "", "\nx"));
+        assert!(!matches(r"[^]x", "", "x"));
+        assert!(compile(r"[]x]", "", "test").is_err());
     }
 
     #[test]

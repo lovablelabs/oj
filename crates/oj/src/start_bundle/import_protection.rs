@@ -117,13 +117,30 @@ impl Plugin for ImportProtectionPlugin {
     }
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
-        Ok(
-            import_protection::load_virtual(args.id).map(|code| HookLoadOutput {
+        if let Some(code) = import_protection::load_virtual(args.id) {
+            return Ok(Some(HookLoadOutput {
                 code: code.into(),
                 module_type: Some(ModuleType::Js),
                 ..Default::default()
-            }),
-        )
+            }));
+        }
+        // The file's text as it is when the bundle loads it, ahead of its
+        // imports' resolution: what a marker import of it is stamped with,
+        // and what a change notification compares the file against. Read
+        // here and not in `transform`, whose code the pre-group transforms
+        // (the source tags, StyleX) have already rewritten.
+        if !args.id.starts_with('\0')
+            && !args.id.starts_with("virtual:")
+            && !rolldown_common::is_lazy_proxy(args.id)
+        {
+            let file = args.id.split(['?', '#']).next().unwrap_or(args.id);
+            if import_protection::is_script(file) {
+                if let Ok(text) = std::fs::read_to_string(file) {
+                    self.0.read(Side::Client, file, &text);
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn transform(
@@ -131,9 +148,6 @@ impl Plugin for ImportProtectionPlugin {
         _ctx: SharedTransformPluginContext,
         args: &HookTransformArgs<'_>,
     ) -> HookTransformReturn {
-        // The module as the bundle read it, ahead of its imports' resolution:
-        // what a marker import of it is stamped with.
-        self.0.read(Side::Client, args.id, args.code);
         Ok(self
             .0
             .self_denial(Side::Client, args.id, args.code)

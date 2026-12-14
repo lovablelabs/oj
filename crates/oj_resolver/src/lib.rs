@@ -2519,4 +2519,262 @@ mod tests {
             "passed on to the bundler's own resolver"
         );
     }
+
+    // `baseUrl: "${configDir}"`, the bare token (or with a slash), is the
+    // config's directory, as tsconfck's `replaceTokens` reads it: the
+    // `paths` anchored there and the `baseUrl` itself both resolve;
+    // inherited, the token is still the extending config's directory.
+    #[test]
+    fn the_stand_in_reads_a_bare_config_dir_token_as_the_directory() {
+        for base_url in ["${configDir}", "${configDir}/"] {
+            let (_tmp, root) = tree(&[
+                ("package.json", "{}"),
+                (
+                    "tsconfig.json",
+                    &format!(
+                        r#"{{ "compilerOptions": {{ "baseUrl": "{base_url}", "paths": {{ "@/*": ["src/*"] }} }} }}"#
+                    ),
+                ),
+                ("src/a.ts", ""),
+                ("src/m.ts", ""),
+            ]);
+            let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+            let m = root.join("src/m.ts");
+            assert_eq!(
+                stand_in.resolve_from(&m, "@/a").unwrap(),
+                root.join("src/a.ts"),
+                "paths at baseUrl {base_url:?}"
+            );
+            assert_eq!(
+                stand_in.resolve_from(&m, "src/a").unwrap(),
+                root.join("src/a.ts"),
+                "baseUrl {base_url:?} itself"
+            );
+        }
+        let (_tmp, root) = tree(&[
+            ("package.json", "{}"),
+            (
+                "base/tsconfig.base.json",
+                r#"{ "compilerOptions": { "baseUrl": "${configDir}", "paths": { "@/*": ["src/*"] } } }"#,
+            ),
+            (
+                "tsconfig.json",
+                r#"{ "extends": "./base/tsconfig.base.json" }"#,
+            ),
+            ("src/a.ts", ""),
+            ("src/m.ts", ""),
+        ]);
+        let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        let m = root.join("src/m.ts");
+        assert_eq!(
+            stand_in.resolve_from(&m, "@/a").unwrap(),
+            root.join("src/a.ts"),
+            "the inherited token is the extending config's directory"
+        );
+        assert_eq!(
+            stand_in.resolve_from(&m, "src/a").unwrap(),
+            root.join("src/a.ts")
+        );
+    }
+
+    // A config's own `include` entry reaches globrex as written and
+    // matches as globrex matches (the plugin's `addCompiledGlob` and
+    // `compileGlob`, verified against vite-tsconfig-paths 6.1.1): `src/*/`
+    // is `./src/*//**`, whose doubled slash is optional; `src/**/` is
+    // `./src/**//**`, which nothing matches; `src/./a` is literal; `?`
+    // matches a slash; `**` glued to text is a `*`. An inherited entry is
+    // rebased and normalized (tsconfck), a `${configDir}` entry made
+    // relative again (`path.relative`), an `outDir` normalized (Vite's
+    // `normalizePath`).
+    #[test]
+    fn the_stand_in_globs_an_own_entry_as_written() {
+        let own = |include: &str| {
+            format!(
+                r#"{{ "include": {include}, "compilerOptions": {{ "paths": {{ "@/*": ["./src/*"] }} }} }}"#
+            )
+        };
+        // (include, importers that map, importers that do not, why)
+        let cases = [
+            (
+                r#"["src/*/"]"#,
+                "src/a/m.ts src/a/b/m.ts",
+                "src/m.ts",
+                "`src/*/`: the doubled slash of `./src/*//**` is optional",
+            ),
+            (
+                r#"["src/**/"]"#,
+                "",
+                "src/m.ts src/a/m.ts",
+                "`src/**/`: `./src/**//**` matches nothing",
+            ),
+            (
+                r#"["src/./a"]"#,
+                "",
+                "src/a/m.ts",
+                "an own entry is not normalized",
+            ),
+            (
+                r#"["src/a/../a"]"#,
+                "",
+                "src/a/m.ts",
+                "an own entry is not normalized",
+            ),
+            (
+                r#"["src?a"]"#,
+                "src/a/m.ts",
+                "src/m.ts",
+                "`?` matches a slash",
+            ),
+            (
+                r#"["src/**.ts", "lib"]"#,
+                "src/m.ts lib/m.ts",
+                "src/a/m.ts",
+                "`**` glued to text is a `*`, and the entry stays in the list",
+            ),
+            (r#"["src/{a,b}"]"#, "src/a/m.ts", "src/m.ts", "alternatives"),
+            (
+                r#"["${configDir}/src/./a/"]"#,
+                "src/a/m.ts",
+                "src/m.ts",
+                "a `${configDir}` entry comes back through `path.relative`, normalized",
+            ),
+            (
+                r#"[""]"#,
+                "src/m.ts lib/m.ts",
+                "",
+                "an empty entry is `.//**`, everything",
+            ),
+        ];
+        for (include, mapping, not_mapping, why) in cases {
+            let (_tmp, root) = tree(&[
+                ("package.json", "{}"),
+                ("tsconfig.json", &own(include)),
+                ("src/a.ts", ""),
+                ("src/m.ts", ""),
+                ("src/a/m.ts", ""),
+                ("src/a/b/m.ts", ""),
+                ("lib/m.ts", ""),
+            ]);
+            let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+            let importers = mapping
+                .split_whitespace()
+                .map(|importer| (importer, true))
+                .chain(
+                    not_mapping
+                        .split_whitespace()
+                        .map(|importer| (importer, false)),
+                );
+            for (importer, maps) in importers {
+                assert_eq!(
+                    stand_in.resolve_from(&root.join(importer), "@/a").is_ok(),
+                    maps,
+                    "{why}: include {include}, importer {importer}"
+                );
+            }
+        }
+        let (_tmp, root) = tree(&[
+            ("package.json", "{}"),
+            (
+                "base/tsconfig.base.json",
+                r#"{ "include": ["../src/./a"] }"#,
+            ),
+            (
+                "tsconfig.json",
+                r#"{ "extends": "./base/tsconfig.base.json", "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }"#,
+            ),
+            ("src/a.ts", ""),
+            ("src/m.ts", ""),
+            ("src/a/m.ts", ""),
+        ]);
+        let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        assert_eq!(
+            stand_in
+                .resolve_from(&root.join("src/a/m.ts"), "@/a")
+                .unwrap(),
+            root.join("src/a.ts"),
+            "an inherited entry is rebased and normalized"
+        );
+        assert!(stand_in
+            .resolve_from(&root.join("src/m.ts"), "@/a")
+            .is_err());
+        let (_tmp, root) = tree(&[
+            ("package.json", "{}"),
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "outDir": "src/a/../a/", "paths": { "@/*": ["./src/*"] } } }"#,
+            ),
+            ("src/a.ts", ""),
+            ("src/m.ts", ""),
+            ("src/a/m.ts", ""),
+        ]);
+        let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        assert_eq!(
+            stand_in
+                .resolve_from(&root.join("src/m.ts"), "@/a")
+                .unwrap(),
+            root.join("src/a.ts")
+        );
+        assert!(
+            stand_in
+                .resolve_from(&root.join("src/a/m.ts"), "@/a")
+                .is_err(),
+            "an outDir is normalized before it excludes"
+        );
+    }
+
+    // The projects of one directory are tried in the plugin's order,
+    // `localeCompare` on their file names: ICU's collation puts `app`
+    // ahead of `Build` (case set aside at first) and `_` ahead of `.`,
+    // where byte order has them the other way around.
+    #[test]
+    fn the_stand_in_orders_a_directorys_projects_as_locale_compare_does() {
+        let (_tmp, root) = tree(&[
+            ("package.json", "{}"),
+            (
+                "tsconfig.json",
+                r#"{ "files": [], "references": [{ "path": "./tsconfig.Build.json" }, { "path": "./tsconfig.app.json" }] }"#,
+            ),
+            (
+                "tsconfig.Build.json",
+                r#"{ "include": ["src"], "compilerOptions": { "paths": { "@/*": ["./build/*"] } } }"#,
+            ),
+            (
+                "tsconfig.app.json",
+                r#"{ "include": ["src"], "compilerOptions": { "paths": { "@/*": ["./app/*"] } } }"#,
+            ),
+            ("build/a.ts", ""),
+            ("app/a.ts", ""),
+            ("src/m.ts", ""),
+        ]);
+        let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        assert_eq!(
+            stand_in
+                .resolve_from(&root.join("src/m.ts"), "@/a")
+                .unwrap(),
+            root.join("app/a.ts"),
+            "tsconfig.app.json ahead of tsconfig.Build.json"
+        );
+        let (_tmp, root) = tree(&[
+            ("package.json", "{}"),
+            (
+                "tsconfig.json",
+                r#"{ "include": ["src"], "references": [{ "path": "./tsconfig_x.json" }], "compilerOptions": { "paths": { "@/*": ["./main/*"] } } }"#,
+            ),
+            (
+                "tsconfig_x.json",
+                r#"{ "include": ["src"], "compilerOptions": { "paths": { "@/*": ["./x/*"] } } }"#,
+            ),
+            ("main/a.ts", ""),
+            ("x/a.ts", ""),
+            ("src/m.ts", ""),
+        ]);
+        let stand_in = moded(&root, TsconfigPaths::PluginStandIn, &[]);
+        assert_eq!(
+            stand_in
+                .resolve_from(&root.join("src/m.ts"), "@/a")
+                .unwrap(),
+            root.join("x/a.ts"),
+            "tsconfig_x.json ahead of tsconfig.json"
+        );
+    }
 }

@@ -499,6 +499,10 @@ fn process_route_node_file(
             "Error transforming route file {}: {msg}",
             node.full_path
         ))),
+        TransformResult::Unsupported(why) => Err(Error::Unsupported(format!(
+            "route file {} {why}",
+            node.full_path
+        ))),
         TransformResult::Modified(text) => {
             route_files.push((node.full_path.clone(), text));
             Ok(true)
@@ -515,6 +519,11 @@ fn process_route_node_file(
 /// default one (single quotes, no semicolons: what such a footer is
 /// written in), and declined otherwise, so the package runs and formats it.
 fn extra_lines(line: &str, config: &Config) -> Result<Vec<Item>> {
+    // The assembly's `.filter(Boolean)`: an empty entry prints nothing,
+    // formatted or not.
+    if line.is_empty() {
+        return Ok(Vec::new());
+    }
     if !config.enable_route_tree_formatting {
         return Ok(stmt(Stmt::Verbatim(line.to_string())));
     }
@@ -1785,5 +1794,110 @@ mod tests {
             failure.error.to_string(),
             format!("ENOENT: no such file or directory, scandir '{root}/src/routes'")
         );
+    }
+
+    /// `routeFileIgnorePattern: ""` is no pattern (the package tests the
+    /// option for truthiness), not one matching every file.
+    #[test]
+    fn an_empty_ignore_pattern_ignores_nothing() {
+        let (_dir, root) = app(&[
+            ("__root.tsx", ROOT),
+            ("index.tsx", &route("/", "")),
+            ("about.tsx", &route("/about", "")),
+        ]);
+        for inline in [
+            json!({ "routeFileIgnorePattern": "" }),
+            json!({ "routeFileIgnorePattern": "", "routeFilePrefix": "" }),
+        ] {
+            let out = run_app(&root, inline).unwrap();
+            assert!(out.route_tree.contains("'/about'"), "{}", out.route_tree);
+            assert!(out.route_tree.contains("IndexRoute"));
+        }
+    }
+
+    /// Node's `isFile()` is false for a symlink, so a symlinked
+    /// `__virtual.ts` is no virtual config: the directory's route files are
+    /// crawled as usual. The same file in place is one, and takes over.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_virtual_config_is_no_virtual_config() {
+        let (dir, root) = app(&[
+            ("__root.tsx", ROOT),
+            ("index.tsx", &route("/", "")),
+            ("sub/a.tsx", &route("/sub/a", "")),
+        ]);
+        let outside = dir.path().join("virtual.ts");
+        std::fs::write(&outside, "export default []\n").unwrap();
+        let link = dir.path().join("src/routes/sub/__virtual.ts");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let out = run_app(&root, json!({})).unwrap();
+        assert!(out.route_tree.contains("'/sub/a'"), "{}", out.route_tree);
+        std::fs::remove_file(&link).unwrap();
+        std::fs::copy(&outside, &link).unwrap();
+        let out = run_app(&root, json!({})).unwrap();
+        assert!(!out.route_tree.contains("SubARoute"), "{}", out.route_tree);
+    }
+
+    /// Prettier prints a comment entry at the margin with no blank line
+    /// before or after it and one at most inside; an empty entry prints
+    /// nothing, formatted or not (the assembly's `.filter(Boolean)`), where
+    /// a lone newline stays when nothing formats it.
+    #[test]
+    fn comment_entries_lose_stray_blank_lines_and_empty_entries_vanish() {
+        let (_dir, root) = app(&[("__root.tsx", ROOT), ("index.tsx", &route("/", ""))]);
+        for (footer, tail) in [
+            ("// app\n", ";\n\n// app\n"),
+            ("\n// app", ";\n\n// app\n"),
+            ("// a\n\n\n// b", ";\n\n// a\n\n// b\n"),
+            ("// a   \n   // b\t", ";\n\n// a\n// b\n"),
+            ("", "<FileRouteTypes>();\n"),
+            ("\n", "<FileRouteTypes>();\n"),
+        ] {
+            let out = run_app(
+                &root,
+                json!({ "quoteStyle": "double", "semicolons": true, "routeTreeFileFooter": [footer] }),
+            )
+            .unwrap();
+            assert!(
+                out.route_tree.ends_with(tail),
+                "footer {footer:?}:\n{}",
+                out.route_tree
+            );
+        }
+        let out = run_app(&root, json!({ "routeTreeFileHeader": ["\n\n// a\n\n"] })).unwrap();
+        assert!(
+            out.route_tree.starts_with("// a\n\n// This file was"),
+            "{}",
+            out.route_tree
+        );
+        let out = run_app(
+            &root,
+            json!({ "enableRouteTreeFormatting": false, "routeTreeFileHeader": [""], "routeTreeFileFooter": ["", "\n"] }),
+        )
+        .unwrap();
+        assert!(out.route_tree.starts_with("// This file was"));
+        assert!(
+            out.route_tree.ends_with("<FileRouteTypes>()\n\n\n"),
+            "{}",
+            out.route_tree
+        );
+    }
+
+    /// A route file oxc parses as TypeScript but not as TSX (a generic
+    /// arrow `<T>(x: T) => x`, which Babel's retry accepts) is handed to
+    /// the package, not failed.
+    #[test]
+    fn a_generic_arrow_under_the_tsx_grammar_goes_to_the_package() {
+        let (_dir, root) = app(&[
+            ("__root.tsx", ROOT),
+            ("index.tsx", &route("/", "")),
+            (
+                "thing.tsx",
+                "import { createFileRoute } from '@tanstack/react-router'\nconst id = <T>(x: T) => x\nexport const Route = createFileRoute('/thing')({})\n",
+            ),
+        ]);
+        let failure = run_app(&root, json!({})).unwrap_err();
+        assert!(matches!(failure.error, Error::Unsupported(_)), "{failure}");
+        assert!(failure.to_string().contains("thing.tsx"), "{failure}");
     }
 }

@@ -126,6 +126,10 @@ export async function recordStartImportProtection(root) {
         srcDirectory: typeof seen.srcDirectory === "string" ? seen.srcDirectory : "src",
         routerEntry: typeof seen.router?.entry === "string" ? seen.router.entry : null,
         startEntry: typeof seen.start?.entry === "string" ? seen.start.entry : null,
+        // `rsc: { enabled: true }` has the framework's plugin list a third
+        // environment and other plugins (react-start's plugin/vite.ts):
+        // not the list Rust stands in for.
+        rsc: seen.rsc?.enabled === true,
         enabled: ip.enabled !== false,
         devBehavior: behavior,
         log: typeof ip.log === "string" ? ip.log : "once",

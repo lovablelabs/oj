@@ -123,7 +123,14 @@ impl Walker<'_> {
                 format!("{e}, scandir '{full_dir}'")
             })
         })?;
-        let mut files: Vec<String> = Vec::new();
+        // (name, whether a regular file). A symlink is neither a directory
+        // nor a file to Node's `readdir` with file types (`isDirectory()`
+        // and `isFile()` are both false for one): a symlinked directory is
+        // not entered (without a route extension it is skipped below), and
+        // a symlinked `__virtual.ts` is no virtual config, `isFile()` being
+        // what the find below asks; a symlinked route file is read like
+        // any other, its extension being all the file loop asks.
+        let mut files: Vec<(String, bool)> = Vec::new();
         let mut dirs: Vec<String> = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| Error::Route(e.to_string()))?;
@@ -132,13 +139,10 @@ impl Walker<'_> {
                 continue;
             }
             let ty = entry.file_type().map_err(|e| Error::Route(e.to_string()))?;
-            // A symlink is no directory to Node's `readdir` (`isDirectory()`
-            // is false for one): a symlinked directory is not entered, and
-            // without a route extension it is skipped below.
             if ty.is_dir() {
                 dirs.push(name);
             } else {
-                files.push(name);
+                files.push((name, ty.is_file()));
             }
         }
         // Node's `readdir` lists entries sorted by bytes, and every later
@@ -147,7 +151,10 @@ impl Walker<'_> {
         // file list, follow from it.
         files.sort();
         dirs.sort();
-        if let Some(vf) = files.iter().find(|f| is_virtual_config_file(f)) {
+        if let Some((vf, _)) = files
+            .iter()
+            .find(|(f, regular)| *regular && is_virtual_config_file(f))
+        {
             let path = paths::resolve(&full_dir, vf);
             let source = std::fs::read_to_string(&path)
                 .map_err(|e| Error::Route(format!("cannot read {path}: {e}")))?;
@@ -205,7 +212,7 @@ impl Walker<'_> {
             }
             return Ok(());
         }
-        for name in &files {
+        for (name, _) in &files {
             let full_path = paths::join(&[&full_dir, name]);
             if !ROUTE_FILE_EXTS.iter().any(|e| full_path.ends_with(e)) {
                 continue;

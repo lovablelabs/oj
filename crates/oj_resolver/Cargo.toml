@@ -7,7 +7,6 @@ repository.workspace = true
 description = "Module resolution: thin policy layer over oxc_resolver (Node algorithm, exports maps, tsconfig paths)"
 
 [dependencies]
-globset = "0.4.20"
 oxc_resolver.workspace = true
 regress = "0.12"
 serde_json.workspace = true

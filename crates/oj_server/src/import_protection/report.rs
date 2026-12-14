@@ -65,6 +65,11 @@ struct Step {
     loc: Option<Loc>,
 }
 
+/// The chain of imports from an entry down to a violation's importer, read
+/// off the graph under the state's lock ahead of the files it names being
+/// read for the message (see [`trace`] and [`message`]).
+pub(super) struct Trace(Vec<Step>);
+
 const CLIENT_SUGGESTIONS: [&str; 4] = [
     "Use createServerFn().handler(() => ...) to keep the logic on the server and call it from the client via an RPC bridge",
     "Use createServerOnlyFn(() => ...) to mark it as server-only (it will throw if accidentally called from the client)",
@@ -78,8 +83,11 @@ const SERVER_SUGGESTIONS: [&str; 3] = [
     "Move the client-only import out of this file into a separate .client.ts module that is not imported by any server code",
 ];
 
-/// Start's `formatViolation` over an enriched violation.
-pub(super) fn message(ip: &ImportProtection, graph: &Graph, v: &Violation<'_>) -> String {
+/// Start's `formatViolation` over an enriched violation. `trace` is the
+/// chain of imports to the importer as [`trace`] read it off the graph:
+/// nothing here takes the state's lock, so the importer's file and the
+/// chain's are read and parsed with it released.
+pub(super) fn message(ip: &ImportProtection, trace: Trace, v: &Violation<'_>) -> String {
     let rel = |path: &str| relativize(path, &ip.root).to_string();
     let code = std::fs::read_to_string(v.importer).ok();
     // The import as the importer wrote it, where it is: the first candidate
@@ -104,7 +112,7 @@ pub(super) fn message(ip: &ImportProtection, graph: &Graph, v: &Violation<'_>) -
         .zip(loc)
         .and_then(|(code, loc)| snippet(code, loc));
 
-    let mut trace = trace(graph, v.importer, ip.max_trace_depth);
+    let Trace(mut trace) = trace;
     for step in &mut trace {
         let Some(specifier) = &step.specifier else {
             continue;
@@ -244,16 +252,6 @@ fn candidates(v: &Violation<'_>, root: &str) -> Vec<String> {
     out
 }
 
-/// `source` as the first alias entry matching it rewrites it: the entry's
-/// `find` is the source or its leading path segments. None when no entry
-/// matches.
-fn apply_alias(source: &str, aliases: &[(String, String)]) -> Option<String> {
-    aliases.iter().find_map(|(find, replacement)| {
-        let rest = source.strip_prefix(find.as_str())?;
-        (rest.is_empty() || rest.starts_with('/')).then(|| format!("{replacement}{rest}"))
-    })
-}
-
 fn without_known_extension(id: &str) -> &str {
     const KNOWN: [&str; 9] = [
         ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json",
@@ -281,8 +279,10 @@ fn relative_path(from: &Path, to: &Path) -> String {
 }
 
 /// Start's `buildTrace`: the shortest chain of imports from an entry (a
-/// registered one, or a module nothing imports) down to `start`.
-fn trace(graph: &Graph, start: &str, max_depth: usize) -> Vec<Step> {
+/// registered one, or a module nothing imports) down to `start`. Reads the
+/// graph alone, so a caller takes it under the state's lock and builds the
+/// message after.
+pub(super) fn trace(graph: &Graph, start: &str, max_depth: usize) -> Trace {
     let mut visited: HashSet<&str> = HashSet::from([start]);
     let mut depth: HashMap<&str, usize> = HashMap::from([(start, 0)]);
     // Each importer's link down toward `start`: the module it imports there,
@@ -321,7 +321,7 @@ fn trace(graph: &Graph, start: &str, max_depth: usize) -> Vec<Step> {
             None => break,
         }
     }
-    steps
+    Trace(steps)
 }
 
 /// Start's `buildCodeSnippet`: the line at `loc` with two lines around it
@@ -392,6 +392,8 @@ impl<'a> Module<'a> {
     /// The import sources the module wrote that one of `aliases` (Vite's
     /// `resolve.alias`, first match wins) turns into one of `candidates`:
     /// how the importer spelled an import a bundle names by its aliased id.
+    /// An entry's `find` is a string (the source or its leading path
+    /// segments) or a RegExp, as the resolver's alias matcher reads them.
     fn written_as(&self, candidates: &[String], aliases: &[(String, String)]) -> Vec<String> {
         if aliases.is_empty() {
             return Vec::new();
@@ -399,7 +401,7 @@ impl<'a> Module<'a> {
         self.with(|_, _, imports| {
             let mut out: Vec<String> = Vec::new();
             for (source, _) in &imports.sources {
-                let Some(replaced) = apply_alias(source, aliases) else {
+                let Some(replaced) = oj_resolver::alias::first_rewrite(aliases, source) else {
                     continue;
                 };
                 let bare = replaced.split('?').next().unwrap_or(&replaced);

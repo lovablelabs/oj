@@ -27,6 +27,21 @@ fn lovable_options() -> Value {
     })
 }
 
+/// `tanstackStart({ rsc: { enabled: true } })` is declined: its plugin list
+/// is another one (a third environment, the RSC plugins), which the
+/// package runs; `rsc` off, or unrecorded, changes nothing.
+#[test]
+fn an_app_with_rsc_on_keeps_the_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut options = lovable_options();
+    options["rsc"] = Value::Bool(true);
+    assert!(ImportProtection::native(&root, Some(&options)).is_none());
+    options["rsc"] = Value::Bool(false);
+    assert!(ImportProtection::native(&root, Some(&options)).is_some());
+    assert!(ImportProtection::native(&root, Some(&lovable_options())).is_some());
+}
+
 struct App {
     _dir: tempfile::TempDir,
     root: String,
@@ -439,9 +454,76 @@ fn a_dropped_mock_is_withdrawn_so_the_next_check_warns() {
     else {
         panic!("not mocked");
     };
-    // The marked file's own violation again; the retro pass ran once.
-    assert_eq!(again.warnings.len(), 1, "{:?}", again.warnings);
+    // The marked file's own violation again, and the retro pass with it:
+    // the answer it ran for was withdrawn, so a.ts, which reached the file
+    // before its marker, is still to be warned about.
+    assert_eq!(again.warnings.len(), 2, "{:?}", again.warnings);
     assert!(again.warnings[0].contains("  Importer: src/secret.server.ts:1:9\n"));
+    assert!(
+        again.warnings[1].contains("  Importer: src/a.ts:1:24\n"),
+        "{}",
+        again.warnings[1]
+    );
+    // Accepted, the pass is done: a later resolve of the marker warns no more.
+    let Before::Mocked(accepted) =
+        app.ip
+            .before_resolve(Side::Client, &secret, "@tanstack/react-start/server-only")
+    else {
+        panic!("not mocked");
+    };
+    assert!(accepted.warnings.is_empty(), "{:?}", accepted.warnings);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_violations_files_are_read_with_the_lock_released() {
+    // The importer is a named pipe: reading it blocks until the test writes
+    // it. A violation's message reads the importer (and the files of its
+    // trace), so that read must not hold the shared state, or the other
+    // side's resolves wait behind one slow importer file.
+    let app = app(&[
+        ("src/server/secret.ts", "export const token = 1;\n"),
+        ("src/b.ts", "import { c } from \"./c\";\n"),
+        ("src/c.ts", "export const c = 1;\n"),
+    ]);
+    let a = app.path("src/a.ts");
+    let pipe = std::ffi::CString::new(a.as_str()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let ip = Arc::clone(&app.ip);
+    let secret = app.path("src/server/secret.ts");
+    let blocked = std::thread::spawn({
+        let ip = Arc::clone(&ip);
+        let a = a.clone();
+        move || {
+            ip.after_resolve(Side::Client, &a, "./server/secret", Some(&secret))
+                .unwrap_err()
+        }
+    });
+    // Until the pipe has a writer, the violation's thread sits in the read.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!blocked.is_finished(), "the importer was not read");
+    let (done, other) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let ip = Arc::clone(&ip);
+        let b = app.path("src/b.ts");
+        let c = app.path("src/c.ts");
+        move || {
+            let answer = ip.after_resolve(Side::Server, &b, "./c", Some(&c));
+            let _ = done.send(answer);
+        }
+    });
+    let answer = other.recv_timeout(std::time::Duration::from_secs(5));
+    // The pipe gets its text either way, so the blocked thread ends.
+    std::fs::write(&a, "import { token } from \"./server/secret\";\n").unwrap();
+    let denied = blocked.join().unwrap();
+    assert!(
+        matches!(answer, Ok(Ok(After::Keep))),
+        "the other side's resolve waited on the importer's read: {answer:?}"
+    );
+    assert!(
+        denied.contains("  Importer: src/a.ts:1:24\n"),
+        "the message was built off the text read: {denied}"
+    );
 }
 
 #[test]
@@ -1069,5 +1151,71 @@ fn an_aliased_import_is_found_in_the_importer_by_its_written_form() {
             "  Denied by file pattern: **/server/**\n  Importer: src/routes/index.tsx:6:12\n  Import: \"@/server/secret\"\n  Resolved: src/server/secret.ts\n\n  Trace:\n    1. src/router.tsx:3:28 (entry) (import \"@/routeTree.gen\")\n    2. src/routeTree.gen.ts:1:44 (import \"./routes/index\")\n    3. src/routes/index.tsx:6:12 (import \"@/server/secret\")\n\n  Code:\n"
         ),
         "{denied}"
+    );
+}
+
+#[test]
+fn an_import_through_a_regexp_alias_is_found_in_the_importer_too() {
+    // `resolve.alias: [{ find: /^~\//, replacement: "<src>/" }]`: the bundle
+    // hands import protection the rewritten specifier, and the importer
+    // wrote `~/server/secret`. The report finds the import, its location
+    // and its use the way it does for a string alias, and the mock edge
+    // takes the names the importer imports.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for (name, code) in [
+        (
+            "src/routes/index.tsx",
+            "import { readSecret } from \"~/server/secret\";\n\nexport const Index = () => <p>{readSecret()}</p>;\n",
+        ),
+        ("src/server/secret.ts", "export const readSecret = () => 1;\n"),
+    ] {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, code).unwrap();
+    }
+    let src = root.join("src").to_string_lossy().into_owned();
+    let mut config = oj_config::OjConfig {
+        resolve: Some(oj_config::ResolveConfig {
+            alias: Some(oj_config::AliasList(vec![(
+                oj_resolver::alias::regex_find("^~/", ""),
+                format!("{src}/"),
+            )])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let path = |name: &str| format!("{}/{name}", root.to_string_lossy());
+    let index = path("src/routes/index.tsx");
+    let secret = path("src/server/secret.ts");
+    let specifier = format!("{src}/server/secret");
+
+    config.vite_start_import_protection = Some(lovable_options());
+    let ip = ImportProtection::for_dev(&root, &config).expect("native import protection");
+    let denied = ip
+        .after_resolve(Side::Client, &index, &specifier, Some(&secret))
+        .unwrap_err();
+    assert!(
+        denied.contains(
+            "  Importer: src/routes/index.tsx:3:32\n  Import: \"~/server/secret\"\n  Resolved: src/server/secret.ts\n"
+        ),
+        "{denied}"
+    );
+
+    config.vite_start_import_protection = Some(start_defaults());
+    let ip = ImportProtection::for_dev(&root, &config).expect("native import protection");
+    assert!(matches!(
+        ip.before_resolve(Side::Server, &secret, "@tanstack/react-start/server-only"),
+        Before::Virtual(_)
+    ));
+    let After::Mocked(mocked) = ip
+        .after_resolve(Side::Client, &index, &specifier, Some(&secret))
+        .unwrap()
+    else {
+        panic!("not mocked");
+    };
+    assert_eq!(
+        edge_payload(mocked.id.as_deref().unwrap())["exports"],
+        serde_json::json!(["readSecret"])
     );
 }

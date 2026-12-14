@@ -3002,7 +3002,10 @@ pub async fn start_build(
         let (r, c) = (root.clone(), cache.clone());
         let routes = RoutePaths::of(&config, &root);
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            generate_route_tree(&r, &routes, &c, &gen_env, false, None)?;
+            let declined = generate_route_tree(&r, &routes, &c, &gen_env, false, None)?;
+            if let Some(line) = package_generator_news(&mut None, declined.as_deref()) {
+                println!("{line}");
+            }
             generate_server_fn_resolver(&r, &c, false)
         })
         .await??;
@@ -3219,6 +3222,9 @@ struct DevRouteTreeStatus {
     /// A generation of this server has made a tree, and with it the client
     /// tree a later failed one leaves in place.
     generated: bool,
+    /// Why the last generation ran the package's generator, as said on the
+    /// console (`None`: oj's ran); the next says it only when it changed.
+    package_generator: Option<String>,
 }
 
 /// How the routes directory, as the rebundle worker lists it, stands to the
@@ -3334,31 +3340,41 @@ fn generate_dev_route_tree(
         .err()
         .and_then(|e| e.downcast_ref::<RouteTreeError>());
     status.generated_from = Some((before, refused.is_some()));
-    if result.is_ok() {
+    if let Ok(declined) = &result {
         status.generated = true;
         *refusal = None;
+        if let Some(line) =
+            package_generator_news(&mut status.package_generator, declined.as_deref())
+        {
+            println!("{line}");
+        }
     } else if let Some(RouteTreeError(said)) = refused {
         if !status.generated {
             *refusal = Some(said.clone());
         }
     }
-    result
+    result.map(|_| ())
 }
 
 /// The installed `@tanstack/router-generator`'s version: the copy the
 /// generate script imports when oj's generator declines, which is what the
-/// gate must describe. The script's resolver (resolve-pkg.mjs) takes the
-/// package from the app root's own `node_modules` first and walks the
-/// dependency graph only when the root has none, so the root copy counts
-/// when there is one, and Start's import chain (react-start to
-/// start-plugin-core to router-plugin) otherwise.
+/// gate must describe. The script's resolver (resolve-pkg.mjs) resolves the
+/// package from the app root's package.json first, as Node does: the
+/// `node_modules` of the root, then of each directory above it (a
+/// workspace app with no copy of its own gets the hoisted one), and walks
+/// the dependency graph only when none has it. So the first copy up from
+/// the root counts when there is one, and Start's import chain (react-start
+/// to start-plugin-core to router-plugin) otherwise.
 fn installed_router_generator_version(root: &Path) -> Option<String> {
     let version = |dir: PathBuf| {
         let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
         let pkg: serde_json::Value = serde_json::from_str(&text).ok()?;
         pkg.get("version")?.as_str().map(String::from)
     };
-    version(root.join("node_modules/@tanstack/router-generator"))
+    root.ancestors()
+        .map(|dir| dir.join("node_modules/@tanstack/router-generator"))
+        .find(|dir| dir.join("package.json").is_file())
+        .and_then(version)
         .or_else(|| oj_server::plugins::start_router_generator(root).and_then(version))
 }
 
@@ -3430,23 +3446,23 @@ fn route_tree_module_declaration(root: &Path, routes: &RoutePaths) -> String {
 /// The generator config for oj's own generator, as the generate script
 /// builds the package's: Start's paths inline (over tsr.config.json, as
 /// Start passes them), the options Start's generator ran with, and oj's
-/// footer (the declare-module block, then the app's own). `None` when the
-/// package's generator is to run: an installed version oj's does not
-/// follow, or a config it does not cover (said on the console).
-fn native_route_tree_config(root: &Path, routes: &RoutePaths) -> Option<oj_route_tree::Config> {
+/// footer (the declare-module block, then the app's own). The error says
+/// why the package's generator is to run instead: an installed version
+/// oj's does not follow, or a config it does not cover.
+fn native_route_tree_config(
+    root: &Path,
+    routes: &RoutePaths,
+) -> Result<oj_route_tree::Config, String> {
     use serde_json::{Map, Value};
     let Some(version) = installed_router_generator_version(root) else {
-        println!("  oj start: route tree by @tanstack/router-generator (version unknown)");
-        return None;
+        return Err("version unknown".to_string());
     };
     if !native_route_tree_version(&version) {
-        println!(
-            "  oj start: route tree by @tanstack/router-generator {version} \
-             (oj's generator follows 1.{} through 1.{})",
+        return Err(format!(
+            "{version} installed; oj's generator follows 1.{} through 1.{}",
             NATIVE_ROUTE_TREE_MINORS.start(),
             NATIVE_ROUTE_TREE_MINORS.end()
-        );
-        return None;
+        ));
     }
     let mut inline = Map::new();
     let mut app_footer: Vec<Value> = Vec::new();
@@ -3473,13 +3489,19 @@ fn native_route_tree_config(root: &Path, routes: &RoutePaths) -> Option<oj_route
     let mut footer = vec![Value::String(route_tree_module_declaration(root, routes))];
     footer.extend(app_footer);
     inline.insert("routeTreeFileFooter".to_string(), Value::Array(footer));
-    match oj_route_tree::Config::load(&inline, &root.to_string_lossy()) {
-        Ok(config) => Some(config),
-        Err(e) => {
-            println!("  oj start: route tree by @tanstack/router-generator ({e})");
-            None
-        }
-    }
+    oj_route_tree::Config::load(&inline, &root.to_string_lossy()).map_err(|e| e.to_string())
+}
+
+/// The console line for the generator that ran, when it is news: the
+/// package's generator, and why oj's declined (`declined`), said once per
+/// reason rather than on every generation of the dev server, which runs one
+/// for each change under the routes directory. Said again after oj's
+/// generator took the tree back, and for a different reason. `said` is the
+/// dev server's record of what was last said.
+fn package_generator_news(said: &mut Option<String>, declined: Option<&str>) -> Option<String> {
+    let news = declined.filter(|why| said.as_deref() != Some(*why));
+    *said = declined.map(String::from);
+    news.map(|why| format!("  oj start: route tree by @tanstack/router-generator ({why})"))
 }
 
 /// The generator's warnings as the console gets them: none under
@@ -3560,7 +3582,7 @@ fn generate_route_tree(
     script_env: &[(String, String)],
     keep_client_tree: bool,
     engine: Option<&oj_js::JsEngine>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     // The client's pruned tree (generate.mjs), beside the generated one.
     let client = cache.join(crate::start_bundle::CLIENT_ROUTE_TREE);
     let manifest = cache.join(crate::start_bundle::ROUTES_MANIFEST);
@@ -3635,7 +3657,8 @@ fn generate_route_tree(
                     stats.keyed_files,
                     stats.elapsed_ms
                 );
-                return Ok(());
+                // A restored tree says nothing of a generator: none ran.
+                return Ok(None);
             }
             Err(miss) => println!("  oj start: route tree cache miss ({miss})"),
         }
@@ -3662,30 +3685,28 @@ fn generate_route_tree(
         }),
         None => run_script_process(root, &script, script_env, what),
     };
-    // oj's own generator first; the package's for what it does not cover.
-    let ran = match native_route_tree_config(root, routes) {
-        Some(config) => match write_native_route_tree(root, &config, &client, &manifest) {
+    // oj's own generator first; the package's for what it does not cover,
+    // with the reason (`declined`) for the caller to say.
+    let declined = match native_route_tree_config(root, routes) {
+        Ok(config) => match write_native_route_tree(root, &config, &client, &manifest) {
             Ok(()) => {
                 let inputs: Vec<PathBuf> = list_route_files(&routes.dir).into_iter().collect();
                 if !routes.virtual_tree() {
                     store.persist(&inputs, &outputs);
                 }
-                return Ok(());
+                return Ok(None);
             }
             Err(e) => match e.downcast_ref::<oj_route_tree::Error>() {
                 Some(oj_route_tree::Error::Route(said)) => {
                     return Err(RouteTreeError(said.clone()).into());
                 }
-                Some(oj_route_tree::Error::Unsupported(why)) => {
-                    println!("  oj start: route tree by @tanstack/router-generator ({why})");
-                    run_script()
-                }
+                Some(oj_route_tree::Error::Unsupported(why)) => why.clone(),
                 None => return Err(e),
             },
         },
-        None => run_script(),
+        Err(why) => why,
     };
-    if let Err(e) = ran {
+    if let Err(e) = run_script() {
         // The generator's own verdict on the routes, as opposed to a script
         // that could not start, was killed or failed anywhere else.
         let said = std::fs::read_to_string(&error);
@@ -3699,7 +3720,7 @@ fn generate_route_tree(
     if !routes.virtual_tree() {
         store.persist(&inputs, &outputs);
     }
-    Ok(())
+    Ok(Some(declined))
 }
 
 /// Dev and build resolvers differ (`dev` adds Start's dev ids), so each is
@@ -10692,8 +10713,9 @@ mod native_route_tree_tests {
             r#"{"name":"@tanstack/router-generator","version":"1.160.0"}"#,
         )
         .unwrap();
-        assert!(
-            native_route_tree_config(&root, &r).is_none(),
+        assert_eq!(
+            native_route_tree_config(&root, &r).err().as_deref(),
+            Some("1.160.0 installed; oj's generator follows 1.167 through 1.168"),
             "an older generator keeps the package's"
         );
         std::fs::write(
@@ -10702,19 +10724,59 @@ mod native_route_tree_tests {
         )
         .unwrap();
         assert!(
-            native_route_tree_config(&root, &r).is_none(),
+            native_route_tree_config(&root, &r).is_err(),
             "a generator past the checked minors keeps the package's"
+        );
+        std::fs::remove_dir_all(root.join("node_modules/@tanstack/router-generator")).unwrap();
+        assert_eq!(
+            native_route_tree_config(&root, &r).err().as_deref(),
+            Some("version unknown"),
+            "no copy to read keeps the package's"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The line for the package's generator is news once per reason: not on
+    /// every generation of a dev server, again after oj's generator took the
+    /// tree back, and for another reason.
+    #[test]
+    fn the_package_generator_is_said_once_per_reason() {
+        let mut said = None;
+        assert_eq!(
+            package_generator_news(&mut said, None),
+            None,
+            "oj's generator"
+        );
+        let line = package_generator_news(&mut said, Some("version unknown"));
+        assert_eq!(
+            line.as_deref(),
+            Some("  oj start: route tree by @tanstack/router-generator (version unknown)")
+        );
+        assert_eq!(
+            package_generator_news(&mut said, Some("version unknown")),
+            None,
+            "the next generation, same reason"
+        );
+        assert!(
+            package_generator_news(&mut said, Some("routes/a.tsx: exports a root route")).is_some(),
+            "another reason"
+        );
+        assert_eq!(package_generator_news(&mut said, None), None);
+        assert!(
+            package_generator_news(&mut said, Some("routes/a.tsx: exports a root route")).is_some(),
+            "after oj's generator ran, the package's is news again"
+        );
+    }
+
     /// The version that counts is the copy the generate script would import:
-    /// the app root's own, and down Start's import chain only when the root
-    /// has none (a strict layout).
+    /// the one Node resolves from the app root (its own `node_modules`, or
+    /// an ancestor's, where a workspace hoists it), and down Start's import
+    /// chain only when none has it (a strict layout).
     #[test]
     fn the_generator_version_is_the_copy_the_generate_script_imports() {
-        let root = std::env::temp_dir().join(format!("oj-native-rtv-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let workspace = std::env::temp_dir().join(format!("oj-native-rtv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        let root = workspace.join("apps/web");
         let pkg = |dir: &Path, name: &str, version: &str| {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(
@@ -10751,7 +10813,18 @@ mod native_route_tree_tests {
             Some("1.165.0"),
             "the root's copy shadows the chain's, as it does for the script"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        std::fs::remove_dir_all(nm.join("router-generator")).unwrap();
+        pkg(
+            &workspace.join("node_modules/@tanstack/router-generator"),
+            "@tanstack/router-generator",
+            "1.169.0",
+        );
+        assert_eq!(
+            installed_router_generator_version(&root).as_deref(),
+            Some("1.169.0"),
+            "a copy hoisted to the workspace root is the one Node resolves from the app"
+        );
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     /// `disableLogging` silences the generator's warnings (a deprecated

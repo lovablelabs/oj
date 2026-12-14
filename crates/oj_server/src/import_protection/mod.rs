@@ -315,12 +315,21 @@ struct State {
     /// A hash of each file's text as each side last read it.
     read: [HashMap<String, u64>; 2],
     graphs: [Graph; 2],
-    /// The violations reported, by Start's dedupe key under the side: its
-    /// `seenViolations` is per environment.
+    /// The violations reported, by Start's dedupe key under the side (its
+    /// `seenViolations` is per environment), and the marked files whose
+    /// earlier importers were checked, by Start's `retro-marker` key under
+    /// the side. A key leaves with the `"mock"` answer it was recorded for
+    /// when a caller withdraws the answer.
     seen: HashSet<String>,
-    /// The marked files whose earlier importers were checked, by side:
-    /// Start's `retro-marker` key.
-    retro: HashSet<String>,
+}
+
+/// A violation noted under the state's lock, for the message built once the
+/// lock is released: the dedupe key it was recorded under (None under
+/// `log: "always"`) and the chain of imports to its importer as the graph
+/// had it.
+struct Noted {
+    key: Option<String>,
+    trace: report::Trace,
 }
 
 #[derive(Debug)]
@@ -376,6 +385,13 @@ impl ImportProtection {
         }
         let flag = |key: &str| o.get(key).and_then(Value::as_bool);
         if flag("enabled") != Some(true) || flag("onViolation") != Some(false) {
+            return None;
+        }
+        // `rsc: { enabled: true }` has the framework's plugin list a third
+        // environment, another provider and other plugins (react-start's
+        // plugin/vite.ts): neither this check nor the stand-in's list
+        // describes that app, so the package runs it.
+        if flag("rsc") == Some(true) {
             return None;
         }
         let behavior = match o.get("devBehavior").and_then(Value::as_str)? {
@@ -524,23 +540,20 @@ impl ImportProtection {
                     resolved: None,
                 };
                 if self.behavior == Behavior::Error {
-                    return Before::Denied(report::message(
-                        self,
-                        &state.graphs[side.index()],
-                        &violation,
-                    ));
+                    let trace = self.trace(&state, &violation);
+                    drop(state);
+                    return Before::Denied(report::message(self, trace, &violation));
                 }
-                let mut mocked = Mocked {
-                    id: Some(id),
-                    warnings: Vec::new(),
-                    reported: Vec::new(),
-                };
-                self.warn(&mut state, &violation, &mut mocked);
+                let own = self.note(&mut state, &violation);
                 // Start's retro-marker pass, once per side for the file: the
                 // importers that reached this file before its marker was
                 // read are violations too, with the file as they resolved
                 // it (an importer outside the rules' scope is not checked).
-                if state.retro.insert(format!("{}:{importer}", side.name())) {
+                // Its key is recorded with the answer's: a caller that
+                // withdraws the answer hands the pass back too.
+                let retro_key = format!("retro-marker:{}:{importer}", side.name());
+                let mut retro: Vec<(String, String, Noted)> = Vec::new();
+                let retro_key = state.seen.insert(retro_key.clone()).then(|| {
                     let importers = state.graphs[side.index()]
                         .reverse
                         .get(&importer)
@@ -557,9 +570,32 @@ impl ImportProtection {
                             specifier: &specifier,
                             resolved: Some(&importer),
                         };
-                        self.warn(&mut state, &violation, &mut mocked);
+                        if let Some(noted) = self.note(&mut state, &violation) {
+                            retro.push((file, specifier, noted));
+                        }
                     }
+                    retro_key
+                });
+                drop(state);
+                let mut mocked = Mocked {
+                    id: Some(id),
+                    warnings: Vec::new(),
+                    reported: Vec::new(),
+                };
+                if let Some(noted) = own {
+                    self.report(noted, &violation, &mut mocked);
                 }
+                for (file, specifier, noted) in retro {
+                    let violation = report::Violation {
+                        side,
+                        kind: report::Kind::Marker,
+                        importer: &file,
+                        specifier: &specifier,
+                        resolved: Some(&importer),
+                    };
+                    self.report(noted, &violation, &mut mocked);
+                }
+                mocked.reported.extend(retro_key);
                 return Before::Mocked(mocked);
             }
             return Before::Virtual(id);
@@ -573,8 +609,7 @@ impl ImportProtection {
             .find(|p| p.is_match(source))
         {
             let mut state = self.state();
-            let graph = &mut state.graphs[side.index()];
-            graph.add_edge(source, &importer, source);
+            state.graphs[side.index()].add_edge(source, &importer, source);
             if self.behavior == Behavior::Mock {
                 // The mock's warning names what the specifier resolves to:
                 // after_resolve, with the resolution.
@@ -587,7 +622,9 @@ impl ImportProtection {
                 specifier: source,
                 resolved: None,
             };
-            return Before::Denied(report::message(self, graph, &violation));
+            let trace = self.trace(&state, &violation);
+            drop(state);
+            return Before::Denied(report::message(self, trace, &violation));
         }
         Before::Check
     }
@@ -609,7 +646,6 @@ impl ImportProtection {
         resolved: Option<&str>,
     ) -> Result<After, String> {
         let importer = normalize_id(importer);
-        let mut state = self.state();
         let rules = &self.rules[side.index()];
         if self.behavior == Behavior::Mock {
             if let Some(pattern) = rules.specifiers.iter().find(|p| p.is_match(source)) {
@@ -621,12 +657,15 @@ impl ImportProtection {
                     specifier: source,
                     resolved: resolved.as_deref(),
                 };
+                let noted = self.note(&mut self.state(), &violation);
                 let mut mocked = Mocked {
                     id: Some(self.edge(&violation)),
                     warnings: Vec::new(),
                     reported: Vec::new(),
                 };
-                self.warn(&mut state, &violation, &mut mocked);
+                if let Some(noted) = noted {
+                    self.report(noted, &violation, &mut mocked);
+                }
                 return Ok(After::Mocked(mocked));
             }
         }
@@ -634,8 +673,9 @@ impl ImportProtection {
             return Ok(After::Keep);
         };
         let resolved = self.canonical(resolved);
-        state.graphs[side.index()].add_edge(&resolved, &importer, source);
         let relative = self.relative(&resolved);
+        let mut state = self.state();
+        state.graphs[side.index()].add_edge(&resolved, &importer, source);
         if rules.exclude_files.iter().any(|p| p.is_match(relative)) {
             return Ok(After::Keep);
         }
@@ -655,26 +695,40 @@ impl ImportProtection {
             resolved: Some(&resolved),
         };
         if self.behavior == Behavior::Error {
-            return Err(report::message(
-                self,
-                &state.graphs[side.index()],
-                &violation,
-            ));
+            let trace = self.trace(&state, &violation);
+            drop(state);
+            return Err(report::message(self, trace, &violation));
         }
+        let noted = self.note(&mut state, &violation);
+        drop(state);
         let mut mocked = Mocked {
             id: marked.then(|| self.edge(&violation)),
             warnings: Vec::new(),
             reported: Vec::new(),
         };
-        self.warn(&mut state, &violation, &mut mocked);
+        if let Some(noted) = noted {
+            self.report(noted, &violation, &mut mocked);
+        }
         Ok(After::Mocked(mocked))
     }
 
-    /// Adds a violation's message to `mocked` the first time the side sees
-    /// it: Start reports a violation once per environment for its importer,
-    /// specifier and resolution (its `log: "once"` default), and on every
-    /// resolve under `log: "always"`.
-    fn warn(&self, state: &mut State, violation: &report::Violation<'_>, mocked: &mut Mocked) {
+    /// The chain of imports to a violation's importer, off the side's graph.
+    fn trace(&self, state: &State, violation: &report::Violation<'_>) -> report::Trace {
+        report::trace(
+            &state.graphs[violation.side.index()],
+            violation.importer,
+            self.max_trace_depth,
+        )
+    }
+
+    /// Notes a violation the first time the side sees it: Start reports a
+    /// violation once per environment for its importer, specifier and
+    /// resolution (its `log: "once"` default), and on every resolve under
+    /// `log: "always"`. What the message needs from the state goes out with
+    /// the note; the message itself is built once the lock is released
+    /// ([`report`](Self::report)), as it reads the importer's file and the
+    /// chain's. None for a violation reported already.
+    fn note(&self, state: &mut State, violation: &report::Violation<'_>) -> Option<Noted> {
         let key = format!(
             "{}:{}:{}:{}:{}",
             violation.side.name(),
@@ -683,22 +737,32 @@ impl ImportProtection {
             violation.specifier,
             violation.resolved.unwrap_or("")
         );
-        if !self.log_always {
-            if state.seen.contains(&key) {
-                return;
-            }
-            state.seen.insert(key.clone());
-            mocked.reported.push(key);
-        }
-        mocked.warnings.push(report::message(
-            self,
-            &state.graphs[violation.side.index()],
-            violation,
-        ));
+        let key = if self.log_always {
+            None
+        } else if state.seen.insert(key.clone()) {
+            Some(key)
+        } else {
+            return None;
+        };
+        Some(Noted {
+            key,
+            trace: self.trace(state, violation),
+        })
+    }
+
+    /// Adds a noted violation's message to `mocked`, with the key it was
+    /// recorded under.
+    fn report(&self, noted: Noted, violation: &report::Violation<'_>, mocked: &mut Mocked) {
+        mocked
+            .warnings
+            .push(report::message(self, noted.trace, violation));
+        mocked.reported.extend(noted.key);
     }
 
     /// Takes back a `"mock"` answer a caller dropped unprinted: its warnings
-    /// are not reported, so the next check of the same violations warns.
+    /// are not reported, so the next check of the same violations warns, and
+    /// a marker import's retro-marker pass (see [`before_resolve`](Self::before_resolve))
+    /// runs again with it.
     pub fn withdraw(&self, mocked: Mocked) {
         if mocked.reported.is_empty() {
             return;
@@ -763,12 +827,12 @@ impl ImportProtection {
     /// it did when the marker was resolved (see [`Marker`]).
     pub fn changed(&self, side: Side, file: &str) {
         let file = normalize_id(file);
+        // The file is read ahead of the lock. A marker the other side stamps
+        // in between, from the same text, still matches; one from a later
+        // edit goes with that edit's own notification.
+        let now = std::fs::read(&file).ok().map(|bytes| content_hash(&bytes));
         let mut state = self.state();
-        // The file is read only when it has a marker to keep.
-        let kept = state.markers.get(&file).is_some_and(|m| {
-            m.content.is_some()
-                && m.content == std::fs::read(&file).ok().map(|bytes| content_hash(&bytes))
-        });
+        let kept = now.is_some() && state.markers.get(&file).is_some_and(|m| m.content == now);
         if !kept {
             state.markers.remove(&file);
         }
@@ -799,7 +863,8 @@ pub fn print_warning(message: &str) {
     );
 }
 
-/// When `file` was last written, None for a file that is not there.
+/// A hash of a file's text, what a [`Marker`] is stamped with and a change
+/// notification compares the file against.
 fn content_hash(bytes: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -821,8 +886,9 @@ fn entry_file(src_dir: &str, name: &str) -> Option<String> {
 }
 
 /// Whether `file` is JavaScript or TypeScript: what Start's self-denial
-/// transform runs on.
-fn is_script(file: &str) -> bool {
+/// transform runs on, and the only kind of file that imports a marker (what
+/// [`ImportProtection::read`] is worth calling for).
+pub fn is_script(file: &str) -> bool {
     Path::new(file)
         .extension()
         .and_then(|e| e.to_str())

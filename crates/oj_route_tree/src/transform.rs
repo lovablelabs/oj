@@ -25,6 +25,11 @@ pub enum TransformResult {
     NotModified,
     Modified(String),
     Error(String),
+    /// The file parses as TypeScript but not under the TSX grammar the
+    /// package reads it with: Babel's parser retries a `<` that opens no
+    /// JSX as a type-parameter list (`<T>(x: T) => x`) where oxc's stops,
+    /// so the package's own parse decides.
+    Unsupported(String),
 }
 
 pub struct TransformOutput {
@@ -148,15 +153,34 @@ pub fn transform(
     lazy: bool,
 ) -> TransformOutput {
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, source_type(filename))
-        .with_options(ParseOptions {
-            preserve_parens: false,
-            ..ParseOptions::default()
-        })
+    let options = ParseOptions {
+        preserve_parens: false,
+        ..ParseOptions::default()
+    };
+    let grammar = source_type(filename);
+    let parsed = Parser::new(&allocator, source, grammar)
+        .with_options(options)
         .parse();
     // The package spells the error it reports with its class, the way a
     // template literal spells an Error: a parse failure is a `SyntaxError`.
     if parsed.fatal_error || parsed.diagnostics.errors().next().is_some() {
+        // Babel's `typescript` with `jsx` accepts what oxc's TSX grammar
+        // does not when a failed JSX parse reads as a type-parameter arrow;
+        // a file that parses as plain TypeScript may be such a file, and
+        // the package's parser decides.
+        if grammar.is_jsx() {
+            let plain = Parser::new(&allocator, source, SourceType::ts())
+                .with_options(options)
+                .parse();
+            if !plain.fatal_error && plain.diagnostics.errors().next().is_none() {
+                return TransformOutput {
+                    result: TransformResult::Unsupported(
+                        "parses as TypeScript but not as TSX, where the package's parser retries a `<` that opens no JSX as a type-parameter list".into(),
+                    ),
+                    create_file_route_props: None,
+                };
+            }
+        }
         let msg = parsed
             .diagnostics
             .errors()
@@ -670,6 +694,7 @@ mod tests {
             TransformResult::NotModified => panic!("not modified"),
             TransformResult::NoRouteExport => panic!("no route export"),
             TransformResult::Error(e) => panic!("error: {e}"),
+            TransformResult::Unsupported(e) => panic!("unsupported: {e}"),
         }
     }
 
@@ -1004,6 +1029,30 @@ mod tests {
         );
         assert!(matches!(out.result, TransformResult::NotModified));
         assert_eq!(props(&out), ["component", "server"]);
+    }
+
+    /// Babel with `jsx` and `typescript` retries `<T>(x: T) => x` as a
+    /// type-parameter arrow where oxc's TSX grammar stops: such a file is
+    /// handed to the package rather than failed, a plain `.ts` file reads
+    /// the arrow as it is, and a file no grammar parses stays an error.
+    #[test]
+    fn a_generic_arrow_under_the_tsx_grammar_is_handed_to_the_package() {
+        let source = "import { createFileRoute } from '@tanstack/react-router'\nconst id = <T>(x: T) => x\nexport const Route = createFileRoute('/thing')({})";
+        for file in ["/thing.tsx", "/thing.js"] {
+            let out = transform(source, file, Target::React, "/thing", false);
+            assert!(
+                matches!(out.result, TransformResult::Unsupported(_)),
+                "{file}"
+            );
+        }
+        let out = transform(source, "/thing.ts", Target::React, "/thing", false);
+        assert!(matches!(out.result, TransformResult::NotModified));
+        let out = run(
+            "export const Route = createFileRoute('/thing')({})\nconst x = <div",
+            "/thing",
+            false,
+        );
+        assert!(error(&out).starts_with("SyntaxError:"), "{}", error(&out));
     }
 
     #[test]

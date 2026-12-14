@@ -415,6 +415,7 @@
     "srcDirectory": "src",
     "routerEntry": null,
     "startEntry": null,
+    "rsc": false,
     "enabled": true,
     "devBehavior": "error",
     "log": "once",

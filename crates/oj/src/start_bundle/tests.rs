@@ -2783,3 +2783,82 @@ async fn a_dev_inline_sheet_runs_the_apps_postcss_config_over_its_inlined_import
         "the config's plugin marks both rules:\n{module}"
     );
 }
+
+// The client bundle's import protection stamps a marker with the file's text
+// as loaded, not as the pre-group transforms (the source tags, StyleX) hand
+// it on: a change notification compares the stamp with the file's bytes, so
+// a stamp of the tagged code would miss on every notification, and the
+// other side's notification for an edit the client already re-read would
+// drop the marker again (the race `oj_server::import_protection` keeps the
+// stamp for).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tagged_modules_marker_is_stamped_with_the_files_text() {
+    use oj_server::import_protection::{After, ImportProtection, Side};
+    let app = App::new(&[
+        (
+            "package.json",
+            r#"{"name":"tagged-marker","private":true,"type":"module"}"#,
+        ),
+        (
+            "node_modules/react/package.json",
+            r#"{"name":"react","version":"19.2.0","main":"index.js"}"#,
+        ),
+        ("node_modules/react/index.js", "export const version = \"19.2.0\";\n"),
+        (
+            "node_modules/react/jsx-runtime.js",
+            "export function jsx(type, props) { return { type, props }; }\nexport const jsxs = jsx;\nexport const Fragment = Symbol.for(\"fragment\");\n",
+        ),
+        (
+            "node_modules/react/jsx-dev-runtime.js",
+            "export function jsxDEV(type, props) { return { type, props }; }\nexport const Fragment = Symbol.for(\"fragment\");\n",
+        ),
+        (
+            "src/entry.tsx",
+            "import { Db } from \"./db\";\nconsole.log(<Db />);\n",
+        ),
+        (
+            "src/db.tsx",
+            "import \"@tanstack/react-start/server-only\";\nexport const Db = () => <p>db</p>;\n",
+        ),
+    ]);
+    let options = serde_json::json!({
+        "version": "1.171.49",
+        "srcDirectory": "src",
+        "enabled": true,
+        "devBehavior": "mock",
+        "mockAccess": "error",
+        "onViolation": false,
+        "include": [],
+        "exclude": [],
+        "ignoreImporters": [],
+        "client": { "specifiers": null, "files": null, "excludeFiles": null },
+        "server": { "specifiers": null, "files": null, "excludeFiles": null },
+        "maxTraceDepth": null,
+    });
+    let ip = ImportProtection::native(&app.dir, Some(&options)).expect("native import protection");
+    let plugins: Vec<SharedPluginable> = vec![
+        Pluginable::new_shared(super::refresh::SourceTagsPre {
+            tags: Arc::new(oj_compiler::source_tags::SourceTags::new(&app.dir)),
+        }),
+        Pluginable::new_shared(super::import_protection::ImportProtectionPlugin(
+            Arc::clone(&ip),
+        )),
+    ];
+    let code = bundle(&app, "src/entry.tsx", plugins).await.unwrap();
+    assert!(
+        code.contains("data-tsd-source"),
+        "the component was not tagged:\n{code}"
+    );
+    let entry = app.dir.join("src/entry.tsx").to_string_lossy().into_owned();
+    let db = app.dir.join("src/db.tsx").to_string_lossy().into_owned();
+    // The server's notification for a file whose text is as the client
+    // read it: the marker stays.
+    ip.changed(Side::Server, &db);
+    let answer = ip
+        .after_resolve(Side::Client, &entry, "./db", Some(&db))
+        .unwrap();
+    assert!(
+        matches!(answer, After::Mocked(_)),
+        "the marker was dropped: the stamp was not of the file's text"
+    );
+}

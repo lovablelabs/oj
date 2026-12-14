@@ -1394,9 +1394,17 @@ impl StartHost {
             },
         };
         // The module as the render read it, ahead of its imports' resolution:
-        // what a marker import of it is stamped with.
+        // what a marker import of it is stamped with, and what a change
+        // notification compares the file against: the file's own text, not
+        // what a plugin's load hook answered for it.
         if let Some(ip) = self.import_protection().await {
-            ip.read(Side::Server, &clean, &raw);
+            if from_plugin {
+                if let Ok(text) = std::fs::read_to_string(&clean) {
+                    ip.read(Side::Server, &clean, &text);
+                }
+            } else {
+                ip.read(Side::Server, &clean, &raw);
+            }
         }
         let (raw, pre_tagged) = if !in_deps {
             let rel = clean

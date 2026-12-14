@@ -8,8 +8,10 @@
 //! Prettier would format it.
 //!
 //! What the port does not cover (scaffolding of empty route files, generator
-//! plugins, a virtual route config that is not statically evaluable) comes
-//! back as [`Error::Unsupported`], so a caller can fall back to the package.
+//! plugins, a virtual route config that is not statically evaluable, a route
+//! file that parses as TypeScript but not under the TSX grammar, an ignore
+//! pattern the regex crate cannot say the same way) comes back as
+//! [`Error::Unsupported`], so a caller can fall back to the package.
 
 pub mod config;
 mod emit;

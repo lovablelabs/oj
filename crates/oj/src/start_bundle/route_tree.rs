@@ -64,12 +64,14 @@ impl Plugin for ClientRouteTree {
 
 /// The route files the generated tree imports: the code splitter's
 /// `routesByFile`, which its generator fills; oj reads it off the tree it
-/// wrote, again whenever the tree changes.
+/// wrote, again whenever the tree's text changes. The text, not its
+/// modification time, tells a rewrite: two writes can land in one tick of
+/// the file clock, and the second's routes would wait for the next.
 #[derive(Debug)]
 pub(crate) struct RouteFiles {
     tree: PathBuf,
-    /// The tree's imports (extensionless), by its modification time.
-    files: std::sync::Mutex<Option<(std::time::SystemTime, HashSet<PathBuf>)>>,
+    /// The tree's imports (extensionless), by the text they were read from.
+    files: std::sync::Mutex<Option<(String, HashSet<PathBuf>)>>,
 }
 
 impl RouteFiles {
@@ -81,14 +83,17 @@ impl RouteFiles {
     }
 
     /// Whether `file` is a route the generator knows: one the tree imports.
+    /// Asked for each app module the splitter sees, so the tree is read
+    /// each time (a page-cached file of some kilobytes) and parsed again
+    /// only when its text changed.
     pub fn contains(&self, file: &Path) -> bool {
-        let Ok(modified) = std::fs::metadata(&self.tree).and_then(|m| m.modified()) else {
+        let Ok(text) = std::fs::read_to_string(&self.tree) else {
             return false;
         };
         let mut cache = self.files.lock().unwrap();
-        if cache.as_ref().map(|(at, _)| *at) != Some(modified) {
-            let text = std::fs::read_to_string(&self.tree).unwrap_or_default();
-            *cache = Some((modified, route_tree_imports(&self.tree, &text)));
+        if cache.as_ref().is_none_or(|(read, _)| *read != text) {
+            let files = route_tree_imports(&self.tree, &text);
+            *cache = Some((text, files));
         }
         let stem = file.with_extension("");
         cache
@@ -277,7 +282,7 @@ mod tests {
     }
 
     // A route file is one the tree on disk imports, re-read when the tree
-    // changes.
+    // changes, within one tick of the file clock included.
     #[test]
     fn route_files_follow_the_tree_on_disk() {
         let dir = std::env::temp_dir().join(format!("oj-route-files-{}", std::process::id()));
@@ -292,20 +297,30 @@ mod tests {
         std::fs::write(&tree, "import { Route as A } from './routes/a'\n").unwrap();
         assert!(files.contains(&dir.join("src/routes/a.tsx")));
         assert!(!files.contains(&dir.join("src/routes/b.tsx")));
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let first = std::fs::metadata(&tree).unwrap().modified().unwrap();
         std::fs::write(
             &tree,
             "import { Route as A } from './routes/a'\nimport { Route as B } from './routes/b'\n",
         )
         .unwrap();
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
+        // The rewrite is pinned to the first write's time: what the clock
+        // gives two writes close enough together.
         std::fs::File::open(&tree)
             .unwrap()
-            .set_modified(later)
+            .set_modified(first)
             .unwrap();
         assert!(
             files.contains(&dir.join("src/routes/b.tsx")),
             "the rewritten tree"
+        );
+        std::fs::write(&tree, "import { Route as B } from './routes/b'\n").unwrap();
+        std::fs::File::open(&tree)
+            .unwrap()
+            .set_modified(first)
+            .unwrap();
+        assert!(
+            !files.contains(&dir.join("src/routes/a.tsx")),
+            "a route the rewritten tree dropped"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
