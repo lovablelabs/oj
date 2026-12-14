@@ -691,6 +691,10 @@ pub struct StartHost {
     /// The splitter's configured groupings (`codeSplittingOptions.
     /// defaultBehavior`); None for its default.
     groupings: Option<oj_compiler::route_split::Groupings>,
+    /// The plugin host runs Start's own route code splitter (the config
+    /// sets `splitBehavior` or `compilerPlugins`, which only it runs): the
+    /// server's modules are split by its plugins, after the compile.
+    routes_split_in_host: bool,
     /// Start's import protection for a dev server on no plugin host (the
     /// client bundle's too, see `StartConfig::import_protection`); one with
     /// a host checks with the host's.
@@ -709,6 +713,7 @@ impl StartHost {
         entries: &crate::start_bundle::StartEntries,
         route_tree: PathBuf,
         groupings: Option<oj_compiler::route_split::Groupings>,
+        routes_split_in_host: bool,
         import_protection: Option<Arc<ImportProtection>>,
     ) -> Arc<StartHost> {
         let aliases = framework_aliases(cache, entries);
@@ -726,6 +731,7 @@ impl StartHost {
             cjs: CjsCache::default(),
             route_files: crate::start_bundle::route_tree::RouteFiles::new(route_tree),
             groupings,
+            routes_split_in_host,
         })
     }
 
@@ -1415,6 +1421,12 @@ impl StartHost {
                 // a route file the generator lists imports its component
                 // lazily from `route.tsx?tsr-split=component`, which (and
                 // the shared `?tsr-shared=1`) compiles out of the same file.
+                // Where the host runs Start's own splitter
+                // (`routes_split_in_host`), its plugins do so after this
+                // compile, and the module leaves here whole.
+                if self.routes_split_in_host {
+                    return Ok(raw);
+                }
                 let module = oj_compiler::route_split::Module {
                     side: oj_compiler::route_split::Side::Server,
                     dev: true,
@@ -1777,6 +1789,7 @@ impl StartEngine {
         entries: &crate::start_bundle::StartEntries,
         route_tree: PathBuf,
         groupings: Option<oj_compiler::route_split::Groupings>,
+        routes_split_in_host: bool,
         import_protection: Option<Arc<ImportProtection>>,
     ) -> anyhow::Result<StartEngine> {
         let bootstrap = cache.join("start-bootstrap.mjs");
@@ -1791,6 +1804,7 @@ impl StartEngine {
             entries,
             route_tree,
             groupings,
+            routes_split_in_host,
             import_protection,
         );
         let engine = spawn_engine(&root, &host)?;

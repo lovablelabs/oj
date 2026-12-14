@@ -141,6 +141,15 @@ impl StartConfig {
         route_tree::configured_groupings(&self.config)
     }
 
+    /// Whether the routes are split by Start's own splitter plugins on the
+    /// plugin host rather than by oj's: the config sets a splitter option
+    /// only they run (`codeSplittingOptions.splitBehavior`, a function, or
+    /// `compilerPlugins`). A host told so keeps those plugins and the
+    /// router generator in (plugin-host.mjs `startLeavesOut`).
+    pub fn routes_split_in_host(&self) -> bool {
+        oj_config::start_routes_split_in_host(&self.config)
+    }
+
     /// The app's own Start server entry (`tanstackStart({ server: { entry } })`),
     /// when it configures one; else the bundle enters at oj's.
     pub fn server_entry(&self) -> Option<PathBuf> {

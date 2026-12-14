@@ -2023,6 +2023,50 @@ async fn the_client_deletes_server_route_options_and_splits_the_component() {
     assert!(server.contains("hook-page"), "{server}");
 }
 
+// Where the plugin host runs Start's own splitter (the config sets
+// `splitBehavior` or `compilerPlugins`: `routes_split_in_host`), oj's
+// stands aside on both sides: the route keeps its component and its server
+// handler, nothing is split, and the host's plugins do all of it after the
+// compile (they count what the handler shares with the component before
+// they delete it).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_leaves_whole_where_its_host_splits_routes() {
+    let app = route_with_a_server_handler();
+    for target in [CodeTarget::Client, CodeTarget::Server] {
+        let outputs = bundle_output(
+            &app,
+            "src/entry.ts",
+            vec![Pluginable::new_shared(
+                StartCodePlugin::new(&app.dir, target.clone()).routes_split_in_host(true),
+            )],
+        )
+        .await
+        .unwrap();
+        let chunks: Vec<(String, String)> = outputs
+            .iter()
+            .filter_map(|o| match o {
+                rolldown_common::Output::Chunk(c) => Some((c.filename.to_string(), c.code.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            chunks.len(),
+            1,
+            "{target:?}: a split chunk: {:?}",
+            chunks.iter().map(|c| &c.0).collect::<Vec<_>>()
+        );
+        let entry = &chunks[0].1;
+        assert!(
+            entry.contains("server-handler-only") && entry.contains("hook-page"),
+            "{target:?}: oj split or deleted what the host's splitter does:\n{entry}"
+        );
+        assert!(
+            !entry.contains("tsr-split") && !entry.contains("lazyRouteComponent"),
+            "{target:?}:\n{entry}"
+        );
+    }
+}
+
 // The configured groupings (`codeSplittingOptions.defaultBehavior`, as
 // `StartConfig::split_groupings` reads them) are the splitter's: a loader
 // grouped with the component leaves the route for the split module.

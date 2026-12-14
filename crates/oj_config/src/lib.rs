@@ -52,4 +52,7 @@ pub use server::{
     server_fs_deny, server_strict_port, server_warmup_files,
 };
 pub use ssr::{package_name_of, ssr_externals, ssr_runner_backed, SsrExternals};
-pub use start::{start_route_tree, start_routes_dir, StartRouterPaths};
+pub use start::{
+    start_route_tree, start_routes_dir, start_routes_split_in_host,
+    start_splitter_options_for_host, StartRouterPaths,
+};

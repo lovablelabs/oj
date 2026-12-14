@@ -173,80 +173,30 @@ pub(crate) fn configured_groupings(config: &oj_config::OjConfig) -> Option<Group
     oj_compiler::route_split::groupings_from_keys(&keys).ok()
 }
 
-/// The code splitter options the config sets that oj's splitter does not
-/// honor: a `splitBehavior` function (recorded as the word "function") and
-/// `compilerPlugins`, which router-plugin runs over each split file. Start
-/// sets `deleteNodes` and `addHmr` itself, so the app's never apply.
-pub(crate) fn unsupported_splitter_options(config: &oj_config::OjConfig) -> Vec<&'static str> {
-    let Some(options) = config
-        .vite_start_router
-        .as_ref()
-        .and_then(|r| r.options.get("codeSplittingOptions"))
-        .and_then(|o| o.as_object())
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    if options.get("splitBehavior").is_some_and(|v| !v.is_null()) {
-        out.push("splitBehavior");
+/// Says so, once per boot or build, when the config's splitter options
+/// keep the route code splitting on the plugin host
+/// (`oj_config::start_routes_split_in_host`): Start's own splitter plugins
+/// and its router generator run there, as under Vite, and oj's splitter
+/// stands aside. The line names the options, so a slower boot has its
+/// reason on the terminal.
+pub(crate) fn note_routes_split_in_host(config: &oj_config::OjConfig) {
+    let options = oj_config::start_splitter_options_for_host(config);
+    if options.is_empty() {
+        return;
     }
-    if options
-        .get("compilerPlugins")
-        .and_then(|v| v.as_array())
-        .is_some_and(|a| !a.is_empty())
-    {
-        out.push("compilerPlugins");
-    }
-    out
-}
-
-/// Says so once, on stderr, for each of [`unsupported_splitter_options`]:
-/// the routes are split by `defaultBehavior` alone, not silently.
-pub(crate) fn warn_unsupported_splitter_options(config: &oj_config::OjConfig) {
-    for option in unsupported_splitter_options(config) {
-        eprintln!(
-            "oj: codeSplittingOptions.{option} is not applied: oj's route code splitter splits by defaultBehavior alone"
-        );
-    }
+    let named: Vec<String> = options
+        .iter()
+        .map(|o| format!("codeSplittingOptions.{o}"))
+        .collect();
+    eprintln!(
+        "oj: {} set: the routes are split by Start's own code splitter on the plugin host",
+        named.join(" and ")
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // A `splitBehavior` function (recorded as "function") and a non-empty
-    // `compilerPlugins` list are named as not applied; `defaultBehavior`,
-    // Start's own `deleteNodes` and `addHmr`, and an empty list are not.
-    #[test]
-    fn the_splitter_options_oj_does_not_honor_are_named() {
-        let with = |options: serde_json::Value| oj_config::OjConfig {
-            vite_start_router: Some(oj_config::StartRouterPaths {
-                routes_directory: "src/routes".into(),
-                generated_route_tree: "src/routeTree.gen.ts".into(),
-                options: options.as_object().cloned().unwrap_or_default(),
-            }),
-            ..Default::default()
-        };
-        assert!(unsupported_splitter_options(&oj_config::OjConfig::default()).is_empty());
-        assert!(unsupported_splitter_options(&with(serde_json::json!({
-            "codeSplittingOptions": {
-                "defaultBehavior": [["component"]],
-                "deleteNodes": ["ssr"],
-                "addHmr": true,
-                "compilerPlugins": []
-            }
-        })))
-        .is_empty());
-        assert_eq!(
-            unsupported_splitter_options(&with(serde_json::json!({
-                "codeSplittingOptions": {
-                    "splitBehavior": "function",
-                    "compilerPlugins": [{ "name": "mine" }]
-                }
-            }))),
-            ["splitBehavior", "compilerPlugins"]
-        );
-    }
 
     // `codeSplittingOptions.defaultBehavior`, recorded with the generator's
     // options, is the splitter's groupings; a config without one, or one

@@ -72,6 +72,11 @@ pub(crate) struct StartCodePlugin {
     /// The splitter's configured groupings (`codeSplittingOptions.
     /// defaultBehavior`); None for its default.
     groupings: Option<oj_compiler::route_split::Groupings>,
+    /// The plugin host runs Start's own route code splitter (the config
+    /// sets `splitBehavior` or `compilerPlugins`, which only it runs):
+    /// this plugin leaves the routes, their split modules and the shared
+    /// ones whole, as the host's three splitter plugins compile them.
+    routes_split_in_host: bool,
     warned: Mutex<HashSet<String>>,
     /// A build's emitter and this bundle's worker chain: a `new URL(file,
     /// import.meta.url)` site takes its file's built URL as a string, as
@@ -99,6 +104,7 @@ impl StartCodePlugin {
                 root.join("src").join("routeTree.gen.ts"),
             ),
             groupings: None,
+            routes_split_in_host: false,
             warned: Mutex::new(HashSet::new()),
             urls: None,
         }
@@ -128,6 +134,13 @@ impl StartCodePlugin {
         groupings: Option<oj_compiler::route_split::Groupings>,
     ) -> Self {
         self.groupings = groupings;
+        self
+    }
+
+    /// Start's own code splitter runs on the plugin host
+    /// (`StartConfig::routes_split_in_host`): oj's stands aside.
+    pub fn routes_split_in_host(mut self, yes: bool) -> Self {
+        self.routes_split_in_host = yes;
         self
     }
 
@@ -594,8 +607,13 @@ impl StartCodePlugin {
         // `server` and `headers` options once it has counted what they
         // share with the component, so a route's server handlers, and what
         // only they used, never reach the browser; in dev it adds the
-        // route's refresh pieces.
-        if app && matches!(self.target, CodeTarget::Client | CodeTarget::Server) {
+        // route's refresh pieces. Where the host runs Start's own splitter
+        // (`routes_split_in_host`), its plugins do all of this after the
+        // compile, with the route whole.
+        if app
+            && !self.routes_split_in_host
+            && matches!(self.target, CodeTarget::Client | CodeTarget::Server)
+        {
             let side = match self.target {
                 CodeTarget::Server => oj_compiler::route_split::Side::Server,
                 _ => oj_compiler::route_split::Side::Client,

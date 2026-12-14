@@ -635,7 +635,7 @@ pub async fn start_dev(
         };
         let entry = configured_start_server_entry(&config, &root)
             .unwrap_or_else(|| cache.join("server-entry.tsx"));
-        crate::start_bundle::route_tree::warn_unsupported_splitter_options(&config);
+        crate::start_bundle::route_tree::note_routes_split_in_host(&config);
         let init_env = script_vars.to_vec();
         let public_dir = oj_config::public_dir(&config, &root);
         let engine = Arc::new(StartEngine::new(
@@ -650,6 +650,7 @@ pub async fn start_dev(
             &crate::start_bundle::StartEntries::resolve(&config, &root),
             oj_config::start_route_tree(&config, &root),
             crate::start_bundle::route_tree::configured_groupings(&config),
+            oj_config::start_routes_split_in_host(&config),
             import_protection,
         )?);
         (engine, public_dir, oj_config::html_csp_nonce(&config))

@@ -344,6 +344,7 @@ fn client_plugins(
                 StartCodePlugin::new(&start.root, target.clone())
                     .with_route_tree(start.route_tree())
                     .with_groupings(start.split_groupings())
+                    .routes_split_in_host(start.routes_split_in_host())
                     .with_alias(h.facts.alias.clone())
                     .with_built_urls(Arc::clone(emitter), worker_chain.clone())
                     .for_build(),
@@ -386,6 +387,7 @@ fn client_plugins(
         StartCodePlugin::new(&start.root, target)
             .with_route_tree(start.route_tree())
             .with_groupings(start.split_groupings())
+            .routes_split_in_host(host.is_some() && start.routes_split_in_host())
             .with_alias(host.map(|h| h.facts.alias.clone()).unwrap_or_default())
             .with_built_urls(Arc::clone(emitter), worker_chain.clone())
             .for_build()
@@ -504,7 +506,7 @@ pub(crate) async fn build(
     out: BuildOutput,
 ) -> anyhow::Result<()> {
     let start = Arc::new(start);
-    super::route_tree::warn_unsupported_splitter_options(&start.config);
+    super::route_tree::note_routes_split_in_host(&start.config);
     let dist = out.out_dir.clone();
     // The client environment writes where Start's config hook declared
     // (`environments.client.build.outDir`, else `<outDir>/client`).
@@ -1009,6 +1011,7 @@ pub(crate) async fn build(
                         StartCodePlugin::new(&start.root, CodeTarget::Server)
                             .with_route_tree(start.route_tree())
                             .with_groupings(start.split_groupings())
+                            .routes_split_in_host(start.routes_split_in_host())
                             .with_alias(h.facts.alias.clone())
                             .for_build(),
                     )
@@ -1038,6 +1041,7 @@ pub(crate) async fn build(
                 StartCodePlugin::new(&start.root, CodeTarget::Server)
                     .with_route_tree(start.route_tree())
                     .with_groupings(start.split_groupings())
+                    .routes_split_in_host(server_host.is_some() && start.routes_split_in_host())
                     .with_alias(
                         server_host
                             .as_ref()

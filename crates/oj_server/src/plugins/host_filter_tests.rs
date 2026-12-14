@@ -118,6 +118,63 @@ async fn a_start_host_leaves_the_route_code_splitters_and_their_generator_out() 
     }
 }
 
+// A host told the routes are split there (`ojRoutesSplitInHost`: the config
+// sets `codeSplittingOptions.splitBehavior` or `compilerPlugins`, which only
+// Start's own splitter runs) keeps the splitter trio and the router
+// generator in, in both environments, and still leaves the client route
+// tree plugin and the rest of the framework's out.
+#[tokio::test]
+async fn a_start_host_told_the_routes_split_there_keeps_the_splitters_and_their_generator() {
+    let src = r#"export default {
+  plugins: [
+    { name: "tanstack-start-core:config" },
+    { name: "tanstack-start:route-tree-client-plugin" },
+    { name: "tanstack:router-generator" },
+    { name: "tanstack-router:code-splitter:compile-reference-file" },
+    { name: "tanstack-router:code-splitter:compile-virtual-file" },
+    { name: "tanstack-router:code-splitter:compile-shared-file" },
+    { name: "vite:react-babel" },
+    { name: "user" },
+  ],
+};
+"#;
+    for host in ["client", "ssr"] {
+        let mut extra = bundle_host(host);
+        extra["ojRoutesSplitInHost"] = serde_json::json!(true);
+        let names = hosted_names(
+            &format!("splitters-kept-{host}"),
+            "vite.config.mjs",
+            src,
+            extra,
+        )
+        .await;
+        assert_eq!(
+            names,
+            [
+                "tanstack:router-generator",
+                "tanstack-router:code-splitter:compile-reference-file",
+                "tanstack-router:code-splitter:compile-virtual-file",
+                "tanstack-router:code-splitter:compile-shared-file",
+                "user",
+            ],
+            "the {host} host"
+        );
+    }
+    // Outside Start the flag means nothing: the plugins run as any other.
+    let names = hosted_names(
+        "splitters-plain",
+        "vite.config.mjs",
+        src,
+        serde_json::json!({
+            "environment": { "name": "client", "mode": "build" },
+            "pluginsFormat": "vite",
+            "ojRoutesSplitInHost": true,
+        }),
+    )
+    .await;
+    assert_eq!(names.len(), 7, "{names:?}");
+}
+
 // Outside Start only oj's native plugins (vite:react-babel) are left out: the
 // rest of the same config's plugins run, each flattened to its own entry.
 #[tokio::test]

@@ -78,6 +78,9 @@ pub(crate) async fn spawn(
         // The routes manifest oj's generator run wrote (start_dev.rs
         // generate_route_tree), for Start's build plugins.
         "ojRoutesManifest": start.cache.join(super::ROUTES_MANIFEST).display().to_string(),
+        // The config sets a splitter option only Start's own splitter runs:
+        // the host keeps its splitter plugins and router generator in.
+        "ojRoutesSplitInHost": start.routes_split_in_host(),
     })
     .to_string();
     let host = PluginHost::spawn(&start.root, &file, &payload, None)

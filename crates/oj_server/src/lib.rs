@@ -1364,6 +1364,11 @@ fn plugin_host_payload(
         // oj checks Start's imports itself, so the host leaves Start's import
         // protection plugins out.
         "ojNativeImportProtection": native_import_protection,
+        // A Start config setting a splitter option only Start's own code
+        // splitter runs (`splitBehavior`, `compilerPlugins`): the host keeps
+        // its splitter plugins and the router generator in, as before oj
+        // split routes itself.
+        "ojRoutesSplitInHost": is_start && oj_config::start_routes_split_in_host(config),
         // `--debug boot`: the host's own `[oj-phase]` lines.
         "bootPhases": oj_env::get().knobs.boot_phases,
         // What the command line set (`--port`, `--host`): Vite's CLI puts these in
@@ -2329,8 +2334,12 @@ impl DevServer {
         let prewarm = prewarm.filter(|_| plugins::host_engine_reusable(&root, "serve", &dev_mode));
         // A Start dev server runs none of Start's plugin hooks on the host
         // once oj checks the imports itself: the host loads Start's plugins
-        // by name, not the package.
-        let start_plugin_stand_in = is_start && import_protection.is_some();
+        // by name, not the package. Unless the routes are split by Start's
+        // own splitter there (`ojRoutesSplitInHost`): its hooks, and the
+        // router generator's, are the package's to run.
+        let start_plugin_stand_in = is_start
+            && import_protection.is_some()
+            && !oj_config::start_routes_split_in_host(&config);
         let plugin_host = match &plugin_file {
             Some(file) => {
                 spawn_plugin_host(
