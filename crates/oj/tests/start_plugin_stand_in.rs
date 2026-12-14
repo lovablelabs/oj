@@ -12,8 +12,10 @@
 //! app serves, renders and splits its routes as before. A config the
 //! extractor evaluated on the host's prewarmed engine, with the real
 //! package, gets the same hookless list: the host takes that run over, the
-//! package's instances swapped for the stand-in's shape. Skips without the
-//! fixture's install unless `OJ_REQUIRE_FIXTURES` is set.
+//! package's instances swapped for the stand-in's shape. The config a
+//! hosted plugin reads is compared with Vite's own resolve over the three
+//! Start fixtures (start-config-package, start-app, start-stylex-app).
+//! Skips without a fixture's install unless `OJ_REQUIRE_FIXTURES` is set.
 
 #[allow(dead_code)]
 mod start_app;
@@ -451,11 +453,18 @@ fn the_host_stands_in_for_a_start_plugin_package_spread_into_the_plugins_list() 
 
 /// A plugin that writes what it reads of the resolved config in its
 /// configResolved: the values Start's config plugins shape (the app type,
-/// the two environments' entries, output directories, dependency lists and
-/// defines, the server libraries bundled, the entry aliases, the builder)
-/// and Vite's around them, keys sorted, to `__OUT__`. Not the plugin list
-/// (Vite's own plugins are in its resolve, oj's in the host's) and not the
-/// server options (the port is each boot's).
+/// the two environments' entries, output directories, dependency lists,
+/// conditions and defines, the server libraries bundled, the entry aliases,
+/// the builder) and Vite's around them (the base, the public and output
+/// directories, the app's own defines and env), keys sorted and the aliases
+/// in the order of their text (an alias finds by its text, not its place),
+/// to `__OUT__`. Not the plugin list (Vite's own plugins are in its resolve,
+/// oj's in the host's) and not the server options (the port is each boot's;
+/// Start's config hooks touch none of them, `server.fs.allow` included).
+/// Each environment's build input is read under `rolldownOptions` and
+/// `rollupOptions` both: the stand-in answers `rolldownOptions` alone, the
+/// package's 1.171.34 to 1.171.50 both (the same object; 1.171.55 one), and
+/// Vite 8 resolves either to both.
 const CONFIG_VIEW_PLUGIN: &str = r#"
 import fs from "node:fs";
 const sorted = (v) =>
@@ -471,7 +480,12 @@ const configView = () => ({
   configResolved(config) {
     const environment = (e) => ({
       consumer: e.consumer,
-      resolve: { dedupe: e.resolve?.dedupe, noExternal: e.resolve?.noExternal, external: e.resolve?.external },
+      resolve: {
+        dedupe: e.resolve?.dedupe,
+        noExternal: e.resolve?.noExternal,
+        external: e.resolve?.external,
+        conditions: e.resolve?.conditions,
+      },
       optimizeDeps: {
         include: e.optimizeDeps?.include,
         exclude: e.optimizeDeps?.exclude,
@@ -494,9 +508,13 @@ const configView = () => ({
       appType: config.appType,
       base: config.base,
       root: config.root,
+      publicDir: config.publicDir,
+      build: { outDir: config.build?.outDir },
       env: config.env,
       define: config.define,
-      alias: (config.resolve?.alias ?? []).map((a) => [String(a.find), a.replacement]),
+      alias: (config.resolve?.alias ?? [])
+        .map((a) => [String(a.find), a.replacement])
+        .sort((a, b) => (a.join("\0") < b.join("\0") ? -1 : 1)),
       dedupe: config.resolve?.dedupe,
       ssr: { noExternal: config.ssr?.noExternal, external: config.ssr?.external },
       optimizeDeps: {
@@ -559,6 +577,70 @@ fn vite_config_view(root: &std::path::Path) -> Option<serde_json::Value> {
     Some(take_config_view(root))
 }
 
+/// A private copy of a Start fixture's sources (e2e/fixtures/`fixture`: the
+/// app with the plugin called plain, the config package's, the StyleX one)
+/// sharing its installed `node_modules`, or None (after saying why) when it
+/// is not installed (`npm ci --prefix e2e/fixtures/<fixture>`), unless
+/// `OJ_REQUIRE_FIXTURES` is set. Removed on drop.
+fn fixture_copy(fixture: &str, name: &str) -> Option<start_app::App> {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../e2e/fixtures")
+        .join(fixture)
+        .canonicalize()
+        .unwrap();
+    if !source.join("node_modules/@tanstack/react-start").is_dir() {
+        assert!(
+            std::env::var_os("OJ_REQUIRE_FIXTURES").is_none(),
+            "OJ_REQUIRE_FIXTURES is set but the {fixture} fixture is not installed"
+        );
+        eprintln!("skipping: npm ci --prefix e2e/fixtures/{fixture}");
+        return None;
+    }
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("oj-{fixture}-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            if matches!(
+                entry.file_name().to_str(),
+                Some("node_modules" | "dist" | ".oj-cache" | ".tanstack")
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            let target = to.join(entry.file_name());
+            if path.is_dir() {
+                copy(&path, &target);
+            } else {
+                std::fs::copy(&path, &target).unwrap();
+            }
+        }
+    }
+    copy(&source, &root);
+    std::os::unix::fs::symlink(source.join("node_modules"), root.join("node_modules")).unwrap();
+    Some(start_app::App(root))
+}
+
+/// The app's `vite.config.ts` with [`CONFIG_VIEW_PLUGIN`] (writing to the
+/// app's `config-view.json`) declared ahead of its `export default` and
+/// `plugins_edit` applied, which puts `configView()` in the plugin list.
+fn with_config_view(root: &std::path::Path, plugins_edit: (&str, &str)) {
+    let config = root.join("vite.config.ts");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let (from, to) = plugins_edit;
+    assert!(text.contains(from), "{text}");
+    let edited = text.replace(from, to);
+    std::fs::write(&config, format!("{}{edited}", config_view_plugin(root))).unwrap();
+}
+
+/// [`CONFIG_VIEW_PLUGIN`] writing to the app's `config-view.json`.
+fn config_view_plugin(root: &std::path::Path) -> String {
+    CONFIG_VIEW_PLUGIN.replace("__OUT__", root.join("config-view.json").to_str().unwrap())
+}
+
 /// Start's two config plugins shape the resolved config every plugin of the
 /// app reads (`tanstack-start-core:config` sets the app type, the client and
 /// ssr environments with their entries and output directories, the server
@@ -567,23 +649,11 @@ fn vite_config_view(root: &std::path::Path) -> Option<serde_json::Value> {
 /// first boot the host takes the extraction's run over, resolved with the
 /// package's hooks; on the cached boot the host resolves the config itself,
 /// with the stand-in's plugins, whose config hooks answer as the package's
-/// do: a plugin reading the resolved config sees the same on both boots, and
-/// what Vite's own resolve shows it.
-#[test]
-fn hosted_plugins_read_the_same_resolved_config_on_the_cached_boot_as_on_the_first() {
-    let Some(root) = config_package_app("stand-in-config-view") else {
-        return;
-    };
-    let config = root.join("vite.config.ts");
-    let text = std::fs::read_to_string(&config).unwrap();
-    let out = root.join("config-view.json");
-    let plugin = CONFIG_VIEW_PLUGIN.replace("__OUT__", out.to_str().unwrap());
-    let edited = text.replace(
-        "export default defineConfig({",
-        "export default defineConfig({\n  vite: { plugins: [configView()] },",
-    );
-    assert_ne!(edited, text);
-    std::fs::write(&config, format!("{plugin}{edited}")).unwrap();
+/// do. Boots the app at `root` twice on one port, `page` served on each, and
+/// asserts a plugin reading the resolved config sees the same on both
+/// boots, and what Vite's own resolve shows it (where `node` runs): the
+/// cached boot's view, for a case's own checks of the values in it.
+fn config_view_across_boots(root: &std::path::Path, page: &str) -> serde_json::Value {
     // One port for both boots: the cached extraction is keyed by it.
     let port = start_app::free_port();
     let mut views = Vec::new();
@@ -591,9 +661,9 @@ fn hosted_plugins_read_the_same_resolved_config_on_the_cached_boot_as_on_the_fir
         ("the first boot", "vite-extract cache miss (engine ran)"),
         ("the cached boot", "vite-extract cache hit"),
     ] {
-        let server = Server::oj_dev_port(&root, port, &[], &[("DEBUG", "oj:boot")]);
-        let (status, html) = server.request("GET", "/", &[]);
-        assert_eq!(status, 200, "{boot}: {html}\n{}", server.output());
+        let server = Server::oj_dev_port(root, port, &[], &[("DEBUG", "oj:boot")]);
+        let (status, html) = server.request("GET", page, &[]);
+        assert_eq!(status, 200, "{boot}: {page}: {html}\n{}", server.output());
         let output = server.output();
         assert!(
             output.contains(extraction),
@@ -608,7 +678,7 @@ fn hosted_plugins_read_the_same_resolved_config_on_the_cached_boot_as_on_the_fir
             "{boot}: the host left the package's plugins to run:\n{output}"
         );
         drop(server);
-        views.push(take_config_view(&root));
+        views.push(take_config_view(root));
     }
     let (first, cached) = (&views[0], &views[1]);
     // The Start values are there, and not twice.
@@ -629,11 +699,217 @@ fn hosted_plugins_read_the_same_resolved_config_on_the_cached_boot_as_on_the_fir
         first, cached,
         "the view of the resolved config on the cached boot differs from the first boot's"
     );
-    if let Some(vite) = vite_config_view(&root) {
+    if let Some(vite) = vite_config_view(root) {
+        // The host's main container serves the client environment, and the
+        // `build` a plugin reads in its configResolved there is that
+        // environment's (plugin-host.mjs `hostConfig`: "`resolved.build` is
+        // the built environment's build"), its outDir `dist/client`; Vite's
+        // top level keeps the root's, `dist`. The host's doing whatever
+        // plugins it runs (the first boot, resolved with the package's
+        // hooks, reads the same), not the stand-in's: the one key compared
+        // against the host's own client environment instead.
+        let mut host = cached.clone();
         assert_eq!(
-            cached, &vite,
+            host["build"]["outDir"], host["environments"]["client"]["build"]["outDir"],
+            "the top-level build.outDir the host shows is the client environment's"
+        );
+        host["build"]["outDir"] = vite["build"]["outDir"].clone();
+        assert_eq!(
+            &host, &vite,
             "the view of the resolved config on the cached boot differs from Vite's own"
         );
     }
-    let _ = std::fs::remove_dir_all(&root);
+    views.pop().unwrap()
+}
+
+/// The alias `find` in a view, its replacement.
+fn alias<'a>(view: &'a serde_json::Value, find: &str) -> &'a serde_json::Value {
+    let pairs = view["alias"].as_array().expect("the aliases");
+    pairs
+        .iter()
+        .find(|pair| pair[0] == find)
+        .map(|pair| &pair[1])
+        .unwrap_or_else(|| panic!("the alias {find} in {pairs:?}"))
+}
+
+/// The config package fixture, its config as is: the package's
+/// `defineConfig` gives the Start plugin a `server.entry`, a path alias and
+/// its own dedupe around it.
+#[test]
+fn hosted_plugins_read_the_same_resolved_config_on_the_cached_boot_as_on_the_first() {
+    let Some(app) = fixture_copy("start-config-package", "stand-in-config-view") else {
+        return;
+    };
+    let root = &app.0;
+    with_config_view(
+        root,
+        (
+            "export default defineConfig({",
+            "export default defineConfig({\n  vite: { plugins: [configView()] },",
+        ),
+    );
+    let view = config_view_across_boots(root, "/");
+    assert_eq!(
+        alias(&view, "virtual:tanstack-start-server-entry"),
+        root.join("src/server.ts").to_str().unwrap()
+    );
+    assert_eq!(
+        view["define"]["import.meta.env.TSS_ROUTER_BASEPATH"],
+        "\"\""
+    );
+}
+
+/// The Start fixture app, its config as is: the plugin called plain with a
+/// `server.entry`, Vite's `publicDir`, `define`, `envPrefix` and an
+/// environment define each, among the app's own plugins (start-plugin-core
+/// 1.171.34 nested under react-start 1.168.44, Vite 8.4.0).
+#[test]
+fn hosted_plugins_read_the_same_resolved_config_on_the_fixture_app_as_vite_resolves_it() {
+    let Some(app) = fixture_copy("start-app", "stand-in-config-view") else {
+        return;
+    };
+    let root = &app.0;
+    with_config_view(
+        root,
+        (
+            "plugins: [\n    buildInfoPlugin(),",
+            "plugins: [\n    configView(),\n    buildInfoPlugin(),",
+        ),
+    );
+    let view = config_view_across_boots(root, "/");
+    assert_eq!(
+        alias(&view, "virtual:tanstack-start-server-entry"),
+        root.join("src/ssr-entry.ts").to_str().unwrap()
+    );
+    assert_eq!(view["publicDir"], root.join("public").to_str().unwrap());
+    assert_eq!(
+        view["define"]["__FIXTURE_DEFINE__"],
+        "\"fixture-define-marker\""
+    );
+    assert_eq!(
+        view["environments"]["ssr"]["define"]["__FIXTURE_SIDE__"],
+        "\"server-side\""
+    );
+    assert_eq!(view["env"]["FIXTURE_EDITION"], "custom-prefix-edition");
+}
+
+/// The StyleX Start fixture app, its config as is: the plugin called with no
+/// options, the StyleX plugin ahead of it (start-plugin-core 1.171.55 under
+/// react-start 1.169.4, Vite 8.3.5), every entry the package's default.
+#[test]
+fn hosted_plugins_read_the_same_resolved_config_on_the_stylex_app_as_vite_resolves_it() {
+    let Some(app) = fixture_copy("start-stylex-app", "stand-in-config-view") else {
+        return;
+    };
+    let root = &app.0;
+    with_config_view(
+        root,
+        (
+            "plugins: [stylex.vite(), tanstackStart(), react()],",
+            "plugins: [configView(), stylex.vite(), tanstackStart(), react()],",
+        ),
+    );
+    let view = config_view_across_boots(root, "/");
+    let default_entry = alias(&view, "virtual:tanstack-start-client-entry")
+        .as_str()
+        .unwrap();
+    assert!(
+        default_entry.ends_with("/@tanstack/react-start/dist/plugin/default-entry/client.tsx"),
+        "{default_entry}"
+    );
+    assert_eq!(
+        alias(&view, "#tanstack-router-entry"),
+        root.join("src/router.tsx").to_str().unwrap()
+    );
+}
+
+/// The plugin given its options (start-plugin-core 1.171.34's schema: the
+/// SPA shell on, a server and a client entry, the client build base, the
+/// router's basepath, routes directory and route tree, the source
+/// directory) in the fixture app's config, under a Vite `root`, `base` and
+/// `publicDir` beside the `define` it has. Start resolves an entry, the
+/// routes directory and the route tree against the source directory, so
+/// the entries are `./server.ts` and `./client.tsx` in `src`. What the
+/// options reach: the two aliases, the `TSS_ROUTER_BASEPATH`,
+/// `TSS_SERVER_FN_BASE` and `TSS_SHELL` defines, the dev styles basepath
+/// (the public base); the client base, the routes directory and the route
+/// tree reach no value of the serve config.
+#[test]
+fn hosted_plugins_read_the_same_resolved_config_for_the_start_plugin_given_its_options() {
+    let Some(app) = fixture_copy("start-app", "stand-in-config-view-options") else {
+        return;
+    };
+    let root = &app.0;
+    std::fs::copy(root.join("src/ssr-entry.ts"), root.join("src/server.ts")).unwrap();
+    std::fs::copy(
+        root.join("node_modules/@tanstack/react-start/dist/plugin/default-entry/client.tsx"),
+        root.join("src/client.tsx"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("static")).unwrap();
+    std::fs::write(root.join("static/robots.txt"), "User-agent: *\n").unwrap();
+    with_config_view(
+        root,
+        (
+            "plugins: [\n    buildInfoPlugin(),",
+            "plugins: [\n    configView(),\n    buildInfoPlugin(),",
+        ),
+    );
+    let config = root.join("vite.config.ts");
+    let text = std::fs::read_to_string(&config).unwrap();
+    for needle in [FIXTURE_START, "  publicDir: \"public\",\n"] {
+        assert!(text.contains(needle), "{needle}\n{text}");
+    }
+    let edited = text
+        .replace(
+            FIXTURE_START,
+            r#"tanstackStart({
+      spa: { enabled: true, prerender: { outputPath: "/_shell" } },
+      server: { entry: "./server.ts" },
+      client: { entry: "./client.tsx", base: "/_build" },
+      router: {
+        basepath: "/app",
+        routesDirectory: "routes",
+        generatedRouteTree: "routeTree.gen.ts",
+      },
+      srcDirectory: "src",
+    }),"#,
+        )
+        .replace("  publicDir: \"public\",\n", "  publicDir: \"static\",\n")
+        .replace(
+            "\nexport default defineConfig({\n",
+            &format!(
+                "\nexport default defineConfig({{\n  root: {:?},\n  base: \"/app/\",\n",
+                root.to_str().unwrap()
+            ),
+        );
+    assert_ne!(edited, text);
+    std::fs::write(&config, edited).unwrap();
+    let view = config_view_across_boots(root, "/app/");
+    assert_eq!(view["base"], "/app/");
+    assert_eq!(view["publicDir"], root.join("static").to_str().unwrap());
+    assert_eq!(
+        view["define"]["__FIXTURE_DEFINE__"],
+        "\"fixture-define-marker\""
+    );
+    assert_eq!(
+        alias(&view, "virtual:tanstack-start-server-entry"),
+        root.join("src/server.ts").to_str().unwrap()
+    );
+    assert_eq!(
+        alias(&view, "virtual:tanstack-start-client-entry"),
+        root.join("src/client.tsx").to_str().unwrap()
+    );
+    let define = &view["environments"]["client"]["define"];
+    assert_eq!(define["import.meta.env.TSS_ROUTER_BASEPATH"], "\"/app\"");
+    assert_eq!(
+        define["import.meta.env.TSS_SERVER_FN_BASE"],
+        "\"/app/_serverFn/\""
+    );
+    assert_eq!(define["import.meta.env.TSS_SHELL"], "\"true\"");
+    assert_eq!(
+        define["import.meta.env.TSS_DEV_SSR_STYLES_BASEPATH"],
+        "\"/app/\""
+    );
+    assert_eq!(define["process.env.TSS_ROUTER_BASEPATH"], "\"/app\"");
 }
