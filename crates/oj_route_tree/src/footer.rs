@@ -30,6 +30,12 @@ pub fn items(text: &str) -> Option<Vec<Item>> {
         return None;
     }
     let program = &parsed.program;
+    // A directive (`'use client'`) is no statement to oxc: the printer has
+    // no form for one, and a text of directives only is not a file of
+    // comments.
+    if !program.directives.is_empty() {
+        return None;
+    }
     if program.body.is_empty() {
         return Some(comments(text, &program.comments));
     }
@@ -280,6 +286,16 @@ mod tests {
         assert!(items("declare module 'm' { interface A { k: 'lit' } }").is_none());
         assert!(items("// note\nimport { a } from 'x'").is_none());
         assert!(items("not valid ts (").is_none());
+    }
+
+    /// A directive is no statement to the parser; a text of them is not a
+    /// file of comments that prints nothing.
+    #[test]
+    fn a_directive_is_not_recognized() {
+        assert!(items("'use client'").is_none());
+        assert!(items("\"use strict\";").is_none());
+        assert!(items("'use client'\nimport { a } from 'x'").is_none());
+        assert!(items("// a\n'use client'").is_none());
     }
 
     /// A member type goes through only as Prettier would print it: an

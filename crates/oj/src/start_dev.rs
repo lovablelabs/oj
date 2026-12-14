@@ -2056,8 +2056,14 @@ fn spawn_start_watcher(
             // route tree and its atomic-write temp siblings, plus bare directory
             // events (Linux inotify emits a parent-dir event alongside the file
             // write, which would otherwise slip past a filename-only filter and
-            // retrigger the generator on every reload).
-            let relevant = paths.iter().any(|p| watch_relevant(p));
+            // retrigger the generator on every reload). The tree counts when
+            // it no longer reads as the generator wrote it (a hand edit): the
+            // batch regenerates it and the server graphs drop the module, as
+            // the router-generator plugin runs on its own file under Vite.
+            let relevant = paths.iter().any(|p| watch_relevant(p))
+                || paths
+                    .iter()
+                    .any(|p| *p == state.routes.tree && state.route_tree.tree_edited(p));
             if !relevant {
                 continue;
             }
@@ -2242,8 +2248,12 @@ async fn rebundle_worker(
                 let client_tree_before = std::fs::read(&client_tree).ok();
                 // Stale: the route files moved, or the last generation failed
                 // and anything under the directory did (the fix need change
-                // neither the set of routes nor a shape).
-                if shape_flipped || stale {
+                // neither the set of routes nor a shape). Or the tree itself
+                // was edited by hand: the generator rewrites its own file, as
+                // the router-generator plugin does for a change to it.
+                let tree_edited =
+                    changed.iter().any(|p| *p == routes.tree) && dev_tree.tree_edited(&routes.tree);
+                if shape_flipped || stale || tree_edited {
                     // The generator's verdict on the routes, as the router
                     // plugin logs it under Vite: the tree of the last
                     // generation serves until the route files change.
@@ -3334,6 +3344,18 @@ struct DevRouteTreeStatus {
     /// Why the last generation ran the package's generator, as said on the
     /// console (`None`: oj's ran); the next says it only when it changed.
     package_generator: Option<String>,
+    /// The generated tree's text as the last generation left it (hashed;
+    /// `None` before any): a tree that reads otherwise was edited by hand.
+    tree_hash: Option<u64>,
+}
+
+/// The hash of a file's bytes, `None` when it cannot be read.
+fn file_hash(path: &Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let bytes = std::fs::read(path).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 /// How the routes directory, as the rebundle worker lists it, stands to the
@@ -3379,6 +3401,21 @@ impl DevRouteTree {
             routes_changed,
             stale: routes_changed || (*failed && then != now),
         }
+    }
+
+    /// Whether the generated tree at `tree` reads other than the last
+    /// generation left it: a hand edit (or a restore of an older copy),
+    /// which the router-generator plugin answers by running its generator
+    /// on its own tree file (`isFileRelevantForRouteTreeGeneration`) and
+    /// rewriting it. Never before a generation, and never for oj's own
+    /// writes, whose text is what is recorded.
+    fn tree_edited(&self, tree: &Path) -> bool {
+        let recorded = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tree_hash;
+        recorded.is_some_and(|recorded| file_hash(tree) != Some(recorded))
     }
 }
 
@@ -3451,6 +3488,9 @@ fn generate_dev_route_tree(
     status.generated_from = Some((before, refused.is_some()));
     if let Ok(declined) = &result {
         status.generated = true;
+        // The tree as this generation (or the cache's restore) left it: a
+        // tree that later reads otherwise was edited by hand.
+        status.tree_hash = file_hash(&routes.tree);
         *refusal = None;
         if let Some(line) =
             package_generator_news(&mut status.package_generator, declined.as_deref())
@@ -3726,17 +3766,51 @@ fn package_generator_news(said: &mut Option<String>, declined: Option<&str>) -> 
     news.map(|why| format!("  oj start: route tree by @tanstack/router-generator ({why})"))
 }
 
-/// The generator's warnings as the console gets them: none under
-/// `disableLogging`, which silences the package's logger.
+/// The generator's warnings (a run's or a failed run's) as the console gets
+/// them: none under `disableLogging`, which silences the package's logger.
 fn native_route_tree_warnings<'a>(
-    output: &'a oj_route_tree::Output,
+    warnings: &'a [String],
     config: &oj_route_tree::Config,
 ) -> &'a [String] {
     if config.disable_logging {
         &[]
     } else {
-        &output.warnings
+        warnings
     }
+}
+
+/// Writes `text` to `path` whole, as the package's `safeFileWrite` writes a
+/// route file or the tree: into a temp file under the root's `.tanstack/tmp`
+/// (the generator's own temp directory, which the watcher leaves alone),
+/// renamed into place, so no reader (the server render reading the tree for
+/// its route list, the bundler loading the client tree) sees a file half
+/// written. A rename the filesystem refuses (the target on another mount)
+/// falls back to a temp file beside the target.
+fn write_whole(root: &Path, path: &Path, text: &str) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let stamp = format!(
+        "{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp_dir = root.join(".tanstack").join("tmp");
+    std::fs::create_dir_all(&tmp_dir)?;
+    let tmp = tmp_dir.join(format!("oj-{stamp}-{name}"));
+    std::fs::write(&tmp, text)?;
+    if std::fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    let beside = path.with_file_name(format!(".{name}.oj-{stamp}.tmp"));
+    std::fs::write(&beside, text)?;
+    std::fs::rename(&beside, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&beside);
+    })
 }
 
 /// Runs oj's generator and writes what the generate script would: the route
@@ -3751,10 +3825,7 @@ fn write_native_route_tree(
     manifest: &Path,
 ) -> anyhow::Result<()> {
     let write = |path: &Path, text: &str| -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, text)
+        write_whole(root, path, text)
             .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))
     };
     let output = match oj_route_tree::generate(&root.to_string_lossy(), config) {
@@ -3762,6 +3833,11 @@ fn write_native_route_tree(
         Err(failure) => {
             for (path, text) in &failure.route_files {
                 write(Path::new(path), text)?;
+            }
+            // The package logs each warning as it finds it, before the
+            // error that fails the run.
+            for warning in native_route_tree_warnings(&failure.warnings, config) {
+                eprintln!("{warning}");
             }
             return Err(failure.error.into());
         }
@@ -3788,7 +3864,7 @@ fn write_native_route_tree(
     // them, each with the file and the remedies), then the line that says
     // the tree is generated, with the count of files left out; none of it
     // under `disableLogging`, which silences the package's logger.
-    for warning in native_route_tree_warnings(&output, config) {
+    for warning in native_route_tree_warnings(&output.warnings, config) {
         eprintln!("{warning}");
     }
     if config.disable_logging {
@@ -11231,13 +11307,66 @@ mod native_route_tree_tests {
         let config = load(false);
         let output = oj_route_tree::generate(&root.to_string_lossy(), &config).unwrap();
         assert!(
-            native_route_tree_warnings(&output, &config)
+            native_route_tree_warnings(&output.warnings, &config)
                 .iter()
                 .any(|w| w.contains("deprecated")),
             "{:?}",
             output.warnings
         );
-        assert!(native_route_tree_warnings(&output, &load(true)).is_empty());
+        assert!(native_route_tree_warnings(&output.warnings, &load(true)).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The generator's outputs land whole: written to the package's temp
+    // directory and renamed into place (a new inode each time, no temp file
+    // left behind), never truncated and filled where a reader can see it.
+    #[test]
+    fn the_outputs_are_written_through_a_temp_file_and_renamed_into_place() {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!("oj-write-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tree = root.join("src/routeTree.gen.ts");
+        write_whole(&root, &tree, "one\n").unwrap();
+        let first = std::fs::metadata(&tree).unwrap().ino();
+        write_whole(&root, &tree, "two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&tree).unwrap(), "two\n");
+        assert_ne!(
+            std::fs::metadata(&tree).unwrap().ino(),
+            first,
+            "the file was written in place, not renamed into place"
+        );
+        let tmp = root.join(".tanstack/tmp");
+        assert_eq!(
+            std::fs::read_dir(&tmp).unwrap().count(),
+            0,
+            "a temp file was left"
+        );
+        assert_eq!(
+            std::fs::read_dir(tree.parent().unwrap()).unwrap().count(),
+            1,
+            "a temp file was left beside the tree"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // A tree that reads other than the last generation left it was edited
+    // by hand; the same bytes again (oj's own write, a restore) were not,
+    // and nothing counts before a generation recorded the tree.
+    #[test]
+    fn a_tree_reading_other_than_generated_counts_as_edited() {
+        let root = std::env::temp_dir().join(format!("oj-tree-edited-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let tree = root.join("src/routeTree.gen.ts");
+        std::fs::write(&tree, "export const routeTree = 1\n").unwrap();
+        let dev = DevRouteTree::default();
+        assert!(!dev.tree_edited(&tree), "before any generation");
+        dev.status.lock().unwrap().tree_hash = file_hash(&tree);
+        assert!(!dev.tree_edited(&tree), "as generated");
+        std::fs::write(&tree, "export const routeTree = 2\n").unwrap();
+        assert!(dev.tree_edited(&tree), "edited by hand");
+        std::fs::write(&tree, "export const routeTree = 1\n").unwrap();
+        assert!(!dev.tree_edited(&tree), "the generated bytes again");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

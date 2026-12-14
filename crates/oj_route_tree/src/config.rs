@@ -383,6 +383,18 @@ fn translate(pattern: &str) -> Result<String> {
                     }
                 }
             }
+            // JS knows `(?:`, `(?=`, `(?!`, `(?<name>`, `(?<=` and `(?<!`
+            // and rejects any other `(?` group; the crate would read `(?i)`
+            // as an inline flag and `(?P<n>` as a named group.
+            '(' if !in_class && chars.as_str().starts_with('?') => {
+                let mut rest = chars.as_str()[1..].chars();
+                if !matches!(rest.next(), Some(':' | '=' | '!' | '<')) {
+                    return Err(Error::Unsupported(format!(
+                        "regex {pattern:?} has a group JS does not know"
+                    )));
+                }
+                out.push('(');
+            }
             '[' if !in_class => {
                 let rest = chars.as_str();
                 if rest.starts_with(']') {
@@ -522,6 +534,23 @@ mod tests {
             "a lookahead is unsupported"
         );
         assert!(compile(r"a\Bb", "", "test").is_err());
+    }
+
+    /// `(?i)`, `(?s)` and `(?P<n>` are groups JS rejects (`Invalid group`),
+    /// so the package's config parsing fails on them; the crate would read
+    /// the first two as inline flags and the third as a named group.
+    #[test]
+    fn groups_js_rejects_are_refused() {
+        assert!(compile(r"(?i)\.test\.", "", "test").is_err());
+        assert!(compile(r"a(?s)b", "", "test").is_err());
+        assert!(compile(r"(?P<n>a)", "", "test").is_err());
+        assert!(compile(r"(?", "", "test").is_err());
+        assert!(matches(r"(?<n>pa)ge", "", "page.tsx"));
+        assert!(matches(r"(?:pa|ba)ge", "", "page.tsx"));
+        assert!(
+            matches(r"[(?]x", "", "a?x.tsx"),
+            "`(?` in a class is literal"
+        );
     }
 
     /// JS without `u` reads `\p{L}` as the letters `p{L}`, a brace that

@@ -96,11 +96,16 @@ struct Acc {
 /// A run that failed, with the route files it had brought in line before
 /// it did: the package writes each file as it is processed and fails the
 /// tree afterwards, so a conflict in one file leaves no other's id stale.
+/// The warnings logged by then come along too: the package prints each as
+/// it is found, so a bad param name is reported even when another file
+/// fails the run.
 #[derive(Debug)]
 pub struct Failure {
     pub error: Error,
     /// Route files whose `createFileRoute` call changed: (path, new text).
     pub route_files: Vec<(String, String)>,
+    /// What the package would have logged as warnings before it failed.
+    pub warnings: Vec<String>,
 }
 
 impl std::fmt::Display for Failure {
@@ -114,10 +119,20 @@ impl std::error::Error for Failure {}
 /// `generatorInternal` for one run.
 pub fn generate(root: &str, config: &Config) -> std::result::Result<Output, Failure> {
     let mut route_files = Vec::new();
-    run(root, config, &mut route_files).map_err(|error| Failure { error, route_files })
+    let mut warnings = Vec::new();
+    run(root, config, &mut route_files, &mut warnings).map_err(|error| Failure {
+        error,
+        route_files,
+        warnings,
+    })
 }
 
-fn run(root: &str, config: &Config, route_files: &mut Vec<(String, String)>) -> Result<Output> {
+fn run(
+    root: &str,
+    config: &Config,
+    route_files: &mut Vec<(String, String)>,
+    warnings: &mut Vec<String>,
+) -> Result<Output> {
     let tokens = TokenRegexes::new(config)?;
     let crawl = if config.virtual_route_config.is_some() {
         crate::virtual_routes::get_route_nodes(config, root, &tokens)?
@@ -135,7 +150,7 @@ fn run(root: &str, config: &Config, route_files: &mut Vec<(String, String)>) -> 
         }
         return Err(Error::Route(msg));
     };
-    let mut warnings = crawl.warnings;
+    warnings.extend(crawl.warnings);
     let mut nodes = crawl.nodes;
 
     // handleRootNode: the file must exist; an empty one would be scaffolded.
@@ -203,13 +218,7 @@ fn run(root: &str, config: &Config, route_files: &mut Vec<(String, String)>) -> 
         if nodes[id].is_virtual {
             continue;
         }
-        match process_route_node_file(
-            &mut nodes[id],
-            config,
-            &mut warnings,
-            &mut skipped,
-            route_files,
-        ) {
+        match process_route_node_file(&mut nodes[id], config, warnings, &mut skipped, route_files) {
             Ok(true) => route_file_result.push(id),
             Ok(false) => {}
             Err(Error::Route(msg)) => route_errors.push(msg),
@@ -241,7 +250,7 @@ fn run(root: &str, config: &Config, route_files: &mut Vec<(String, String)>) -> 
     Ok(Output {
         route_tree,
         route_files: std::mem::take(route_files),
-        warnings,
+        warnings: std::mem::take(warnings),
         skipped_no_route: skipped,
         built,
     })
@@ -530,9 +539,10 @@ fn process_route_node_file(
 /// goes in as it is. Formatted, the package's Prettier pass restyles it,
 /// so the entry's statements go through the printer when it has forms for
 /// them (comments, named imports, Start's `declare module` block). Text
-/// the printer has no form for is kept as it is while the style is the
-/// default one (single quotes, no semicolons: what such a footer is
-/// written in), and declined otherwise, so the package runs and formats it.
+/// the printer has no form for is declined, whatever the style, so the
+/// package runs and formats it: Prettier restyles a default import's
+/// quotes or a one-line `declare global` block under the default style
+/// too.
 fn extra_lines(line: &str, config: &Config) -> Result<Vec<Item>> {
     // The assembly's `.filter(Boolean)`: an empty entry prints nothing,
     // formatted or not.
@@ -542,15 +552,12 @@ fn extra_lines(line: &str, config: &Config) -> Result<Vec<Item>> {
     if !config.enable_route_tree_formatting {
         return Ok(stmt(Stmt::Verbatim(line.to_string())));
     }
-    if let Some(items) = crate::footer::items(line) {
-        return Ok(items);
+    match crate::footer::items(line) {
+        Some(items) => Ok(items),
+        None => Err(Error::Unsupported(format!(
+            "a routeTreeFileHeader/Footer entry needs formatting: {line:?}"
+        ))),
     }
-    if config.quote_style == crate::config::QuoteStyle::Single && !config.semicolons {
-        return Ok(stmt(Stmt::Verbatim(line.to_string())));
-    }
-    Err(Error::Unsupported(format!(
-        "a routeTreeFileHeader/Footer entry needs formatting in the config's style: {line:?}"
-    )))
 }
 
 /// `validateRouteParams`: a warning per param whose name is no identifier.
@@ -1775,6 +1782,35 @@ mod tests {
         );
     }
 
+    /// The package logs a warning as it finds it, so a bad param name is
+    /// reported even when another file fails the run: a failure carries
+    /// the warnings logged by then.
+    #[test]
+    fn a_failed_run_keeps_the_warnings_it_logged() {
+        let (_dir, root) = app(&[
+            ("__root.tsx", ROOT),
+            ("index.tsx", &route("/", "")),
+            ("items.$item-id.tsx", &route("/items/$item-id", "")),
+            (
+                "broken.tsx",
+                "export const Route = createFileRoute('/broken')({\n",
+            ),
+        ]);
+        let failure = run_app(&root, json!({})).unwrap_err();
+        assert!(
+            matches!(&failure.error, Error::Route(m) if m.starts_with("Error transforming")),
+            "{failure}"
+        );
+        assert_eq!(
+            failure.warnings,
+            vec![
+                "WARNING: Invalid param name \"item-id\" in route \"/items/$item-id\" (file: \
+                 items.$item-id.tsx). Param names must be valid JavaScript identifiers (match \
+                 /[a-zA-Z_$][a-zA-Z0-9_$]*/)."
+            ]
+        );
+    }
+
     const START_FOOTER: &str = "import type { getRouter } from './router'\n\
                                 import type { createStart } from '@tanstack/react-start'\n\
                                 declare module '@tanstack/react-start' {\n\
@@ -1817,14 +1853,20 @@ mod tests {
             "{}",
             out.route_tree
         );
-        // A footer the printer has no form for: as it is in the default
-        // style, declined in another.
-        let out = run_app(
-            &root,
-            json!({ "routeTreeFileFooter": ["export const x = 1"] }),
-        )
-        .unwrap();
-        assert!(out.route_tree.ends_with("\n\nexport const x = 1\n"));
+        // A footer the printer has no form for is declined in every style:
+        // Prettier would restyle these under the default one too.
+        for footer in [
+            "export const x = 1",
+            "import x from \"./x\";",
+            "declare global { interface Window { __x: number } }",
+            "'use client'",
+        ] {
+            let failure = run_app(&root, json!({ "routeTreeFileFooter": [footer] })).unwrap_err();
+            assert!(
+                matches!(failure.error, Error::Unsupported(_)),
+                "{footer}: {failure}"
+            );
+        }
         let failure = run_app(
             &root,
             json!({ "semicolons": true, "routeTreeFileFooter": ["export const x = 1"] }),
