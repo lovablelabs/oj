@@ -1443,4 +1443,41 @@ mod tests {
         assert!(discovered.failures.is_empty(), "{:?}", discovered.failures);
         assert_eq!(discovered.by_dir[&root.join("app")].len(), 1, "filed once");
     }
+
+    // A dev session resolves an importer's imports again after every edit
+    // of it: its projects are filed once, however often it asks, and the
+    // discovery a tsconfig change drops takes what it filed with it.
+    #[test]
+    fn an_importers_projects_are_filed_once_however_often_it_asks() {
+        let (_tmp, root) = tree(&[
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }"#,
+            ),
+            ("src/a.ts", ""),
+        ]);
+        let packages = Resolver::new(oxc_resolver::ResolveOptions::default());
+        let stand_in = StandIn::shared(&root, None);
+        let importer = root.join("src/a.ts");
+        let discovered = stand_in.discovered(&packages);
+        for _ in 0..1000 {
+            let projects = discovered.projects_for(&importer);
+            assert_eq!(projects.map(|projects| projects.len()), Some(1));
+        }
+        assert_eq!(
+            discovered.importers.read().unwrap().len(),
+            1,
+            "one entry for the importer"
+        );
+        stand_in.clear();
+        let fresh = stand_in.discovered(&packages);
+        assert!(
+            !Arc::ptr_eq(&discovered, &fresh),
+            "a clear drops the discovery"
+        );
+        assert!(
+            fresh.importers.read().unwrap().is_empty(),
+            "with nothing filed"
+        );
+    }
 }

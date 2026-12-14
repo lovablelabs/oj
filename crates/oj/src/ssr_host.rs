@@ -880,6 +880,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // A session that saves one route file all afternoon reloads the same
+    // module every time: the graph keeps one record and one version entry
+    // for it however many times, and the only thing that grows is the tally
+    // of instances the isolate cannot free, which trips the respawn at the
+    // threshold and starts from nothing after it.
+    #[test]
+    fn a_module_reloaded_without_end_is_one_record_until_the_respawn() {
+        let dir = std::env::temp_dir().join(format!("oj-vgraph-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("page.tsx");
+        std::fs::write(&page, "1").unwrap();
+        let graph = VersionGraph::default();
+        let id = page.to_string_lossy().into_owned();
+        let threshold = respawn_threshold();
+        for round in 1..=threshold {
+            let _ = graph.edge_specifier(&id, "entry".into());
+            graph.record_loaded(&id);
+            assert_eq!(
+                graph.invalidate_for(std::slice::from_ref(&page)),
+                (1, true),
+                "round {round}: the named record goes"
+            );
+            let inner = graph.graph.lock().unwrap();
+            assert!(
+                inner.recs.is_empty(),
+                "round {round}: no record outlives its reload"
+            );
+            assert_eq!(inner.versions.len(), 1, "round {round}: one version entry");
+            assert_eq!(inner.stale, round);
+            drop(inner);
+            assert_eq!(graph.should_respawn(), round == threshold, "round {round}");
+        }
+        graph.reset_after_respawn();
+        assert!(!graph.should_respawn(), "the tally starts over");
+        assert_eq!(
+            graph.version_of(&id),
+            threshold as u64,
+            "the versions keep moving forward across a respawn"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn version_graph_invalidates_changed_files_and_their_importers() {
         let dir = std::env::temp_dir().join(format!("oj-vgraph-{}", std::process::id()));
