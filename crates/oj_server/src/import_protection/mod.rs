@@ -764,12 +764,12 @@ impl ImportProtection {
     pub fn changed(&self, side: Side, file: &str) {
         let file = normalize_id(file);
         let mut state = self.state();
-        let current = std::fs::read(&file).ok().map(|bytes| content_hash(&bytes));
-        if state
-            .markers
-            .get(&file)
-            .is_some_and(|m| m.content.is_none() || m.content != current)
-        {
+        // The file is read only when it has a marker to keep.
+        let kept = state.markers.get(&file).is_some_and(|m| {
+            m.content.is_some()
+                && m.content == std::fs::read(&file).ok().map(|bytes| content_hash(&bytes))
+        });
+        if !kept {
             state.markers.remove(&file);
         }
         state.read[side.index()].remove(&file);
