@@ -20,14 +20,29 @@ use oxc_span::{SourceType, Span};
 /// specifier: Unicode whitespace, comments, and nested parens on `import(`.
 /// Over-collection is harmless (the probe returns None).
 pub fn bare_import_specifiers(source: &str) -> Vec<String> {
+    literal_specifiers(source, |spec| {
+        !spec.is_empty() && !spec.starts_with('.') && !spec.starts_with('/')
+    })
+}
+
+/// The relative and root-absolute specifiers this source may import
+/// (`./x`, `../x`, `/src/x`), scanned as [`bare_import_specifiers`] scans
+/// the bare ones: what a plugin's `resolveId` may claim ahead of the
+/// server's own resolution. Over-collection is harmless here too (the
+/// server asks the plugins, which decline).
+pub fn path_import_specifiers(source: &str) -> Vec<String> {
+    literal_specifiers(source, |spec| {
+        spec.starts_with('.') || spec.starts_with('/')
+    })
+}
+
+/// The distinct literal specifiers of `source` that `keep` admits, in order
+/// of first appearance.
+fn literal_specifiers(source: &str, keep: impl Fn(&str) -> bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     each_import_literal(source, |found| {
         if let Found::Literal(spec) = found {
-            if !spec.is_empty()
-                && !spec.starts_with('.')
-                && !spec.starts_with('/')
-                && !out.iter().any(|o| o == spec)
-            {
+            if keep(spec) && !out.iter().any(|o| o == spec) {
                 out.push(spec.to_string());
             }
         }

@@ -4,8 +4,8 @@
 //! A bare import nothing resolves fails the importer like Vite's
 //! importAnalysis (`Failed to resolve import ... Does the file exist?`),
 //! with or without a plugin host: the host runs for every app, so only a
-//! plugin `resolveId` (the one thing that could still claim it) defers it to
-//! `/@id/`.
+//! plugin `resolveId` (the one thing that could still claim it) keeps it,
+//! written as the url of the id the plugin answered.
 
 use crate::{App, INDEX_HTML};
 
@@ -48,8 +48,22 @@ async fn a_plugin_resolve_id_can_still_claim_a_bare_import() {
     let res = server.get("/src/main.js").await;
     assert_eq!(res.status, 200, "{}", res.body);
     assert!(
-        res.body.contains("/@id/"),
-        "the plugin's id is deferred to /@id/:\n{}",
+        !res.body.contains("virtual-bare\"") && !res.body.contains("Failed to resolve"),
+        "the plugin's answer is the import's url:\n{}",
         res.body
+    );
+    let url = res
+        .body
+        .split('"')
+        .find(|s| s.starts_with("/@"))
+        .expect("the plugin id's url");
+    assert!(
+        !url.contains("importer="),
+        "one url for every importer, not one per importer: {url}"
+    );
+    let module = server.text(url).await;
+    assert!(
+        module.contains("42"),
+        "the plugin loads its id at {url}:\n{module}"
     );
 }
