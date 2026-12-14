@@ -36,6 +36,22 @@ pub fn bare_import_specifiers(source: &str) -> Vec<String> {
     out
 }
 
+/// The relative and root-absolute specifiers this source may import, scanned
+/// as [`bare_import_specifiers`] scans them: the imports a plugin's
+/// `resolveId` filter can claim ahead of oj's resolver.
+pub fn path_import_specifiers(source: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    each_import_literal(source, |found| {
+        if let Found::Literal(spec) = found {
+            if (spec.starts_with('.') || spec.starts_with('/')) && !out.iter().any(|o| o == spec) {
+                out.push(spec.to_string());
+            }
+        }
+        false
+    });
+    out
+}
+
 /// A quoted specifier the scan found after `from` or `import`.
 enum Found<'s> {
     /// The literal as written, which is its value: no escape in it.

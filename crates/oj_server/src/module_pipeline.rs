@@ -326,19 +326,21 @@ pub(crate) async fn ensure_module_as(
         file.to_path_buf()
     };
     let kind = kind_of_ext(ext);
-    let (dep_map, pre_resolved, unresolved_bare) = match kind {
+    let (dep_map, pre_resolved, pre_resolved_paths, unresolved_bare) = match kind {
         CompileKind::Script => {
             let dep_map = state.optimized.ready().await;
             let pre_resolved = pre_resolve_bare(state, file, &source, &dep_map).await;
+            let pre_resolved_paths = pre_resolve_claimed_paths(state, file, &source).await;
             let unresolved = if is_dep || is_server {
                 HashSet::new()
             } else {
                 unresolved_bare(state, file, &source, &pre_resolved).await
             };
-            (dep_map, pre_resolved, unresolved)
+            (dep_map, pre_resolved, pre_resolved_paths, unresolved)
         }
         _ => (
             Arc::new(optimize::DepMap::new()),
+            HashMap::new(),
             HashMap::new(),
             HashSet::new(),
         ),
@@ -362,6 +364,7 @@ pub(crate) async fn ensure_module_as(
         text_tagged,
         dep_map,
         pre_resolved,
+        pre_resolved_paths,
         unresolved_bare,
     };
     let compiled = tokio::task::spawn_blocking(move || job.run()).await;
@@ -1229,6 +1232,52 @@ pub(crate) async fn pre_resolve_bare(
         .collect()
 }
 
+/// Vite's import analysis resolves every import while it transforms the
+/// importer, one a plugin's resolveId claims included, and writes the url of
+/// the file it resolved to: two importers of one file name it by one url, so
+/// the page evaluates it once. A `/@id/` url carries its importer, so asked
+/// at request time each importer would load its own copy of the module.
+/// Only an answer naming a file on disk is kept; a virtual id or one with a
+/// query stays a `/@id/` url. `None` is a decline, which oj's resolver then
+/// answers, as Vite's own resolver does.
+pub(crate) async fn pre_resolve_claimed_paths(
+    state: &ServerState,
+    file: &Path,
+    source: &str,
+) -> HashMap<String, Option<String>> {
+    let Some(host) = state.plugins.as_ref() else {
+        return HashMap::new();
+    };
+    if !state.plugins_have_resolve_id || state.resolve_id_res.is_empty() {
+        return HashMap::new();
+    }
+    let importer = file.to_string_lossy().into_owned();
+    let specs = oj_compiler::interop::path_import_specifiers(source)
+        .into_iter()
+        .filter(|spec| state.resolve_id_res.iter().any(|re| re.is_match(spec)));
+    let answers = futures_util::future::join_all(specs.map(|spec| {
+        let importer = &importer;
+        async move {
+            let answer = match host.resolve_id(&spec, importer).await {
+                Ok(None) => Some(None),
+                Ok(Some(id)) if names_file_on_disk(&id) => Some(Some(id)),
+                Ok(Some(_)) => None,
+                Err(e) => {
+                    eprintln!("oj: resolveId of {spec} from {importer} failed: {e}");
+                    None
+                }
+            };
+            answer.map(|answer| (spec, answer))
+        }
+    }))
+    .await;
+    answers.into_iter().flatten().collect()
+}
+
+fn names_file_on_disk(id: &str) -> bool {
+    !id.contains('?') && Path::new(id).is_absolute() && Path::new(id).is_file()
+}
+
 /// Vite's isExternalUrl: `scheme://` or protocol-relative `//`.
 pub(crate) fn is_external_url(id: &str) -> bool {
     let rest = id.trim_start_matches(|c: char| c.is_ascii_lowercase());
@@ -1289,6 +1338,10 @@ struct CompileJob {
     dep_map: Arc<optimize::DepMap>,
     /// Bare specifiers a `pre` plugin's resolveId claimed, to its answers.
     pre_resolved: HashMap<String, PreAnswer>,
+    /// Relative and root-absolute specifiers a resolveId filter claims, to
+    /// the file the plugins resolved them to, `None` where they declined
+    /// (see [`pre_resolve_claimed_paths`]).
+    pre_resolved_paths: HashMap<String, Option<String>>,
     /// Bare specifiers nothing resolves: not oj's resolver, not any plugin's
     /// resolveId (see [`unresolved_bare`]).
     unresolved_bare: HashSet<String>,
@@ -1609,7 +1662,11 @@ impl ImportRewrite<'_> {
             && !is_bare_specifier(spec)
             && state.resolve_id_res.iter().any(|re| re.is_match(spec))
         {
-            return Some(self.id_url(spec));
+            match job.pre_resolved_paths.get(spec) {
+                Some(Some(id)) => return Some(self.pre_resolved_url(id)),
+                Some(None) => {}
+                None => return Some(self.id_url(spec)),
+            }
         }
         if let Some(id) = state.jsx_overrides.get(spec) {
             return Some(format!("/@presolve/{}", hex_encode(id)));

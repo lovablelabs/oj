@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `oj dev` writes a relative or root-absolute import that a plugin's `resolveId` claims as the url of the file the plugin resolved it to, as Vite's import analysis does, instead of a `/@id/<spec>?importer=<file>` url per importer. Two importers of one file got two urls, so the browser evaluated the module twice and a module-level singleton (a React context, a store) split in two. An answer that is a virtual id or carries a query keeps its `/@id/` url, and a decline is answered by oj's resolver.
+
 ## [0.5.14] - 2026-12-12
 
 ### Changed
