@@ -220,7 +220,7 @@ mod tests {
             &switched,
         )
         .unwrap();
-        assert!(code.contains("import { loadEnv } from \"vite\";"));
+        assert!(code.contains("const { loadEnv } = await import(\"vite\");"));
         assert!(
             code.contains("Object.assign(process.env, loadEnv(config.mode, config.root, \"\"));")
         );

@@ -17,7 +17,6 @@
 // plugin's configResolved, whose work is for the app's own plugins on this
 // host (see `loadEnvPlugin`). Which module this stands in for, and when, is
 // oj_js's stand_ins.rs.
-import { loadEnv } from "vite";
 const FRAMEWORK = "__OJ_FRAMEWORK__";
 const only = (environment) => (env) => env.name === environment;
 const clientOrSsr = (env) => env.name === "client" || env.name === "ssr";
@@ -36,11 +35,15 @@ function plugin(name, enforce, applyToEnvironment, apply) {
 // `process.env` before the configureServer, transform and other hooks of the
 // app's plugins run, and a plugin reading a token or a key from
 // `process.env` there counts on it. The server render gets the same values
-// on oj's side; this host's realm is the one only the plugin fills.
+// on oj's side; this host's realm is the one only the plugin fills. `vite`
+// is imported when the hook runs, from this module's place as the package
+// imports it (vite is its peer), so loading the stand-in costs no import
+// and a root with no vite beside the package lists the plugins still.
 function loadEnvPlugin() {
   return {
     ...plugin("tanstack-start-core:load-env", "pre"),
-    configResolved(config) {
+    async configResolved(config) {
+      const { loadEnv } = await import("vite");
       Object.assign(process.env, loadEnv(config.mode, config.root, ""));
     },
   };

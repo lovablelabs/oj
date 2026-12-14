@@ -256,7 +256,8 @@ const STAND_IN: &[Listed] = &[
 ];
 
 /// The stand-in's list, plugin by plugin against [`STAND_IN`], with no hook
-/// on any of them.
+/// on any of them but the load-env plugin's configResolved (the package's
+/// one line, which the app's plugins on the host count on).
 fn assert_stand_in_list(list: &serde_json::Value) {
     let list = list.as_array().unwrap();
     let names: Vec<&str> = list.iter().map(|p| p["name"].as_str().unwrap()).collect();
@@ -274,7 +275,12 @@ fn assert_stand_in_list(list: &serde_json::Value) {
             assert_eq!(p["client"], serde_json::json!(client), "{name} in client");
             assert_eq!(p["ssr"], serde_json::json!(ssr), "{name} in ssr");
         }
-        assert_eq!(p["hooks"], serde_json::json!([]), "no hook on {name}");
+        let hooks: &[&str] = if *name == "tanstack-start-core:load-env" {
+            &["configResolved"]
+        } else {
+            &[]
+        };
+        assert_eq!(p["hooks"], serde_json::json!(hooks), "the hooks of {name}");
     }
 }
 
@@ -291,7 +297,7 @@ async fn the_switch_on_at_spawn_serves_the_stand_in() {
 /// The stand-in against the installed package: the same plugins in the same
 /// order, each with the package's enforce, apply and applyToEnvironment (its
 /// verdict too, where the package's hook answers without its config). The
-/// package's plugins have hooks; the stand-in's have none.
+/// package's plugins have hooks; the stand-in's have none but load-env's.
 #[tokio::test]
 async fn the_stand_in_lists_what_the_installed_package_lists() {
     let Some(node_modules) = fixture_node_modules() else {
