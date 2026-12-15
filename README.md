@@ -45,11 +45,11 @@ leaves unset, alias entries resolve alongside tsconfig `paths`, in both `oj dev`
 
 ## Source tags
 
-`oj dev --source-tags` adds `data-tsd-source="file:line:col"` to JSX elements so an editor can locate their source. It skips files that use React Three Fiber, which reads dashed attributes as nested property paths. This applies in every mode, even without the TanStack Devtools Vite plugin.
+`oj dev --source-tags` adds `data-tsd-source="file:line:col"` to JSX elements so an editor can locate their source. The flag works in every mode and needs no plugin. It skips files that use React Three Fiber, which reads dashed attributes as nested property paths, whatever a plugin in the config says.
 
 In development, a config with `@tanstack/devtools-vite` and `injectSource` also enables source tags. Without the flag, oj follows the plugin's React Three Fiber setting. It does not read other `ignore` patterns. The plugin host leaves this plugin out. oj tags the parsed AST or the text before a transform that needs the tagged source. This covers the dev server, SSR and a TanStack Start app's client bundle.
 
-Paths are relative to the project root, with a leading slash. Lines and UTF-16 columns start at one. Only JSX inside a function is eligible. oj skips fragments, elements that spread the enclosing function's props, and files under `node_modules`, `dist` or `build`. A source file that a plugin loads is eligible. Virtual modules and generated components such as SVG and MDX output are excluded. oj adds no tags in a build.
+Paths are relative to the project root, with a leading slash. Lines and UTF-16 columns start at one. Only JSX inside a function is eligible. oj skips fragments, elements that already carry the attribute, elements that spread the enclosing function's props, and files under `node_modules`, `dist` or `build`. A source file that a plugin loads is eligible. Virtual modules and generated components such as SVG and MDX output are excluded. oj adds no tags in a build.
 
 ## Runtime env
 

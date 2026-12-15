@@ -92,7 +92,8 @@ async fn the_flag_tags_dom_elements_but_skips_react_three_without_a_plugin() {
         ),
     ] {
         let scene = server.text(&path).await;
-        assert!(scene.contains("mesh"), "{scene}");
+        // The element, compiled, and no tag on it.
+        assert!(scene.contains("\"mesh\""), "{scene}");
         assert!(!scene.contains("data-tsd-source"), "{scene}");
     }
 
@@ -100,6 +101,49 @@ async fn the_flag_tags_dom_elements_but_skips_react_three_without_a_plugin() {
     let server = app.serve().await;
     let module = server.text("/src/App.jsx").await;
     assert!(!module.contains("data-tsd-source"), "{module}");
+}
+
+/// The flag leaves a react-three-fiber file alone even beside a plugin that
+/// tags such files (the plugin's `ignore` is the config's, the flag an
+/// editor's); without the flag, the plugin's own setting holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_flag_skips_react_three_beside_a_plugin_that_tags_it() {
+    crate::require_fixture!("react");
+    let tags_everything = SOURCE_TAGS_PLUGIN.replace(
+        "if (text.includes(\"@react-three/\") || /<(?:mesh|group)\\b/.test(text)) return null;\n",
+        "",
+    );
+    assert_ne!(
+        tags_everything, SOURCE_TAGS_PLUGIN,
+        "the plugin's ignore is gone"
+    );
+    let app = app(&tags_everything);
+    app.write(&[("src/Scene.jsx", "export const Scene = () => <mesh />;\n")]);
+
+    let mut dev = app.dev();
+    dev.source_tags = true;
+    let server = crate::serve(dev).await;
+    assert!(
+        server.built.plugin_host.is_none(),
+        "the plugin's work is oj's"
+    );
+    let module = server.text("/src/App.jsx").await;
+    assert!(
+        module.contains("\"data-tsd-source\": \"/src/App.jsx:1:26\""),
+        "{module}"
+    );
+    let scene = server.text("/src/Scene.jsx").await;
+    assert!(
+        scene.contains("\"mesh\"") && !scene.contains("data-tsd-source"),
+        "the flag leaves the react-three file alone:\n{scene}"
+    );
+
+    let server = app.serve().await;
+    let scene = server.text("/src/Scene.jsx").await;
+    assert!(
+        scene.contains("\"data-tsd-source\": \"/src/Scene.jsx:1:28\""),
+        "without the flag, the plugin's setting holds:\n{scene}"
+    );
 }
 
 /// The flag tags in any mode (an editor's choice); the plugin in the config

@@ -777,6 +777,31 @@ fn a_source_tags_plugin_is_asked_what_it_ignores_and_counts_as_native_in_a_devel
     assert!(v.source_tags.is_none());
 }
 
+// lovable-tagger tags at run time, through a ref, and writes no attribute:
+// the one oj writes in its stead leaves react-three-fiber files alone, as
+// the tagger never tripped them, and the plugin is not asked.
+#[test]
+fn lovable_tagger_listed_leaves_react_three_files_alone_in_a_development_serve() {
+    let _g = lock();
+    let dir = app(
+        "export default { plugins: [{ name: \"lovable-plugin\", enforce: \"pre\", \
+         transform() {} }] };",
+    );
+    let v =
+        extract_vite_values_with(dir.path(), None, "serve", "development", true).expect("extracts");
+    assert_eq!(
+        v.source_tags,
+        Some(oj_config::SourceTagsFact {
+            ignore_react_three: true
+        })
+    );
+    assert_eq!(v.active_plugins, Some(0), "oj does its work");
+    // A build has nothing to tag for; a serve's mode is the server's to judge.
+    let v =
+        extract_vite_values_with(dir.path(), None, "build", "production", true).expect("extracts");
+    assert!(v.source_tags.is_none());
+}
+
 #[test]
 fn a_source_tags_plugin_of_another_shape_stays_hosted() {
     let _g = lock();

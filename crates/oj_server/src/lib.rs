@@ -339,7 +339,11 @@ pub fn is_tanstack_start_app(root: &Path) -> bool {
                 .is_some_and(|s| s.contains("tanstackStart(")))
 }
 
-/// The editor flag tags in every mode. React Three Fiber interprets dashed props as nested paths.
+/// What a serve tags with: for the editor flag (`requested`) in any mode, or
+/// for the config's source-tags plugin in development (its `apply`); None
+/// when neither asks. The flag leaves files that use React Three Fiber alone
+/// (R3F interprets a dashed prop as a nested path and throws on the
+/// attribute); without it, the plugin's own setting holds.
 pub fn dev_source_tags(
     root: &Path,
     config: &oj_config::OjConfig,
