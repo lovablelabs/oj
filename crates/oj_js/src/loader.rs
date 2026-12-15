@@ -126,6 +126,14 @@ impl PendingImport {
             Some(cached) => cached,
             None => {
                 let (found, source) = read.await?;
+                // deno_core starts the loads of the imports queued behind
+                // this one only once this future returns Pending or
+                // completes, and a read that never parks (a warm analysis
+                // cache) completes in its first poll: every queued import
+                // would then start its own read, each thrown away at
+                // registration. One turn of the event loop lets them join
+                // this entry first.
+                tokio::task::yield_now().await;
                 if Rc::strong_count(&self) == 1 {
                     return Ok(source);
                 }
@@ -551,42 +559,77 @@ mod tests {
         assert!(imports.0.borrow().is_empty());
     }
 
+    type Load = std::pin::Pin<Box<dyn Future<Output = Result<ModuleSource, JsErrorBox>>>>;
+
+    /// A root with one plain module, `shared.mjs`, and the engine's loader
+    /// over it.
+    fn file_loader(text: &str) -> (tempfile::TempDir, Rc<EngineModuleLoader>, Url) {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("shared.mjs");
+        std::fs::write(&file, text).unwrap();
+        let loader = crate::worker::engine_loaders(root.path(), None, None, Default::default())
+            .unwrap()
+            .module_loader;
+        let specifier = deno_path_util::url_from_file_path(&file).unwrap();
+        (root, loader, specifier)
+    }
+
+    /// The load deno_core issues for a dynamic import's root.
+    fn dynamic_load(loader: &EngineModuleLoader, specifier: &Url) -> Load {
+        let options = deno_core::ModuleLoadOptions {
+            is_dynamic_import: true,
+            is_synchronous: false,
+            requested_module_type: RequestedModuleType::None,
+        };
+        match loader.load(specifier, None, options) {
+            ModuleLoadResponse::Async(load) => load,
+            ModuleLoadResponse::Sync(_) => panic!("a file is read asynchronously"),
+        }
+    }
+
     // The loader over a real file, as deno_core drives it: the overlapping
     // loads all carry the text the first read found, a load after them reads
     // the file again.
     #[tokio::test]
     async fn overlapping_dynamic_loads_of_one_file_share_the_first_read() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("shared.mjs");
-        std::fs::write(&file, "export default \"first\";").unwrap();
-        let loader = crate::worker::engine_loaders(root.path(), None, None, Default::default())
-            .unwrap()
-            .module_loader;
-        let specifier = deno_path_util::url_from_file_path(&file).unwrap();
-        let load = || {
-            let options = deno_core::ModuleLoadOptions {
-                is_dynamic_import: true,
-                is_synchronous: false,
-                requested_module_type: RequestedModuleType::None,
-            };
-            match loader.load(&specifier, None, options) {
-                ModuleLoadResponse::Async(load) => load,
-                ModuleLoadResponse::Sync(_) => panic!("a file is read asynchronously"),
-            }
-        };
-        let mut loads: Vec<_> = (0..32).map(|_| load()).collect();
+        let (root, loader, specifier) = file_loader("export default \"first\";");
+        let mut loads: Vec<_> = (0..32).map(|_| dynamic_load(&loader, &specifier)).collect();
         let first = loads.remove(0).await.unwrap();
         assert_eq!(first.code.as_bytes(), b"export default \"first\";");
-        std::fs::write(&file, "export default \"second\";").unwrap();
+        std::fs::write(root.path().join("shared.mjs"), "export default \"second\";").unwrap();
         for load in loads {
             assert_eq!(
                 load.await.unwrap().code.as_bytes(),
                 b"export default \"first\";"
             );
         }
-        assert_eq!(
-            load().await.unwrap().code.as_bytes(),
-            b"export default \"second\";"
+        let fresh = dynamic_load(&loader, &specifier).await.unwrap();
+        assert_eq!(fresh.code.as_bytes(), b"export default \"second\";");
+    }
+
+    // deno_core starts a queued import's load only once the load ahead of it
+    // returns Pending or completes, and the read of a plain file never
+    // parks: the turn the first load gives the event loop after its read is
+    // what lets the queued loads join it instead of reading for themselves.
+    #[tokio::test]
+    async fn loads_queued_behind_a_read_that_never_parks_join_it() {
+        let (root, loader, specifier) = file_loader("export default \"first\";");
+        let mut first = dynamic_load(&loader, &specifier);
+        assert!(
+            first.as_mut().now_or_never().is_none(),
+            "the first load gives the event loop a turn after its read"
         );
+        std::fs::write(root.path().join("shared.mjs"), "export default \"second\";").unwrap();
+        let queued: Vec<_> = (0..3).map(|_| dynamic_load(&loader, &specifier)).collect();
+        assert_eq!(
+            first.await.unwrap().code.as_bytes(),
+            b"export default \"first\";"
+        );
+        for load in queued {
+            assert_eq!(
+                load.await.unwrap().code.as_bytes(),
+                b"export default \"first\";"
+            );
+        }
     }
 }
