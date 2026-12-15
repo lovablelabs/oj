@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Overlapping dynamic imports of the same local module share its translation in the plugin host. This reduces peak memory use when a plugin imports a large dependency such as TypeScript for many files at once.
+
 ## [0.5.15] - 2026-12-15
 
 ### Fixed

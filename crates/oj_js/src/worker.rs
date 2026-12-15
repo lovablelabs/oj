@@ -105,6 +105,7 @@ fn engine_loaders(
     let root_url = deno_path_util::url_from_directory_path(root).map_err(boot)?;
     let virtual_referrer = root_url.join("__oj_virtual__.mjs").unwrap_or(root_url);
     let module_loader = Rc::new(EngineModuleLoader {
+        pending_imports: Default::default(),
         node_resolver: node_resolver.clone(),
         npm_module_loader,
         virtual_referrer,

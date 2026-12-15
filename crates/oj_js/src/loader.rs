@@ -7,7 +7,11 @@
 //! byonm ("bring your own node_modules") machinery.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use deno_core::futures::FutureExt;
@@ -53,6 +57,7 @@ pub(crate) type EngineNodeResolver = node_resolver::NodeResolverRc<
 >;
 
 pub(crate) struct EngineModuleLoader {
+    pub pending_imports: PendingImports,
     pub node_resolver: EngineNodeResolver,
     pub npm_module_loader: DenoNpmModuleLoaderRc<Sys>,
     /// A synthetic file identity directly in the root: the referrer for
@@ -72,6 +77,65 @@ pub(crate) struct EngineModuleLoader {
     pub code_cache: Option<Arc<FsCodeCache>>,
     /// The packages oj stands in for on this engine (see [`crate::StandIns`]).
     pub stand_ins: crate::StandIns,
+}
+
+// deno_core can start a fresh CJS analysis for every import() before the first
+// one registers the module. A plugin importing TypeScript per file exhausts RAM.
+#[derive(Clone, Default)]
+pub(crate) struct PendingImports(Rc<RefCell<HashMap<Url, Weak<PendingImport>>>>);
+
+struct PendingImport {
+    specifier: Url,
+    imports: PendingImports,
+    source: tokio::sync::Mutex<Option<(Url, ModuleSource)>>,
+}
+
+impl PendingImports {
+    fn join(&self, specifier: &Url) -> Rc<PendingImport> {
+        let mut imports = self.0.borrow_mut();
+        if let Some(active) = imports.get(specifier).and_then(Weak::upgrade) {
+            return active;
+        }
+        let active = Rc::new(PendingImport {
+            specifier: specifier.clone(),
+            imports: self.clone(),
+            source: Default::default(),
+        });
+        imports.insert(specifier.clone(), Rc::downgrade(&active));
+        active
+    }
+}
+
+impl Drop for PendingImport {
+    fn drop(&mut self) {
+        self.imports.0.borrow_mut().remove(&self.specifier);
+    }
+}
+
+impl PendingImport {
+    async fn load<'a>(
+        self: Rc<Self>,
+        read: impl Future<Output = Result<(Cow<'a, Url>, ModuleSource), JsErrorBox>>,
+    ) -> Result<ModuleSource, JsErrorBox> {
+        let mut slot = self.source.lock().await;
+        let (found, source) = match slot.as_mut() {
+            Some(cached) => cached,
+            None => {
+                let (found, source) = read.await?;
+                if Rc::strong_count(&self) == 1 {
+                    return Ok(source);
+                }
+                slot.insert((found.into_owned(), source))
+            }
+        };
+        Ok(ModuleSource::new_with_redirect(
+            source.module_type.clone(),
+            source.cheap_copy_code(),
+            &self.specifier,
+            found,
+            source.code_cache.take(),
+        ))
+    }
 }
 
 impl EngineModuleLoader {
@@ -173,6 +237,11 @@ impl ModuleLoader for EngineModuleLoader {
                 None,
             )));
         }
+        let pending = (options.is_dynamic_import
+            && !options.is_synchronous
+            && specifier.scheme() == "file"
+            && matches!(requested, RequestedModuleType::None))
+        .then(|| self.pending_imports.join(&specifier));
         ModuleLoadResponse::Async(
             async move {
                 if let Some(host) = &host {
@@ -202,43 +271,50 @@ impl ModuleLoader for EngineModuleLoader {
                         specifier.scheme()
                     )));
                 }
-                let requested_dr = as_deno_resolver_requested_module_type(&requested);
-                let loaded = loader
-                    .load(
-                        Cow::Borrowed(&specifier),
-                        referrer.as_ref(),
-                        &requested_dr,
-                        None,
-                    )
-                    .await
-                    .map_err(JsErrorBox::from_err)?;
-                let loaded = with_dropped_cjs_names(loaded);
-                let module_type =
-                    module_type_from_media_and_requested_type(loaded.media_type, &requested);
-                // ESM code cache: keyed by the FOUND specifier — that is the
-                // one deno_core hands back to `code_cache_ready` once the
-                // compiled bytecode exists. The hash rides along, so get and
-                // put always agree on it.
-                let cache_info = match &code_cache {
-                    Some(cache) if module_type == ModuleType::JavaScript => {
-                        let hash = FsCodeCache::source_hash(loaded.source.as_bytes());
-                        let data = cache
-                            .get(&loaded.specifier, CodeCacheType::EsModule, hash)
-                            .map(Cow::Owned);
-                        // No info on a consume-only miss: deno_core then
-                        // never serializes a cache for it.
-                        (data.is_some() || cache.produces())
-                            .then_some(deno_core::SourceCodeCacheInfo { hash, data })
-                    }
-                    _ => None,
+                let read = async {
+                    let requested_dr = as_deno_resolver_requested_module_type(&requested);
+                    let loaded = loader
+                        .load(
+                            Cow::Borrowed(&specifier),
+                            referrer.as_ref(),
+                            &requested_dr,
+                            None,
+                        )
+                        .await
+                        .map_err(JsErrorBox::from_err)?;
+                    let loaded = with_dropped_cjs_names(loaded);
+                    let module_type =
+                        module_type_from_media_and_requested_type(loaded.media_type, &requested);
+                    // ESM code cache: keyed by the FOUND specifier — that is the
+                    // one deno_core hands back to `code_cache_ready` once the
+                    // compiled bytecode exists. The hash rides along, so get and
+                    // put always agree on it.
+                    let cache_info = match &code_cache {
+                        Some(cache) if module_type == ModuleType::JavaScript => {
+                            let hash = FsCodeCache::source_hash(loaded.source.as_bytes());
+                            let data = cache
+                                .get(&loaded.specifier, CodeCacheType::EsModule, hash)
+                                .map(Cow::Owned);
+                            // No info on a consume-only miss: deno_core then
+                            // never serializes a cache for it.
+                            (data.is_some() || cache.produces())
+                                .then_some(deno_core::SourceCodeCacheInfo { hash, data })
+                        }
+                        _ => None,
+                    };
+                    let source = ModuleSource::new_with_redirect(
+                        module_type,
+                        loaded_module_source_to_module_source_code(loaded.source),
+                        &specifier,
+                        &loaded.specifier,
+                        cache_info,
+                    );
+                    Ok((loaded.specifier, source))
                 };
-                Ok(ModuleSource::new_with_redirect(
-                    module_type,
-                    loaded_module_source_to_module_source_code(loaded.source),
-                    &specifier,
-                    &loaded.specifier,
-                    cache_info,
-                ))
+                match pending {
+                    Some(active) => active.load(read).await,
+                    None => read.await.map(|(_, source)| source),
+                }
             }
             .boxed_local(),
         )
@@ -408,5 +484,66 @@ fn as_deno_resolver_requested_module_type(
         RequestedModuleType::Text => deno_resolver::loader::RequestedModuleType::Text,
         RequestedModuleType::Bytes => deno_resolver::loader::RequestedModuleType::Bytes,
         RequestedModuleType::Other(text) => deno_resolver::loader::RequestedModuleType::Other(text),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn module<'a>(url: &'a Url, text: &str) -> (Cow<'a, Url>, ModuleSource) {
+        let code = ModuleSourceCode::String(text.to_owned().into());
+        (
+            Cow::Borrowed(url),
+            ModuleSource::new(ModuleType::JavaScript, code, url, None),
+        )
+    }
+
+    #[tokio::test]
+    async fn concurrent_imports_translate_one_source_without_caching_later_reads() {
+        let imports = PendingImports::default();
+        let url = Url::parse("file:///app/node_modules/typescript/lib/typescript.js").unwrap();
+        let reads = Cell::new(0);
+        let read = || async {
+            reads.set(reads.get() + 1);
+            tokio::task::yield_now().await;
+            Ok(module(&url, "first"))
+        };
+        let results =
+            futures_util::future::join_all((0..32).map(|_| imports.join(&url).load(read()))).await;
+        assert_eq!(reads.get(), 1);
+        for result in results {
+            assert_eq!(result.unwrap().code.as_bytes(), b"first");
+        }
+        assert!(imports.0.borrow().is_empty());
+        let fresh = imports
+            .join(&url)
+            .load(async { Ok(module(&url, "second")) })
+            .await
+            .unwrap();
+        assert_eq!(fresh.code.as_bytes(), b"second");
+    }
+
+    #[tokio::test]
+    async fn failed_and_cancelled_imports_do_not_poison_waiters() {
+        let imports = PendingImports::default();
+        let url = Url::parse("file:///app/retry.cjs").unwrap();
+        let waiter = imports.join(&url);
+        {
+            let mut first = Box::pin(imports.join(&url).load(std::future::pending()));
+            assert!(first.as_mut().now_or_never().is_none());
+        }
+        let failed = imports
+            .join(&url)
+            .load(async { Err(JsErrorBox::generic("missing")) })
+            .await;
+        assert!(failed.is_err());
+        let source = waiter
+            .load(async { Ok(module(&url, "retry")) })
+            .await
+            .unwrap();
+        assert_eq!(source.code.as_bytes(), b"retry");
+        assert!(imports.0.borrow().is_empty());
     }
 }

@@ -120,6 +120,22 @@ async fn bare_import_resolves_from_node_modules() {
 }
 
 #[tokio::test]
+async fn overlapping_dynamic_imports_of_one_package_share_the_namespace() {
+    let root = app_root();
+    let engine = engine(root.path());
+    let value = within(engine.eval(
+        EvalInput::Source(
+            r#"
+            const modules = await Promise.all(Array.from({ length: 32 }, () => import("oj-fixture")));
+            export default modules.every(m => m === modules[0] && m.default.greet("oj") === "hello oj");
+            "#.into(),
+        ),
+        None,
+    )).await.unwrap();
+    assert_eq!(value, serde_json::json!(true));
+}
+
+#[tokio::test]
 async fn create_require_resolves_from_node_modules() {
     let root = app_root();
     let engine = engine(root.path());
