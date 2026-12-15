@@ -1,0 +1,26 @@
+{
+  "expect": "error",
+  "tsr": {
+    "indexToken": {
+      "regex": "index|home",
+      "flags": "i"
+    },
+    "routeToken": {
+      "regex": "_?layout|route",
+      "flags": "gi"
+    }
+  },
+  "routes": {
+    "blog.INDEX.tsx": null,
+    "blog.LAYOUT.tsx": null,
+    "home.tsx": null,
+    "index.tsx": null,
+    "posts/$id.tsx": null,
+    "posts/Index.tsx": null,
+    "posts/_Layout.tsx": null,
+    "x/index.tsx": null,
+    "x/route.tsx": null,
+    "y/_layout.tsx": null,
+    "y/page.tsx": null
+  }
+}

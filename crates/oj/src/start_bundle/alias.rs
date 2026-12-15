@@ -188,6 +188,9 @@ pub(crate) struct TsconfigPathsPlugin {
 
 impl TsconfigPathsPlugin {
     pub fn new(resolver: oj_resolver::OjResolver, native_after: bool) -> Self {
+        // Standing in for vite-tsconfig-paths, the resolver reads the
+        // tsconfigs now, and names the ones it drops as the plugin does.
+        oj_server::report_tsconfig_errors(&resolver);
         TsconfigPathsPlugin {
             require: resolver.require_variant(),
             resolver,
@@ -220,8 +223,15 @@ impl Plugin for TsconfigPathsPlugin {
         event: rolldown_common::WatcherChangeKind,
     ) -> rolldown_plugin::HookNoopReturn {
         if path.ends_with(".json") || !matches!(event, rolldown_common::WatcherChangeKind::Update) {
-            self.resolver.clear_cache();
-            self.require.clear_cache();
+            // The tsconfig projects go only for a change that can reach
+            // them; then the tsconfigs the stand-in drops may have changed,
+            // and the line about each is due again.
+            let changed = [Path::new(path)];
+            let dropped =
+                self.resolver.clear_cache_for(changed) | self.require.clear_cache_for(changed);
+            if dropped {
+                oj_server::report_tsconfig_errors(&self.resolver);
+            }
         }
         Ok(())
     }

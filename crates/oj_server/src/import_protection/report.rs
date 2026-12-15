@@ -13,7 +13,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Declaration, Expression, ImportDeclarationSpecifier, Program, Statement};
+use oxc_ast::ast::{
+    ComputedMemberExpression, Declaration, Expression, ImportDeclarationSpecifier, Program,
+    Statement, StaticMemberExpression,
+};
 use oxc_ast::AstKind;
 use oxc_ast_visit::Visit;
 use oxc_parser::{ParseOptions, Parser};
@@ -28,6 +31,17 @@ pub(super) enum Kind<'a> {
     /// The denied file pattern.
     File(&'a str),
     Marker,
+}
+
+impl Kind<'_> {
+    /// Start's `type` of the violation.
+    pub(super) fn name(&self) -> &'static str {
+        match self {
+            Kind::Specifier(_) => "specifier",
+            Kind::File(_) => "file",
+            Kind::Marker => "marker",
+        }
+    }
 }
 
 pub(super) struct Violation<'a> {
@@ -51,6 +65,11 @@ struct Step {
     loc: Option<Loc>,
 }
 
+/// The chain of imports from an entry down to a violation's importer, read
+/// off the graph under the state's lock ahead of the files it names being
+/// read for the message (see [`trace`] and [`message`]).
+pub(super) struct Trace(Vec<Step>);
+
 const CLIENT_SUGGESTIONS: [&str; 4] = [
     "Use createServerFn().handler(() => ...) to keep the logic on the server and call it from the client via an RPC bridge",
     "Use createServerOnlyFn(() => ...) to mark it as server-only (it will throw if accidentally called from the client)",
@@ -64,35 +83,55 @@ const SERVER_SUGGESTIONS: [&str; 3] = [
     "Move the client-only import out of this file into a separate .client.ts module that is not imported by any server code",
 ];
 
-/// Start's `formatViolation` over an enriched violation.
-pub(super) fn message(ip: &ImportProtection, graph: &Graph, v: &Violation<'_>) -> String {
+/// Start's `formatViolation` over an enriched violation. `trace` is the
+/// chain of imports to the importer as [`trace`] read it off the graph:
+/// nothing here takes the state's lock, so the importer's file and the
+/// chain's are read and parsed with it released.
+pub(super) fn message(ip: &ImportProtection, trace: Trace, v: &Violation<'_>) -> String {
     let rel = |path: &str| relativize(path, &ip.root).to_string();
     let code = std::fs::read_to_string(v.importer).ok();
-    let loc = code.as_deref().and_then(|code| {
+    // The import as the importer wrote it, where it is: the first candidate
+    // the importer's code imports, or binds a used name from.
+    let found = code.as_deref().and_then(|code| {
         let module = Module::parse(code, Path::new(v.importer))?;
-        candidates(v, &ip.root).iter().find_map(|source| {
+        let mut sources = candidates(v, &ip.root);
+        sources.extend(module.written_as(&sources, &ip.aliases));
+        sources.into_iter().find_map(|source| {
             module
-                .usage(source, v.side)
-                .or_else(|| module.import_of(source))
+                .usage(&source, v.side)
+                .or_else(|| module.import_of(&source))
+                .map(|loc| (source, loc))
         })
     });
+    let loc = found.as_ref().map(|(_, loc)| *loc);
+    let written = found
+        .as_ref()
+        .map_or(v.specifier, |(source, _)| source.as_str());
     let snippet = code
         .as_deref()
         .zip(loc)
         .and_then(|(code, loc)| snippet(code, loc));
 
-    let mut trace = trace(graph, v.importer, ip.max_trace_depth);
+    let Trace(mut trace) = trace;
     for step in &mut trace {
         let Some(specifier) = &step.specifier else {
             continue;
         };
-        step.loc = std::fs::read_to_string(&step.file)
-            .ok()
-            .and_then(|code| Module::parse(&code, Path::new(&step.file))?.import_of(specifier));
+        let found = std::fs::read_to_string(&step.file).ok().and_then(|code| {
+            let module = Module::parse(&code, Path::new(&step.file))?;
+            let mut sources = vec![specifier.clone()];
+            sources.extend(module.written_as(&sources, &ip.aliases));
+            sources
+                .into_iter()
+                .find_map(|source| module.import_of(&source).map(|loc| (source, loc)))
+        });
+        if let Some((source, loc)) = found {
+            step.specifier = Some(source);
+            step.loc = Some(loc);
+        }
     }
     if let Some(last) = trace.last_mut() {
-        last.specifier
-            .get_or_insert_with(|| v.specifier.to_string());
+        last.specifier.get_or_insert_with(|| written.to_string());
         last.loc = last.loc.or(loc);
     }
 
@@ -114,7 +153,7 @@ pub(super) fn message(ip: &ImportProtection, graph: &Graph, v: &Violation<'_>) -
         }
     });
     lines.push(format!("  Importer: {}{}", rel(v.importer), at(loc)));
-    lines.push(format!("  Import: \"{}\"", rel(v.specifier)));
+    lines.push(format!("  Import: \"{}\"", rel(written)));
     if let Some(resolved) = v.resolved {
         lines.push(format!("  Resolved: {}", rel(resolved)));
     }
@@ -240,8 +279,10 @@ fn relative_path(from: &Path, to: &Path) -> String {
 }
 
 /// Start's `buildTrace`: the shortest chain of imports from an entry (a
-/// registered one, or a module nothing imports) down to `start`.
-fn trace(graph: &Graph, start: &str, max_depth: usize) -> Vec<Step> {
+/// registered one, or a module nothing imports) down to `start`. Reads the
+/// graph alone, so a caller takes it under the state's lock and builds the
+/// message after.
+pub(super) fn trace(graph: &Graph, start: &str, max_depth: usize) -> Trace {
     let mut visited: HashSet<&str> = HashSet::from([start]);
     let mut depth: HashMap<&str, usize> = HashMap::from([(start, 0)]);
     // Each importer's link down toward `start`: the module it imports there,
@@ -280,7 +321,7 @@ fn trace(graph: &Graph, start: &str, max_depth: usize) -> Vec<Step> {
             None => break,
         }
     }
-    steps
+    Trace(steps)
 }
 
 /// Start's `buildCodeSnippet`: the line at `loc` with two lines around it
@@ -346,6 +387,34 @@ impl<'a> Module<'a> {
             .into_scoping();
         let imports = imports(&program);
         read(&program, &scoping, &imports)
+    }
+
+    /// The import sources the module wrote that one of `aliases` (Vite's
+    /// `resolve.alias`, first match wins) turns into one of `candidates`:
+    /// how the importer spelled an import a bundle names by its aliased id.
+    /// An entry's `find` is a string (the source or its leading path
+    /// segments) or a RegExp, as the resolver's alias matcher reads them.
+    fn written_as(&self, candidates: &[String], aliases: &[(String, String)]) -> Vec<String> {
+        if aliases.is_empty() {
+            return Vec::new();
+        }
+        self.with(|_, _, imports| {
+            let mut out: Vec<String> = Vec::new();
+            for (source, _) in &imports.sources {
+                let Some(replaced) = oj_resolver::alias::first_rewrite(aliases, source) else {
+                    continue;
+                };
+                let bare = replaced.split('?').next().unwrap_or(&replaced);
+                let matches = candidates.iter().any(|candidate| {
+                    candidate == &replaced
+                        || without_known_extension(candidate) == without_known_extension(bare)
+                });
+                if matches && !out.contains(source) {
+                    out.push(source.clone());
+                }
+            }
+            out
+        })
     }
 
     /// Where the module first imports `source`: its string literal.
@@ -670,4 +739,214 @@ pub(super) fn named_exports(code: &str, path: &Path) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// The names a mock edge for the violation exports: what the importer takes
+/// from the denied source, found in its code under the source as the
+/// violation names it, the ways it may have written that (a path relative
+/// to itself, the forms [`candidates`] lists), or an import one of the
+/// config's aliases turns into one of those: a bundle hands import
+/// protection the specifier after the aliases, and the importer wrote the
+/// alias. Start's `resolveExportsForDeniedSpecifier`, which keys the
+/// importer's names by written source and by what each resolves to.
+///
+/// Start reads the importer's transformed code, so an importer only a plugin
+/// makes parse still gives its names; this reads the file, and gives none
+/// for code oxc cannot parse (the edge is the mock's default alone then).
+///
+/// None when the importer names the source in no import or re-export
+/// statement (it loads the source with `import()` alone, or the code does
+/// not parse): what Start's `rewriteDeniedImports` leaves as written.
+pub(super) fn mock_exports(ip: &ImportProtection, v: &Violation<'_>) -> Option<Vec<String>> {
+    let code = std::fs::read_to_string(v.importer).ok()?;
+    let path = Path::new(v.importer);
+    let module = Module::parse(&code, path)?;
+    let mut sources = candidates(v, &ip.root);
+    sources.extend(module.written_as(&sources, &ip.aliases));
+    let mut found = None;
+    for source in &sources {
+        let Some(imported) = imports_of(&code, path, source) else {
+            continue;
+        };
+        let mut names = imported.names;
+        // A barrel's `export *` passes on whatever the source exports:
+        // Start drops the statement (`rewriteDeniedImports`) and the
+        // barrel's importer fails in the browser for the name, one module
+        // at a time, where rolldown fails the whole bundle for a name no
+        // module exports (`MISSING_EXPORT`). The edge carries the denied
+        // file's own names (what its self-denial module exports), so the
+        // barrel passes the mock's members on and the bundle links. A
+        // specifier nothing resolves has no names to carry.
+        if imported.all {
+            if let Some(file) = v.resolved {
+                if let Ok(text) = std::fs::read_to_string(file) {
+                    names.extend(named_exports(&text, Path::new(file)));
+                    names.sort();
+                    names.dedup();
+                }
+            }
+        }
+        if !names.is_empty() {
+            return Some(names);
+        }
+        found.get_or_insert(names);
+    }
+    found
+}
+
+/// What a module's own text imports of Start's markers
+/// (`@tanstack/<framework>-start/server-only` or `client-only`), outside
+/// type-only imports: what Start learns of the file as the imports resolve.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Markers {
+    /// One side's marker (as often as it likes): the side it marks the
+    /// module for, and the first import's source as written.
+    One(Side, String),
+    /// Both sides' markers, in either order: a file Start refuses on
+    /// either side as the second marker's import resolves.
+    Both,
+}
+
+/// The marker imports in `code` (see [`Markers`]), None for a module that
+/// imports no marker or does not parse.
+pub(super) fn marker_import(code: &str, path: &Path) -> Option<Markers> {
+    let allocator = Allocator::default();
+    let parsed = parse(&allocator, code, path);
+    if parsed.fatal_error {
+        return None;
+    }
+    let mut first: Option<(Side, String)> = None;
+    for (source, _) in imports(&parsed.program).sources {
+        let Some(side) = super::marker_kind(&source) else {
+            continue;
+        };
+        match &first {
+            Some((marked, _)) if *marked != side => return Some(Markers::Both),
+            Some(_) => {}
+            None => first = Some((side, source)),
+        }
+    }
+    first.map(|(side, source)| Markers::One(side, source))
+}
+
+/// The names `source`'s module must export for the importer's code to link:
+/// those it imports by name, the members it reads off a default or namespace
+/// import of it, and those it re-exports from it by name, sorted. Start's
+/// `getMockExportNamesBySource`, for one source. None for code that does
+/// not parse, or that names the source in no import or re-export statement
+/// (a dynamic `import()` is not one). An `export * from source` names
+/// nothing, as it does not to Start (its analysis records the source's
+/// location alone); [`mock_exports`] adds the source's own names for it.
+#[cfg(test)]
+pub(super) fn imported_names(code: &str, path: &Path, source: &str) -> Option<Vec<String>> {
+    imports_of(code, path, source).map(|imported| imported.names)
+}
+
+/// What an importer takes from one source: [`imported_names`], and whether
+/// it re-exports the whole of the source with `export *`.
+struct Imported {
+    names: Vec<String>,
+    all: bool,
+}
+
+fn imports_of(code: &str, path: &Path, source: &str) -> Option<Imported> {
+    let allocator = Allocator::default();
+    let parsed = parse(&allocator, code, path);
+    if parsed.fatal_error {
+        return None;
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut named = false;
+    let mut all = false;
+    // The locals of the default and namespace imports of the source.
+    let mut objects: Vec<String> = Vec::new();
+    for statement in &parsed.program.body {
+        match statement {
+            Statement::ImportDeclaration(decl)
+                if text(&decl.source) == source && !decl.import_kind.is_type() =>
+            {
+                named = true;
+                let specifiers: &[ImportDeclarationSpecifier<'_>] = decl
+                    .specifiers
+                    .as_deref()
+                    .map_or(&[], |list| list.as_slice());
+                for specifier in specifiers {
+                    match specifier {
+                        ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                            if !s.import_kind.is_type() {
+                                names.push(s.imported.name().to_string());
+                            }
+                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                            objects.push(s.local.name.to_string());
+                        }
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                            objects.push(s.local.name.to_string());
+                        }
+                    }
+                }
+            }
+            Statement::ExportFromDeclaration(decl)
+                if text(&decl.source) == source && !decl.export_kind.is_type() =>
+            {
+                named = true;
+                for specifier in &decl.specifiers {
+                    if !specifier.export_kind.is_type() {
+                        names.push(specifier.local.name().to_string());
+                    }
+                }
+            }
+            Statement::ExportAllDeclaration(decl)
+                if text(&decl.source) == source && !decl.export_kind.is_type() =>
+            {
+                named = true;
+                all = true;
+            }
+            _ => {}
+        }
+    }
+    if !named {
+        return None;
+    }
+    if !objects.is_empty() {
+        let mut members = Members {
+            objects: &objects,
+            names: &mut names,
+        };
+        members.visit_program(&parsed.program);
+    }
+    names.retain(|n| n != "default" && !n.is_empty());
+    names.sort();
+    names.dedup();
+    Some(Imported { names, all })
+}
+
+/// The properties read off the default and namespace imports of a source,
+/// `ns.name` and `ns["name"]`, as Start reads them: by the local's name,
+/// wherever it appears.
+struct Members<'s> {
+    objects: &'s [String],
+    names: &'s mut Vec<String>,
+}
+
+impl<'a> Visit<'a> for Members<'_> {
+    fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+        if let Expression::Identifier(object) = &it.object {
+            if self.objects.iter().any(|o| o == object.name.as_str()) {
+                self.names.push(it.property.name.to_string());
+            }
+        }
+        oxc_ast_visit::walk::walk_static_member_expression(self, it);
+    }
+
+    fn visit_computed_member_expression(&mut self, it: &ComputedMemberExpression<'a>) {
+        if let (Expression::Identifier(object), Expression::StringLiteral(property)) =
+            (&it.object, &it.expression)
+        {
+            if self.objects.iter().any(|o| o == object.name.as_str()) {
+                self.names.push(text(property));
+            }
+        }
+        oxc_ast_visit::walk::walk_computed_member_expression(self, it);
+    }
 }

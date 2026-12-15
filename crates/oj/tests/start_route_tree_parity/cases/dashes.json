@@ -1,0 +1,17 @@
+{
+  "expect": "same",
+  "routes": {
+    "-components/Button.tsx": "export const Button = 1\n",
+    "-ignored.tsx": null,
+    "a.-b.tsx": null,
+    "dir-name/-helper.ts": "export const h = 1\n",
+    "dir-name/index.tsx": null,
+    "dots...tsx": null,
+    "my-route.sub-page.tsx": null,
+    "my-route.tsx": null,
+    "name.with.dots.tsx": null,
+    "route-.tsx": null,
+    "with space.tsx": null,
+    "x--y.tsx": null
+  }
+}

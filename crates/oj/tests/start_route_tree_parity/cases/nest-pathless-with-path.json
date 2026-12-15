@@ -1,0 +1,26 @@
+{
+  "expect": "same",
+  "routes": {
+    "(g)/_pl.flat.tsx": null,
+    "(g)/_pl.tsx": null,
+    "(g)/_pl/in.tsx": null,
+    "_top.tsx": null,
+    "_top/_mid.index.tsx": null,
+    "_top/_mid.tsx": null,
+    "_top/_mid/leaf.tsx": null,
+    "a.tsx": null,
+    "a/_layout.c.tsx": null,
+    "a/_layout.tsx": null,
+    "a/_layout/b.tsx": null,
+    "m/_n.tsx": null,
+    "m/_n/o.tsx": null,
+    "m/index.tsx": null,
+    "p.tsx": null,
+    "p/q/_r.tsx": null,
+    "p/q/_r/s.tsx": null,
+    "x.tsx": null,
+    "x/_l.tsx": null,
+    "x/_l/y.tsx": null,
+    "x/index.tsx": null
+  }
+}

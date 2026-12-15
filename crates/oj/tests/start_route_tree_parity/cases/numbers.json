@@ -1,0 +1,17 @@
+{
+  "expect": "same",
+  "routes": {
+    "0.tsx": null,
+    "1.5.tsx": null,
+    "1.tsx": null,
+    "1e3.tsx": null,
+    "2fa.tsx": null,
+    "404.tsx": null,
+    "posts.$id.tsx": null,
+    "posts.1.tsx": null,
+    "posts.10.tsx": null,
+    "posts.2.tsx": null,
+    "posts.tsx": null,
+    "v1.api.tsx": null
+  }
+}

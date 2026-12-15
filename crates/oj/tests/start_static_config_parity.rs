@@ -5,12 +5,20 @@
 //! package's `defineConfig()` (oj_server's static_start_config) instead of
 //! evaluating it with Vite on a JS engine. Its output must equal the
 //! engine's, field for field, or a boot without an engine serves a different
-//! config. Runs against e2e/fixtures/start-config-package's install (`npm
-//! ci` there); skips without it unless `OJ_REQUIRE_FIXTURES` is set.
+//! config; but for what the reader knows of the pinned packages and the
+//! engine cannot ([`reader_facts`]). Runs against
+//! e2e/fixtures/start-config-package's install (`npm ci` there); skips
+//! without it unless `OJ_REQUIRE_FIXTURES` is set.
 //!
 //! The env the config reads (the sandbox flags, the Supabase vars, a shell
 //! `VITE_` var) is a process-wide snapshot to oj, so each shape runs in a
 //! child of this test binary with the env set (`OJ_PARITY_SHAPE`).
+//!
+//! The canary fixture (`OJ_TANSTACK_CANARY_FIXTURE`, see tanstack_canary) has
+//! the plain shape read on its install too: equal to the engine, or declined
+//! with a line naming the package and version the reader does not know.
+
+mod tanstack_canary;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -160,6 +168,71 @@ fn both(root: &Path, vite: &Path) -> (Option<serde_json::Value>, serde_json::Val
     )
 }
 
+/// What the reader says that the engine's evaluation cannot: that a dev
+/// server does every listed plugin's work itself (`activePlugins` 0, where
+/// the engine counts the plugins a host would run), and a sandbox's Supabase
+/// values as the ssr environment's define (the engine lists the plugin that
+/// rewrites the reads). Taken off the reader's output, so the rest compares
+/// field for field, and returned to be checked on their own: the reader's
+/// count and define.
+fn reader_facts(
+    read: &mut serde_json::Value,
+    evaluated: &serde_json::Value,
+) -> (u64, serde_json::Value) {
+    let active = read["activePlugins"]
+        .as_u64()
+        .expect("the reader counts the plugins");
+    read["activePlugins"] = evaluated["activePlugins"].clone();
+    // The reader alone says whether the dev server stands in for
+    // vite-tsconfig-paths (no host to run it): the plugin listed and no
+    // plugin active. An engine evaluation always has a host.
+    if let Some(resolve) = read["resolve"].as_object_mut() {
+        if let Some(stand_in) = resolve.remove("tsconfigPathsStandIn") {
+            let listed = evaluated["resolve"]["tsconfigPathsPlugin"] == true;
+            assert_eq!(stand_in, listed && active == 0, "tsconfigPathsStandIn");
+        }
+        // The plugin's `projects` option, for the stand-in: a list only
+        // when the plugin is listed with one.
+        if let Some(projects) = resolve.remove("tsconfigPathsProjects") {
+            let listed = evaluated["resolve"]["tsconfigPathsPlugin"] == true;
+            assert!(
+                projects.is_null() || (listed && projects.is_array()),
+                "tsconfigPathsProjects: {projects}"
+            );
+        }
+    }
+    let define = read["environments"]["ssr"]
+        .as_object_mut()
+        .and_then(|ssr| ssr.remove("define"))
+        .unwrap_or(serde_json::Value::Null);
+    (active, define)
+}
+
+/// The ssr define the reader writes for the Supabase values this process's
+/// env sets (a sandbox's), as JSON text each.
+fn supabase_define(sandbox: bool) -> serde_json::Value {
+    let mut define = serde_json::Map::new();
+    if sandbox {
+        for (browser, server) in [
+            ("VITE_SUPABASE_URL", "SUPABASE_URL"),
+            ("VITE_SUPABASE_PUBLISHABLE_KEY", "SUPABASE_PUBLISHABLE_KEY"),
+            ("VITE_SUPABASE_ANON_KEY", "SUPABASE_ANON_KEY"),
+        ] {
+            if let Some(value) = std::env::var(server).ok().filter(|v| !v.is_empty()) {
+                define.insert(
+                    format!("import.meta.env.{browser}"),
+                    serde_json::Value::String(serde_json::to_string(&value).unwrap()),
+                );
+            }
+        }
+    }
+    if define.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::Value::Object(define)
+    }
+}
+
 /// The engine's output without what it records for the cache.
 fn strip(mut evaluated: serde_json::Value) -> serde_json::Value {
     let fields = evaluated.as_object_mut().unwrap();
@@ -182,7 +255,7 @@ fn the_fixture_app_read_in_rust_equals_the_engine_evaluation() {
     };
     engine_via_subprocess();
     let (read, evaluated) = both(&fixture, &fixture.join("vite.config.ts"));
-    let read = read.unwrap_or_else(|| {
+    let mut read = read.unwrap_or_else(|| {
         panic!(
             "Rust declines the fixture's config: {}",
             oj_server::plugins::static_extraction_declined(
@@ -192,8 +265,15 @@ fn the_fixture_app_read_in_rust_equals_the_engine_evaluation() {
             .unwrap_or_default()
         )
     });
+    let (active, define) = reader_facts(&mut read, &evaluated);
     assert_eq!(read, evaluated);
     assert_eq!(evaluated["activePlugins"], 42);
+    assert_eq!(active, 0, "the dev server does every plugin's work itself");
+    assert_eq!(define, serde_json::Value::Null);
+    assert_eq!(
+        evaluated["reactRefresh"], true,
+        "the package's plugin-react"
+    );
     assert_eq!(
         evaluated["sourceTags"]["ignoreReactThree"], true,
         "the package's source-tags plugin is oj's, with its react-three ignore"
@@ -489,12 +569,13 @@ fn shape_case() {
         None => ("2.31.0", shape.as_str()),
     };
     let (read, evaluated) = both(&root, &vite);
-    let read = read.unwrap_or_else(|| {
+    let mut read = read.unwrap_or_else(|| {
         panic!(
             "Rust declines the config: {}",
             oj_server::plugins::static_extraction_declined(&root, &vite).unwrap_or_default()
         )
     });
+    let (active, define) = reader_facts(&mut read, &evaluated);
     assert_eq!(read, evaluated, "shape {shape}");
     let plugins = match (version, env) {
         // No marker: the same under every version.
@@ -527,6 +608,16 @@ fn shape_case() {
     };
     let sandbox = env.starts_with("sandbox");
     assert_eq!(evaluated["activePlugins"], plugins, "shape {shape}");
+    // The reader: no host at all, unless a sandbox's dev-server bridge is
+    // still the package's (the env does not say the dev server carries it).
+    let bridge_native = std::env::var("LOVABLE_DEV_SERVER_BRIDGE").as_deref() == Ok("native");
+    let host_kept = sandbox && !bridge_native;
+    assert_eq!(
+        active,
+        if host_kept { plugins } else { 0 },
+        "the reader's count, shape {shape}"
+    );
+    assert_eq!(define, supabase_define(sandbox), "shape {shape}");
     assert_eq!(evaluated["editorHmrGate"], sandbox, "shape {shape}");
     assert_eq!(
         evaluated["serverFlags"]["strictPort"], sandbox,
@@ -572,13 +663,15 @@ fn the_entry_files_present_decide_the_aliases_like_start() {
     // A directory of an entry's name is passed over, as Node's resolution refuses it.
     std::fs::create_dir(root.join("src/router")).unwrap();
     let (read, evaluated) = both(&root, &vite);
-    let read = read.unwrap_or_else(|| {
+    let mut read = read.unwrap_or_else(|| {
         panic!(
             "Rust declines the config: {}",
             oj_server::plugins::static_extraction_declined(&root, &vite).unwrap_or_default()
         )
     });
+    let (active, define) = reader_facts(&mut read, &evaluated);
     assert_eq!(read, evaluated);
+    assert_eq!((active, define), (0, serde_json::Value::Null));
     let alias = &evaluated["alias"];
     assert_eq!(
         alias["virtual:tanstack-start-client-entry"],
@@ -723,5 +816,264 @@ fn the_installed_config_package_version_decides_whether_the_reader_reads() {
             "config package {version}: {declined:?}"
         );
         assert_eq!(declined.is_none(), read, "config package {version}");
+    }
+}
+
+/// A plain `tanstackStart()` config beside the package's: the literal
+/// reader reads it and the Start reader fills the template less what the
+/// package adds, equal to the engine's evaluation field for field, for
+/// each shape of the config.
+#[test]
+fn a_plain_tanstack_start_config_reads_equal_to_the_engine_evaluation() {
+    let Some(fixture) = fixture() else {
+        return;
+    };
+    engine_via_subprocess();
+    let bare = "import { tanstackStart } from \"@tanstack/react-start/plugin/vite\";\n\
+                import react from \"@vitejs/plugin-react\";\n\
+                import { defineConfig } from \"vite\";\n\n\
+                export default defineConfig({\n  plugins: [tanstackStart(), react()],\n});\n";
+    let listed = "import { defineConfig } from \"vite\";\n\
+                  import tsConfigPaths from \"vite-tsconfig-paths\";\n\
+                  import tailwindcss from \"@tailwindcss/vite\";\n\
+                  import { tanstackStart } from \"@tanstack/react-start/plugin/vite\";\n\
+                  import viteReact from \"@vitejs/plugin-react\";\n\n\
+                  export default defineConfig({\n  server: { port: 3000 },\n  plugins: [\n    \
+                  tsConfigPaths({ projects: [\"./tsconfig.json\"] }),\n    tailwindcss(),\n    \
+                  tanstackStart(),\n    viteReact(),\n  ],\n});\n";
+    let valued = "import path from \"node:path\";\n\
+                  import { tanstackStart } from \"@tanstack/react-start/plugin/vite\";\n\
+                  import react from \"@vitejs/plugin-react\";\n\
+                  import { defineConfig } from \"vite\";\n\n\
+                  export default defineConfig(({ mode }) => ({\n  \
+                  server: { host: \"::\", port: 8080, hmr: { overlay: false } },\n  \
+                  plugins: [\n    tanstackStart({\n      server: { entry: \"server\" },\n      \
+                  importProtection: {\n        behavior: \"error\",\n        \
+                  client: { files: [\"**/server/**\"], specifiers: [\"server-only\"] },\n      },\n    }),\n    \
+                  mode === \"development\" && react(),\n  ].filter(Boolean),\n  \
+                  resolve: {\n    alias: { \"@\": path.resolve(__dirname, \"./src\") },\n    \
+                  dedupe: [\"react\", \"react-dom\", \"@tanstack/react-query\"],\n  },\n  \
+                  logLevel: \"warn\",\n}));\n";
+    // The engine counts the plugins a host would run; the reader says what
+    // the dev server leaves to one: nothing, under either import protection
+    // behavior.
+    for (name, config, active, reader) in [
+        ("bare", bare, 26, 0),
+        ("listed", listed, 30, 0),
+        ("valued", valued, 26, 0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, vite) = app(&fixture, dir.path(), config);
+        let (read, evaluated) = both(&root, &vite);
+        let mut read = read.unwrap_or_else(|| {
+            panic!(
+                "Rust declines the {name} config: {}",
+                oj_server::plugins::static_extraction_declined(&root, &vite).unwrap_or_default()
+            )
+        });
+        let (count, define) = reader_facts(&mut read, &evaluated);
+        assert_eq!(read, evaluated, "the {name} config");
+        assert_eq!(evaluated["activePlugins"], active, "the {name} config");
+        assert_eq!(
+            (count, define),
+            (reader, serde_json::Value::Null),
+            "the {name} config: what the dev server leaves to a host"
+        );
+        assert_eq!(
+            evaluated["sourceTags"],
+            serde_json::Value::Null,
+            "the {name} config"
+        );
+        assert_eq!(evaluated["reactRefresh"], true, "the {name} config");
+    }
+    // What the shapes set, as the engine reads it.
+    let dir = tempfile::tempdir().unwrap();
+    let (root, vite) = app(&fixture, dir.path(), valued);
+    let (_, evaluated) = both(&root, &vite);
+    assert_eq!(evaluated["port"], 8080);
+    assert_eq!(evaluated["host"], "::");
+    assert_eq!(
+        evaluated["serverFlags"]["hmr"],
+        serde_json::json!({ "overlay": false })
+    );
+    assert_eq!(evaluated["alias"]["@"], root.join("src").to_str().unwrap());
+    assert_eq!(
+        evaluated["clientDedupe"],
+        serde_json::json!([
+            "react",
+            "react-dom",
+            "@tanstack/react-query",
+            "react",
+            "react-dom",
+            "@tanstack/react-start",
+            "@tanstack/react-router"
+        ])
+    );
+    assert_eq!(evaluated["startImportProtection"]["devBehavior"], "error");
+    assert_eq!(
+        evaluated["startImportProtection"]["client"]["files"],
+        serde_json::json!([{ "text": "**/server/**" }])
+    );
+    assert_eq!(evaluated["resolve"]["tsconfigPathsPlugin"], false);
+    assert_eq!(evaluated["css"]["transformer"], "postcss");
+    let dir = tempfile::tempdir().unwrap();
+    let (root, vite) = app(&fixture, dir.path(), listed);
+    let (_, evaluated) = both(&root, &vite);
+    assert_eq!(evaluated["port"], 3000);
+    assert_eq!(evaluated["host"], serde_json::Value::Null);
+    assert_eq!(evaluated["resolve"]["tsconfigPathsPlugin"], true);
+    assert_eq!(evaluated["startImportProtection"]["devBehavior"], "mock");
+    assert_eq!(evaluated["dedupe"], serde_json::json!([]));
+
+    // Beside the shape: a plugin of the app's own, a Start option only
+    // evaluation reads, stylex beside Start. The engine evaluates these.
+    let declined = |config: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, vite) = app(&fixture, dir.path(), config);
+        assert!(
+            oj_server::plugins::static_extraction(&root, &vite).is_none(),
+            "Rust must decline:\n{config}"
+        );
+        oj_server::plugins::static_extraction_declined(&root, &vite).unwrap()
+    };
+    assert!(
+        declined(&bare.replace("react()]", "react(), { name: \"mine\" }]"))
+            .contains("outside the literal shape")
+    );
+    assert!(declined(&bare.replace(
+        "tanstackStart()",
+        "tanstackStart({ srcDirectory: \"app\" })"
+    ))
+    .contains("outside the literal shape"));
+    assert!(declined(&format!(
+        "import stylex from \"@stylexjs/unplugin\";\n{}",
+        bare.replace("[tanstackStart()", "[stylex.vite(), tanstackStart()")
+    ))
+    .contains("beside tanstackStart()"));
+}
+
+/// The plain shape on the other Start toolchains this repository installs
+/// (e2e/fixtures/start-app, e2e/fixtures/start-stylex-app): the `PLAIN_*`
+/// pins name their versions, and the template holds on each. Skips a
+/// fixture that is not installed.
+#[test]
+fn a_plain_config_reads_equal_on_the_other_installed_toolchains() {
+    engine_via_subprocess();
+    let bare = "import { tanstackStart } from \"@tanstack/react-start/plugin/vite\";\n\
+                import react from \"@vitejs/plugin-react\";\n\
+                import { defineConfig } from \"vite\";\n\n\
+                export default defineConfig({\n  plugins: [tanstackStart(), react()],\n});\n";
+    let mut ran = 0;
+    for name in ["start-app", "start-stylex-app"] {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../e2e/fixtures")
+            .join(name)
+            .canonicalize()
+            .unwrap();
+        if !fixture.join("node_modules/vite").is_dir() {
+            eprintln!("skipping {name}: not installed");
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        for file in ["package.json", "tsconfig.json", ".env.development"] {
+            if fixture.join(file).is_file() {
+                std::fs::copy(fixture.join(file), root.join(file)).unwrap();
+            }
+        }
+        std::os::unix::fs::symlink(fixture.join("node_modules"), root.join("node_modules"))
+            .unwrap();
+        copy_dir(&fixture.join("src"), &root.join("src"));
+        if fixture.join("packages").is_dir() {
+            copy_dir(&fixture.join("packages"), &root.join("packages"));
+        }
+        std::fs::write(root.join("vite.config.ts"), bare).unwrap();
+        let root = root.canonicalize().unwrap();
+        let vite = root.join("vite.config.ts");
+        let (read, evaluated) = both(&root, &vite);
+        let mut read = read.unwrap_or_else(|| {
+            panic!(
+                "Rust declines the config on {name}: {}",
+                oj_server::plugins::static_extraction_declined(&root, &vite).unwrap_or_default()
+            )
+        });
+        let (count, define) = reader_facts(&mut read, &evaluated);
+        assert_eq!(read, evaluated, "on {name}");
+        assert_eq!(
+            (count, define),
+            (0, serde_json::Value::Null),
+            "on {name}: no host under Start's default \"mock\""
+        );
+        ran += 1;
+    }
+    assert!(
+        ran > 0 || std::env::var_os("OJ_REQUIRE_FIXTURES").is_none(),
+        "OJ_REQUIRE_FIXTURES is set but no other Start fixture is installed"
+    );
+}
+
+/// The plain shape on the canary fixture's install (the latest packages):
+/// the reader reads it equal to the engine, or declines it naming the
+/// package and version it was not taken from. Either is the job's finding,
+/// printed on the `canary:` line; a decline that names no version, or a
+/// read that differs, is a failure.
+#[test]
+fn the_canary_fixtures_plain_config_reads_equal_or_declines() {
+    let Some(canary) = tanstack_canary::fixture() else {
+        return;
+    };
+    engine_via_subprocess();
+    let bare = "import { tanstackStart } from \"@tanstack/react-start/plugin/vite\";\n\
+                import react from \"@vitejs/plugin-react\";\n\
+                import { defineConfig } from \"vite\";\n\n\
+                export default defineConfig({\n  plugins: [tanstackStart(), react()],\n});\n";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app");
+    std::fs::create_dir_all(&root).unwrap();
+    for file in ["package.json", "tsconfig.json", ".env.development"] {
+        if canary.join(file).is_file() {
+            std::fs::copy(canary.join(file), root.join(file)).unwrap();
+        }
+    }
+    std::os::unix::fs::symlink(canary.join("node_modules"), root.join("node_modules")).unwrap();
+    copy_dir(&canary.join("src"), &root.join("src"));
+    if canary.join("packages").is_dir() {
+        copy_dir(&canary.join("packages"), &root.join("packages"));
+    }
+    std::fs::write(root.join("vite.config.ts"), bare).unwrap();
+    let root = root.canonicalize().unwrap();
+    let vite = root.join("vite.config.ts");
+    let versions = tanstack_canary::versions(&canary);
+    let (read, evaluated) = both(&root, &vite);
+    match read {
+        Some(mut read) => {
+            let (count, define) = reader_facts(&mut read, &evaluated);
+            let equal = read == evaluated && count == 0 && define.is_null();
+            eprintln!(
+                "canary: {versions}: the reader reads the plain config {}",
+                if equal {
+                    "equal to the engine"
+                } else {
+                    "differently from the engine"
+                }
+            );
+            assert_eq!(read, evaluated, "the plain config on the canary install");
+            assert_eq!(
+                (count, define),
+                (0, serde_json::Value::Null),
+                "on the canary install: no host under Start's default \"mock\""
+            );
+        }
+        None => {
+            let reason =
+                oj_server::plugins::static_extraction_declined(&root, &vite).unwrap_or_default();
+            eprintln!("canary: {versions}: the reader declines the plain config: {reason}");
+            let names_a_version = regex::Regex::new(r"\S+ \d+\.\d+\.\d+\S* installed").unwrap();
+            assert!(
+                names_a_version.is_match(&reason),
+                "the decline names no package and version: {reason}"
+            );
+        }
     }
 }

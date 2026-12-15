@@ -1,0 +1,20 @@
+{
+  "expect": "error",
+  "routes": {
+    "flat.only.tsx": null,
+    "layout.route.tsx": null,
+    "mixed.a/b.c/d.e.tsx": null,
+    "mixed/a.b/c.d/e.tsx": null,
+    "posts.archive.tsx": null,
+    "posts.archive/$year.$month/index.tsx": null,
+    "posts.archive/$year.tsx": null,
+    "posts/$postId/comments/$commentId.tsx": null,
+    "posts/$postId/edit.tsx": null,
+    "posts/$postId/index.tsx": null,
+    "posts/$postId/route.tsx": null,
+    "posts/index.tsx": null,
+    "posts/route.tsx": null,
+    "route.tsx": null,
+    "x/route.index.tsx": null
+  }
+}

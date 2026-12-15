@@ -66,6 +66,14 @@ fn the_tsconfig_paths_mode_follows_the_extracted_config() {
     assert_eq!(mode(both), PluginNative);
     let plugin = serde_json::json!({ "tsconfigPathsPlugin": true, "tsconfigPaths": false });
     assert_eq!(mode(plugin), Plugin);
+    let stand_in = serde_json::json!({ "tsconfigPathsPlugin": true, "tsconfigPaths": false, "tsconfigPathsStandIn": true });
+    assert_eq!(mode(stand_in), PluginStandIn);
+    let both_stand_in = serde_json::json!({ "tsconfigPathsPlugin": true, "tsconfigPaths": true, "tsconfigPathsStandIn": true });
+    assert_eq!(
+        mode(both_stand_in),
+        PluginStandInNative,
+        "no host: oj stands in for the plugin first, Vite's own resolver maps what it passes on"
+    );
     let native = serde_json::json!({ "tsconfigPathsPlugin": false, "tsconfigPaths": true });
     assert_eq!(mode(native), Native);
     let neither = serde_json::json!({ "tsconfigPathsPlugin": false, "tsconfigPaths": false });
@@ -1716,6 +1724,7 @@ fn merge_adopts_only_unset_fields() {
         stylex: None,
         editor_hmr_gate: false,
         source_tags: None,
+        react_refresh: false,
         start_router: None,
         start_import_protection: None,
         resolve_error: None,
@@ -1785,6 +1794,7 @@ fn merge_never_overrides_config() {
         stylex: None,
         editor_hmr_gate: false,
         source_tags: None,
+        react_refresh: false,
         start_router: None,
         start_import_protection: None,
         resolve_error: None,

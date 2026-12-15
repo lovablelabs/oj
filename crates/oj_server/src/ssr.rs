@@ -120,13 +120,13 @@ impl SsrBridge {
         style_slot(slots, code, "post").await
     }
 
-    /// Whether an `enforce: "pre"` resolveId hook sees `spec` as `importer`
-    /// wrote it, ahead of the ssr resolver.
-    pub fn pre_hooks_see(&self, importer: &str, spec: &str) -> bool {
-        reaches_pre_resolve(spec) && {
-            let native = plain_resolution(&self.state, importer, spec);
-            !externalized_ahead_of_plugins(&self.state, importer, spec, native.as_ref())
-        }
+    /// Whether Vite's import analysis resolves `spec` from `importer` through
+    /// the plugins at all: not an import it externalizes ahead of them. A
+    /// plugin's answer for an import (a throw, a warning, a mock) stands for
+    /// every analyzed one, a relative import included.
+    pub fn import_analyzed(&self, importer: &str, spec: &str) -> bool {
+        let native = plain_resolution(&self.state, importer, spec);
+        !externalized_ahead_of_plugins(&self.state, importer, spec, native.as_ref())
     }
 
     pub async fn resolve(&self, importer: &str, spec: &str) -> Result<SsrResolution, String> {
@@ -304,8 +304,9 @@ async fn ssr_resolve_raw(
             return Ok(claimed);
         }
     }
-    let importer_dir = Path::new(importer).parent().unwrap_or(&state.root);
-    let err = match state.ssr_resolver.resolve(importer_dir, spec) {
+    // From the importer file, as Vite's resolvers see it (vite-tsconfig-paths
+    // filters importers by extension and the tsconfig's `include`).
+    let err = match state.ssr_resolver.resolve_from(Path::new(importer), spec) {
         Ok(p) => return Ok(RawResolution::Path(p)),
         Err(e) => e,
     };

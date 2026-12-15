@@ -1,0 +1,6 @@
+{
+  "expect": "declined",
+  "routes": {
+    "generic-arrow-nocomma.tsx": "import { createFileRoute } from '@tanstack/react-router'\nconst id = <T>(x: T) => x\nexport const Route = createFileRoute('/wrong')({ component: () => null })\n"
+  }
+}

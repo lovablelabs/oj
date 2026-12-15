@@ -479,6 +479,10 @@ async function recordStartRouterPaths() {
 // The router generator's options that are data (config.js `configSchema`),
 // as Start's generator resolved them: the route tree generation passes them
 // inline, as Start does. oj owns `target`, `plugins` and `autoCodeSplitting`.
+// `codeSplittingOptions` is the code splitter's (router-plugin's config.ts),
+// on the same config: its `defaultBehavior` is data for oj's splitter; a
+// `splitBehavior` function, which drops out of the JSON form, is recorded
+// as the word "function", so the Rust side can say it is not honored.
 const START_ROUTER_OPTIONS = [
   "virtualRouteConfig",
   "routeFilePrefix",
@@ -496,6 +500,7 @@ const START_ROUTER_OPTIONS = [
   "customScaffolding",
   "tmpDir",
   "importRoutesUsingAbsolutePaths",
+  "codeSplittingOptions",
 ];
 
 function startRouterOptions(c) {
@@ -512,6 +517,9 @@ function startRouterOptions(c) {
         if (data !== undefined) options[k] = data;
       } catch {}
     }
+  }
+  if (typeof c.codeSplittingOptions?.splitBehavior === "function") {
+    options.codeSplittingOptions = { ...(options.codeSplittingOptions ?? {}), splitBehavior: "function" };
   }
   // Start's footer (route-tree-footer.js) is its declare-module block, then
   // the app's own `routeTreeFileFooter`: the app's part is kept.
@@ -2260,6 +2268,20 @@ async function hasEditorHmrGate(raw) {
   }
 }
 
+// Whether the config lists @vitejs/plugin-react (its refresh plugin) or
+// @vitejs/plugin-react-swc (whose one transform plugin does the refresh):
+// a Start dev bundle on no plugin host wires Fast Refresh itself.
+async function hasReactRefresh(raw) {
+  if (!raw) return false;
+  try {
+    return (await flattenPlugins(raw.plugins)).some(
+      (p) => p?.name === "vite:react-refresh" || p?.name === "vite:react-swc",
+    );
+  } catch {
+    return false;
+  }
+}
+
 // What the config's source-tags plugin (native-plugins.mjs) ignores, in a
 // development serve (its `apply`): whether a file that uses react-three-fiber
 // is left alone, asked by running its transform on such a file (an editor's
@@ -2603,6 +2625,7 @@ async function extractValues(input) {
         stylex: await stylexPlugin(raw),
         editorHmrGate: await hasEditorHmrGate(raw),
         sourceTags: await sourceTagsOf(raw),
+        reactRefresh: await hasReactRefresh(raw),
       };
     };
     const out = await valuesOf(c);

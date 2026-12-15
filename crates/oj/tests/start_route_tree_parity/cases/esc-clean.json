@@ -1,0 +1,32 @@
+{
+  "expect": "same",
+  "routes": {
+    "[_1nd3x].tsx": null,
+    "[_]both[_].tsx": null,
+    "[_]dir.tsx": null,
+    "[_]dir/[_]file.tsx": null,
+    "[_]literal.tsx": null,
+    "[_]start/inner.tsx": null,
+    "[_r0ut3_].tsx": null,
+    "[index].tsx": null,
+    "[route].tsx": null,
+    "api.v[.]1.tsx": null,
+    "br.[[]].tsx": null,
+    "dash[-]x.tsx": null,
+    "dot[.]dot[.]x.tsx": null,
+    "esc.[a].tsx": null,
+    "files.[.]json.tsx": null,
+    "foo.[lazy].tsx": null,
+    "foo.tsx": null,
+    "idx/[index].tsx": null,
+    "idx/index.tsx": null,
+    "mixed.[_]l_.tsx": null,
+    "nested[[]x.tsx": null,
+    "p[.]/inner.tsx": null,
+    "paren.[(]x.tsx": null,
+    "ro/[route].tsx": null,
+    "ro/route.tsx": null,
+    "trail[_].tsx": null,
+    "u.[_]_.tsx": null
+  }
+}

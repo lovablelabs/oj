@@ -1,0 +1,11 @@
+{
+  "expect": "same",
+  "routes": {
+    "a-very-long-directory-name-for-testing/another-very-long-directory-name/and-a-third-level-directory-name/the-final-route-file-with-a-long-name.tsx": null,
+    "index.tsx": null,
+    "organizations.$organizationId.projects.$projectId.environments.$environmentId.deployments.$deploymentId.component.tsx": "export const component = () => null\n",
+    "organizations.$organizationId.projects.$projectId.environments.$environmentId.deployments.$deploymentId.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "organizations.$organizationId.projects.$projectId.environments.$environmentId.deployments.$deploymentId.loader.tsx": "export const loader = () => 1\n",
+    "organizations.$organizationId.projects.$projectId.environments.$environmentId.deployments.$deploymentId.tsx": null
+  }
+}

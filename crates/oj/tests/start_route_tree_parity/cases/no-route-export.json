@@ -1,0 +1,18 @@
+{
+  "expect": "same",
+  "routes": {
+    "comment-only.tsx": "// nothing here\n",
+    "data.json.ts": "export const d = 1\n",
+    "default-export.tsx": "export default function X() { return null }\n",
+    "helper.tsx": "export const x = 1\n",
+    "index.tsx": null,
+    "route-const-not-exported.tsx": "import { createFileRoute } from '@tanstack/react-router'\nconst Route = createFileRoute('/x')({})\n",
+    "route-let.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport let Route = createFileRoute('/route-let')({ component: () => null })\n",
+    "route-renamed.tsx": "import { createFileRoute } from '@tanstack/react-router'\nconst R = createFileRoute('/route-renamed')({ component: () => null })\nexport { R as Route }\n",
+    "route-two-decl.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const a = 1, Route = createFileRoute('/route-two-decl')({ component: () => null })\n",
+    "route-via-export-list.tsx": "import { createFileRoute } from '@tanstack/react-router'\nconst Route = createFileRoute('/route-via-export-list')({ component: () => null })\nexport { Route }\n",
+    "sub/-ignored.tsx": null,
+    "types.d.ts": "declare const x: number\n",
+    "types.ts": "export type T = string\n"
+  }
+}

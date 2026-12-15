@@ -92,6 +92,32 @@ pub(crate) struct Facts {
 }
 
 impl Facts {
+    /// The facts of a dev bundle on no plugin host, off the config as oj
+    /// read it: its alias, `server.hmr`, `server.watch` and whether it lists
+    /// plugin-react (`vite_react_refresh`). The rest is what a host says of
+    /// a serve whose config sets none of it.
+    pub fn native(config: &oj_config::OjConfig) -> Facts {
+        let alias: Vec<Value> = oj_config::resolve_alias(config, "client")
+            .into_iter()
+            .map(|(find, replacement)| {
+                serde_json::json!({ "find": find, "replacement": replacement })
+            })
+            .collect();
+        let server = config.server.as_ref();
+        Facts {
+            alias: normalize_alias(&Value::Array(alias)),
+            server_hmr: !server
+                .and_then(|s| s.hmr.as_ref())
+                .is_some_and(oj_config::HmrConfig::is_disabled),
+            server_watch: Some(match server.and_then(|s| s.watch.as_ref()) {
+                Some(watch) => serde_json::json!({ "ignored": watch.ignored }),
+                None => serde_json::json!({}),
+            }),
+            react_refresh: config.vite_react_refresh,
+            ..Facts::default()
+        }
+    }
+
     /// Whether oj's native StyleX stands down for the environment: the host
     /// runs it (a plugin the app made of the stand-in), or the config the
     /// host evaluated lists no stand-in to run it from.
@@ -442,6 +468,47 @@ impl CloudflareEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_native_facts_come_off_the_config() {
+        let from = |json: &str| -> oj_config::OjConfig { serde_json::from_str(json).unwrap() };
+        let plain = Facts::native(&from("{}"));
+        assert!(plain.alias.is_empty());
+        assert!(plain.server_hmr, "HMR is on unless the config turns it off");
+        assert_eq!(plain.server_watch, Some(serde_json::json!({})));
+        assert!(!plain.react_refresh);
+        assert!(plain.preload_helper.is_none(), "oj's own helper");
+
+        let mut config = from(
+            r#"{
+                "resolve": { "alias": { "@": "/app/src", "@/lib/": "/app/lib/" } },
+                "server": { "hmr": false, "watch": { "ignored": ["**/.tmp/**"] } }
+            }"#,
+        );
+        config.vite_react_refresh = true;
+        let facts = Facts::native(&config);
+        let applied: Vec<Option<String>> = facts
+            .alias
+            .iter()
+            .map(|entry| entry.apply("@/lib/x"))
+            .collect();
+        assert_eq!(
+            applied,
+            [
+                Some("/app/src/lib/x".to_string()),
+                Some("/app/lib/x".to_string())
+            ],
+            "the config's entries, in its order, as the host hands them"
+        );
+        assert!(!facts.server_hmr);
+        assert_eq!(
+            facts.server_watch,
+            Some(serde_json::json!({ "ignored": ["**/.tmp/**"] }))
+        );
+        assert!(facts.react_refresh);
+        let options = from(r#"{ "server": { "hmr": { "overlay": false } } }"#);
+        assert!(Facts::native(&options).server_hmr);
+    }
 
     #[test]
     fn worker_options_default_to_vites_iife() {

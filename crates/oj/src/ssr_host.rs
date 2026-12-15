@@ -82,6 +82,12 @@ pub(crate) fn mtime_of(id: &str) -> Option<SystemTime> {
     std::fs::metadata(clean).and_then(|m| m.modified()).ok()
 }
 
+/// A file named `tsconfig.json`: the one Vite's `reloadOnTsconfigChange`
+/// takes (a `tsconfig.app.json` or an `extends` base reloads nothing).
+fn is_tsconfig_json(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "tsconfig.json")
+}
+
 /// The shared version-graph: module versions, importer edges and mtimes behind
 /// one lock, used by both module hosts (SSR and Start).
 #[derive(Default)]
@@ -155,6 +161,10 @@ impl VersionGraph {
     /// recorded file of `changed` is dropped whether or not its own bytes
     /// moved: a module whose `import.meta.glob` gained or lost a member is
     /// changed with its file untouched, and the batch names it for that.
+    /// A batch naming a `tsconfig.json` drops every record: Vite's
+    /// `reloadOnTsconfigChange` invalidates each environment's whole module
+    /// graph on one, as its `paths` may send an untouched module's imports
+    /// to other files.
     pub(crate) fn invalidate_for(&self, changed: &[PathBuf]) -> (usize, bool) {
         let spelled: HashSet<PathBuf> = changed
             .iter()
@@ -172,8 +182,12 @@ impl VersionGraph {
 
     /// The walk behind both: how many records it dropped, and the ids of the
     /// changed files it started from: every record whose file's mtime moved,
-    /// and every record of a file in `named`.
+    /// and every record of a file in `named`; with a `tsconfig.json` in
+    /// `named`, every record there is.
     fn invalidate_seeded(&self, named: &HashSet<PathBuf>) -> (usize, Vec<String>) {
+        if named.iter().any(|p| is_tsconfig_json(p)) {
+            return self.invalidate_every();
+        }
         // The seed scan stats every recorded file; do that OUTSIDE the lock,
         // so resolves never queue behind hundreds of filesystem calls. A
         // module that loads between snapshot and walk is caught by the next
@@ -212,6 +226,27 @@ impl VersionGraph {
         }
         graph.stale += dropped;
         (dropped, seeds)
+    }
+
+    /// Every record dropped under one lock acquisition, no file stat'ed and
+    /// no snapshot ahead of the drop: a module recorded while the batch is
+    /// handled resolved its imports under the old `paths`, and goes with the
+    /// rest (Vite's `invalidateAll` leaves no such module behind either).
+    fn invalidate_every(&self) -> (usize, Vec<String>) {
+        let mut graph = self.graph.lock().unwrap();
+        let graph = &mut *graph;
+        let mut dropped = Vec::with_capacity(graph.recs.len());
+        for (id, _) in graph.recs.drain() {
+            match graph.versions.get_mut(&id) {
+                Some(version) => *version += 1,
+                None => {
+                    graph.versions.insert(id.clone(), 1);
+                }
+            }
+            dropped.push(id);
+        }
+        graph.stale += dropped.len();
+        (dropped.len(), dropped)
     }
 
     pub(crate) fn should_respawn(&self) -> bool {
@@ -757,6 +792,133 @@ mod tests {
             graph.invalidate_for(&[dir.join("never-loaded.md")]),
             (0, false),
             "a file no record stands for drops nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Vite's reloadOnTsconfigChange: a batch with a `tsconfig.json` drops
+    // every record, its file moved or not, so each module's imports resolve
+    // again under the new `paths`; the batch is no hit of its own (the
+    // tsconfig is no module), and a `tsconfig.app.json` is no such batch.
+    #[test]
+    fn a_tsconfig_in_the_batch_drops_every_record() {
+        let dir = std::env::temp_dir().join(format!("oj-vgraph-tsconfig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (page, lib) = (dir.join("page.tsx"), dir.join("lib.ts"));
+        for f in [&page, &lib] {
+            std::fs::write(f, "1").unwrap();
+        }
+        let graph = VersionGraph::default();
+        for f in [&page, &lib] {
+            let id = f.to_string_lossy().into_owned();
+            let _ = graph.edge_specifier(&id, "entry".into());
+            graph.record_loaded(&id);
+        }
+        assert_eq!(
+            graph.invalidate_for(&[dir.join("tsconfig.app.json")]),
+            (0, false),
+            "only a tsconfig.json reloads, as in Vite"
+        );
+        let before = graph.version_of(&page.to_string_lossy());
+        assert_eq!(
+            graph.invalidate_for(&[dir.join("tsconfig.json")]),
+            (2, false),
+            "every record goes, no file of the batch among them"
+        );
+        assert!(
+            graph.version_of(&page.to_string_lossy()) > before,
+            "the next specifier is new"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The tsconfig batch asks no file whether it moved: a record with no
+    // file behind it (an edge recorded ahead of the load, a module whose
+    // file is gone), which an ordinary batch would keep as unchanged, goes
+    // with the rest, as does one recorded just ahead of the batch; the
+    // batch still hits where it names a recorded module beside the tsconfig,
+    // and the dropped records count toward the respawn.
+    #[test]
+    fn a_tsconfig_batch_drops_the_records_it_never_stats() {
+        let dir = std::env::temp_dir().join(format!("oj-vgraph-unstat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (page, gone) = (dir.join("page.tsx"), dir.join("gone.tsx"));
+        std::fs::write(&page, "1").unwrap();
+        std::fs::write(&gone, "1").unwrap();
+        let graph = VersionGraph::default();
+        let page_id = page.to_string_lossy().into_owned();
+        let gone_id = gone.to_string_lossy().into_owned();
+        let _ = graph.edge_specifier(&page_id, "entry".into());
+        graph.record_loaded(&page_id);
+        graph.record_loaded(&gone_id);
+        std::fs::remove_file(&gone).unwrap();
+        // An edge only: no load, no mtime.
+        let _ = graph.edge_specifier("virtual:late", page_id.clone());
+        assert_eq!(
+            graph.invalidate_for(&[dir.join("other.tsx")]),
+            (1, false),
+            "an ordinary batch drops the file that moved and keeps the edge"
+        );
+        let _ = graph.edge_specifier(&page_id, "entry".into());
+        graph.record_loaded(&page_id);
+        let late = graph.version_of("virtual:late");
+        assert_eq!(
+            graph.invalidate_for(&[dir.join("tsconfig.json"), page.clone()]),
+            (2, true),
+            "the tsconfig batch drops the edge and the re-recorded page, and hits the page"
+        );
+        assert_eq!(graph.version_of("virtual:late"), late + 1);
+        assert!(!graph
+            .graph
+            .lock()
+            .unwrap()
+            .recs
+            .contains_key("virtual:late"));
+        assert_eq!(graph.graph.lock().unwrap().stale, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A session that saves one route file all afternoon reloads the same
+    // module every time: the graph keeps one record and one version entry
+    // for it however many times, and the only thing that grows is the tally
+    // of instances the isolate cannot free, which trips the respawn at the
+    // threshold and starts from nothing after it.
+    #[test]
+    fn a_module_reloaded_without_end_is_one_record_until_the_respawn() {
+        let dir = std::env::temp_dir().join(format!("oj-vgraph-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("page.tsx");
+        std::fs::write(&page, "1").unwrap();
+        let graph = VersionGraph::default();
+        let id = page.to_string_lossy().into_owned();
+        let threshold = respawn_threshold();
+        for round in 1..=threshold {
+            let _ = graph.edge_specifier(&id, "entry".into());
+            graph.record_loaded(&id);
+            assert_eq!(
+                graph.invalidate_for(std::slice::from_ref(&page)),
+                (1, true),
+                "round {round}: the named record goes"
+            );
+            let inner = graph.graph.lock().unwrap();
+            assert!(
+                inner.recs.is_empty(),
+                "round {round}: no record outlives its reload"
+            );
+            assert_eq!(inner.versions.len(), 1, "round {round}: one version entry");
+            assert_eq!(inner.stale, round);
+            drop(inner);
+            assert_eq!(graph.should_respawn(), round == threshold, "round {round}");
+        }
+        graph.reset_after_respawn();
+        assert!(!graph.should_respawn(), "the tally starts over");
+        assert_eq!(
+            graph.version_of(&id),
+            threshold as u64,
+            "the versions keep moving forward across a respawn"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,0 +1,24 @@
+[package]
+name = "oj_route_tree"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+description = "TanStack Router's file-based route tree generator, in Rust"
+include = ["src/**", "Cargo.toml", "LICENSE", "README.md"]
+
+[dependencies]
+oxc_allocator.workspace = true
+oxc_parser.workspace = true
+oxc_ast.workspace = true
+oxc_span.workspace = true
+oxc_str.workspace = true
+oxc_semantic.workspace = true
+regex = "1.11"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order"] }
+thiserror.workspace = true
+unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

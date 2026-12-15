@@ -1,0 +1,135 @@
+{
+  "kind": "header_footer",
+  "routes": {
+    "index.tsx": null,
+    "about.tsx": null
+  },
+  "header": [
+    {
+      "text": "/* eslint-disable */",
+      "declines": "never"
+    },
+    {
+      "text": "// @ts-nocheck",
+      "declines": "never"
+    },
+    {
+      "text": "// noinspection JSUnusedGlobalSymbols",
+      "declines": "never"
+    },
+    {
+      "text": "/// <reference types=\"vite/client\" />",
+      "declines": "never"
+    },
+    {
+      "text": "'use client'",
+      "declines": "always"
+    },
+    {
+      "text": "\"use strict\";",
+      "declines": "always"
+    },
+    {
+      "text": "import x from \"./x\";",
+      "declines": "always"
+    },
+    {
+      "text": "import * as ns from './ns'",
+      "declines": "always"
+    },
+    {
+      "text": "import type { T } from './t'",
+      "declines": "never"
+    },
+    {
+      "text": "import { a as b, c } from './ab'",
+      "declines": "never"
+    },
+    {
+      "text": "import   {  d  }   from   \"./d\"  ;",
+      "declines": "never"
+    },
+    {
+      "text": "export * from './reexport'",
+      "declines": "always"
+    },
+    {
+      "text": "export {}",
+      "declines": "always"
+    },
+    {
+      "text": "export type { Foo } from './foo'",
+      "declines": "always"
+    },
+    {
+      "text": "declare global { interface Window { __x: number } }",
+      "declines": "always"
+    },
+    {
+      "text": "const magic = 1",
+      "declines": "always"
+    },
+    {
+      "text": "import def, { named } from './mixed'",
+      "declines": "always"
+    },
+    {
+      "text": "import json from './data.json' with { type: 'json' }",
+      "declines": "always"
+    },
+    {
+      "text": "// trailing spaces   ",
+      "declines": "never"
+    },
+    {
+      "text": "import { trailing } from './trailing'\n",
+      "declines": "never"
+    },
+    {
+      "text": "import { two } from './two'\nimport { three } from './three'",
+      "declines": "never"
+    },
+    {
+      "text": "import { gap } from './gap'\n\n\nimport { gap2 } from './gap2'",
+      "declines": "never"
+    },
+    {
+      "text": "/* block\n   comment */",
+      "declines": "never"
+    },
+    {
+      "text": "",
+      "declines": "never"
+    },
+    {
+      "text": "   ",
+      "declines": "never"
+    }
+  ],
+  "footer": [
+    {
+      "text": "declare module '@tanstack/react-start' {\n  interface Register {\n    ssr: true\n    router: Awaited<ReturnType<typeof getRouter>>\n  }\n}",
+      "declines": "never"
+    },
+    {
+      "text": "declare module '@tanstack/react-start' {\n  interface Register {\n    'quoted-key': string\n    opt?: number\n  }\n}",
+      "declines": "always"
+    },
+    {
+      "text": "declare module './x' {\n  interface Reg {\n    obj: { a: number }\n    lit: 'literal'\n    long: AVeryLongTypeNameThatGoesOnAndOnAndOnAndOnAndOnAndOnAndOnAndOnAndOnAndOnAndOnAndOnAndOnAndOn\n  }\n}",
+      "declines": "always"
+    },
+    {
+      "text": "declare module \"double\" {\n  interface Register {\n    ssr: true;\n  }\n}",
+      "declines": "never"
+    },
+    {
+      "text": "export const routeTreeMarker = 'x'",
+      "declines": "always"
+    },
+    {
+      "text": "export default routeTree",
+      "declines": "always"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "expect": "error",
+  "routes": {
+    "_layout.tsx": null,
+    "_layout/__virtual.ts": "import { index } from '@tanstack/virtual-file-routes'\nexport default [index('idx.tsx')]\n",
+    "_layout/idx.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "deep/a.b/__virtual.mts": "import { index } from '@tanstack/virtual-file-routes'\nexport default [index('i.tsx')]\n",
+    "deep/a.b/i.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "index.tsx": null,
+    "posts.tsx": null,
+    "posts/__virtual.ts": "import { defineVirtualSubtreeConfig, index, route, layout } from '@tanstack/virtual-file-routes'\nexport default defineVirtualSubtreeConfig([index('home.tsx'), route('/$id', 'detail.tsx'), layout('lay.tsx', [route('/x', 'x.tsx')])])\n",
+    "posts/detail.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "posts/home.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "posts/ignored.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "posts/lay.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "posts/x.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n"
+  }
+}

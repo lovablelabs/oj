@@ -65,6 +65,7 @@ fn engine_loaders(
     root: &Path,
     code_cache_dir: Option<PathBuf>,
     host: Option<ModuleHost>,
+    stand_ins: crate::StandIns,
 ) -> Result<EngineLoaders, EngineError> {
     let sys = Sys::default();
 
@@ -109,10 +110,12 @@ fn engine_loaders(
         virtual_referrer,
         host,
         code_cache: code_cache.clone(),
+        stand_ins: stand_ins.clone(),
     });
     let require_loader = Rc::new(EngineRequireLoader {
         cjs_tracker,
         sys: sys.clone(),
+        stand_ins,
     });
 
     Ok(EngineLoaders {
@@ -137,6 +140,7 @@ fn engine_loaders(
 struct WorkerShared {
     root: PathBuf,
     code_cache_dir: Option<PathBuf>,
+    stand_ins: crate::StandIns,
     memory_limit_bytes: Option<usize>,
     blob_store: Arc<BlobStore>,
     broadcast_channel: InMemoryBroadcastChannel,
@@ -149,7 +153,12 @@ pub(crate) fn build_worker(
     main_module: &Url,
     host: Option<ModuleHost>,
 ) -> Result<MainWorker, EngineError> {
-    let loaders = engine_loaders(&config.root, config.code_cache_dir.clone(), host)?;
+    let loaders = engine_loaders(
+        &config.root,
+        config.code_cache_dir.clone(),
+        host,
+        config.stand_ins.clone(),
+    )?;
 
     // Trusted oj-owned scripts run against the user's project: allow-all.
     let permissions = PermissionsContainer::new(
@@ -160,6 +169,7 @@ pub(crate) fn build_worker(
     let shared = WorkerShared {
         root: config.root.clone(),
         code_cache_dir: config.code_cache_dir.clone(),
+        stand_ins: config.stand_ins.clone(),
         memory_limit_bytes: config.memory_limit_bytes,
         blob_store: Arc::new(BlobStore::default()),
         broadcast_channel: InMemoryBroadcastChannel::default(),
@@ -242,8 +252,13 @@ fn create_web_worker_cb(
         // The callback type is infallible, so a failure here PANICS BY
         // DESIGN: the panic unwinds only this worker thread and worker_host's
         // recv error surfaces it to JS as the worker's boot error.
-        let loaders = engine_loaders(&shared.root, shared.code_cache_dir.clone(), None)
-            .expect("worker loaders (parent booted from this workspace)");
+        let loaders = engine_loaders(
+            &shared.root,
+            shared.code_cache_dir.clone(),
+            None,
+            shared.stand_ins.clone(),
+        )
+        .expect("worker loaders (parent booted from this workspace)");
 
         let services = WebWorkerServiceOptions::<DenoInNpmPackageChecker, NpmResolver<Sys>, Sys> {
             blob_store: shared.blob_store.clone(),

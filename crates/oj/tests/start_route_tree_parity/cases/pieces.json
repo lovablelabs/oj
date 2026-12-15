@@ -1,0 +1,24 @@
+{
+  "expect": "same",
+  "routes": {
+    "lazyidx/index.component.tsx": "export const component = () => null\n",
+    "lazyidx/index.lazy.tsx": null,
+    "nested/route.lazy.tsx": null,
+    "nested/sub.tsx": null,
+    "only.index.tsx": null,
+    "only.lazy.tsx": null,
+    "orphan.lazy.tsx": null,
+    "orphan2.component.tsx": "export const component = () => null\n",
+    "orphan3.loader.tsx": "export const loader = () => null\n",
+    "parent.child.lazy.tsx": null,
+    "parent.child.tsx": null,
+    "parent.lazy.tsx": null,
+    "posts.component.tsx": "export const component = () => null\n",
+    "posts.errorComponent.tsx": "export const errorComponent = () => null\n",
+    "posts.lazy.tsx": null,
+    "posts.loader.tsx": "export const loader = () => null\n",
+    "posts.notFoundComponent.tsx": "export const notFoundComponent = () => null\n",
+    "posts.pendingComponent.tsx": "export const pendingComponent = () => null\n",
+    "posts.tsx": null
+  }
+}

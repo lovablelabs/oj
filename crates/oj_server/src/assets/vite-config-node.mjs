@@ -52,7 +52,7 @@ export function pluginContextMeta(vite) {
 }
 
 // The package `name` as Node resolves it from `fromDir` (its real directory).
-function packageDir(fromDir, name) {
+export function packageDir(fromDir, name) {
   for (let dir = fromDir; ; dir = dirname(dir)) {
     const candidate = join(dir, "node_modules", name);
     if (existsSync(join(candidate, "package.json"))) return realpathSync(candidate);
@@ -126,8 +126,13 @@ export async function recordStartImportProtection(root) {
         srcDirectory: typeof seen.srcDirectory === "string" ? seen.srcDirectory : "src",
         routerEntry: typeof seen.router?.entry === "string" ? seen.router.entry : null,
         startEntry: typeof seen.start?.entry === "string" ? seen.start.entry : null,
+        // `rsc: { enabled: true }` has the framework's plugin list a third
+        // environment and other plugins (react-start's plugin/vite.ts):
+        // not the list Rust stands in for.
+        rsc: seen.rsc?.enabled === true,
         enabled: ip.enabled !== false,
         devBehavior: behavior,
+        log: typeof ip.log === "string" ? ip.log : "once",
         mockAccess: ip.mockAccess ?? "error",
         onViolation: typeof ip.onViolation === "function",
         include: importProtectionPatterns(ip.include) ?? [],

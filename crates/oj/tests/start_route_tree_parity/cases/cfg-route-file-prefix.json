@@ -1,0 +1,17 @@
+{
+  "expect": "same",
+  "tsr": {
+    "routeFilePrefix": "~"
+  },
+  "root": false,
+  "routes": {
+    "notes.tsx": null,
+    "~__root.tsx": "import { createRootRoute, Outlet } from '@tanstack/react-router'\nexport const Route = createRootRoute({ component: () => <Outlet /> })\n",
+    "~a~b.tsx": null,
+    "~dir/~x.tsx": null,
+    "~index.tsx": null,
+    "~posts.tsx": null,
+    "~posts.~$id.tsx": null,
+    "~posts/~index.tsx": null
+  }
+}

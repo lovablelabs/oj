@@ -17,6 +17,7 @@ pub mod json;
 pub mod meta_glob;
 mod rewrite;
 pub mod route_options;
+pub mod route_split;
 mod scan;
 pub mod server_fns;
 pub mod source_tags;

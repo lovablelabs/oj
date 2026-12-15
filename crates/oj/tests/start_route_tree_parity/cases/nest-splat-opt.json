@@ -1,0 +1,18 @@
+{
+  "expect": "same",
+  "routes": {
+    "docs.tsx": null,
+    "docs.{-$v}.$slug.tsx": null,
+    "docs.{-$v}.index.tsx": null,
+    "docs.{-$v}.tsx": null,
+    "files.$.tsx": null,
+    "files.index.tsx": null,
+    "files.tsx": null,
+    "files.{$}.tsx": null,
+    "o.{-$a}.{-$b}.tsx": null,
+    "pre{$id}suf.edit.tsx": null,
+    "pre{$id}suf.tsx": null,
+    "splat.$.not-nested.tsx": null,
+    "splat.$.tsx": null
+  }
+}

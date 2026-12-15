@@ -1,0 +1,24 @@
+{
+  "expect": "same",
+  "tsr": {
+    "routeFileIgnorePattern": "^(components|utils)$"
+  },
+  "routes": {
+    "(group)/team.tsx": null,
+    "_layout.about.tsx": null,
+    "_layout.tsx": null,
+    "a/b/c.component.tsx": "export const component = () => null\n",
+    "a/b/c.loader.tsx": "export const loader = () => 1\n",
+    "a/b/c.tsx": null,
+    "api/x.ts": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/api/x')({ server: { handlers: { GET: () => new Response('ok') } } })\n",
+    "components.tsx": null,
+    "components/Button.tsx": "export const B = 1\n",
+    "hooks.tsx": null,
+    "index.tsx": null,
+    "posts.$postId.lazy.tsx": null,
+    "posts.$postId.tsx": null,
+    "posts.index.tsx": null,
+    "posts.tsx": null,
+    "utils/helper.ts": "export const h = 1\n"
+  }
+}

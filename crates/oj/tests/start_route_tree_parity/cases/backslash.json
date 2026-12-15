@@ -1,0 +1,7 @@
+{
+  "expect": "package_fails",
+  "routes": {
+    "back\\slash.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "index.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n"
+  }
+}

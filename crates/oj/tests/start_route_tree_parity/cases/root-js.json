@@ -1,0 +1,9 @@
+{
+  "expect": "same",
+  "root": false,
+  "routes": {
+    "__root.jsx": "import { createRootRoute, Outlet } from '@tanstack/react-router'\nexport const Route = createRootRoute({ component: () => <Outlet /> })\n",
+    "about.js": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/wrong')({ component: () => null })\n",
+    "index.jsx": null
+  }
+}

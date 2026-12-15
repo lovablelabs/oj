@@ -1,0 +1,16 @@
+{
+  "expect": "same",
+  "tsr": {
+    "virtualRouteConfig": "routes.ts"
+  },
+  "root": false,
+  "routes": {
+    "about.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "home.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "phys/a.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "root.tsx": "import { createRootRoute, Outlet } from '@tanstack/react-router'\nexport const Route = createRootRoute({ component: () => <Outlet /> })\n"
+  },
+  "files": {
+    "routes.ts": "import { rootRoute, route, index, physical } from \"@tanstack/virtual-file-routes\";\nconst about = route(\"/about\", \"about.tsx\");\nconst children = [index(\"home.tsx\"), about, physical(\"phys\")];\nexport default rootRoute(\"root.tsx\", children);\n"
+  }
+}

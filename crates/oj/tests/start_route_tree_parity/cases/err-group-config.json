@@ -1,0 +1,7 @@
+{
+  "expect": "same",
+  "routes": {
+    "(g).route.tsx": null,
+    "(g)/x.tsx": null
+  }
+}

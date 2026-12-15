@@ -1,0 +1,30 @@
+{
+  "expect": "package_fails",
+  "routes": {
+    "#hash.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "%percent.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "amp&x.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "at@x.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "back`tick.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "brace{x.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "caret^x.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "colon:x.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "comma,x.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "dollar$in.name.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "eq=x.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "excl!x.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "it's.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "lt<x.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "new\nline.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "pipe|x.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "plus+x.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "q\"uote.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "ques?x.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "semi;colon.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "sp ace.$pa ram.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "star*x.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "tab\there.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "tilde~x.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n",
+    "ünï.$cödé.tsx": "import { createFileRoute } from '@tanstack/react-router'\n\nexport const Route = createFileRoute('/stale')({\n  component: () => null,\n})\n"
+  }
+}

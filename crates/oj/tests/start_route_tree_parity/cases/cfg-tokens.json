@@ -1,0 +1,21 @@
+{
+  "expect": "same",
+  "tsr": {
+    "indexToken": "home",
+    "routeToken": "layout"
+  },
+  "routes": {
+    "_pathless/layout.tsx": null,
+    "_pathless/thing.tsx": null,
+    "blog.home.tsx": null,
+    "blog.layout.tsx": null,
+    "home.tsx": null,
+    "index.tsx": null,
+    "posts/$id.tsx": null,
+    "posts/home.tsx": null,
+    "posts/layout.tsx": null,
+    "route.tsx": null,
+    "x/index.tsx": null,
+    "x/route.tsx": null
+  }
+}

@@ -144,6 +144,53 @@ fn copy_sources(from: &Path, to: &Path) {
     }
 }
 
+/// A private copy of the config package fixture's sources
+/// (e2e/fixtures/start-config-package: the `defineConfig()` of
+/// `@lovable.dev/vite-tanstack-config`) sharing its installed
+/// `node_modules`; None (after saying why) when it is not installed
+/// (`npm ci --prefix e2e/fixtures/start-config-package`), unless
+/// `OJ_REQUIRE_FIXTURES` is set.
+pub fn config_package_app(name: &str) -> Option<PathBuf> {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../e2e/fixtures/start-config-package")
+        .canonicalize()
+        .unwrap();
+    if !fixture.join("node_modules/vite").is_dir() {
+        assert!(
+            std::env::var_os("OJ_REQUIRE_FIXTURES").is_none(),
+            "OJ_REQUIRE_FIXTURES is set but the start-config-package fixture is not installed"
+        );
+        eprintln!("skipping: npm ci --prefix e2e/fixtures/start-config-package");
+        return None;
+    }
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "oj-start-config-package-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            if matches!(
+                entry.file_name().to_str(),
+                Some("node_modules" | "dist" | ".oj-cache" | ".tanstack")
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            let target = to.join(entry.file_name());
+            if path.is_dir() {
+                copy(&path, &target);
+            } else {
+                std::fs::copy(&path, &target).unwrap();
+            }
+        }
+    }
+    copy(&fixture, &root);
+    std::os::unix::fs::symlink(fixture.join("node_modules"), root.join("node_modules")).unwrap();
+    Some(root)
+}
+
 pub fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -208,7 +255,9 @@ impl Server {
         Server::oj_dev_port(root, port, &[], &[])
     }
 
-    fn oj_dev_port(root: &Path, port: u16, args: &[&str], env: &[(&str, &str)]) -> Server {
+    /// `oj dev <root> --port <port> [args]` with extra environment variables:
+    /// a second boot on the first one's port, with its cached extraction.
+    pub fn oj_dev_port(root: &Path, port: u16, args: &[&str], env: &[(&str, &str)]) -> Server {
         let mut server = Server::spawn_oj_dev(root, port, args, env);
         server.wait_listening(Instant::now() + WAIT);
         server

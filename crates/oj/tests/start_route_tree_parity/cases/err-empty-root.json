@@ -1,0 +1,7 @@
+{
+  "expect": "declined",
+  "routes": {
+    "__root.tsx": "",
+    "index.tsx": null
+  }
+}

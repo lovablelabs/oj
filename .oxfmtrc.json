@@ -11,6 +11,7 @@
     "crates/oj_stylex/testdata/**",
     "crates/oj_compiler/tests/dce_parity/*.ts",
     "crates/oj_compiler/tests/dce_parity/*.tsx",
+    "crates/oj_compiler/tests/installed_splitter/corpus/**",
     "crates/oj/src/build/vite_preload/**",
     "crates/oj/tests/golden/*/expected/**",
     "**/node_modules/**",

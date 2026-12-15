@@ -1,0 +1,10 @@
+{
+  "expect": "error",
+  "routes": {
+    "p.index.tsx": null,
+    "p.lazy.tsx": "import { createLazyFileRoute } from '@tanstack/react-router'\nexport const Route = createLazyFileRoute('/stale')({ component: () => null })\n",
+    "p.tsx": null,
+    "p/index.tsx": null,
+    "p/route.tsx": null
+  }
+}

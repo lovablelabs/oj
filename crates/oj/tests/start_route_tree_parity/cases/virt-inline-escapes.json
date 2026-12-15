@@ -1,0 +1,53 @@
+{
+  "expect": "same",
+  "tsr": {
+    "virtualRouteConfig": {
+      "type": "root",
+      "file": "root.tsx",
+      "children": [
+        {
+          "type": "route",
+          "path": "/files/[.]json",
+          "file": "a.tsx"
+        },
+        {
+          "type": "route",
+          "path": "/[_]under",
+          "file": "b.tsx"
+        },
+        {
+          "type": "route",
+          "path": "/trail[_]",
+          "file": "c.tsx"
+        },
+        {
+          "type": "layout",
+          "id": "lay[_]",
+          "file": "d.tsx",
+          "children": [
+            {
+              "type": "route",
+              "path": "/in",
+              "file": "e.tsx"
+            }
+          ]
+        },
+        {
+          "type": "route",
+          "path": "/(grp)/thing",
+          "file": "f.tsx"
+        }
+      ]
+    }
+  },
+  "root": false,
+  "routes": {
+    "a.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "b.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "c.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "d.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "e.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "f.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/stale')({ component: () => null })\n",
+    "root.tsx": "import { createRootRoute, Outlet } from '@tanstack/react-router'\nexport const Route = createRootRoute({ component: () => <Outlet /> })\n"
+  }
+}

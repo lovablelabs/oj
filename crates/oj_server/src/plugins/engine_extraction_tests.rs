@@ -464,6 +464,29 @@ fn extraction_counts_the_plugins_a_host_would_run() {
     );
 }
 
+/// The `reactRefresh` fact names plugin-react's refresh plugin or
+/// plugin-react-swc's one transform plugin (its names are oj's native set
+/// too): either way a Start dev bundle on no host wires Fast Refresh itself.
+#[test]
+fn extraction_reads_fast_refresh_off_plugin_react_or_plugin_react_swc() {
+    let _g = lock();
+    for (plugins, expected) in [
+        (
+            r#"[{ name: "vite:react-babel" }, { name: "vite:react-refresh" }]"#,
+            true,
+        ),
+        (
+            r#"[{ name: "vite:react-swc:resolve-runtime" }, { name: "vite:react-swc" }]"#,
+            true,
+        ),
+        (r#"[{ name: "mine" }]"#, false),
+    ] {
+        let dir = app(&format!("export default {{ plugins: {plugins} }};"));
+        let v = extract_vite_values_with(dir.path(), None, "serve", "development", true).unwrap();
+        assert_eq!(v.react_refresh, expected, "{plugins}");
+    }
+}
+
 /// Whether a plugin's `config` hook, run by the extractor, finds `condition`
 /// (JS over `this.meta`) true: it then declares a runner-backed environment.
 /// `vite` is the app's `node_modules/vite` (its version, `rollupVersion` and

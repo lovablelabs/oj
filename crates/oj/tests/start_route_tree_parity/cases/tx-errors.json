@@ -1,0 +1,13 @@
+{
+  "expect": "error_differs",
+  "routes": {
+    "direct-call.tsx": "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute({ component: () => null })\n",
+    "dup-binding.tsx": "import { createFileRoute } from '@tanstack/react-router'\nconst a = 1\nconst a = 2\nexport const Route = createFileRoute('/wrong')({ component: () => null })\n",
+    "dynamic-id.tsx": "import { createFileRoute } from '@tanstack/react-router'\nconst p = '/x'\nexport const Route = createFileRoute(p)({ component: () => null })\n",
+    "html-comment.tsx": "import { createFileRoute } from '@tanstack/react-router'\n<!-- html comment -->\nexport const Route = createFileRoute('/wrong')({ component: () => null })\n",
+    "template-expr.tsx": "import { createFileRoute } from '@tanstack/react-router'\nconst p = 'x'\nexport const Route = createFileRoute(`/${p}`)({ component: () => null })\n"
+  },
+  "files": {
+    "router.tsx": "export function getRouter() { return null as any }\n"
+  }
+}

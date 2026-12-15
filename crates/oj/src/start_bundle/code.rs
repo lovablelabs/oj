@@ -16,8 +16,9 @@ use oj_compiler::glob::GlobCall;
 use super::facts::AliasEntry;
 use oj_compiler::meta_glob::{self, MetaUrlTarget};
 use rolldown_plugin::{
-    HookTransformArgs, HookTransformOutput, HookTransformReturn, Plugin,
-    PluginContextResolveOptions, SharedTransformPluginContext,
+    HookLoadArgs, HookLoadOutput, HookLoadReturn, HookTransformArgs, HookTransformOutput,
+    HookTransformReturn, Plugin, PluginContextResolveOptions, SharedLoadPluginContext,
+    SharedTransformPluginContext,
 };
 
 /// One `import.meta.glob` a bundle expanded, with the module that holds it
@@ -62,14 +63,20 @@ pub(crate) struct StartCodePlugin {
     /// slot (between the plugins' "pre" and "normal" transforms), so this
     /// plugin leaves it out.
     compiled_in_host: bool,
-    /// The plugin host runs Start's code splitter on this bundle's routes,
-    /// and so deletes the client's server-only route options itself.
+    /// A dev server's bundle (`command === "serve"`): the route splitter
+    /// adds its refresh pieces and writes its warnings into the code.
+    dev: bool,
+    /// The route files the generated route tree (`StartConfig::route_tree`)
+    /// imports: the ones the route splitter compiles.
+    route_files: super::route_tree::RouteFiles,
+    /// The splitter's configured groupings (`codeSplittingOptions.
+    /// defaultBehavior`); None for its default.
+    groupings: Option<oj_compiler::route_split::Groupings>,
+    /// The plugin host runs Start's own route code splitter (the config
+    /// sets `splitBehavior` or `compilerPlugins`, which only it runs):
+    /// this plugin leaves the routes, their split modules and the shared
+    /// ones whole, as the host's three splitter plugins compile them.
     routes_split_in_host: bool,
-    /// The generated route tree (`StartConfig::route_tree`).
-    route_tree: PathBuf,
-    /// The route files the generated route tree imports (extensionless), by
-    /// the tree's modification time.
-    route_files: Mutex<Option<(std::time::SystemTime, HashSet<PathBuf>)>>,
     warned: Mutex<HashSet<String>>,
     /// A build's emitter and this bundle's worker chain: a `new URL(file,
     /// import.meta.url)` site takes its file's built URL as a string, as
@@ -92,9 +99,12 @@ impl StartCodePlugin {
             glob_scopes: None,
             alias: Vec::new(),
             compiled_in_host: false,
+            dev: true,
+            route_files: super::route_tree::RouteFiles::new(
+                root.join("src").join("routeTree.gen.ts"),
+            ),
+            groupings: None,
             routes_split_in_host: false,
-            route_tree: root.join("src").join("routeTree.gen.ts"),
-            route_files: Mutex::new(None),
             warned: Mutex::new(HashSet::new()),
             urls: None,
         }
@@ -112,8 +122,36 @@ impl StartCodePlugin {
     }
 
     /// The route tree the app's Start generates, when not Start's default.
-    pub fn with_route_tree(mut self, tree: PathBuf) -> Self {
-        self.route_tree = tree;
+    pub fn with_route_tree(
+        mut self,
+        tree: PathBuf,
+        add_extensions: oj_route_tree::AddExtensions,
+    ) -> Self {
+        self.route_files =
+            super::route_tree::RouteFiles::new(tree).with_add_extensions(add_extensions);
+        self
+    }
+
+    /// The groupings `tanstackStart({ router: { codeSplittingOptions: {
+    /// defaultBehavior } } })` configures (`StartConfig::split_groupings`).
+    pub fn with_groupings(
+        mut self,
+        groupings: Option<oj_compiler::route_split::Groupings>,
+    ) -> Self {
+        self.groupings = groupings;
+        self
+    }
+
+    /// Start's own code splitter runs on the plugin host
+    /// (`StartConfig::routes_split_in_host`): oj's stands aside.
+    pub fn routes_split_in_host(mut self, yes: bool) -> Self {
+        self.routes_split_in_host = yes;
+        self
+    }
+
+    /// A build's bundle: no refresh pieces, no warnings in the code.
+    pub fn for_build(mut self) -> Self {
+        self.dev = false;
         self
     }
 
@@ -127,11 +165,6 @@ impl StartCodePlugin {
         self
     }
 
-    pub fn routes_split_in_host(mut self, yes: bool) -> Self {
-        self.routes_split_in_host = yes;
-        self
-    }
-
     pub fn recording_globs(mut self, scopes: Arc<Mutex<Vec<GlobScope>>>) -> Self {
         self.glob_scopes = Some(scopes);
         self
@@ -142,30 +175,6 @@ impl StartCodePlugin {
             eprintln!("{message}");
         }
     }
-}
-
-/// The files a generated route tree imports (`import { Route as X } from
-/// "./routes/x"`), extensionless and absolute.
-fn route_tree_imports(tree: &Path, text: &str) -> HashSet<PathBuf> {
-    let dir = tree.parent().unwrap_or(tree);
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if !line.starts_with("import ") {
-                return None;
-            }
-            let (_, rest) = line.rsplit_once(" from ")?;
-            let spec = rest.trim().trim_end_matches(';').trim_matches(['\'', '"']);
-            let rel = spec.strip_prefix("./")?;
-            let path = dir.join(rel);
-            // An import naming its extension (`./routes/x.tsx`).
-            let stem = match path.extension().and_then(|e| e.to_str()) {
-                Some("ts" | "tsx" | "js" | "jsx" | "mjs") => path.with_extension(""),
-                _ => path,
-            };
-            Some(stem)
-        })
-        .collect()
 }
 
 /// The script extensions Start's compiler transforms (its TRANSFORM_ID_REGEX,
@@ -201,6 +210,19 @@ fn is_script(id: &str) -> bool {
 /// same `../` path, not its absolute one.
 pub(crate) fn relative_to(root: &Path, file: &Path) -> String {
     use std::path::Component;
+    // The common case, a file under the root with no `..` in its path:
+    // the suffix as it is, no component lists.
+    if let Ok(rest) = file.strip_prefix(root) {
+        let plain = rest.components().all(|c| matches!(c, Component::Normal(_)));
+        if plain {
+            let rest = rest.to_string_lossy();
+            return if std::path::MAIN_SEPARATOR == '/' {
+                rest.into_owned()
+            } else {
+                rest.replace(std::path::MAIN_SEPARATOR, "/")
+            };
+        }
+    }
     let normal = |p: &Path| -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for c in p.components() {
@@ -231,7 +253,35 @@ impl Plugin for StartCodePlugin {
     }
 
     fn register_hook_usage(&self) -> rolldown_plugin::HookUsage {
-        rolldown_plugin::HookUsage::Transform
+        rolldown_plugin::HookUsage::Load | rolldown_plugin::HookUsage::Transform
+    }
+
+    /// Rollup's contract for a route's split modules (`route.tsx?tsr-split=
+    /// component`, `?tsr-shared=1`): a resolved id no load claims is read
+    /// from disk, the file behind its query. The plugin host's plugin does
+    /// it where there is one; a bundle without one does it here.
+    async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        if self.compiled_in_host {
+            return Ok(None);
+        }
+        let id = args.id;
+        if oj_compiler::route_split::split_query_of(id).is_none()
+            && !oj_compiler::route_split::is_shared_id(id)
+        {
+            return Ok(None);
+        }
+        let file = id.split(['?', '#']).next().unwrap_or(id);
+        if !Path::new(file).is_absolute() || !is_script(file) {
+            return Ok(None);
+        }
+        let Ok(code) = std::fs::read_to_string(file) else {
+            return Ok(None);
+        };
+        Ok(Some(HookLoadOutput {
+            code: code.into(),
+            module_type: Some(super::host::file_module_type(file)),
+            ..Default::default()
+        }))
     }
 
     async fn transform(
@@ -245,6 +295,19 @@ impl Plugin for StartCodePlugin {
             return Ok(None);
         }
         let id = args.id;
+        // A module under a query is a module of its file: an edit to the
+        // route updates its split modules too (the host's plugin adds the
+        // same dependency where there is one).
+        if !self.compiled_in_host {
+            if let Some((file, _)) = id.split_once('?') {
+                if !id.starts_with('\0')
+                    && Path::new(file).is_absolute()
+                    && Path::new(file).is_file()
+                {
+                    ctx.add_watch_file(file);
+                }
+            }
+        }
         // A JSON module becomes a JavaScript one here, with named exports and
         // a default, as Vite's json plugin makes it (plugins/json.ts; under
         // Vite 8 rolldown's `builtin:vite-json`, whose transform returns
@@ -475,8 +538,10 @@ impl StartCodePlugin {
         is_script(id)
             && (oj_compiler::env_fns::has_factory_name(code)
                 || oj_compiler::server_fns::may_declare(code)
-                || (matches!(self.target, CodeTarget::Client)
-                    && oj_compiler::route_options::names_a_route_factory(code))
+                || (matches!(self.target, CodeTarget::Client | CodeTarget::Server)
+                    && (oj_compiler::route_options::names_a_route_factory(code)
+                        || oj_compiler::route_split::split_query_of(id).is_some()
+                        || oj_compiler::route_split::is_shared_id(id)))
                 || (matches!(self.target, CodeTarget::Server) && code.contains("ClientOnly")))
     }
 
@@ -551,27 +616,39 @@ impl StartCodePlugin {
             }
         }
 
-        // Start's router plugin then runs the code splitter's reference
-        // compile on the client's route files with `deleteNodes: ["ssr",
-        // "server", "headers"]`: a route's server handlers, and what only
-        // they used, never reach the browser. Where a plugin host runs Start's
-        // own splitter, it deletes them itself, after it has counted what
-        // they share with the component (`computeSharedBindings` on the whole
-        // route): deleting them here first would split the route differently.
-        // A bundle with no host to run it (no Vite config) has oj delete
-        // them.
-        if matches!(self.target, CodeTarget::Client)
+        // Start's router plugin then runs its code splitter, one per
+        // environment, after the compiler: a route file the generator lists
+        // imports its component (and the other options of its groupings)
+        // lazily from the split module cut out of the same file
+        // (`route.tsx?tsr-split=component`), what both use from the shared
+        // one (`?tsr-shared=1`). The client's deletes the route's `ssr`,
+        // `server` and `headers` options once it has counted what they
+        // share with the component, so a route's server handlers, and what
+        // only they used, never reach the browser; in dev it adds the
+        // route's refresh pieces. Where the host runs Start's own splitter
+        // (`routes_split_in_host`), its plugins do all of this after the
+        // compile, with the route whole.
+        if app
             && !self.routes_split_in_host
-            && is_app_code(id)
-            && !id.contains('?')
-            && oj_compiler::route_options::names_a_route_factory(&code)
-            && self.is_route_file(&file)
+            && matches!(self.target, CodeTarget::Client | CodeTarget::Server)
         {
-            if let Some(out) = oj_compiler::route_options::delete_route_options(
-                &code,
-                &path,
-                oj_compiler::route_options::CLIENT_DELETED_ROUTE_OPTIONS,
-            ) {
+            let side = match self.target {
+                CodeTarget::Server => oj_compiler::route_split::Side::Server,
+                _ => oj_compiler::route_split::Side::Client,
+            };
+            let module = oj_compiler::route_split::Module {
+                side,
+                dev: self.dev,
+                // The tree is read only for a module that can be a route
+                // (one naming a route factory): the split needs both.
+                is_route: !id.contains('?')
+                    && oj_compiler::route_options::names_a_route_factory(&code)
+                    && self.route_files.contains(&file),
+                groupings: self.groupings.as_ref(),
+            };
+            if let Some(out) = oj_compiler::route_split::split_module(&code, id, module)
+                .map_err(|e| anyhow::anyhow!("{id}: {e}"))?
+            {
                 code = Cow::Owned(out);
             }
         }
@@ -579,24 +656,6 @@ impl StartCodePlugin {
             Cow::Borrowed(_) => None,
             Cow::Owned(out) => Some(out),
         })
-    }
-
-    /// Whether `file` is a route the generator knows (the code splitter's
-    /// `routesByFile`): one the generated route tree imports.
-    fn is_route_file(&self, file: &Path) -> bool {
-        let tree = &self.route_tree;
-        let Ok(modified) = std::fs::metadata(tree).and_then(|m| m.modified()) else {
-            return false;
-        };
-        let mut cache = self.route_files.lock().unwrap();
-        if cache.as_ref().map(|(at, _)| *at) != Some(modified) {
-            let text = std::fs::read_to_string(tree).unwrap_or_default();
-            *cache = Some((modified, route_tree_imports(tree, &text)));
-        }
-        let stem = file.with_extension("");
-        cache
-            .as_ref()
-            .is_some_and(|(_, files)| files.contains(&stem))
     }
 
     /// Vite's resolution of a URL's file: a relative one through the bundler
@@ -931,33 +990,6 @@ fn reexports_a_factory(text: &str, path: &str, name: &str) -> Declares {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // The code splitter's routesByFile, read off the generated tree: every
-    // route import, a dotted file name and a footer import naming its
-    // extension included.
-    #[test]
-    fn the_route_files_are_the_trees_imports() {
-        let tree = Path::new("/app/src/routeTree.gen.ts");
-        let text = [
-            "import { Route as rootRouteImport } from './routes/__root'",
-            "import { Route as ApiHookRouteImport } from './routes/api/public/hook'",
-            "import { Route as ConsentRouteImport } from './routes/[.]well-known.consent'",
-            "import type { getRouter } from './router.tsx'",
-            "import { createStart } from \"@tanstack/react-start\";",
-            "const x = 1",
-        ]
-        .join("\n");
-        let files = route_tree_imports(tree, &text);
-        for want in [
-            "/app/src/routes/__root",
-            "/app/src/routes/api/public/hook",
-            "/app/src/routes/[.]well-known.consent",
-            "/app/src/router",
-        ] {
-            assert!(files.contains(Path::new(want)), "{want}: {files:?}");
-        }
-        assert_eq!(files.len(), 4, "{files:?}");
-    }
 
     #[test]
     fn app_code_is_the_apps_scripts() {

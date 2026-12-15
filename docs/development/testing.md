@@ -55,6 +55,60 @@ is the request-path pair: filenames that need percent-encoding must be served,
 and every spelling of a traversal (raw, `%2e%2e`, `%2f`, `/@fs`) must not reach
 a file outside the app, in both `oj dev` and `oj preview`.
 
+### Parity with the installed TanStack packages (`e2e/fixtures/start-*`)
+
+oj serves a TanStack Start app in dev with its own ports of the framework's
+dev-time pieces: the route code splitter (`oj_compiler::route_split`), the
+route tree generator (`oj_route_tree`), the stand-in for
+`@tanstack/react-start/plugin/vite` on the plugin host
+(`crates/oj_js/src/stand_ins/`) and the static config readers that boot a
+plain config without an engine (`crates/oj_server/src/plugins/static_config.rs`,
+`static_start_config.rs`). Each port follows the package versions its gate
+admits (`NATIVE_ROUTE_TREE_MINORS` in `crates/oj/src/start_dev.rs`,
+`NATIVE_ROUTE_SPLIT_MINORS` in `oj_server::plugins`); an app on a version
+outside the gate gets the package itself.
+
+The parity tests run the port and the installed package on the same input and
+compare the outputs byte for byte. The packages come from the pinned fixtures,
+real Start apps with a lockfile each: `e2e/fixtures/start-app`,
+`start-config-package` and `start-stylex-app` (`npm ci --prefix` each; the
+tests skip without the install unless `OJ_REQUIRE_FIXTURES` is set, as CI sets
+it). `e2e/fixtures/tanstack-router-tests` is the package's own test corpus at
+one tag, for the splitter and the generator.
+
+| Test | Compares |
+| --- | --- |
+| `oj_compiler --lib the_splitter_matches_the_installed_package` | The splitter's output per split group with the installed `@tanstack/router-plugin` (`crates/oj_compiler/tests/installed_splitter/compile.mjs`) |
+| `oj --test start_route_tree_installed_parity` | Every file the generators leave behind over the golden and fixture apps, and the warnings, with the installed `@tanstack/router-generator` |
+| `oj --test start_static_config_parity` | The Rust reader's config with the engine's, field for field, on each fixture's toolchain |
+| `oj_js --test stand_ins` | The stand-in's plugin list (names, enforce, apply, environments, hooks) with the installed Start plugin's |
+| `oj --test route_tree_gate` | The fixtures' installed versions and the test corpus's tag against the gates |
+
+A fixture bump is the only way a new release reaches these tests, so the
+**canary** runs them against the latest one as well. `e2e/scripts/tanstack-canary.sh`
+copies `start-app` without its `node_modules`, installs the latest
+`@tanstack/react-start` (with the `@tanstack/react-router` it depends on,
+`vite` and `@vitejs/plugin-react`), prints the versions it got, and runs the
+five tests with `OJ_TANSTACK_CANARY_FIXTURE` pointing at the copy. Each test
+then checks that install beside the pinned ones and prints one `canary:` line,
+collected into a summary at the end. `.github/workflows/tanstack-canary.yml`
+runs it weekly and on demand (the run's lockfile is uploaded, so `npm ci`
+reproduces the tree); locally:
+
+```sh
+e2e/scripts/tanstack-canary.sh /tmp/canary                                   # latest
+OJ_TANSTACK_CANARY_VERSION=1.169.4 e2e/scripts/tanstack-canary.sh /tmp/canary  # one release
+```
+
+Two outcomes look alike and are not. A `canary:` line that **declines** the
+install names a version a gate does not admit: oj would hand such an app the
+package, correctly, and the line is the cue to check the port against the new
+version and raise the gate. A **failure** is a parity difference: the package
+changed its output inside a version the gate still admits, so a Start app on
+that release would be served something other than what the framework
+produces. Fix the port, or close the gate below that version, before a
+fixture is bumped to it.
+
 ### Fuzzing (`fuzz/`)
 
 cargo-fuzz targets over the untrusted-input surfaces, asserting the invariants
