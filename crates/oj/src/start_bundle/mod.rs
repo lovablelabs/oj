@@ -716,7 +716,11 @@ pub(crate) fn start_resolver_template(root: &Path) -> Option<PathBuf> {
     if found.starts_with(root) {
         return Some(found);
     }
-    let real = found.canonicalize().ok();
+    // A file whose real path is not to be had is kept as found: two such
+    // files would otherwise compare equal.
+    let Ok(real) = found.canonicalize() else {
+        return Some(found);
+    };
     // The file spelled through the link itself when it lies under the
     // directory `node_modules` links to: pnpm's copy is in the store's
     // `.pnpm/<package>/node_modules/`, which no walk from a package
@@ -733,7 +737,7 @@ pub(crate) fn start_resolver_template(root: &Path) -> Option<PathBuf> {
         .filter(|plugin| plugin.starts_with(root))
         .map(|plugin| plugin.join(TEMPLATE))
         .chain(through_link)
-        .find(|file| file.is_file() && file.canonicalize().ok() == real);
+        .find(|file| file.is_file() && file.canonicalize().ok().as_deref() == Some(real.as_path()));
     Some(under_root.unwrap_or(found))
 }
 
