@@ -10957,6 +10957,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    // The root reached through a linked ancestor (macOS's `/var` for
+    // `/private/var`, a linked home), Start hoisted above it: the template
+    // is found by its real path, which no path under the root respells, and
+    // the reads file names it `../`-up from the root as spelled. One key.
+    #[test]
+    #[cfg(unix)]
+    fn a_root_under_a_linked_ancestor_keys_a_hoisted_template_once() {
+        let real = tmp("resolver-linked-ancestor").canonicalize().unwrap();
+        let link = real.with_file_name(format!(
+            "{}-link",
+            real.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let root = link.join("base/app");
+        let (before, after) =
+            resolver_keys_around_a_generation(&root, &link.join("base/node_modules"));
+        let template = real.join("base/node_modules").join(RESOLVER_TEMPLATE);
+        assert_eq!(
+            crate::start_bundle::start_resolver_template(&root),
+            Some(template.clone())
+        );
+        assert!(before.contains(&template), "{before:?}");
+        assert!(same_files(&before, &after), "{before:?} vs {after:?}");
+        assert!(seeded_entry_restores(&root));
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&real);
+    }
+
     // The package.json and tsconfig nearest a module decide what its
     // imports name (`imports`, a nested project's `paths`), and only the
     // root's keyed the cached resolver: with `src/package.json` pointing
