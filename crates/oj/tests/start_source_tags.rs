@@ -138,6 +138,73 @@ fn the_page_and_the_client_bundle_tag_their_elements_with_the_flag_only() {
     );
 }
 
+/// A route that uses react-three-fiber (R3F reads a dashed prop as a nested
+/// path, so a tag on its elements throws in the renderer) is left alone under
+/// the flag, on the page and in the client bundle, by the AST pass and by the
+/// text form alike; the other routes' elements are tagged as ever.
+#[test]
+fn a_react_three_route_is_left_alone_on_the_page_and_in_the_client_bundle() {
+    let Some(app) = app("source-tags-r3f") else {
+        return;
+    };
+    let root = app.0.clone();
+    // The about route as a scene: `three` is not installed, so the file is
+    // one by its elements, which react-dom renders as custom elements.
+    std::fs::write(
+        root.join("src/routes/about.tsx"),
+        r#"import { createRoute } from "@tanstack/react-router";
+
+import { rootRoute } from "./__root";
+
+export const aboutRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/about",
+  component: Scene,
+});
+
+function Scene() {
+  return (
+    <mesh>
+      <boxGeometry />
+      <meshStandardMaterial color="hotpink" />
+    </mesh>
+  );
+}
+"#,
+    )
+    .unwrap();
+
+    // With React Refresh, and without it (rolldown's own transform).
+    for env in [&[][..], &[("OJ_HMR_GATE", "1")][..]] {
+        let server = Server::oj_dev_with_args(&root, &["--source-tags"], env);
+        let (status, html) = server.request("GET", "/about", &[]);
+        assert_eq!(status, 200, "{html}");
+        assert!(html.contains("<mesh"), "the scene renders:\n{html}");
+        assert!(
+            !html.contains("data-tsd-source=\"/src/routes/about.tsx:"),
+            "the scene's elements carry no tag ({env:?}):\n{html}"
+        );
+        assert!(
+            html.contains("data-tsd-source=\"/src/routes/__root.tsx:"),
+            "the root route's elements still do ({env:?}):\n{html}"
+        );
+        let chunks = client_chunks(&root);
+        assert!(
+            chunks.contains("\"mesh\""),
+            "the scene is in the client bundle"
+        );
+        assert!(
+            !chunks.contains("/src/routes/about.tsx:"),
+            "the client bundle leaves the scene alone too ({env:?})"
+        );
+        assert!(
+            chunks.contains("/src/routes/__root.tsx:"),
+            "and tags the root route ({env:?})"
+        );
+        drop(server);
+    }
+}
+
 /// A private copy of the StyleX Start fixture (e2e/fixtures/start-stylex-app)
 /// sharing its installed `node_modules`; None (after saying why) when the
 /// fixture is not installed.

@@ -88,11 +88,9 @@ enum Command {
         /// code-split so the first route needs only a fraction of the graph.
         #[arg(long)]
         lazy: bool,
-        /// Tag every JSX element of an app module with its source
-        /// (`data-tsd-source="file:line:col"`, what TanStack Devtools' Vite
-        /// plugin writes), in any mode, for an editor that maps a rendered
-        /// element to its source. A development-mode config with that
-        /// plugin gets it without the flag.
+        /// Tag JSX elements with `data-tsd-source="file:line:col"` in any mode.
+        /// Skip React Three Fiber files. In development the TanStack Devtools
+        /// Vite plugin can enable tags without this flag.
         #[arg(long)]
         source_tags: bool,
         /// Keep a TypeScript checker warm beside the dev server, for

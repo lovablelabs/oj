@@ -3555,3 +3555,47 @@ fn a_full_reload_frame_for_one_document_marks_no_page() {
     assert!(!is_full_reload_frame(r#"{"type":"update","updates":[]}"#));
     assert!(!is_full_reload_frame("not json \"full-reload\""));
 }
+
+// The editor's flag tags in any mode and leaves a react-three-fiber file
+// alone whatever the config says; the config's plugin tags in development
+// only, and its own answer on react-three-fiber holds.
+#[test]
+fn dev_source_tags_follow_the_flag_in_any_mode_and_the_plugin_in_development() {
+    let root = Path::new("/app");
+    let plugin = |ignore_react_three| oj_config::OjConfig {
+        vite_source_tags: Some(oj_config::SourceTagsFact { ignore_react_three }),
+        ..Default::default()
+    };
+    let none = oj_config::OjConfig::default();
+    let r3f = |config: &oj_config::OjConfig, mode: &str, requested: bool| {
+        dev_source_tags(root, config, mode, requested).map(|tags| tags.ignore_react_three)
+    };
+
+    assert_eq!(r3f(&none, "development", false), None, "nothing asks");
+    assert_eq!(r3f(&plugin(false), "development", false), Some(false));
+    assert_eq!(r3f(&plugin(true), "development", false), Some(true));
+    assert_eq!(
+        r3f(&plugin(true), "production", false),
+        None,
+        "the plugin's apply"
+    );
+    assert_eq!(r3f(&none, "development", true), Some(true));
+    assert_eq!(
+        r3f(&none, "production", true),
+        Some(true),
+        "the flag in any mode"
+    );
+    assert_eq!(
+        r3f(&plugin(false), "development", true),
+        Some(true),
+        "the flag wins"
+    );
+
+    let tags = dev_source_tags(root, &none, "development", true).unwrap();
+    assert_eq!(tags.root, root);
+    assert_eq!(tags.attribute, oj_compiler::source_tags::DEFAULT_ATTRIBUTE);
+    assert_eq!(
+        tags.exclude.as_deref(),
+        Some(oj_cache::cache_base(root).as_path())
+    );
+}

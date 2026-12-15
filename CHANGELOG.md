@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `oj dev --source-tags` skips React Three Fiber files even without the TanStack Devtools plugin. This prevents a crash when the renderer interprets `data-tsd-source` as a nested property. A development serve that tags in lovable-tagger's stead skips them too: the tagger tagged at run time and wrote no attribute, so its files were never at risk. A file is taken for one that uses React Three Fiber by its imports or its elements; its lights are now named one by one, so a DOM file with an SVG lighting filter (`<fePointLight>`) keeps its tags.
 - Overlapping dynamic imports of one local module share a single read and CommonJS translation in oj's JavaScript engines, the plugin host among them; every import started before the first one registered the module ran its own. This bounds peak memory when a plugin imports a large dependency such as TypeScript for many files at once.
 
 ## [0.5.15] - 2026-12-15

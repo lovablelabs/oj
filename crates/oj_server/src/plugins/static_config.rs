@@ -326,11 +326,13 @@ fn read_source(
     );
     // lovable-tagger listed in this serve: oj tags the elements itself, as
     // for TanStack Devtools' plugin (which only evaluation can ask what it
-    // ignores), and leaves no file alone for it.
+    // ignores). The tagger tags at run time, through a ref, and writes no
+    // attribute, so the attribute oj writes in its stead leaves a file that
+    // uses react-three-fiber alone (R3F reads a dashed prop as a nested path).
     fields.insert(
         "sourceTags".into(),
         if config.tagger {
-            serde_json::json!({ "ignoreReactThree": false })
+            serde_json::json!({ "ignoreReactThree": true })
         } else {
             Value::Null
         },
@@ -1349,7 +1351,7 @@ export default defineConfig(({ mode }) => ({
         );
         assert_eq!(
             out["sourceTags"],
-            serde_json::json!({ "ignoreReactThree": false })
+            serde_json::json!({ "ignoreReactThree": true })
         );
         assert_eq!(out["activePlugins"], 0);
         assert_eq!(out["stylex"], serde_json::Value::Null);
@@ -1368,7 +1370,7 @@ export default defineConfig(({ mode }) => ({
         let react = "import react from \"@vitejs/plugin-react\";\n";
         let tagger = "import { componentTagger } from \"lovable-tagger\";\n";
         let define = "import { defineConfig } from \"vite\";\n";
-        let tagged = serde_json::json!({ "ignoreReactThree": false });
+        let tagged = serde_json::json!({ "ignoreReactThree": true });
         let shapes: &[(&str, bool, Option<u16>)] = &[
             // (config, the tagger is active, server.port)
             ("export default () => ({ plugins: [react(), componentTagger()] });\n", true, None),
@@ -1567,8 +1569,9 @@ export default defineConfig(({ mode }) => ({
         assert!(read_static(&root, &config, "serve", "development").is_ok());
     }
 
-    /// The tagger listed in a serve turns oj's source tags on; a build and
-    /// a production serve are not the reader's at all.
+    /// The tagger listed in a serve turns oj's source tags on, with
+    /// react-three-fiber files left alone (the tagger wrote no attribute to
+    /// trip them); a build and a production serve are not the reader's at all.
     #[test]
     fn the_tagger_turns_source_tags_on_in_a_development_serve_only() {
         let (_dir, root) = react_root();
@@ -1576,7 +1579,7 @@ export default defineConfig(({ mode }) => ({
         std::fs::write(&config, REACT_APP_CONFIG).unwrap();
         assert_eq!(
             read_static(&root, &config, "serve", "development").unwrap()["sourceTags"],
-            serde_json::json!({ "ignoreReactThree": false })
+            serde_json::json!({ "ignoreReactThree": true })
         );
         assert_eq!(
             read_static(&root, &config, "serve", "production")
