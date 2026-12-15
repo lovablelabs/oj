@@ -225,6 +225,11 @@ function loadPage({
     resume: () => emit(docListeners, "resume"),
     pagehide: (persisted) => emit(listeners, "pagehide", { persisted }),
     pageshow: (persisted) => emit(listeners, "pageshow", { persisted }),
+    // The document finished loading (its async entry ran, or failed).
+    load: () => {
+      page.document.readyState = "complete";
+      emit(listeners, "load");
+    },
     said,
     warned,
     online: () => emit(listeners, "online"),
@@ -645,6 +650,30 @@ test("pushes that come before the bundle's runtime ran wait for it, in order", a
   // Applied, so the next socket names them: the server does not reload the
   // page for them.
   assert.equal(reconnect(), "ws://localhost/@oj-start/hmr?g=1f-4&h=5");
+});
+
+test("a document loaded with no runtime is reloaded by a push, as before", async () => {
+  // A server route's HTML, an error page: live-reload.js is in every
+  // document the dev server renders, the bundle's runtime only in those
+  // that load the bundle.
+  const { bus, log, open, receive, load } = loadPage({ stamp: '"1f-4"', hot: "3", withRuntime: false });
+  load();
+  open();
+  await receive({ type: "oj:hmr", seq: 1, change: 4 });
+  assert.deepEqual(log, [["reload"]]);
+  assert.equal(bus.hmrBacklog ?? null, null, "nothing is kept for a runtime that is not coming");
+});
+
+test("pushes kept while loading reload a document that finishes loading without the runtime", async () => {
+  const { log, open, receive, load, reconnect } = loadPage({ stamp: '"1f-4"', hot: "3", withRuntime: false });
+  open();
+  await receive({ type: "oj:hmr", seq: 1, change: 4 });
+  await receive({ type: "oj:hmr", seq: 2, change: 5 });
+  assert.deepEqual(log, [], "still loading: kept for the runtime");
+  load();
+  assert.deepEqual(log, [["reload"]]);
+  // Not applied: a socket opened meanwhile still names the document's changes.
+  assert.equal(reconnect(), "ws://localhost/@oj-start/hmr?g=1f-4&h=3");
 });
 
 test("a new socket tells the runtime, whose count of the server's pushes starts over", async () => {

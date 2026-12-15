@@ -253,9 +253,25 @@
     // it), in order. Vite's client script runs ahead of the chunks and takes
     // them as they come: the runtime applies each against what ran so far,
     // and catches up what the output then ran from before them.
-    if (runtime.ojApply) for (const msg of bus.hmrBacklog ?? []) runtime.ojApply(msg);
+    if (runtime.ojApply) {
+      for (const msg of bus.hmrBacklog ?? []) {
+        runtime.ojApply(msg);
+        applied(msg);
+      }
+    }
     bus.hmrBacklog = null;
   };
+  // A document that finished loading with no runtime (it loads no bundle: a
+  // server route's HTML, an error page; or its entry failed) is reloaded by
+  // the pushes kept for the runtime, as each would have reloaded it.
+  const loadedWithoutRuntime = () => {
+    if (bus.runtime || !(bus.hmrBacklog ?? []).length) return;
+    bus.hmrBacklog = null;
+    snapshot();
+    location.reload();
+  };
+  if (document.readyState === "complete") loadedWithoutRuntime();
+  else addEventListener("load", loadedWithoutRuntime);
   const notify = (event, data) => bus.runtime?.hmr?.notify(event, data);
 
   // Vite's clearOverlayOrReloadOnFirstUpdate: an overlay up before the first
@@ -602,13 +618,15 @@
           applied(msg);
           return;
         }
-        // Before the bundle's runtime ran (it is in the bundle, and pushes go
-        // to every socket, this one open since the document was parsed):
-        // kept for it, applied in order once it runs (`bus.onRuntime`). A
-        // page a hundred pushes behind while still loading reloads (below).
-        if ((bus.hmrBacklog ??= []).length < 100) {
+        // Before the bundle's runtime ran (it is in the entry, an async
+        // module script the document's load event waits for; pushes go to
+        // every socket, this one open since the document was parsed): kept
+        // for it, applied in order once it runs (`bus.onRuntime`). A
+        // document loaded with no runtime reloads on a push, as it did
+        // (`loadedWithoutRuntime`); so does a page a hundred pushes behind
+        // while still loading (below).
+        if (document.readyState !== "complete" && (bus.hmrBacklog ??= []).length < 100) {
           bus.hmrBacklog.push(msg);
-          applied(msg);
           return;
         }
       }
