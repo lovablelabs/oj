@@ -413,7 +413,7 @@ impl CjsAnalyzer {
                             PropertyKey::StaticIdentifier(id) => {
                                 self.named_exports.push(id.name.to_string());
                             }
-                            PropertyKey::StringLiteral(s) => {
+                            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
                                 self.named_exports.push(crate::lit_str(s.value).to_string());
                             }
                             _ => {}
@@ -608,6 +608,18 @@ impl ExportNameReader<'_> {
         }
     }
 
+    /// A property of the exports object names an export when its key is a
+    /// plain identifier or string; any other key makes the object opaque.
+    fn export_name(&mut self, key: &PropertyKey) {
+        match key {
+            PropertyKey::StaticIdentifier(id) => self.out.names.push(id.name.to_string()),
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                self.out.names.push(crate::lit_str(s.value).to_string())
+            }
+            _ => self.opaque = true,
+        }
+    }
+
     fn reexport(&mut self, value: &Expression) -> bool {
         match value.without_parentheses() {
             Expression::CallExpression(call) => match require_specifier(call) {
@@ -679,13 +691,9 @@ impl ExportNameReader<'_> {
         };
         for prop in &obj.properties {
             match prop {
-                ObjectPropertyKind::ObjectProperty(p) => match &p.key {
-                    PropertyKey::StaticIdentifier(id) => self.out.names.push(id.name.to_string()),
-                    PropertyKey::StringLiteral(s) => {
-                        self.out.names.push(crate::lit_str(s.value).to_string())
-                    }
-                    _ => self.opaque = true,
-                },
+                // A method (`foo() {}`) names an export like a value does.
+                ObjectPropertyKind::ObjectProperty(p) => self.export_name(&p.key),
+                ObjectPropertyKind::MethodProperty(m) => self.export_name(&m.key),
                 ObjectPropertyKind::SpreadProperty(spread) => {
                     if !self.reexport(&spread.argument) {
                         self.opaque = true;

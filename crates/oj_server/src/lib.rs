@@ -252,9 +252,15 @@ const START_ASSETS: &[(&str, &str)] = &[
             include_str!("assets/start/live-reload.js")
         ),
     ),
+    // rolldown's `DevRuntime` (its `runtime-extra-dev-common.js`, verbatim at
+    // the version Cargo.lock pins: a Rust embedder supplies the whole HMR
+    // runtime since 1.5.0), then oj's client on top of it.
     (
         "hmr-runtime.js",
-        include_str!("assets/start/hmr-runtime.js"),
+        concat!(
+            include_str!("assets/start/rolldown-dev-runtime.js"),
+            include_str!("assets/start/hmr-runtime.js")
+        ),
     ),
     ("react-refresh-runtime.js", REFRESH_RUNTIME_JS),
     (

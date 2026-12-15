@@ -1,1 +1,1 @@
-import{r as e}from"./vendor-HASH.js";var t=e();function n({label:e,on:n,onChange:r}){return(0,t.jsxs)(`label`,{className:`toggle`,children:[(0,t.jsx)(`input`,{type:`checkbox`,checked:n,onChange:e=>r(e.target.checked)}),e]})}export{n as t};
+import{r as e}from"./vendor-HASH.js";var t=e();function n({title:e,children:n}){return(0,t.jsxs)(`section`,{className:`card`,children:[(0,t.jsx)(`h1`,{children:e}),n]})}export{n as t};

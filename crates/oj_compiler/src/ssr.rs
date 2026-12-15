@@ -61,7 +61,9 @@ fn men_name(m: &ModuleExportName) -> String {
 fn men_key(key: &PropertyKey) -> String {
     match key {
         PropertyKey::StaticIdentifier(i) => i.name.to_string(),
-        PropertyKey::StringLiteral(s) => json_str(crate::lit_str(s.value)),
+        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+            json_str(crate::lit_str(s.value))
+        }
         _ => "?".into(),
     }
 }
@@ -421,7 +423,7 @@ fn collect_pattern_names(pat: &BindingPattern, out: &mut Vec<String>) {
             }
         }
         BindingPattern::ArrayPattern(a) => {
-            for el in a.elements.iter().flatten() {
+            for el in a.elements.iter().filter_map(|e| e.as_binding_pattern()) {
                 collect_pattern_names(el, out);
             }
             if let Some(rest) = &a.rest {

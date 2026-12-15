@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use oj_server::rolldown_runtime::on_rolldown;
 use rolldown::{BundlerBuilder, BundlerOptions, InputItem, OutputFormat, Platform};
-use rolldown_common::AddonOutputOption;
+use rolldown_common::{AddonOutputOption, HmrPullResponse};
 use rolldown_plugin::__inner::{Pluginable, SharedPluginable};
 
 use super::alias::AppAliasPlugin;
@@ -39,24 +39,30 @@ use crate::build::EmitState;
 pub(crate) const CLIENT_ERROR_FILE: &str = "client-error.json";
 pub(crate) const CLIENT_HMR_FILE: &str = "client-hmr.json";
 /// The chunk each module of the client bundle is in: what answers a page's
-/// `import()` while no engine runs (see [`DevBundler::lazy_chunk`]).
+/// `import()` while no engine runs (see [`DevBundler::pull`]).
 const CLIENT_MODULES_FILE: &str = "client-modules.json";
 /// The path the dev server serves the client entry chunk at, under `base`.
 const CLIENT_ENTRY_PATH: &str = "/@oj-start/client-entry.js";
 
-/// What answers a page's `import()`.
-pub(crate) enum LazyAnswer {
-    /// The module, compiled by the engine for the page.
-    Compiled(String),
-    /// A module that imports the restored chunk holding it.
+/// What answers a page's pull (see [`DevBundler::pull`]).
+pub(crate) enum PullAnswer {
+    /// The payload the engine rendered for the page, and its sourcemap as
+    /// JSON when the bundle writes maps.
+    Payload { code: String, map: Option<String> },
+    /// The engine cannot serve the page (another engine's output, a
+    /// generation too old to catch up, a request that does not parse): only
+    /// a reload fixes that.
+    Reload(String),
+    /// A module that imports the restored chunks holding the lazy roots: the
+    /// answer of a dev server that runs no engine yet.
     Restored(String),
-    /// No module of a hot bundle goes by that id.
+    /// No module of the bundle goes by a lazy root's id.
     Unknown,
-    /// The engine did not compile the module: for an error that may be the
-    /// module's own or another's (an edit that does not compile, whatever
-    /// module it is in, fails every compile), or because no engine runs.
+    /// The engine did not render: for an error that may be the module's own
+    /// or another's (an edit that does not compile, whatever module it is
+    /// in, fails every pull of a route), or because no engine runs.
     Unavailable(BundleError),
-    /// The module cannot be answered, and waiting changes nothing.
+    /// The pull cannot be answered, and waiting changes nothing.
     Failed(BundleError),
 }
 
@@ -104,12 +110,13 @@ pub(crate) struct DevBundler {
     /// The running engine's tag, which the runtime id of every page of its
     /// bundles starts with (see [`DevBundler::runs_engine_output`]).
     engine_tag: Mutex<String>,
-    /// The pages told to the engine as holding its newest output on a
-    /// request that could not say what they have (see [`DevBundler::told`]).
-    unnamed: Mutex<HashSet<String>>,
-    /// The modules of the bundle a boot restored from the cache, by chunk
-    /// (see [`DevBundler::lazy_chunk`]); read when first asked.
-    restored_modules: Mutex<Option<HashMap<String, String>>>,
+    /// The modules of the bundle the dev server serves, by chunk (the map
+    /// written with the bundle; see [`DevBundler::served_lazy_module`]):
+    /// read when first asked, and again after the next bundle is written.
+    served_modules: Mutex<Option<HashMap<String, String>>>,
+    /// The HMR generation of the output the dev server last wrote for
+    /// serving (see [`DevBundler::output_generation`]).
+    written_generation: Mutex<Option<u32>>,
     /// Specifiers the app's `external` function kept external, so the dev
     /// bundle's unresolved-import check takes the function's own answers.
     fn_externals: Arc<Mutex<HashSet<String>>>,
@@ -138,7 +145,7 @@ fn hot_under_config(config: &oj_config::OjConfig) -> bool {
 impl DevBundler {
     pub(crate) fn new(start: StartConfig, config_file: Option<PathBuf>) -> DevBundler {
         let styles = Arc::new(Styles::new(&start));
-        let hot = Arc::new(crate::start_hot::HotUpdates::new(&start.dev_url_base()));
+        let hot = Arc::new(crate::start_hot::HotUpdates::new());
         // The server-side manifest (manifest-dev.ts) names the client entry
         // from here, under the dev `base`.
         let entry = format!("{}{CLIENT_ENTRY_PATH}", start.dev_url_base());
@@ -167,8 +174,8 @@ impl DevBundler {
             engine_started: std::sync::atomic::AtomicBool::new(false),
             engine_reload: std::sync::atomic::AtomicU8::new(ENGINE_RELOAD_NONE),
             engine_tag: Mutex::default(),
-            unnamed: Mutex::default(),
-            restored_modules: Mutex::default(),
+            served_modules: Mutex::default(),
+            written_generation: Mutex::default(),
             fn_externals: Arc::default(),
             bundle_modules: Mutex::new(Vec::new()),
             loaded,
@@ -360,15 +367,9 @@ impl DevBundler {
         }
     }
 
-    /// A page announced its runtime id: the engine addresses its patches.
-    /// `another_run`: its document was served by another run of the dev
-    /// server.
-    ///
-    /// `owed`: a reload is owed to it (see [`DevBundler::holds_engine_output`]).
-    ///
-    /// Whether the page is behind a hot update already: one made for it
-    /// before its socket opened (see [`HotUpdates::connected`]).
-    pub(crate) fn page_connected(&self, id: &str, another_run: bool, owed: bool) -> bool {
+    /// A page announced its runtime id. `another_run`: its document was
+    /// served by another run of the dev server.
+    pub(crate) fn page_connected(&self, id: &str, another_run: bool) {
         let mut pages = self
             .clients
             .lock()
@@ -376,20 +377,7 @@ impl DevBundler {
         if another_run {
             pages.another_run.insert(id.to_string());
         }
-        let first = pages.connect(id);
-        if !first {
-            return false;
-        }
-        let behind = self.hot.connected(id);
-        // A page of another run reloads as it connects: nothing is made
-        // for it.
-        if let Some(engine) = self.engine.get().filter(|_| !another_run) {
-            // A socket names what its page has.
-            let told = self.told(id, self.holds_engine_output(id, owed), true);
-            let id = id.to_string();
-            pages.then(async move { register(&engine, id, told).await });
-        }
-        behind
+        pages.connect(id);
     }
 
     /// The open pages this run of the dev server rendered.
@@ -409,15 +397,13 @@ impl DevBundler {
     ///
     /// A page open across an engine's start runs the bundle of what came
     /// before: the one a boot restored from the cache, or the engine before
-    /// a restart. From that engine it may hold modules (those a hot update
-    /// or an `import()` gave it) under that engine's version stamps, and
-    /// the page's runtime drops a module of the new engine whose stamp is
-    /// lower, so a hot update of the new engine cannot be relied on to
-    /// reach it. It reloads onto the new engine's output instead. Vite's
-    /// client reloads the page when the dev server it lost is back
-    /// (client.ts: "server connection lost. Polling for restart...", then
-    /// `location.reload()`), which is what a restart of the server
-    /// (server/index.ts `restartServer`) is to an open page.
+    /// a restart. Its module numbers and its epoch are that bundle's, which
+    /// the new engine cannot serve (a pull of its names another engine, and
+    /// the engine answers with a reload). It reloads onto the new engine's
+    /// output instead. Vite's client reloads the page when the dev server it
+    /// lost is back (client.ts: "server connection lost. Polling for
+    /// restart...", then `location.reload()`), which is what a restart of
+    /// the server (server/index.ts `restartServer`) is to an open page.
     ///
     /// The reload is the starting run's to make, with its output: a
     /// rebundle's own (`fresh`), or the refresher's when the refresher
@@ -467,127 +453,37 @@ impl DevBundler {
         }
     }
 
-    /// Whether the page `id` runs a bundle the running engine made (its
-    /// runtime id starts with the engine's tag).
-    fn runs_engine_output(&self, id: &str) -> bool {
-        let tag = self
-            .engine_tag
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        !tag.is_empty()
-            && id
-                .strip_prefix(tag.as_str())
-                .is_some_and(|rest| rest.starts_with('.'))
-    }
-
-    /// Whether the engine may take the page `id` to have run its newest
-    /// output, which is what registering a page with it says: the engine
-    /// then leaves out of every patch and every `import()` answer the
-    /// modules that output evaluates as it loads (rolldown's
-    /// `DevEngine::register_client`). That is true of a page that loaded
-    /// the output. It is not of a page on a bundle from before the engine
-    /// (the one a boot restored from the cache, or an earlier engine's),
-    /// nor of one a reload is owed to (`owed`: its document is from before
-    /// a rebuild, or it is behind a hot change, held by the editor's gate
-    /// or missed): a module an edit made part of the entry since would be
-    /// taken for one the page has, and an `import()` of a module that
-    /// imports it would fail with `No factory registered for module`, for
-    /// as long as the editor's gate holds the page's reload. Such a page is
-    /// told to the engine as one that holds nothing of its output (see
-    /// [`register`]): it is sent every module an answer or a patch needs
-    /// that it was not sent before.
-    /// Under Vite the page's `import()` is a request for the module, and
-    /// each of its imports another, whatever the page loaded before.
-    fn holds_engine_output(&self, id: &str, owed: bool) -> bool {
-        !owed && self.runs_engine_output(id)
-    }
-
-    /// What the engine is told of the page `id`, which `holds` its newest
-    /// output or not, as far as this request or socket can say.
-    ///
-    /// A request made before the page's live-reload client ran names
-    /// neither the document's stamp nor the hot changes the page has
-    /// (`named` is false): the page is taken to hold the output, on faith.
-    /// If a later request or its socket says it is behind, the output the
-    /// engine froze for it is one it never loaded, and is forgotten. A
-    /// page told as holding the output by a request that named its stamps
-    /// did load it: when it falls behind later (a hot change the editor's
-    /// gate holds), what the engine froze for it is still what it has, and
-    /// the change's new modules are not in it.
-    fn told(&self, id: &str, holds: bool, named: bool) -> Told {
-        let mut unnamed = self
-            .unnamed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match (holds, named) {
-            (true, false) => {
-                unnamed.insert(id.to_string());
-                Told::Holds
-            }
-            (true, true) => {
-                unnamed.remove(id);
-                Told::Holds
-            }
-            (false, _) if unnamed.remove(id) => Told::NeverHeld,
-            (false, _) => Told::HoldsNothing,
-        }
-    }
-
-    fn untold(&self, id: &str) {
-        self.unnamed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(id);
-    }
-
     pub(crate) fn page_gone(&self, id: &str) {
         let mut pages = self
             .clients
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !pages.gone(id) {
-            return;
-        }
-        pages.another_run.remove(id);
-        self.hot.forget(id);
-        self.untold(id);
-        if let Some(engine) = self.engine.get() {
-            let id = id.to_string();
-            pages.then(async move { engine.remove_client(&id).await });
+        if pages.gone(id) {
+            pages.another_run.remove(id);
         }
     }
 
-    /// The module behind an `import()` of an open page (see [`LazyAnswer`]).
+    /// A page's pull (see [`PullAnswer`]): the code it lacks for an update,
+    /// a lazy `import()` (`lazy_ids`: its roots, by id) or a `loadDynamic`,
+    /// as the bundle has it now. `query` describes the page (rolldown's
+    /// `ClientHave::parse_query`).
     ///
-    /// With the engine running, the module is compiled for the page as the
-    /// bundle has it now: its factory and those of the static imports the
-    /// page does not hold yet (rolldown's `DevEngine::compile_lazy_entry`).
+    /// With the engine running, the engine renders the payload: the
+    /// factories of the modules the page asks for and of the static imports
+    /// it does not hold (rolldown's `DevEngine::render_patch`).
     ///
     /// A boot that restored the bundle from the cache runs no engine until
     /// the first edit, and until then the restored bundle is the app as it
-    /// is: the answer imports the restored chunk that holds the module, which
-    /// registers it as it evaluates, at no cost to the boot. The first edit
-    /// starts the engine and reloads the pages onto its bundle.
+    /// is: a lazy pull is answered by a module that imports the restored
+    /// chunks holding its roots, which register them as they evaluate, at no
+    /// cost to the boot. The first edit starts the engine and reloads the
+    /// pages onto its bundle.
     ///
     /// Nothing here starts a bundle: a request cannot make the dev server
     /// build.
-    ///
-    /// `owed`: a reload is owed to the page (its document is from before a
-    /// rebuild).
-    ///
-    /// `owed`: the page is behind the bundle; `named`: its request said
-    /// what it has (see [`DevBundler::told`]).
-    pub(crate) async fn lazy_chunk(
-        &self,
-        proxy: &str,
-        client: &str,
-        owed: bool,
-        named: bool,
-    ) -> LazyAnswer {
-        // Only the id of an `import()`'s boundary: the engine would scan
-        // any other module of the graph it is given as if it had changed.
-        if !self.hot_bundle() || rolldown_common::lazy_proxy_target(proxy).is_none() {
-            return LazyAnswer::Unknown;
+    pub(crate) async fn pull(&self, query: &str, lazy_ids: &[String]) -> PullAnswer {
+        if !self.hot_bundle() {
+            return PullAnswer::Unknown;
         }
         let engine = match self.engine.get() {
             Some(engine) => engine,
@@ -596,15 +492,18 @@ impl DevBundler {
                     .engine_started
                     .load(std::sync::atomic::Ordering::SeqCst);
                 if never_ran {
-                    return match self.restored_chunk_of(proxy) {
-                        // Beside this answer's own URL (`…/@oj-start/hmr/lazy`).
-                        Ok(Some(chunk)) => LazyAnswer::Restored(format!(
-                            "import {};\nexport {{}};\n",
-                            serde_json::Value::String(format!("../{chunk}"))
-                        )),
-                        Ok(None) => LazyAnswer::Unknown,
+                    // No engine made the bundle the page runs: nothing of it
+                    // changed, so only a lazy `import()` asks.
+                    if lazy_ids.is_empty() {
+                        return PullAnswer::Reload(
+                            "no dev engine runs that could answer the update".to_string(),
+                        );
+                    }
+                    return match self.served_lazy_module(lazy_ids) {
+                        Ok(Some(code)) => PullAnswer::Restored(code),
+                        Ok(None) => PullAnswer::Unknown,
                         // Nothing to wait for: no bundler runs.
-                        Err(why) => LazyAnswer::Failed(BundleError::from_message(why)),
+                        Err(why) => PullAnswer::Failed(BundleError::from_message(why)),
                     };
                 }
                 // Between two engines (a session that starts over): the next
@@ -613,7 +512,7 @@ impl DevBundler {
                 match self.engine.get() {
                     Some(engine) => engine,
                     None => {
-                        return LazyAnswer::Unavailable(BundleError::from_message(
+                        return PullAnswer::Unavailable(BundleError::from_message(
                             "the client bundle is not built",
                         ))
                     }
@@ -621,63 +520,71 @@ impl DevBundler {
             }
         };
         // Not while a bundle is being made: a run in progress is waited
-        // for, and one that starts waits for this compile.
+        // for, and one that starts waits for this pull.
         let _no_run = self.session.lock().await;
-        // Nothing is compiled while the engine's last build failed. A
+        // No route is compiled while the engine's last build failed. A
         // module that build could not load is loaded by the next thing
-        // that scans the graph; if that were this compile, right after the
+        // that scans the graph; if that were this pull, right after the
         // file is fixed and before the engine's watcher reports it, the
         // fixed module would join the graph with no update made for it, and
         // the engine's own update would then find nothing changed: a page
         // running the module would keep its code from before, told that
         // the build is fine again. The engine's update takes the fix, as
-        // Vite's does (hmr.ts handleHMRUpdate), and imports wait for it.
-        let errored = on_rolldown(&self.start.rolldown, engine.get_bundle_state())
-            .await
-            .map(|state| state.last_build_errored)
-            .unwrap_or(false);
-        if errored {
-            return LazyAnswer::Unavailable(BundleError::from_message(
-                "the client bundle does not build: a module of it has an error",
-            ));
+        // Vite's does (hmr.ts handleHMRUpdate), and imports wait for it. An
+        // update's pull is answered from the graph as it is: its page waits
+        // for the code.
+        if !lazy_ids.is_empty() {
+            let errored = on_rolldown(&self.start.rolldown, engine.get_bundle_state())
+                .await
+                .map(|state| state.last_build_errored)
+                .unwrap_or(false);
+            if errored {
+                return PullAnswer::Unavailable(BundleError::from_message(
+                    "the client bundle does not build: a module of it has an error",
+                ));
+            }
         }
-        // Known to the engine before it compiles for it: what the page
-        // already holds is left out of the answer. (The page's socket
-        // registers it too; a request can come first.) A page that does not
-        // run the engine's output is known as one that holds none of it
-        // (see `holds_engine_output`).
-        on_rolldown(
-            &self.start.rolldown,
-            register(
-                &engine,
-                client.to_string(),
-                self.told(client, self.holds_engine_output(client, owed), named),
-            ),
-        )
-        .await;
-        let result = on_rolldown(
-            &self.start.rolldown,
-            engine.compile_lazy_entry(proxy.to_string(), client.to_string()),
-        )
-        .await;
-        match result {
-            // The page reports the chunk once its factories registered (as
-            // for a patch); the export keeps it an ES module.
-            Ok(out) => LazyAnswer::Compiled(format!(
-                "{}\n;__rolldown_runtime__.payloadDelivered({});\n; export {{}}",
-                out.code,
-                serde_json::to_string(&out.filename).unwrap_or_default()
-            )),
+        let rendered = {
+            let (engine, query) = (Arc::clone(&engine), query.to_string());
+            on_rolldown(&self.start.rolldown, async move {
+                engine.render_patch(&query).await
+            })
+            .await
+        };
+        match rendered {
+            Ok(HmrPullResponse::Payload(patch)) => {
+                // An import that never resolved fails the pull, never the
+                // page that would run the payload (the engine renders an
+                // external import as a plain import of its specifier, so one
+                // in a payload is an import that never resolved).
+                let declared =
+                    declared_externals(self.host().await.ok().flatten(), &self.fn_externals);
+                let importer = lazy_ids
+                    .first()
+                    .map(|id| module_id_of(&self.start.root, id))
+                    .unwrap_or_default();
+                if let Some(err) =
+                    super::hot::unresolved_in_patch(&patch.code, &importer, &declared)
+                {
+                    return PullAnswer::Failed(err);
+                }
+                PullAnswer::Payload {
+                    code: patch.code,
+                    map: patch.sourcemap,
+                }
+            }
+            Ok(HmrPullResponse::Reload { reason }) => PullAnswer::Reload(reason),
             Err(errs) => {
                 let err = BundleError::from_diagnostics(&errs.into_vec());
                 if err.message.contains("Lazy entry module not found") {
-                    LazyAnswer::Unknown
+                    PullAnswer::Unknown
                 } else {
                     // The engine's error is not always the module's own:
                     // with a broken module anywhere in the graph it fails
-                    // every compile with that module's error, and after a
-                    // failed full build with "the last full build failed".
-                    LazyAnswer::Unavailable(err)
+                    // every pull of a route with that module's error, and
+                    // after a failed full build with "the last full build
+                    // failed".
+                    PullAnswer::Unavailable(err)
                 }
             }
         }
@@ -729,15 +636,36 @@ impl DevBundler {
         tag
     }
 
-    /// The chunk of the bundle on disk that holds the module `proxy` stands
-    /// for (client-modules.json, written with the bundle and restored with
-    /// it); `None` for an id that is no module of the bundle.
-    fn restored_chunk_of(&self, proxy: &str) -> Result<Option<String>, String> {
-        let Some(target) = rolldown_common::lazy_proxy_target(proxy) else {
-            return Ok(None);
-        };
+    /// A module that imports the served bundle's chunks holding the lazy
+    /// roots `lazy_ids`, which register them as they evaluate: the answer to
+    /// a lazy pull from the bundle on disk, as the page runs it. For a boot
+    /// that restored the bundle and runs no engine, and for a page importing
+    /// during a hold what the hold's edit has changed in the engine. `None`
+    /// when an id is no module of the bundle.
+    pub(crate) fn served_lazy_module(&self, lazy_ids: &[String]) -> Result<Option<String>, String> {
+        let mut imports = String::new();
+        for id in lazy_ids {
+            let Some(chunk) = self.served_chunk_of(id)? else {
+                return Ok(None);
+            };
+            // Beside the answer's own URL (`…/@oj-start/hmr/patch.js`).
+            imports.push_str(&format!(
+                "import {};\n",
+                serde_json::Value::String(format!("../{chunk}"))
+            ));
+        }
+        Ok(Some(format!("{imports}export {{}};\n")))
+    }
+
+    /// The chunk of the bundle on disk that holds the module `id` (a stable
+    /// id, as a page names a module: relative to the root, with its query;
+    /// client-modules.json, written with the bundle and restored with it,
+    /// names them as the bundler does); `None` for an id that is no module
+    /// of the bundle.
+    fn served_chunk_of(&self, id: &str) -> Result<Option<String>, String> {
+        let target = module_id_of(&self.start.root, id);
         let mut modules = self
-            .restored_modules
+            .served_modules
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if modules.is_none() {
@@ -750,7 +678,7 @@ impl DevBundler {
                 })?;
             *modules = Some(read);
         }
-        Ok(modules.as_ref().and_then(|m| m.get(target).cloned()))
+        Ok(modules.as_ref().and_then(|m| m.get(&target).cloned()))
     }
 
     /// Whether the page `id` runs a bundle of another run of the dev server
@@ -765,70 +693,25 @@ impl DevBundler {
             .contains(id)
     }
 
-    /// The engine forgets a page that asked for a module and has no socket
-    /// open (a proxy that passes none, a page that left): it would render a
-    /// patch for it at every edit. Queued with the pages' own comings and
-    /// goings, so a socket that connects meanwhile registers after it.
-    pub(crate) fn forget_unconnected(&self, id: &str) {
-        let mut pages = self
-            .clients
+    /// The HMR generation of the output the dev server serves (the engine's
+    /// output it last wrote, which [`DevBundler::bundle`] does), which a
+    /// document that loads it is told (hmr-runtime.js `setOutputGeneration`).
+    /// Not the engine's last output: under the editor's gate the engine is
+    /// ahead of the pages until the flush rebundles. None before an engine
+    /// wrote one: the page then leaves `g` out of its pulls, and the engine
+    /// fills in the generation of its last output.
+    pub(crate) fn output_generation(&self) -> Option<u32> {
+        *self
+            .written_generation
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pages.is_open(id) {
-            return;
-        }
-        self.hot.forget(id);
-        self.untold(id);
-        if let Some(engine) = self.engine.get() {
-            let id = id.to_string();
-            pages.then(async move { engine.remove_client(&id).await });
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A page's module called `import.meta.hot.invalidate()`, and the page
-    /// holds no factory for `modules`, the importers that take the update
-    /// over (they came with its first bundle; only a patch or a lazy chunk
-    /// registers one). The engine sends them again, as an update the page
-    /// applies like any other: Vite's server answers `vite:invalidate` with
-    /// an update for the importers (server/environment.ts
-    /// `invalidateModule`). False when it cannot (no engine, or a module
-    /// with no file behind it): the page reloads instead.
-    pub(crate) fn resend(&self, modules: &[String]) -> bool {
-        let Some(engine) = self.engine.get() else {
-            return false;
-        };
-        let mut files: Vec<PathBuf> = Vec::new();
-        for module in modules {
-            // The engine's own name for it: a page names a module by its id
-            // relative to the root (`../shared/x.ts` outside it), and a file
-            // the engine has no module for gets no update.
-            let Some(file) = resent_file(&self.start.root, module, |id| {
-                engine.get_module_info(id).is_some()
-            }) else {
-                return false;
-            };
-            if !files.contains(&file) {
-                files.push(file);
-            }
-        }
-        if files.is_empty() {
-            return false;
-        }
-        let names: Vec<String> = files
-            .iter()
-            .map(|f| f.to_string_lossy().into_owned())
-            .collect();
-        self.hot.resend(&names);
-        engine.resend_files(files);
-        true
-    }
-
-    /// A page ran a patch (Vite's payloadDeliveredAck).
-    pub(crate) fn patch_delivered(&self, filename: &str) {
-        if let Some(engine) = self.engine.get() {
-            let filename = filename.to_string();
-            tokio::spawn(async move { engine.notify_payload_delivered(&filename).await });
-        }
+    /// The running engine's own HMR generation (its last update's), which
+    /// a page that missed nothing would name. None without an engine.
+    pub(crate) async fn engine_generation(&self) -> Option<u32> {
+        let session = self.session.lock().await;
+        session.as_ref()?.engine_generation()
     }
 
     pub(crate) fn pages(&self) -> Vec<String> {
@@ -1106,9 +989,11 @@ impl DevBundler {
                     &serde_json::Value::String(start.dev_url_base()).to_string(),
                 );
             let declared = declared_externals(host, &self.fn_externals);
+            // The pages open now run another bundle (this engine's first
+            // output is still to be written): they reload onto it (see
+            // `rebundle_reloads_for_engine`).
             let live = HotSession::start(
                 parts,
-                &start.root,
                 &start.rolldown,
                 runtime,
                 facts.server_watch.as_ref(),
@@ -1116,11 +1001,6 @@ impl DevBundler {
                 Arc::clone(&self.hot),
                 declared,
                 &self.engine,
-                // The pages open now run another bundle (this engine's
-                // first output is still to be written): they are told to
-                // the engine as holding none of its output, and reload onto
-                // it (see `rebundle_reloads_for_engine`).
-                || self.pages_of_this_run(),
             )
             .await?;
             let restart = self
@@ -1135,6 +1015,9 @@ impl DevBundler {
         let live = session.as_ref().expect("a live session");
         let (output, notes) = live.latest_output().await?;
         self.note_built(&notes, &output);
+        // The documents name this output's generation once it is written
+        // (below), and the module map read for a lazy pull is this output's.
+        let generation = live.output_generation();
         let module_ids: Vec<String> = live
             .engine
             .get_module_ids()
@@ -1160,6 +1043,7 @@ impl DevBundler {
             true,
         )
         .map_err(|e| BundleError::from_message(format!("writing the client bundle: {e}")))?;
+        self.note_written(generation);
         Ok(Run::Output {
             files: output.len(),
         })
@@ -1350,7 +1234,6 @@ impl DevBundler {
             .with_plugins(host.map(|h| Arc::clone(&h.host))),
         ));
         plugins.push(Pluginable::new_shared(NodeBuiltinShims::new(false)));
-        plugins.push(Pluginable::new_shared(ResendModules(Arc::clone(&self.hot))));
         if refresh {
             let jsx = oj_config::jsx_settings(&start.config);
             let jsx = oj_compiler::JsxConfig {
@@ -1485,7 +1368,22 @@ impl DevBundler {
             false,
         )
         .map_err(|e| BundleError::from_message(format!("writing the client bundle: {e}")))?;
+        self.note_written(None);
         Ok(output.assets.len())
+    }
+
+    /// A bundle was just written for serving: the documents name its
+    /// generation (`generation`, the engine's output's; None for a bundle no
+    /// engine made), and the module map is read again when next asked.
+    fn note_written(&self, generation: Option<u32>) {
+        *self
+            .written_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = generation;
+        *self
+            .served_modules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
@@ -1502,34 +1400,6 @@ const ENGINE_RELOAD_NONE: u8 = 0;
 const ENGINE_RELOAD_BY_RUN: u8 = 1;
 /// Whichever writes the next fresh output reloads them.
 const ENGINE_RELOAD_BY_NEXT: u8 = 2;
-
-/// Tells the engine of the page `id`. One that `holds` its newest output is
-/// sent only what that output does not evaluate as it loads; any other is
-/// taken to hold nothing, and the engine records what each answer and patch
-/// then gives it (rolldown's delivery notification), so a second `import()`
-/// is not sent the first one's modules again.
-async fn register(engine: &rolldown_dev::DevEngine, id: String, told: Told) {
-    match told {
-        Told::Holds => engine.register_client(id).await,
-        Told::HoldsNothing => engine.register_client_without_output(id).await,
-        Told::NeverHeld => {
-            engine.forget_client_output(&id).await;
-            // One the engine has forgotten since is told anew.
-            engine.register_client_without_output(id).await;
-        }
-    }
-}
-
-/// What the engine is told of a page (see [`DevBundler::told`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Told {
-    /// It loaded the engine's newest output.
-    Holds,
-    /// It holds nothing of that output.
-    HoldsNothing,
-    /// It was told as holding the output on faith, and did not.
-    NeverHeld,
-}
 
 impl HotSession {
     /// [`session_stale`] of this session, against the bundle as it is now:
@@ -1549,15 +1419,19 @@ impl HotSession {
     }
 }
 
-/// The file of `module`, a module id as a page names it (relative to
-/// `root`, with its query), when `known` says the engine has a module for
-/// it: under its whole id, or under its file's path. `..` segments are
-/// resolved as written, so a module outside the root is its absolute path,
-/// the engine's name for it.
-fn resent_file(root: &Path, module: &str, known: impl Fn(&str) -> bool) -> Option<PathBuf> {
+/// The bundler's id for `module`, a module id as a page names it (a stable
+/// id: relative to `root`, with its query). `..` segments are resolved as
+/// written, so a module outside the root is its absolute path, the
+/// bundler's name for it.
+pub(crate) fn module_id_of(root: &Path, module: &str) -> String {
+    // A virtual module's stable id spells its leading NUL out (`\\0virtual:x`,
+    // as rolldown's `StableModuleId` prints it): the bundler's id has the byte.
+    if let Some(rest) = module.strip_prefix("\\0") {
+        return format!("\0{rest}");
+    }
     let path = module.split(['?', '#']).next().unwrap_or(module);
-    if path.is_empty() || path.starts_with('\0') {
-        return None;
+    if path.is_empty() || path.starts_with('\0') || Path::new(path).is_absolute() {
+        return module.to_string();
     }
     let mut file = PathBuf::new();
     for part in root.join(path).components() {
@@ -1569,40 +1443,7 @@ fn resent_file(root: &Path, module: &str, known: impl Fn(&str) -> bool) -> Optio
             other => file.push(other),
         }
     }
-    let name = file.to_string_lossy();
-    let id = format!("{name}{}", &module[path.len()..]);
-    (file.is_file() && (known(&id) || known(&name))).then_some(file)
-}
-
-/// Keeps the modules of a file a page asked to be sent again
-/// ([`DevBundler::resend`]) in the engine's update. The engine drops a
-/// changed module whose output renders as it did before, so that no client
-/// re-runs code it holds; a module its `hotUpdate` hook names is kept as it
-/// is, and this names the file's own modules.
-struct ResendModules(Arc<crate::start_hot::HotUpdates>);
-
-impl std::fmt::Debug for ResendModules {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ResendModules")
-    }
-}
-
-impl rolldown_plugin::Plugin for ResendModules {
-    fn name(&self) -> std::borrow::Cow<'static, str> {
-        std::borrow::Cow::Borrowed("oj:resend-modules")
-    }
-
-    fn register_hook_usage(&self) -> rolldown_plugin::HookUsage {
-        rolldown_plugin::HookUsage::HotUpdate
-    }
-
-    async fn hot_update(
-        &self,
-        _ctx: &rolldown_plugin::PluginContext,
-        args: &rolldown_plugin::HookHotUpdateArgs,
-    ) -> rolldown_plugin::HookHotUpdateReturn {
-        Ok(self.0.resending(&args.file).then(|| args.modules.clone()))
-    }
+    format!("{}{}", file.to_string_lossy(), &module[path.len()..])
 }
 
 /// Whether a hot session is done for: the bundle is no longer hot, a style
@@ -1885,50 +1726,26 @@ fn write_json(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
 /// The open sockets of each page, by its runtime id. A page's id outlives
 /// its socket: a page whose socket died without a close opens a new one
 /// under the same id, and the dead one's server end only closes later (its
-/// ping deadline, or TCP giving up). That close must not take the page off
-/// the engine while its new socket is open, so a page leaves only with its
-/// last socket. (Socket.IO and Phoenix name each connection instead, so a
-/// dead one's close never touches its successor.)
-///
-/// The engine hears of pages in the order they come and go: a socket
-/// closing just before the page's next one says hello takes it off, then
-/// on again, and the two calls must not land the other way round (rolldown's
-/// `register_client` waits on a lock first, so two spawned tasks could).
+/// ping deadline, or TCP giving up). That close must not count the page as
+/// gone while its new socket is open, so a page leaves only with its last
+/// socket. (Socket.IO and Phoenix name each connection instead, so a dead
+/// one's close never touches its successor.)
 #[derive(Default)]
 pub(crate) struct PageSockets {
     open: std::collections::HashMap<String, usize>,
     /// The open pages whose document another run of the dev server served.
     another_run: HashSet<String>,
-    /// The last engine call queued; the next one runs after it.
-    chain: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl PageSockets {
-    /// Runs `call` once the engine calls queued before it have run. Queued
-    /// under the same lock as the count it follows, so the order is the
-    /// pages' own.
-    pub(crate) fn then(&mut self, call: impl std::future::Future<Output = ()> + Send + 'static) {
-        let before = self.chain.take();
-        self.chain = Some(tokio::spawn(async move {
-            if let Some(before) = before {
-                let _ = before.await;
-            }
-            call.await;
-        }));
-    }
-
-    fn is_open(&self, id: &str) -> bool {
-        self.open.contains_key(id)
-    }
-
-    /// Whether `id` was not connected before: the engine learns of it.
+    /// Whether `id` was not connected before.
     pub(crate) fn connect(&mut self, id: &str) -> bool {
         let open = self.open.entry(id.to_string()).or_default();
         *open += 1;
         *open == 1
     }
 
-    /// Whether that was `id`'s last socket: the engine forgets it.
+    /// Whether that was `id`'s last socket.
     pub(crate) fn gone(&mut self, id: &str) -> bool {
         match self.open.get_mut(id) {
             Some(open) if *open > 1 => {
@@ -1982,30 +1799,6 @@ pub(crate) mod tests {
     /// Who reloads the pages for an engine that started: the run that
     /// started it, with its own output, and never another run in its place
     /// while it is still on its way.
-    /// Only a page told as holding the output by a request that could not
-    /// say what it has is un-told of it later: one that said so did load
-    /// it, and keeps what the engine froze for it when it falls behind.
-    #[test]
-    fn only_a_page_taken_on_faith_loses_the_output_it_was_told_to_hold() {
-        use super::Told;
-        let bundler = DevBundler::for_tests(std::path::Path::new("/app"));
-        // Asked before it knew its stamps, then found behind: never held.
-        assert_eq!(bundler.told("early", true, false), Told::Holds);
-        assert_eq!(bundler.told("early", false, true), Told::NeverHeld);
-        assert_eq!(bundler.told("early", false, true), Told::HoldsNothing);
-        // Its stamps confirmed it current before it fell behind.
-        assert_eq!(bundler.told("confirmed", true, false), Told::Holds);
-        assert_eq!(bundler.told("confirmed", true, true), Told::Holds);
-        assert_eq!(bundler.told("confirmed", false, true), Told::HoldsNothing);
-        // Current from its first word, behind a held change later.
-        assert_eq!(bundler.told("named", true, true), Told::Holds);
-        assert_eq!(bundler.told("named", false, true), Told::HoldsNothing);
-        // Gone, then another page under no such id: nothing is kept.
-        assert_eq!(bundler.told("gone", true, false), Told::Holds);
-        bundler.untold("gone");
-        assert_eq!(bundler.told("gone", false, true), Told::HoldsNothing);
-    }
-
     #[test]
     fn the_reload_for_an_engine_start_is_made_once_by_the_run_that_owes_it() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2045,7 +1838,7 @@ pub(crate) mod tests {
         assert!(!bundler.refresh_reloads_for_engine());
 
         // A page open at the first engine's start is owed one too.
-        bundler.page_connected("page", false, false);
+        bundler.page_connected("page", false);
         bundler.owe_engine_reload(false, false);
         assert!(bundler.rebundle_reloads_for_engine(true));
     }
@@ -2053,26 +1846,6 @@ pub(crate) mod tests {
     /// Engine calls run in the order they were queued, however long each
     /// takes: a slow first call (rolldown's register waits on a lock) is
     /// not overtaken by a quick second.
-    #[tokio::test]
-    async fn engine_calls_run_in_the_order_the_pages_came_and_went() {
-        let mut pages = PageSockets::default();
-        let order = Arc::new(Mutex::new(Vec::new()));
-        for (name, wait) in [("register", 50), ("remove", 0), ("register again", 10)] {
-            let order = Arc::clone(&order);
-            pages.then(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-                order.lock().unwrap().push(name);
-            });
-        }
-        pages.chain.take().unwrap().await.unwrap();
-        assert_eq!(
-            *order.lock().unwrap(),
-            ["register", "remove", "register again"]
-        );
-    }
-
-    /// The page's new socket connects before its dead one's server end
-    /// closes: the page stays on the engine through both.
     #[test]
     fn a_page_leaves_only_with_its_last_socket() {
         let mut pages = PageSockets::default();
@@ -2274,35 +2047,13 @@ pub(crate) mod tests {
     // A page asks for a module by its id; the engine is asked only for a
     // file it has a module for, named as it names it.
     #[test]
-    fn a_resent_module_is_a_file_the_engine_has_a_module_for() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(dir.path()).unwrap();
-        let root = base.join("app");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::create_dir_all(base.join("shared")).unwrap();
-        std::fs::write(root.join("src/a.tsx"), "").unwrap();
-        std::fs::write(root.join("src/unknown.tsx"), "").unwrap();
-        std::fs::write(base.join("shared/x.ts"), "").unwrap();
-        let inside = root.join("src/a.tsx");
-        let outside = base.join("shared/x.ts");
-        let split = format!("{}?tsr-split=component", inside.display());
-        let known = |id: &str| id == inside.to_string_lossy() || id == outside.to_string_lossy();
-        assert_eq!(resent_file(&root, "src/a.tsx", known), Some(inside.clone()));
-        // Under its whole id, query included.
-        assert_eq!(
-            resent_file(&root, "src/a.tsx?tsr-split=component", |id| id == split),
-            Some(inside.clone())
-        );
-        // Outside the root: the absolute path, not `<root>/../shared/x.ts`.
-        assert_eq!(
-            resent_file(&root, "../shared/x.ts", known),
-            Some(outside.clone())
-        );
-        // A file with no module in the engine, a file that is gone, a
-        // virtual module: no update would come.
-        assert_eq!(resent_file(&root, "src/unknown.tsx", known), None);
-        assert_eq!(resent_file(&root, "src/gone.tsx", |_| true), None);
-        assert_eq!(resent_file(&root, "\0virtual:x", |_| true), None);
-        assert_eq!(resent_file(&root, "", |_| true), None);
+    fn a_pages_module_id_is_the_bundlers() {
+        let root = Path::new("/app");
+        assert_eq!(module_id_of(root, "src/a.tsx"), "/app/src/a.tsx");
+        assert_eq!(module_id_of(root, "src/a.css?url"), "/app/src/a.css?url");
+        assert_eq!(module_id_of(root, "../shared/x.ts"), "/shared/x.ts");
+        assert_eq!(module_id_of(root, "/abs/x.ts"), "/abs/x.ts");
+        assert_eq!(module_id_of(root, "\0virtual:x"), "\0virtual:x");
+        assert_eq!(module_id_of(root, "\\0virtual:x?raw"), "\0virtual:x?raw");
     }
 }

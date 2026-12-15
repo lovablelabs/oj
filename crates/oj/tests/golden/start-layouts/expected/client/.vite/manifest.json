@@ -1,42 +1,9 @@
 {
-  "_link-HASH.js": {
-    "file": "assets/link-HASH.js",
-    "name": "link",
-    "imports": [
-      "_useStore-HASH.js"
-    ]
-  },
-  "_matchContext-HASH.js": {
-    "file": "assets/matchContext-HASH.js",
-    "name": "matchContext",
-    "imports": [
-      "_useStore-HASH.js"
-    ]
-  },
-  "_preload-helper-HASH.js": {
-    "file": "assets/preload-helper-HASH.js",
-    "name": "preload-helper",
-    "imports": [
-      "_useStore-HASH.js",
-      "_link-HASH.js",
-      "_matchContext-HASH.js"
-    ]
-  },
-  "_useStore-HASH.js": {
-    "file": "assets/useStore-HASH.js",
-    "name": "useStore"
-  },
   "src/client.tsx": {
     "file": "assets/index-HASH.js",
     "name": "index",
     "src": "src/client.tsx",
     "isEntry": true,
-    "imports": [
-      "_link-HASH.js",
-      "_preload-helper-HASH.js",
-      "_matchContext-HASH.js",
-      "_useStore-HASH.js"
-    ],
     "dynamicImports": [
       "src/routes/index.tsx?tsr-split=component",
       "src/routes/_shell.tsx?tsr-split=component",
@@ -54,8 +21,7 @@
     "src": "src/routes/_shell.tsx?tsr-split=component",
     "isDynamicEntry": true,
     "imports": [
-      "src/client.tsx",
-      "_useStore-HASH.js"
+      "src/client.tsx"
     ]
   },
   "src/routes/_shell/projects/$projectId.tsx?tsr-split=component": {
@@ -64,8 +30,7 @@
     "src": "src/routes/_shell/projects/$projectId.tsx?tsr-split=component",
     "isDynamicEntry": true,
     "imports": [
-      "src/client.tsx",
-      "_useStore-HASH.js"
+      "src/client.tsx"
     ]
   },
   "src/routes/_shell/projects/index.tsx?tsr-split=component": {
@@ -74,8 +39,7 @@
     "src": "src/routes/_shell/projects/index.tsx?tsr-split=component",
     "isDynamicEntry": true,
     "imports": [
-      "_link-HASH.js",
-      "_useStore-HASH.js"
+      "src/client.tsx"
     ]
   },
   "src/routes/blog/$slug.tsx?tsr-split=component": {
@@ -84,8 +48,7 @@
     "src": "src/routes/blog/$slug.tsx?tsr-split=component",
     "isDynamicEntry": true,
     "imports": [
-      "src/client.tsx",
-      "_useStore-HASH.js"
+      "src/client.tsx"
     ]
   },
   "src/routes/index.tsx?tsr-split=component": {
@@ -94,8 +57,7 @@
     "src": "src/routes/index.tsx?tsr-split=component",
     "isDynamicEntry": true,
     "imports": [
-      "_link-HASH.js",
-      "_useStore-HASH.js"
+      "src/client.tsx"
     ]
   }
 }

@@ -552,3 +552,153 @@ pub fn build(root: &Path) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// What a page's runtime knows of the client entry from its rows
+/// (`registerGraph`, rolldown's dev runtime): each module's session number
+/// and the engine's epoch, read off `{base}/@oj-start/client-entry.js`.
+pub struct EntryGraph {
+    pub nums: std::collections::HashMap<String, u32>,
+    /// The entry chunk's own modules, the ones a page runs by loading it.
+    pub local: Vec<String>,
+    pub epoch: u32,
+}
+
+pub fn entry_graph(dev: &Server, base: &str) -> EntryGraph {
+    let (status, entry) = dev.request("GET", &format!("{base}/@oj-start/client-entry.js"), &[]);
+    assert_eq!(status, 200, "the client entry\n{}", dev.output());
+    let mut nums = std::collections::HashMap::new();
+    let mut local = Vec::new();
+    let mut epoch = None;
+    // One row set per chunk the entry inlines; the entry's own carries the
+    // epoch. Read whitespace-free: the output is pretty-printed.
+    let compact: String = entry.chars().filter(|c| !c.is_whitespace()).collect();
+    for rows in compact.split("registerGraph(").skip(1) {
+        let rows = rows.split("});").next().unwrap_or("");
+        let list = |key: &str| -> Vec<String> {
+            let Some(from) = rows.find(&format!("{key}:[")).map(|at| at + key.len() + 2) else {
+                return Vec::new();
+            };
+            let to = from + rows[from..].find(']').unwrap();
+            rows[from..to]
+                .split(',')
+                .filter(|s| !s.is_empty())
+                // A JSON string (`"\u0000virtual"`), or a number.
+                .map(|s| {
+                    serde_json::from_str::<String>(s.trim())
+                        .unwrap_or_else(|_| s.trim().to_string())
+                })
+                .collect()
+        };
+        let ids = list("ids");
+        let ns = list("nums");
+        for (id, n) in ids.iter().zip(ns.iter()) {
+            nums.insert(id.clone(), n.parse().unwrap());
+        }
+        let local_count: usize = rows
+            .find("localCount:")
+            .map(|at| {
+                rows[at + 11..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+            })
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(ids.len());
+        local.extend(ids.into_iter().take(local_count));
+        if epoch.is_none() {
+            // A hex literal (`0x84fd624c`) or a decimal one, as the rows print it.
+            epoch = rows.find("epoch:").and_then(|at| {
+                let rest = &rows[at + 6..];
+                let (digits, radix) = match rest.strip_prefix("0x") {
+                    Some(hex) => (hex, 16),
+                    None => (rest, 10),
+                };
+                let digits: String = digits.chars().take_while(char::is_ascii_hexdigit).collect();
+                u32::from_str_radix(&digits, radix).ok()
+            });
+        }
+    }
+    EntryGraph {
+        nums,
+        local,
+        epoch: epoch.unwrap_or_else(|| {
+            panic!(
+                "the entry's rows carry the engine's epoch: {}",
+                &compact[..compact.len().min(600)]
+            )
+        }),
+    }
+}
+
+/// A set of module numbers as a pull names it: a bitset, base64url without
+/// padding, after the `b` prefix (rolldown's `HmrNumSet`).
+pub fn num_set(nums: &[u32]) -> String {
+    use base64::Engine as _;
+    let mut bytes = vec![0u8; nums.iter().map(|n| *n as usize / 8 + 1).max().unwrap_or(0)];
+    for n in nums {
+        bytes[*n as usize / 8] |= 1 << (n % 8);
+    }
+    format!(
+        "b{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    )
+}
+
+pub fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The query of a page's pull for the lazy roots `lazy` (hmr-runtime.js
+/// `encodeHave`), from a page that ran the client entry's modules alone:
+/// `s` the engine's epoch, `l` and `e` as sets of the numbers the entry's
+/// rows give, `oj_l` the roots by id (what a dev server with no engine
+/// reads) and `oj_c` the page's id. `g` is left out: the engine fills in the
+/// generation of its last output. A root the rows give no number stays out
+/// of `l`, as the page's runtime leaves it (it names only numbers it knows).
+pub fn pull_query(graph: &EntryGraph, lazy: &[&str], client: &str) -> String {
+    static NONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let nonce = NONCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let l: Vec<u32> = lazy
+        .iter()
+        .filter_map(|id| graph.nums.get(*id).copied())
+        .collect();
+    let e: Vec<u32> = graph
+        .local
+        .iter()
+        .filter_map(|id| graph.nums.get(id).copied())
+        .collect();
+    let mut query = format!("s={}", graph.epoch);
+    if !l.is_empty() {
+        query.push_str(&format!("&l={}", num_set(&l)));
+    }
+    if !e.is_empty() {
+        query.push_str(&format!("&e={}", num_set(&e)));
+    }
+    query.push_str(&format!("&n={nonce}"));
+    if !lazy.is_empty() {
+        let ids: Vec<String> = lazy.iter().map(|id| percent_encode(id)).collect();
+        query.push_str(&format!("&oj_l={}", ids.join(",")));
+    }
+    query.push_str(&format!("&oj_c={}", percent_encode(client)));
+    query
+}
+
+/// The url of a page's pull for `lazy` (see [`pull_query`]), under `base`.
+pub fn pull_url(dev: &Server, base: &str, lazy: &[&str], client: &str) -> String {
+    format!(
+        "{base}/@oj-start/hmr/patch.js?{}",
+        pull_query(&entry_graph(dev, base), lazy, client)
+    )
+}
+
+/// A page's pull for `lazy`, as a page that ran the entry alone makes it.
+pub fn pull(dev: &Server, lazy: &[&str]) -> (u16, String) {
+    dev.request("GET", &pull_url(dev, "", lazy, "test"), &[])
+}

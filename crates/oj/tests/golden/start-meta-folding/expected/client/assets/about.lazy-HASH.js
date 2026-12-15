@@ -1,8 +1,7 @@
-import { n as __toESM } from "./rolldown-runtime-HASH.js";
-import { f as require_jsx_runtime, h as require_react, r as createLazyFileRoute, t as __vitePreload } from "./preload-helper-HASH.js";
+import { a as require_jsx_runtime, n as __vitePreload, o as require_react, r as createLazyFileRoute, s as __toESM } from "./index-HASH.js";
 // src/lib/heavy-loader.ts
 var import_react = /* @__PURE__ */ __toESM(require_react(), 1);
-var loadHeavy = () => __vitePreload(() => import("./heavy-HASH.js"), []);
+var loadHeavy = (0, () => __vitePreload(() => import("./heavy-HASH.js"), []));
 // src/routes/about.lazy.tsx
 var import_jsx_runtime = require_jsx_runtime();
 var Route = createLazyFileRoute("/about")({ component: About });

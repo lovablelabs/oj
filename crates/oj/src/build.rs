@@ -370,7 +370,7 @@ fn ro_output_minify(
                 merged.insert("codegen".into(), base.remove_whitespace.into());
             }
             merged.extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
-            RawMinifyOptions::Object(minify_object(&merged))
+            RawMinifyOptions::Object(Box::new(minify_object(&merged)))
         }
         Some(_) => resolved,
     }
@@ -411,6 +411,7 @@ fn minify_object(
     let mangle = match o.get("mangle") {
         Some(Value::Bool(false)) => None,
         Some(Value::Object(m)) => Some(rolldown_common::RawMangleOptions {
+            debug: None,
             top_level: m.get("toplevel").and_then(Value::as_bool),
             keep_names: m.get("keepNames").map(|k| {
                 let (function, class) = keep_names_of(k);
@@ -477,6 +478,7 @@ fn minify_object(
     };
     let codegen = o.get("codegen");
     rolldown_common::RawMinifyOptionsDetailed {
+        legal_comments: None,
         mangle,
         mangle_properties: None,
         compress,
@@ -3939,6 +3941,7 @@ impl OjCssPlugin {
                     continue;
                 }
                 bundle.push(Output::Asset(Arc::new(rolldown_common::OutputAsset {
+                    immutable: false,
                     names: vec![],
                     original_file_names: vec![],
                     filename: name.as_str().into(),
@@ -4241,6 +4244,7 @@ impl Plugin for OjCssPlugin {
     /// bundle.
     fn generate_bundle_meta(&self) -> Option<rolldown_plugin::PluginHookMeta> {
         Some(rolldown_plugin::PluginHookMeta {
+            cache: None,
             order: Some(rolldown_plugin::PluginOrder::Pre),
         })
     }
@@ -4608,6 +4612,7 @@ impl Plugin for OjCssPlugin {
                 // Vite's polyfill module comes with an empty map: a chunk's
                 // map names the app's code, not the polyfill's.
                 return Ok(Some(rolldown_plugin::HookLoadOutput {
+                    declared_module_size: None,
                     code: arcstr::ArcStr::from(vite_preload::MODULEPRELOAD_POLYFILL_JS),
                     module_type: Some(rolldown_common::ModuleType::Js),
                     map: vite_asset_map(),
@@ -5241,6 +5246,7 @@ impl Plugin for OjCssPlugin {
             let side_effects =
                 (!is_module).then_some(rolldown_common::side_effects::HookSideEffects::NoTreeshake);
             Ok(Some(rolldown_plugin::HookLoadOutput {
+                declared_module_size: None,
                 code: arcstr::ArcStr::from(js),
                 module_type: Some(rolldown_common::ModuleType::Js),
                 side_effects,
@@ -5441,6 +5447,8 @@ impl Plugin for LegacyCjsInteropPlugin {
             })
         });
         Ok(Some(HookResolveIdOutput {
+            module_options_receipt: None,
+            js_meta: None,
             id: resolved.id.as_arc_str().clone(),
             external: Some(resolved.external),
             normalize_external_id: resolved.normalize_external_id,
@@ -7529,6 +7537,7 @@ fn added_bundle_assets(
                 bytes => bytes,
             };
             Some(Output::Asset(Arc::new(OutputAsset {
+                immutable: false,
                 names: strings(entry.get("names")),
                 original_file_names: strings(entry.get("originalFileNames")),
                 filename: key.as_str().into(),
@@ -12253,13 +12262,14 @@ async fn build_library(
                 // rolldown's minifier on top would minify twice.
                 RawMinifyOptions::Bool(false)
             } else if minify && matches!(fmt.as_str(), "es" | "esm") {
-                RawMinifyOptions::Object(rolldown_common::RawMinifyOptionsDetailed {
+                RawMinifyOptions::Object(Box::new(rolldown_common::RawMinifyOptionsDetailed {
                     mangle: Some(rolldown_common::RawMangleOptions::default()),
                     mangle_properties: None,
                     compress: Some(rolldown_common::RawCompressOptions::default()),
                     remove_whitespace: false,
                     ascii_only: false,
-                })
+                    legal_comments: None,
+                }))
             } else {
                 rolldown_minify(minify)
             };
@@ -14686,12 +14696,14 @@ mod tests {
         use rolldown_common::{Output, OutputAsset, StrOrBytes};
         let bundle = vec![
             Output::Asset(Arc::new(OutputAsset {
+                immutable: false,
                 names: vec!["note".into()],
                 original_file_names: vec![],
                 filename: "assets/note.txt".into(),
                 source: StrOrBytes::Str("hello".into()),
             })),
             Output::Asset(Arc::new(OutputAsset {
+                immutable: false,
                 names: vec![],
                 original_file_names: vec![],
                 filename: "assets/pic.png".into(),
@@ -16439,6 +16451,7 @@ mod tests {
     #[test]
     fn chunk_sheets_list_what_the_hooks_left_then_the_inherited_sheets() {
         let chunk = rolldown_common::OutputChunk {
+            immutable: false,
             name: "about".into(),
             is_entry: false,
             is_dynamic_entry: true,
@@ -16636,6 +16649,7 @@ mod tests {
         use rolldown_common::{Output, OutputAsset, StrOrBytes};
         let bytes = vec![0u8, 0x9f, 1, 0x80];
         let mut bundle = vec![Output::Asset(Arc::new(OutputAsset {
+            immutable: false,
             names: vec!["mul.wasm".into()],
             original_file_names: vec!["src/mul.wasm".into()],
             filename: "assets/mul-abc12345.wasm".into(),
@@ -17227,13 +17241,14 @@ mod tests {
         }
         // Over the ES library's object it merges key by key: the library's
         // `codegen: false` stays when the user's object says nothing of it.
-        let lib = RawMinifyOptions::Object(rolldown_common::RawMinifyOptionsDetailed {
+        let lib = RawMinifyOptions::Object(Box::new(rolldown_common::RawMinifyOptionsDetailed {
             mangle: Some(Default::default()),
             mangle_properties: None,
             compress: Some(Default::default()),
             remove_whitespace: false,
             ascii_only: false,
-        });
+            legal_comments: None,
+        }));
         match ro_output_minify(ov.minify.as_ref(), lib) {
             RawMinifyOptions::Object(detailed) => {
                 assert!(detailed.mangle.is_none());

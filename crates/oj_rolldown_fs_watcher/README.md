@@ -1,8 +1,8 @@
 # oj_rolldown_fs_watcher
 
 Fork of [rolldown_fs_watcher](https://crates.io/crates/rolldown_fs_watcher)
-**1.3.2** (source: [rolldown/rolldown](https://github.com/rolldown/rolldown)
-`67e2203c`, `crates/rolldown_fs_watcher`), maintained for
+**1.5.0** (source: [rolldown/rolldown](https://github.com/rolldown/rolldown)
+`8f03933d`, `crates/rolldown_fs_watcher`), maintained for
 [oj](https://github.com/lovablelabs/oj). Its sources under `src/` are
 verbatim upstream; the one change is in `Cargo.toml`: the event debouncer is
 [`oj_notify_debouncer_full`](../oj_notify_debouncer_full), oj's fork of

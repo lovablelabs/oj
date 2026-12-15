@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, Declaration, Expression, ImportDeclarationSpecifier, ImportOrExportKind,
-    ModuleExportName, PropertyKey, PropertyKind, Statement, VariableDeclaration,
+    ModuleExportName, PropertyKey, Statement, VariableDeclaration,
 };
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType, Span};
@@ -344,14 +344,14 @@ pub fn transform(
                 };
                 // Babel's `isObjectProperty`: a method or an accessor is an
                 // ObjectMethod, not a prop.
-                if prop.computed || prop.method || prop.kind != PropertyKind::Init {
+                if prop.key.is_computed() {
                     continue;
                 }
                 match &prop.key {
                     PropertyKey::StaticIdentifier(id) => {
                         set.insert(id.name.to_string());
                     }
-                    PropertyKey::StringLiteral(s) => {
+                    PropertyKey::StaticStringLiteral(s) => {
                         set.insert(js_str(s.value));
                     }
                     _ => {}

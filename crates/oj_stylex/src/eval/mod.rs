@@ -17,7 +17,7 @@ use std::sync::Arc;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BinaryExpression, CallExpression, ChainElement, Expression,
     IdentifierReference, LogicalExpression, ObjectExpression, ObjectPropertyKind, PropertyKey,
-    PropertyKind, TemplateLiteral, UnaryExpression,
+    TemplateLiteral, UnaryExpression,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
@@ -1241,11 +1241,11 @@ impl<'a, 'env> Evaluator<'a, 'env> {
                     let value = value_or_return!(self, &spread.argument);
                     spread_into(&mut obj, &value);
                 }
+                ObjectPropertyKind::MethodProperty(method) => {
+                    return self.deopt(method.span, errs::OBJECT_METHOD);
+                }
                 ObjectPropertyKind::ObjectProperty(prop) => {
-                    if prop.method || prop.kind != PropertyKind::Init {
-                        return self.deopt(prop.span, errs::OBJECT_METHOD);
-                    }
-                    let key = if prop.computed {
+                    let key = if prop.key.is_computed() {
                         let value = value_or_return!(
                             self,
                             prop.key
@@ -1736,15 +1736,11 @@ pub fn evaluate_stylex_create_arg<'a>(
     let mut fns: Vec<(String, DynamicFn)> = Vec::new();
     for property in &object.properties {
         let prop = match property {
-            ObjectPropertyKind::ObjectProperty(prop)
-                if !prop.method && prop.kind == PropertyKind::Init =>
-            {
-                prop
-            }
+            ObjectPropertyKind::ObjectProperty(prop) => prop,
             // parity: non-plain properties re-evaluate the whole argument.
             _ => return reevaluate_create_object(evaluator, object),
         };
-        let key = if prop.computed {
+        let key = if prop.key.is_computed() {
             let key_expr = prop
                 .key
                 .as_expression()
@@ -1863,7 +1859,7 @@ fn literal_object(object: &ObjectExpression<'_>, depth: u32) -> Option<JsObjectM
         let ObjectPropertyKind::ObjectProperty(prop) = property else {
             return None;
         };
-        if prop.method || prop.computed || prop.kind != PropertyKind::Init {
+        if prop.key.is_computed() {
             return None;
         }
         let value = match &prop.value {
@@ -1921,11 +1917,9 @@ fn evaluate_partial_object<'a>(
                     EvalOutcome::NonStatic(_) => return Ok(None),
                 }
             }
+            ObjectPropertyKind::MethodProperty(_) => return Ok(None),
             ObjectPropertyKind::ObjectProperty(prop) => {
-                if prop.method || prop.kind != PropertyKind::Init {
-                    return Ok(None);
-                }
-                let mut key = if prop.computed {
+                let mut key = if prop.key.is_computed() {
                     let key_expr = prop
                         .key
                         .as_expression()
@@ -2053,8 +2047,12 @@ fn collect_member_chain<'a, 'b>(
 fn static_property_key(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_owned()),
-        PropertyKey::StringLiteral(lit) => Some(crate::jsrt::lit_text(lit.value).into_owned()),
-        PropertyKey::NumericLiteral(lit) => Some(js_number_to_string(lit.value)),
+        PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) => {
+            Some(crate::jsrt::lit_text(lit.value).into_owned())
+        }
+        PropertyKey::StaticNumericLiteral(lit) | PropertyKey::NumericLiteral(lit) => {
+            Some(js_number_to_string(lit.value))
+        }
         _ => None,
     }
 }

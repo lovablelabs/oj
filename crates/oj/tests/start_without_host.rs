@@ -760,14 +760,10 @@ fn served_client_bundle(dev: &Server) -> String {
                 queue.push(code);
             }
         }
-        for proxy in lazy_proxies(&code) {
-            if seen.insert(proxy.clone()) {
-                let path = format!(
-                    "/@oj-start/hmr/lazy?id={}&clientId=test",
-                    percent_encode(&proxy)
-                );
-                let (status, code) = dev.request("GET", &path, &[]);
-                assert_eq!(status, 200, "the module behind {proxy}\n{}", dev.output());
+        for id in lazy_ids(&code) {
+            if seen.insert(id.clone()) {
+                let (status, code) = start_app::pull(dev, &[&id]);
+                assert_eq!(status, 200, "the module behind {id}\n{}", dev.output());
                 text.push_str(&code);
                 queue.push(code);
             }
@@ -776,27 +772,15 @@ fn served_client_bundle(dev: &Server) -> String {
     text
 }
 
-/// The proxy ids of the `import()`s in `code`, as a hot bundle renders them:
-/// `requestLazy("<module>", "<proxy id>")`.
-fn lazy_proxies(code: &str) -> Vec<String> {
+/// The ids of the `import()`s in `code`, as a hot bundle renders them:
+/// `requestLazy("<module>")`, the module a page then pulls.
+fn lazy_ids(code: &str) -> Vec<String> {
     code.split("requestLazy(")
         .skip(1)
         .filter_map(|call| {
             let args = call.split_once(')')?.0;
-            let (_, proxy) = args.split_once(", ")?;
-            let end = proxy.rfind('"')?;
-            serde_json::from_str::<String>(&proxy[..=end]).ok()
-        })
-        .collect()
-}
-
-fn percent_encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
+            let id = args.split(',').next()?.trim();
+            serde_json::from_str::<String>(id).ok()
         })
         .collect()
 }

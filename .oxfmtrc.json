@@ -4,6 +4,7 @@
   "ignorePatterns": [
     "reference/**",
     "crates/oj_server/src/assets/start/glob-libs.mjs",
+    "crates/oj_server/src/assets/start/rolldown-dev-runtime.js",
     "crates/oj_deno_*/**",
     "crates/typecheck/oj_tsrs_*/**",
     "e2e/fixtures/**",

@@ -28,6 +28,9 @@ use std::time::Duration;
 use browser::Page;
 use start_app::{app, Server, WAIT};
 
+/// The lazy route's component, as the entry asks for it.
+const ABOUT_COMPONENT: &str = "src/routes/about.tsx?tsr-split=component";
+
 const GATE: &[(&str, &str)] = &[("OJ_HMR_GATE", "1"), ("OJ_HMR_FULL_RELOAD", "false")];
 const EVENT: &str = "src/lib/event.ts";
 const ABOUT: &str = "src/routes/about.tsx";
@@ -481,7 +484,7 @@ async fn a_lazy_route_no_update_changed_loads_in_place() {
     // rendered the page.
     assert!(
         page.eval::<bool>(
-            "performance.getEntriesByType('resource').some((e) => e.name.includes('/@oj-start/hmr/lazy') && /[?&]g=[0-9a-f]+-\\d+/.test(e.name))"
+            "performance.getEntriesByType('resource').some((e) => e.name.includes('/@oj-start/hmr/patch.js') && /[?&]oj_s=[0-9a-f]+-\\d+/.test(e.name))"
         )
         .await,
         "no request for a module carried the document's stamp: {:?}",
@@ -764,21 +767,6 @@ async fn a_lazy_route_changed_in_a_held_change_waits_for_the_flush() {
     page.close().await;
 }
 
-/// Notes, in the page, each url its runtime imports while a change is held
-/// (the kept chunk it takes, the module it asks for again).
-async fn watch_held_imports(page: &Page) {
-    page.eval::<bool>(
-        "(() => { const rt = globalThis.__rolldown_runtime__; const real = rt.ojImport.bind(rt); \
-         globalThis.__heldImports = []; \
-         rt.ojImport = (url) => { globalThis.__heldImports.push(url); return real(url); }; return true; })()",
-    )
-    .await;
-}
-
-/// Whether the page's runtime imported a url holding `part` during a hold.
-const HELD_IMPORT: &str =
-    "(part) => (globalThis.__heldImports ?? []).some((url) => url.includes(part))";
-
 /// A held change edits only a module the page already runs (the home route
 /// shows it). The lazy route, which reads that module and is not part of
 /// the change, loads during the hold without waiting for the flush, against
@@ -799,7 +787,6 @@ async fn a_lazy_route_reading_a_held_module_the_page_runs_loads_during_the_hold(
     let dev = Server::oj_dev_with(&root, GATE);
     let page = open_home(&dev).await;
 
-    watch_held_imports(&page).await;
     let before = taken_in(&dev);
     held(
         &dev,
@@ -818,15 +805,6 @@ async fn a_lazy_route_reading_a_held_module_the_page_runs_loads_during_the_hold(
         page.eval::<String>(SHOWN).await,
         page.errors(),
         dev.output()
-    );
-    // Through the chunk kept for this page, not by waiting.
-    assert!(
-        page.eval::<bool>(&format!(
-            "({HELD_IMPORT})('lazy_held_') && !({HELD_IMPORT})('held=1')"
-        ))
-        .await,
-        "the page did not take the kept chunk: {:?}",
-        page.eval::<Vec<String>>("globalThis.__heldImports").await
     );
 
     flush(&dev);
@@ -853,15 +831,10 @@ async fn a_module_only_a_held_change_edits_is_not_imported_before_the_flush() {
     let dev = Server::oj_dev_with(&root, GATE);
     let page = open_home(&dev).await;
 
-    watch_held_imports(&page).await;
     let before = taken_in(&dev);
     held(&dev, &root, &[(NOTE, "export const note = \"note v2\";\n")]).await;
     took_in(&dev, before).await;
     load_note(&page).await;
-    assert!(
-        page.poll(&format!("({HELD_IMPORT})('held=1')"), WAIT).await,
-        "the page did not ask to wait for the flush"
-    );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline {
         assert_eq!(
@@ -897,7 +870,6 @@ async fn an_import_waiting_for_a_flush_that_reloads_is_current_after_it() {
     let page = open_home(&dev).await;
 
     let extra = "src/routes/extra.tsx";
-    watch_held_imports(&page).await;
     let before = taken_in(&dev);
     held(
         &dev,
@@ -913,10 +885,6 @@ async fn an_import_waiting_for_a_flush_that_reloads_is_current_after_it() {
     .await;
     took_in(&dev, before).await;
     load_note(&page).await;
-    assert!(
-        page.poll(&format!("({HELD_IMPORT})('held=1')"), WAIT).await,
-        "the page did not ask to wait for the flush"
-    );
     assert_eq!(page.eval::<String>(NOTE_SHOWN).await, "none");
 
     flush(&dev);
@@ -964,8 +932,6 @@ function AboutPage() {
     notes(&runs, &dev, "note v1").await;
     let lacks = open_home(&dev).await;
 
-    watch_held_imports(&runs).await;
-    watch_held_imports(&lacks).await;
     let before = taken_in(&dev);
     held(&dev, &root, &[(NOTE, "export const note = \"note v2\";\n")]).await;
     took_in(&dev, before).await;
@@ -977,12 +943,6 @@ function AboutPage() {
         "the tab that runs the module did not load the route during the hold: {:?}\n{}",
         runs.eval::<String>(SHOWN).await,
         dev.output()
-    );
-    assert!(
-        lacks
-            .poll(&format!("({HELD_IMPORT})('held=1')"), WAIT)
-            .await,
-        "the tab that never ran the module did not ask to wait for the flush"
     );
     assert_eq!(
         lacks.eval::<String>(SHOWN).await,
@@ -1170,7 +1130,11 @@ async fn an_import_with_an_attribute_is_answered_as_the_file_is_now() {
     write(&root, "src/lib/data.json", "{ \"note\": \"data v1\" }\n");
     let dev = Server::oj_dev(&root);
     // The entry asks for it by id, like an `import()` with no attribute.
-    assert!(proxy_of(&dev, "src/lib/data.json").ends_with("data.json?rolldown-lazy=1"));
+    let (_, entry) = dev.request("GET", "/@oj-start/client-entry.js", &[]);
+    assert!(
+        entry.contains("requestLazy(\"src/lib/data.json\""),
+        "the entry asks for no src/lib/data.json"
+    );
     let page = open_home(&dev).await;
 
     let before = hot_updates(&dev);
@@ -1204,7 +1168,7 @@ async fn an_open_page_goes_to_a_lazy_route_hot_updated_since_as_it_is_now() {
     // the entry asks the dev server for by id.
     let (_, entry) = dev.request("GET", "/@oj-start/client-entry.js", &[]);
     assert!(
-        entry.contains("about.tsx?tsr-split=component?rolldown-lazy=1"),
+        entry.contains("requestLazy(\"src/routes/about.tsx?tsr-split=component\""),
         "the route's split-off component is not behind a lazy boundary"
     );
 
@@ -1257,10 +1221,7 @@ async fn an_import_that_failed_to_compile_is_asked_for_again() {
     // The import of the broken module rejects at once with the module's
     // own error, as a request for a module that does not transform does
     // under Vite.
-    let proxy = proxy_of(&dev, "src/lib/note.ts");
-    let outcome = format!(
-        "Promise.race([globalThis.__rolldown_runtime__.requestLazy('src/lib/note.ts', {proxy:?}).then(() => 'resolved', (e) => 'rejected: ' + e.message), new Promise((r) => setTimeout(r, 8000, 'pending'))])"
-    );
+    let outcome = "Promise.race([globalThis.__rolldown_runtime__.requestLazy('src/lib/note.ts').then(() => 'resolved', (e) => 'rejected: ' + e.message), new Promise((r) => setTimeout(r, 8000, 'pending'))])".to_string();
     let rejected = |outcome: &str| outcome.starts_with("rejected: ") && outcome.contains("note.ts");
     let first = page.eval::<String>(&outcome).await;
     assert!(
@@ -1269,7 +1230,11 @@ async fn an_import_that_failed_to_compile_is_asked_for_again() {
     );
     // The answer is a module and nothing else: as a classic script (a
     // `<script>` on a page of another origin) it does not parse.
-    let (status, body) = dev.request("GET", &lazy_url(&proxy, "no-socket"), &[]);
+    let (status, body) = dev.request(
+        "GET",
+        &start_app::pull_url(&dev, "", &[NOTE], "no-socket"),
+        &[],
+    );
     assert!(
         status == 200 && body.contains("showBuildError") && body.trim_end().ends_with("export {};"),
         "{status} {body}"
@@ -1289,7 +1254,7 @@ async fn an_import_that_failed_to_compile_is_asked_for_again() {
     assert!(page.errors().is_empty(), "page errors: {:?}", page.errors());
     // Waiting: the request for the route's module is not answered, and
     // the route has neither rendered nor failed.
-    let state = "JSON.stringify([performance.getEntriesByType('resource').filter((e) => e.name.includes('/@oj-start/hmr/lazy') && decodeURIComponent(e.name).includes('about.tsx')).map((e) => e.responseEnd > 0), document.querySelector('#about') === null])";
+    let state = "JSON.stringify([performance.getEntriesByType('resource').filter((e) => e.name.includes('/@oj-start/hmr/patch.js') && decodeURIComponent(e.name).includes('about.tsx')).map((e) => e.responseEnd > 0), document.querySelector('#about') === null])";
     let waiting = page.eval::<String>(state).await;
     assert!(
         waiting == "[[],true]",
@@ -1350,7 +1315,7 @@ async fn a_fix_saved_while_imports_wait_on_a_broken_build_reaches_the_page() {
     write(&root, INDEX, INDEX_READS);
     let dev = Server::oj_dev(&root);
     let page = open_home(&dev).await;
-    let proxy = proxy_of(&dev, "src/lib/note.ts");
+    let waiting_url = start_app::pull_url(&dev, "", &[NOTE], "waiting");
     let port = dev.port;
 
     for round in 0..4 {
@@ -1369,15 +1334,12 @@ async fn a_fix_saved_while_imports_wait_on_a_broken_build_reaches_the_page() {
         // own: each waits, asking the bundler again and again.
         let waiting: Vec<_> = (0..24)
             .map(|n| {
-                let proxy = proxy.clone();
+                let url = waiting_url.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(n * 6));
                     let _ = std::process::Command::new("curl")
                         .args(["-s", "-o", "/dev/null", "-m", "20"])
-                        .arg(format!(
-                            "http://127.0.0.1:{port}{}",
-                            lazy_url(&proxy, &format!("waiting-{round}-{n}"))
-                        ))
+                        .arg(format!("http://127.0.0.1:{port}{url}"))
                         .status();
                 })
             })
@@ -1460,7 +1422,7 @@ async fn an_import_is_asked_for_under_the_dev_base() {
     notes(&page, &dev, "note v2").await;
     assert!(
         page.eval::<bool>(
-            "performance.getEntriesByType('resource').some((e) => new URL(e.name).pathname === '/app/@oj-start/hmr/lazy')"
+            "performance.getEntriesByType('resource').some((e) => new URL(e.name).pathname === '/app/@oj-start/hmr/patch.js')"
         )
         .await,
         "the module was not asked for under the base"
@@ -1607,48 +1569,6 @@ async fn a_module_imported_on_a_restored_boot_and_then_edited_is_current() {
     page.close().await;
 }
 
-/// The proxy id the entry asks the dev server for, for the module whose id
-/// ends in `module`.
-fn proxy_of(dev: &Server, module: &str) -> String {
-    let (_, entry) = dev.request("GET", "/@oj-start/client-entry.js", &[]);
-    let end = entry
-        .find(&format!("{module}?rolldown-lazy=1\""))
-        .unwrap_or_else(|| panic!("the entry asks for no {module}"))
-        + module.len()
-        + "?rolldown-lazy=1".len();
-    let start = entry[..end].rfind('"').unwrap() + 1;
-    entry[start..end].to_string()
-}
-
-/// The running engine's tag, as the client entry's first import names it:
-/// the start of the runtime id of every page of that bundle.
-fn engine_tag(dev: &Server) -> String {
-    let (_, entry) = dev.request("GET", "/@oj-start/client-entry.js", &[]);
-    let after = entry
-        .split_once("/@oj-start/engine.js?t=")
-        .expect("the client entry imports its engine's tag")
-        .1;
-    after.chars().take_while(char::is_ascii_hexdigit).collect()
-}
-
-fn encoded(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
-fn lazy_url(proxy: &str, client: &str) -> String {
-    format!(
-        "/@oj-start/hmr/lazy?id={}&clientId={client}",
-        encoded(proxy)
-    )
-}
-
 /// An `import()` of something that does not resolve fails the bundle as an
 /// unresolved import that names it and its importer, in the first build and
 /// in an edit, as Vite reports `Failed to resolve import "x" from "file"`.
@@ -1782,11 +1702,12 @@ async fn a_lazy_module_does_not_run_ahead_of_the_update_it_was_compiled_against(
     page.close().await;
 }
 
-/// A request for a module costs the dev server no build, whatever it asks
-/// for, and a page with no socket open is answered with the module alone
-/// (not everything it imports).
+/// A pull costs the dev server no build, whatever it asks for, and a page
+/// is answered with what it says it lacks (not everything the route
+/// imports). A query the page could not have made (a number the rows never
+/// gave, another engine's epoch) is a reload, never a file read.
 #[test]
-fn a_request_for_a_module_starts_no_build_and_answers_a_page_with_no_socket() {
+fn a_pull_starts_no_build_and_carries_what_the_page_lacks() {
     let Some(app) = lazy_app(
         "lazy-import-request",
         "export const EVENTS = [\"a\", \"b\"];\n",
@@ -1794,62 +1715,125 @@ fn a_request_for_a_module_starts_no_build_and_answers_a_page_with_no_socket() {
         return;
     };
     // The module imports a package the entry holds too: an answer for a
-    // page the bundler did not know would carry the package as well.
+    // page that ran nothing of the entry carries the package as well.
     write(
         &app.0,
         NOTE,
         "import { version } from \"react\";\nexport const note = \"note v1 \" + version;\n",
     );
     let dev = Server::oj_dev(&app.0);
-    let proxy = proxy_of(&dev, "src/lib/note.ts");
     let builds = |dev: &Server| dev.output().matches("client bundling").count();
     let built = builds(&dev);
+    let graph = start_app::entry_graph(&dev, "");
+    let patch = |query: &str| format!("/@oj-start/hmr/patch.js?{query}");
 
-    // A page of the engine's bundle: its runtime id starts with the
-    // engine's tag.
-    let page = format!("{}.no-socket", engine_tag(&dev));
-    let (status, body) = dev.request("GET", &lazy_url(&proxy, &page), &[]);
+    // A page that ran the entry: what the entry holds is left out.
+    let ran = start_app::pull_query(&graph, &[NOTE], "ran-entry");
+    let (status, body) = dev.request("GET", &patch(&ran), &[]);
     assert_eq!(status, 200, "{body}");
-    let (status, _) = dev.request("POST", &lazy_url(&proxy, &page), &[]);
+    let (status, _) = dev.request("POST", &patch(&ran), &[]);
     assert_eq!(status, 405, "only a GET is answered");
     assert!(
-        body.contains("note v1") && body.len() < 4096,
+        body.contains("note v1")
+            && body.contains("registerFactory(\"src/lib/note.ts\"")
+            && body.trim_end().ends_with("export {}"),
+        "{body}"
+    );
+    assert!(
+        body.len() < 4096,
         "the module without what the entry already holds: {} bytes",
         body.len()
     );
-    // A page of some other bundle holds nothing the engine knows of: its
-    // answer carries the package too.
-    let (status, whole) = dev.request("GET", &lazy_url(&proxy, "no-socket"), &[]);
+    // A page that ran nothing (an empty `e`) is carried the package too.
+    let bare = format!(
+        "s={}&l={}&n=99&oj_l=src%2Flib%2Fnote.ts&oj_c=bare",
+        graph.epoch,
+        start_app::num_set(&[graph.nums[NOTE]])
+    );
+    let (status, whole) = dev.request("GET", &patch(&bare), &[]);
     assert!(
         status == 200 && whole.contains("note v1") && whole.len() > body.len(),
         "{status}: {} bytes against {}",
         whole.len(),
         body.len()
     );
-
-    // Only the id of an `import()`'s boundary is answered: not the module
-    // behind it under its own id, nor any other module of the bundle.
-    let module = proxy
-        .strip_suffix("?rolldown-lazy=1")
-        .expect("a proxy id")
-        .to_string();
-    for id in [
-        "/etc/passwd?rolldown-lazy=1",
-        "garbage",
-        &format!("{proxy}x"),
-        &module,
-    ] {
-        let (status, body) = dev.request("GET", &lazy_url(id, "no-socket"), &[]);
-        assert_eq!(status, 404, "{id}: {body}");
-    }
+    // A query the page could not have made.
+    let unknown = format!(
+        "s={}&l={}&n=1&oj_c=x",
+        graph.epoch,
+        start_app::num_set(&[100_000])
+    );
+    let (status, body) = dev.request("GET", &patch(&unknown), &[]);
+    assert!(
+        status == 200 && body.contains("reloadNeeded(") && !body.contains("note v1"),
+        "{status} {body}"
+    );
+    let other_engine = format!("s={}&n=1&oj_c=x", graph.epoch.wrapping_add(1));
+    let (status, body) = dev.request("GET", &patch(&other_engine), &[]);
+    assert!(
+        status == 200 && body.contains("reloadNeeded("),
+        "{status} {body}"
+    );
+    let (status, _) = dev.request("GET", "/@oj-start/hmr/patch.js", &[]);
+    assert_eq!(status, 400, "a pull is a query");
     // A page another run of the dev server rendered says so in its
     // request, socket or not, and is told to reload.
-    let other_run = format!("{}&g=1-0", lazy_url(&proxy, "old-tab"));
+    let other_run = patch(&format!("{ran}&oj_s=1-0"));
     let (status, body) = dev.request("GET", &other_run, &[]);
     assert!(
         status == 200 && body.contains("reloadBehind") && !body.contains("note v1"),
         "{status} {body}"
     );
+
+    // A query too long for a request line is posted first; its token works
+    // once, and only with the type a page's runtime posts.
+    let have = dev.url("/@oj-start/hmr/have");
+    let post = |args: &[&str]| {
+        let out = std::process::Command::new("curl")
+            .args(["-s", "-o", "-", "-w", "\n%{http_code}"])
+            .args(args)
+            .arg(&have)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (body, status) = text.rsplit_once('\n').unwrap();
+        (status.parse::<u16>().unwrap(), body.to_string())
+    };
+    let (status, token) = post(&[
+        "-X",
+        "POST",
+        "-H",
+        "content-type: application/x-rolldown-hmr-have",
+        "--data-binary",
+        &ran,
+    ]);
+    assert!(
+        status == 200 && token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{status} {token}"
+    );
+    let (status, by_token) = dev.request("GET", &patch(&format!("t={token}&n=7")), &[]);
+    assert!(
+        status == 200 && by_token.contains("note v1"),
+        "{status} {by_token}"
+    );
+    let (status, again) = dev.request("GET", &patch(&format!("t={token}&n=8")), &[]);
+    assert!(
+        status == 200 && again.contains("reloadNeeded(") && again.contains("unknown or expired"),
+        "a token works once: {status} {again}"
+    );
+    let (status, _) = post(&["-X", "POST", "--data-binary", &ran]);
+    assert_eq!(status, 415, "a post of another type");
+    let (status, _) = dev.request("GET", "/@oj-start/hmr/have", &[]);
+    assert_eq!(status, 405);
+    let (status, _) = post(&[
+        "-X",
+        "POST",
+        "-H",
+        "content-type: application/x-rolldown-hmr-have",
+        "-H",
+        "content-length: 2000000",
+    ]);
+    assert_eq!(status, 413, "a body past the limit");
     assert_eq!(
         builds(&dev),
         built,
@@ -1858,20 +1842,28 @@ fn a_request_for_a_module_starts_no_build_and_answers_a_page_with_no_socket() {
     );
     drop(dev);
 
-    // The same on a boot restored from the cache, which runs no bundler.
+    // The same on a boot restored from the cache, which runs no bundler: a
+    // lazy root is answered by its id, from the restored chunks.
     let dev = restored(&app.0);
-    let (status, body) = dev.request("GET", &lazy_url(&proxy, "no-socket"), &[]);
+    let (status, body) = start_app::pull(&dev, &[NOTE]);
     assert!(
         status == 200 && body.starts_with("import \"../"),
         "{status} {body}"
     );
-    let (status, body) = dev.request("GET", &other_run, &[]);
+    let (status, body) = dev.request(
+        "GET",
+        &format!(
+            "{}&oj_s=1-0",
+            start_app::pull_url(&dev, "", &[NOTE], "old-tab")
+        ),
+        &[],
+    );
     assert!(
         status == 200 && body.contains("reloadBehind") && !body.contains("import \"../"),
         "{status} {body}"
     );
-    for id in ["/etc/passwd?rolldown-lazy=1", "garbage"] {
-        let (status, body) = dev.request("GET", &lazy_url(id, "no-socket"), &[]);
+    for id in ["/etc/passwd", "garbage"] {
+        let (status, body) = start_app::pull(&dev, &[id]);
         assert_eq!(status, 404, "{id}: {body}");
     }
     assert_eq!(
@@ -1903,43 +1895,6 @@ async fn a_restored_boot_imports_a_module_with_no_code() {
     // `m.note` is undefined: the span is empty, and no import failed.
     notes(&page, &dev, "").await;
     assert!(page.errors().is_empty(), "page errors: {:?}", page.errors());
-    kept(&page, &dev).await;
-    page.close().await;
-}
-
-/// An `import()` the dev server cannot answer (no such module) rejects, and
-/// the page stays: it is not taken for a chunk gone from the server, which
-/// reloads the page.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_import_the_server_does_not_answer_rejects_without_a_reload() {
-    let Some(app) = lazy_app("lazy-import-rejects", "export const EVENTS = [\"a\"];\n") else {
-        return;
-    };
-    if browser::skip() {
-        return;
-    }
-    let dev = Server::oj_dev(&app.0);
-    let page = open_home(&dev).await;
-    // Left uncaught, as an app's own `import()` may be; its outcome is
-    // kept on the side.
-    page.eval::<bool>(
-        "(() => { const asked = globalThis.__rolldown_runtime__.requestLazy('src/nope.ts', '/nope.ts?rolldown-lazy=1'); \
-         asked.then(() => (window.__nope = 'resolved'), (e) => (window.__nope = 'rejected: ' + e.message)); return true; })()",
-    )
-    .await;
-    assert!(
-        page.poll(
-            "performance.getEntriesByType('resource').some((e) => e.name.includes('/@oj-start/hmr/lazy') && e.name.includes('nope'))",
-            WAIT
-        )
-        .await
-    );
-    assert!(
-        page.poll("String(window.__nope).startsWith('rejected: ')", WAIT)
-            .await,
-        "the import did not reject: {:?}",
-        page.eval::<String>("String(window.__nope)").await
-    );
     kept(&page, &dev).await;
     page.close().await;
 }
@@ -1998,10 +1953,10 @@ export const note = "{tag}|" + inner.inner + "|" + (cjs.default ?? cjs).badge("c
     notes_once_current(&page, &dev, "n1|inner v2|[CJS]|member v2|json v2").await;
 
     // Edits while other pages' requests keep the bundler compiling.
-    let proxy = proxy_of(&dev, "src/routes/about.tsx?tsr-split=component");
+    let pull = start_app::pull_url(&dev, "", &[ABOUT_COMPONENT], "other");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let asking = {
-        let (stop, url) = (stop.clone(), dev.url(""));
+        let (stop, url, pull) = (stop.clone(), dev.url(""), pull.clone());
         let port = url
             .rsplit(':')
             .next()
@@ -2009,15 +1964,10 @@ export const note = "{tag}|" + inner.inner + "|" + (cjs.default ?? cjs).badge("c
             .trim_end_matches('/')
             .to_string();
         std::thread::spawn(move || {
-            let mut n = 0;
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                n += 1;
                 let _ = std::process::Command::new("curl")
                     .args(["-s", "-o", "/dev/null", "-m", "5"])
-                    .arg(format!(
-                        "http://127.0.0.1:{port}{}",
-                        lazy_url(&proxy, &format!("other-{n}"))
-                    ))
+                    .arg(format!("http://127.0.0.1:{port}{pull}"))
                     .status();
             }
         })
@@ -2213,7 +2163,6 @@ async fn two_imports_in_one_hold_under_a_base_are_each_answered_by_the_rule() {
     write(&root, INDEX, INDEX_READS);
     let dev = Server::oj_dev_with(&root, GATE);
     let page = open_at(&dev, "/app/").await;
-    watch_held_imports(&page).await;
 
     let before = taken_in(&dev);
     held(
@@ -2235,12 +2184,6 @@ async fn two_imports_in_one_hold_under_a_base_are_each_answered_by_the_rule() {
         page.eval::<String>(SHOWN).await,
         dev.output()
     );
-    assert!(
-        page.eval::<bool>(&format!("({HELD_IMPORT})('/app/@oj-start/hmr/lazy_held_')"))
-            .await,
-        "the kept chunk was not taken under the base: {:?}",
-        page.eval::<Vec<String>>("globalThis.__heldImports").await
-    );
     flush(&dev);
     assert!(
         page.poll(&format!("{SHOWN} === '3'"), Duration::from_secs(40))
@@ -2248,118 +2191,6 @@ async fn two_imports_in_one_hold_under_a_base_are_each_answered_by_the_rule() {
         "the flush did not update the route: {:?}",
         page.eval::<String>(SHOWN).await
     );
-    kept(&page, &dev).await;
-    page.close().await;
-}
-
-/// A kept chunk the dev server no longer has (taken, or pushed out): the
-/// page asks for the module again, to be answered once nothing is held,
-/// and gets it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_kept_chunk_that_is_gone_is_asked_for_again() {
-    let Some(app) = lazy_app(
-        "lazy-import-held-gone",
-        "export const EVENTS = [\"a\", \"b\"];\n",
-    ) else {
-        return;
-    };
-    if browser::skip() {
-        return;
-    }
-    let dev = Server::oj_dev_with(&app.0, GATE);
-    let page = open_home(&dev).await;
-    let proxy = proxy_of(&dev, "src/lib/note.ts");
-    // Another page's kept chunk, and one that never was.
-    let (status, _) = dev.request(
-        "GET",
-        "/@oj-start/hmr/lazy_held_0.js?clientId=someone-else",
-        &[],
-    );
-    assert_eq!(status, 404);
-    let imported = page
-        .eval::<String>(&format!(
-            "(async () => {{ const rt = globalThis.__rolldown_runtime__; \
-             await rt.ojLazyWhileHeld([], '/@oj-start/hmr/lazy_held_999.js?clientId=' + rt.clientId, {proxy:?}); \
-             return rt.initModule('src/lib/note.ts').note; }})()"
-        ))
-        .await;
-    assert_eq!(imported, "note v1");
-    kept(&page, &dev).await;
-    page.close().await;
-}
-
-/// The flush lands while the page is fetching the chunk kept for it: the
-/// patch the flush released is applied first, and the chunk must leave what
-/// that patch registered alone. A later edit to a module the held one
-/// imports re-runs the held module on the page from its factory: it must be
-/// the patch's, not the one from before the hold.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_flush_during_the_fetch_of_a_kept_chunk_keeps_the_patchs_factories() {
-    let Some(app) = lazy_app(
-        "lazy-import-held-race",
-        "import { BASE } from \"./base\";\nexport const EVENTS = [...BASE, \"b\"];\n",
-    ) else {
-        return;
-    };
-    if browser::skip() {
-        return;
-    }
-    let root = app.0.clone();
-    let base = "src/lib/base.ts";
-    write(&root, base, "export const BASE = [\"a\"];\n");
-    write(&root, INDEX, INDEX_READS);
-    let dev = Server::oj_dev_with(&root, GATE);
-    let page = open_home(&dev).await;
-    // The kept chunk reaches the page two seconds late; the page notes
-    // which update it had applied when the chunk was asked for and when it
-    // was evaluated.
-    page.eval::<bool>(
-        "(() => { const rt = globalThis.__rolldown_runtime__; const real = rt.ojImport.bind(rt); \
-         globalThis.__kept = []; \
-         rt.ojImport = (url) => { if (!url.includes('lazy_held_')) return real(url); \
-           globalThis.__kept.push('asked at update ' + rt.hmr.lastSeq); \
-           return new Promise((r) => setTimeout(r, 2000)).then(() => { \
-             globalThis.__kept.push('fetched at update ' + rt.hmr.lastSeq); return real(url); }); }; \
-         return true; })()",
-    )
-    .await;
-
-    let before = taken_in(&dev);
-    held(
-        &dev,
-        &root,
-        &[(
-            EVENT,
-            "import { BASE } from \"./base\";\nexport const EVENTS = [...BASE, \"b\", \"c\"];\n",
-        )],
-    )
-    .await;
-    took_in(&dev, before).await;
-    go_to_about(&page).await;
-    // The page decided to take the kept chunk; the flush lands during its
-    // fetch.
-    assert!(
-        page.poll("(globalThis.__kept ?? []).length === 1", WAIT)
-            .await,
-        "the page did not ask for the kept chunk"
-    );
-    flush(&dev);
-    shows(&page, &dev, "3").await;
-    // The premise: the flush's patch was applied before the chunk ran.
-    assert_eq!(
-        page.eval::<Vec<String>>("globalThis.__kept").await,
-        ["asked at update 0", "fetched at update 1"],
-        "the flush did not land during the fetch of the kept chunk"
-    );
-
-    // The held module is re-run for an edit of what it imports.
-    change(
-        &dev,
-        &root,
-        &[(base, "export const BASE = [\"a\", \"z\"];\n")],
-    )
-    .await;
-    shows(&page, &dev, "4").await;
     kept(&page, &dev).await;
     page.close().await;
 }
@@ -2378,22 +2209,17 @@ fn a_rebundle_ends_while_pages_keep_importing() {
         return;
     };
     let dev = Server::oj_dev(&app.0);
-    let proxy = proxy_of(&dev, "src/routes/about.tsx?tsr-split=component");
+    let pull = start_app::pull_url(&dev, "", &[ABOUT_COMPONENT], "page");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let port = dev.port;
     let asking: Vec<_> = (0..4)
-        .map(|thread| {
-            let (stop, proxy) = (stop.clone(), proxy.clone());
+        .map(|_| {
+            let (stop, pull) = (stop.clone(), pull.clone());
             std::thread::spawn(move || {
-                let mut n = 0;
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    n += 1;
                     let _ = std::process::Command::new("curl")
                         .args(["-s", "-o", "/dev/null", "-m", "5"])
-                        .arg(format!(
-                            "http://127.0.0.1:{port}{}",
-                            lazy_url(&proxy, &format!("page-{thread}-{n}"))
-                        ))
+                        .arg(format!("http://127.0.0.1:{port}{pull}"))
                         .status();
                 }
             })
@@ -2451,10 +2277,7 @@ async fn an_import_of_the_module_a_failed_build_is_about_rejects_with_its_error(
     let root = app.0.clone();
     let dev = Server::oj_dev(&root);
     let page = open_home(&dev).await;
-    let proxy = proxy_of(&dev, "src/lib/note.ts");
-    let outcome = format!(
-        "Promise.race([globalThis.__rolldown_runtime__.requestLazy('src/lib/note.ts', {proxy:?}).then(() => 'resolved', (e) => 'rejected: ' + e.message), new Promise((r) => setTimeout(r, 8000, 'pending'))])"
-    );
+    let outcome = "Promise.race([globalThis.__rolldown_runtime__.requestLazy('src/lib/note.ts').then(() => 'resolved', (e) => 'rejected: ' + e.message), new Promise((r) => setTimeout(r, 8000, 'pending'))])".to_string();
     let rejected = |outcome: &str| outcome.starts_with("rejected: ") && outcome.contains("note.ts");
 
     write(&root, NOTE, "export const note = \"broken;\n");
@@ -2476,12 +2299,12 @@ async fn an_import_of_the_module_a_failed_build_is_about_rejects_with_its_error(
         "src/lib/unrelated-new-file.ts",
         "export const fresh = 1;\n",
     );
-    let about_proxy = proxy_of(&dev, "src/routes/about.tsx?tsr-split=component");
+    let about = start_app::pull_url(&dev, "", &[ABOUT_COMPONENT], "probe");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let waits = std::process::Command::new("curl")
             .args(["-s", "-o", "/dev/null", "-m", "1"])
-            .arg(dev.url(&lazy_url(&about_proxy, "probe")))
+            .arg(dev.url(&about))
             .status()
             // curl's exit code for a request that timed out.
             .is_ok_and(|status| status.code() == Some(28));
@@ -2549,7 +2372,7 @@ async fn the_imports_of_a_page_reloading_for_another_run_wait_for_the_reload() {
     page.eval::<bool>(
         "(() => {
             sessionStorage.setItem('rejected', '');
-            const ask = (n) => import(`/@oj-start/hmr/lazy?id=x&clientId=old-tab&n=${n}&g=1-0`).catch((e) =>
+            const ask = (n) => import(`/@oj-start/hmr/patch.js?s=1&n=${n}&oj_s=1-0&oj_c=old-tab`).catch((e) =>
                 sessionStorage.setItem('rejected', sessionStorage.getItem('rejected') + `[${n}: ${e.message}]`));
             ask(1);
             ask(2);
@@ -2595,8 +2418,8 @@ async fn a_page_without_a_factory_for_a_module_it_imports_reloads() {
     // An `import()` whose answer leaves the module out.
     const IMPORT: &str = "(() => {
         const runtime = globalThis.__rolldown_runtime__;
-        runtime.loadLazyChunk = async () => {};
-        runtime.requestLazy('src/never.ts', 'never-proxy').then(
+        runtime.pullPatch = async () => {};
+        runtime.requestLazy('src/never.ts').then(
             () => sessionStorage.setItem('settled', 'resolved'),
             (e) => sessionStorage.setItem('settled', e.message),
         );

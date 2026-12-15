@@ -1,24 +1,9 @@
 {
-  "_env-HASH.js": {
-    "file": "assets/env-HASH.js",
-    "name": "env",
-    "imports": [
-      "_rolldown-runtime-HASH.js"
-    ]
-  },
-  "_rolldown-runtime-HASH.js": {
-    "file": "assets/rolldown-runtime-HASH.js",
-    "name": "rolldown-runtime"
-  },
   "src/client.tsx": {
     "file": "assets/index-HASH.js",
     "name": "index",
     "src": "src/client.tsx",
     "isEntry": true,
-    "imports": [
-      "_rolldown-runtime-HASH.js",
-      "_env-HASH.js"
-    ],
     "dynamicImports": [
       "src/routes/index.tsx?tsr-split=component",
       "src/routes/about.tsx?tsr-split=component"
@@ -33,8 +18,7 @@
     "src": "src/routes/about.tsx?tsr-split=component",
     "isDynamicEntry": true,
     "imports": [
-      "src/client.tsx",
-      "_env-HASH.js"
+      "src/client.tsx"
     ]
   },
   "src/routes/index.tsx?tsr-split=component": {
@@ -43,8 +27,6 @@
     "src": "src/routes/index.tsx?tsr-split=component",
     "isDynamicEntry": true,
     "imports": [
-      "_rolldown-runtime-HASH.js",
-      "_env-HASH.js",
       "src/client.tsx"
     ]
   }

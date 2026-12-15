@@ -33,7 +33,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, ArrowFunctionExpression, BinaryOperator, BindingPattern,
     Expression, ImportDeclarationSpecifier, LogicalOperator, ModuleExportName, ObjectExpression,
-    ObjectPropertyKind, PropertyKey, PropertyKind, Statement,
+    ObjectPropertyKind, PropertyKey, Statement,
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
@@ -605,7 +605,7 @@ fn function_config<'a, 'b>(
                 return None;
             }
             for property in &pattern.properties {
-                if property.computed {
+                if property.key.is_computed() {
                     return None;
                 }
                 let PropertyKey::StaticIdentifier(key) = &property.key else {
@@ -694,12 +694,12 @@ pub(super) fn properties<'a, 'b>(
             let ObjectPropertyKind::ObjectProperty(p) = prop else {
                 return None;
             };
-            if p.kind != PropertyKind::Init || p.method || p.computed || p.shorthand {
+            if p.key.is_computed() || p.shorthand {
                 return None;
             }
             let key = match &p.key {
                 PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-                PropertyKey::StringLiteral(s) => s.value.as_str()?.to_string(),
+                PropertyKey::StaticStringLiteral(s) => s.value.as_str()?.to_string(),
                 _ => return None,
             };
             if key == "__proto__" || !seen.insert(key.clone()) {

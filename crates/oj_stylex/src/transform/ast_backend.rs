@@ -15,9 +15,8 @@ use oxc_ast::ast::{
     ImportDeclarationSpecifier, ImportDefaultSpecifier, ImportNamespaceSpecifier,
     ImportOrExportKind, ImportSpecifier, JSXAttribute, JSXAttributeItem, JSXAttributeName,
     JSXAttributeValue, JSXElement, JSXOpeningElement, JSXSpreadAttribute, ModuleExportName,
-    NumberBase, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey,
-    PropertyKind, Statement, StringLiteral, VariableDeclaration, VariableDeclarationKind,
-    VariableDeclarator,
+    ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey, Statement,
+    StringLiteral, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast::builder::AstBuilder;
 use oxc_ast_visit::{Visit, VisitMut, walk, walk_mut};
@@ -222,13 +221,7 @@ impl<'a> Synth<'a> {
                     self.ident("Infinity")
                 } else {
                     let value: f64 = t[1..].parse().unwrap_or(n.abs());
-                    Expression::new_numeric_literal(
-                        self.span,
-                        value,
-                        None,
-                        NumberBase::Decimal,
-                        &self.b,
-                    )
+                    Expression::new_numeric_literal(self.span, value, None, &self.b)
                 };
                 Expression::new_unary_expression(
                     self.span,
@@ -239,13 +232,7 @@ impl<'a> Synth<'a> {
             }
             t => {
                 let value: f64 = t.parse().unwrap_or(n);
-                Expression::new_numeric_literal(
-                    self.span,
-                    value,
-                    None,
-                    NumberBase::Decimal,
-                    &self.b,
-                )
+                Expression::new_numeric_literal(self.span, value, None, &self.b)
             }
         }
     }
@@ -259,19 +246,13 @@ impl<'a> Synth<'a> {
     }
 
     fn string_key(&self, key: &str) -> PropertyKey<'a> {
-        PropertyKey::new_string_literal(self.span, self.s(key), None, &self.b)
+        // Written plainly (`"data-x": …`), not computed (`["data-x"]: …`).
+        PropertyKey::new_static_string_literal(self.span, self.s(key), None, &self.b)
     }
 
     fn prop(&self, key: PropertyKey<'a>, value: Expression<'a>) -> ObjectPropertyKind<'a> {
         ObjectPropertyKind::ObjectProperty(ObjectProperty::boxed(
-            self.span,
-            PropertyKind::Init,
-            key,
-            value,
-            false,
-            false,
-            false,
-            &self.b,
+            self.span, key, value, false, &self.b,
         ))
     }
 
@@ -608,11 +589,10 @@ impl<'a> Synth<'a> {
             .iter()
             .map(|(key, leaf)| {
                 self.prop(
-                    PropertyKey::new_numeric_literal(
+                    PropertyKey::new_static_numeric_literal(
                         self.span,
                         f64::from(*key),
                         None,
-                        NumberBase::Decimal,
                         &self.b,
                     ),
                     self.value(leaf),

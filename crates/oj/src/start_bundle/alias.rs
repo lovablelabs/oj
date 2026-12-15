@@ -345,8 +345,23 @@ impl Plugin for DedupePlugin {
         ) {
             return Ok(None);
         }
-        let resolver = ctx.resolver();
-        let from_root = match resolver.resolve(Some(&self.root_importer), spec, args.kind, false) {
+        // Through the bundle's resolution (the plugins after this one, then
+        // rolldown's resolver), as Vite's resolve plugin resolves a deduped
+        // package from the root; never this plugin again.
+        let options = |skip_self: bool| {
+            Some(rolldown_plugin::PluginContextResolveOptions {
+                import_kind: args.kind,
+                is_entry: false,
+                skip_self,
+                custom: std::sync::Arc::clone(&args.custom),
+                attributes: args.attributes.clone(),
+            })
+        };
+        let root_importer = self.root_importer.to_string_lossy();
+        let from_root = match ctx
+            .resolve(spec, Some(&root_importer), options(true))
+            .await?
+        {
             Ok(resolved) => resolved,
             // A Node built-in stays the bundler's (external on a Node platform).
             Err(ResolveError::NotFound(_) | ResolveError::Builtin { .. }) => return Ok(None),
@@ -366,15 +381,13 @@ impl Plugin for DedupePlugin {
         };
         let file = importer.split(['?', '#']).next().unwrap_or(importer);
         if Path::new(file).is_absolute() {
-            if let Ok(own) = resolver.resolve(Some(Path::new(file)), spec, args.kind, false) {
-                if own.path == from_root.path {
+            if let Ok(Ok(own)) = ctx.resolve(spec, Some(file), options(true)).await {
+                if own.id == from_root.id {
                     return Ok(None);
                 }
             }
         }
-        Ok(Some(HookResolveIdOutput::from_resolved_id(
-            rolldown_common::ResolvedId::from(from_root),
-        )))
+        Ok(Some(HookResolveIdOutput::from_resolved_id(from_root)))
     }
 }
 

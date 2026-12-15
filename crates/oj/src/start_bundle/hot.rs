@@ -3,10 +3,12 @@
 
 //! Hot updates for the dev client bundle, as Vite's bundled dev serves them
 //! (server/bundledDev.ts): one rolldown `DevEngine` for the session instead
-//! of a build per edit. Its watcher turns an edit into a patch per page (the
-//! changed modules alone) within milliseconds; the dev server pushes each
-//! patch to its page, whose runtime (hmr-runtime.js) re-runs the modules that
-//! accept it. A rebundle request still gets the full current output, for
+//! of a build per edit. Its watcher turns an edit into an update within
+//! milliseconds: the changed modules, the stale ones and the generation,
+//! which the dev server pushes to every page. Each page's runtime
+//! (hmr-runtime.js) walks its own graph from there and pulls the code it
+//! lacks (`DevEngine::render_patch`), then re-runs the modules that accept
+//! the change. A rebundle request still gets the full current output, for
 //! reloads and the bundle cache.
 
 use std::collections::{HashMap, HashSet};
@@ -16,7 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rolldown_common::{HmrUpdate, Output, WatcherFileWatcherOptions};
-use rolldown_dev::{BundlerConfig, DevEngine, DevOptions, DevWatchOptions, ErrorStage};
+use rolldown_dev::{
+    BundlerConfig, DevEngine, DevOptions, DevWatchOptions, ErrorStage, HmrUpdatesHandled,
+};
 use rolldown_plugin::__inner::SharedPluginable;
 use rolldown_utils::pattern_filter::StringOrRegex;
 
@@ -24,7 +28,7 @@ use super::assets::DevStyleState;
 use super::code::GlobScope;
 use super::errors::{unresolved_import, unresolved_import_in, BundleError};
 use super::inputs::{LoadedInputs, Notes};
-use crate::start_hot::{HotUpdates, Patch};
+use crate::start_hot::{HotUpdates, Update};
 
 /// What the engine's watcher made of a changed file since the last rebundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,8 +36,6 @@ enum Seen {
     Patch,
     Noop,
     Reload,
-    /// The engine rebuilt without an update for any page.
-    Unseen,
     /// The file was deleted behind an earlier rebundle: the engine's update
     /// over it failed, and that rebundle asked for the full build, which
     /// read the files without it. Stands only while the file stays gone.
@@ -60,6 +62,12 @@ struct Events {
     /// The engine's tasks that ended: its builds and its updates.
     tasks: AtomicU64,
     changed: tokio::sync::Notify,
+    /// The HMR generation of the engine's last output: the pages that load
+    /// it start there (`setOutputGeneration`), so a push numbers against it.
+    generation: Mutex<Option<u32>>,
+    /// The HMR generation of the engine's last update: the engine's own,
+    /// ahead of its last output while the pages have not been rebundled.
+    pushed: Mutex<Option<u32>>,
 }
 
 /// One engine session and the state its plugins write into.
@@ -114,7 +122,6 @@ impl HotSession {
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
         mut parts: SessionParts,
-        root: &Path,
         rolldown: &tokio::runtime::Handle,
         runtime: String,
         watch: Option<&serde_json::Value>,
@@ -122,7 +129,6 @@ impl HotSession {
         hot: Arc<HotUpdates>,
         declared: Declared,
         slot: &EngineSlot,
-        clients: impl Fn() -> Vec<String>,
     ) -> Result<HotSession, BundleError> {
         let experimental = parts
             .options
@@ -131,8 +137,6 @@ impl HotSession {
         experimental.dev_mode = Some(rolldown_common::DevModeOptions {
             lazy: Some(false),
             implement: Some(runtime),
-            // For `ResendModules`, the one plugin of the bundle with the hook.
-            hot_update: Some(true),
             ..Default::default()
         });
         // Vite turns this off for its bundled dev too (vitejs/vite#21843).
@@ -149,14 +153,9 @@ impl HotSession {
         let events = Arc::new(Events::default());
         let on_updates = {
             let events = Arc::clone(&events);
-            let root = root.to_path_buf();
-            let declared = Arc::clone(&declared);
             Arc::new(
-                move |result: rolldown_error::BuildResult<(
-                    Vec<rolldown_common::ClientHmrUpdate>,
-                    Vec<String>,
-                )>| {
-                    on_hmr_updates(&events, &root, &hot, &declared, result);
+                move |result: rolldown_error::BuildResult<(HmrUpdate, Vec<String>)>| {
+                    on_hmr_updates(&events, &hot, result)
                 },
             )
         };
@@ -171,7 +170,10 @@ impl HotSession {
                             .or_else(|| unresolved_in_output(&out.assets, &declared))
                         {
                             Some(err) => Err(err),
-                            None => Ok(out.assets),
+                            None => {
+                                *events.generation.lock().unwrap() = out.hmr_generation;
+                                Ok(out.assets)
+                            }
                         },
                         Err(errs) => Err(BundleError::from_diagnostics(&errs.into_vec())),
                     };
@@ -193,19 +195,16 @@ impl HotSession {
         )
         .map_err(|errs| BundleError::from_diagnostics(&errs.into_vec()))?;
         let engine = Arc::new(engine);
-        // The initial full build; its result lands in `on_output`. A page
-        // registers after it, as a session's evaluated modules start from it.
-        // `run` spawns the engine's coordinator, whose builds start rolldown's
+        // The initial full build; its result lands in `on_output`. `run`
+        // spawns the engine's coordinator, whose builds start rolldown's
         // tasks: on the rolldown runtime.
         let _ = oj_server::rolldown_runtime::on_rolldown(rolldown, engine.run()).await;
-        // Published before the pages are read: a page connecting from here on
-        // registers itself, one connected before is in the live set
-        // (registering twice keeps the first session). The pages open now
-        // did not load this engine's output, which is still to be written.
+        // The pages open now did not load this engine's output, which is
+        // still to be written: they reload onto it
+        // (`DevBundler::rebundle_reloads_for_engine`), and a pull one makes
+        // meanwhile names another engine's epoch, which the engine answers
+        // with a reload of its own.
         slot.set(Some(Arc::clone(&engine)));
-        for id in clients() {
-            engine.register_client_without_output(id).await;
-        }
         Ok(HotSession {
             engine,
             epoch,
@@ -221,6 +220,19 @@ impl HotSession {
     pub async fn close(self, slot: &EngineSlot) {
         slot.set(None);
         let _ = self.engine.close().await;
+    }
+
+    /// The HMR generation of the engine's last output, for the documents
+    /// that load it.
+    pub fn output_generation(&self) -> Option<u32> {
+        *self.events.generation.lock().unwrap()
+    }
+
+    /// The engine's HMR generation: its last update's, else its last
+    /// output's. A pull that names it is answered as a page that missed
+    /// nothing.
+    pub fn engine_generation(&self) -> Option<u32> {
+        (*self.events.pushed.lock().unwrap()).max(*self.events.generation.lock().unwrap())
     }
 
     /// Whether a rebundle's edits all went out as hot updates. The engine
@@ -520,101 +532,56 @@ fn record_output(events: &Events, recorded: Result<Vec<Output>, BundleError>, no
 
 fn on_hmr_updates(
     events: &Events,
-    root: &Path,
     hot: &HotUpdates,
-    declared: &Declared,
-    result: rolldown_error::BuildResult<(Vec<rolldown_common::ClientHmrUpdate>, Vec<String>)>,
-) {
+    result: rolldown_error::BuildResult<(HmrUpdate, Vec<String>)>,
+) -> HmrUpdatesHandled {
     events.tasks.fetch_add(1, Ordering::SeqCst);
-    let (updates, changed) = match result {
+    let (update, changed) = match result {
         Ok(ok) => ok,
         Err(errs) => {
             // A failed update reaches the page through the rebundle that follows.
             *events.error.lock().unwrap() = Some(BundleError::from_diagnostics(&errs.into_vec()));
-            // Of files a page asked for, no rebundle follows: the page gives
-            // up waiting and reloads, and the files are no longer asked for.
-            hot.resend_failed();
-            return;
+            return Box::pin(async {});
         }
     };
     *events.error.lock().unwrap() = None;
-    // The editor's gate holds these files from here, before any patch for
+    // The editor's gate holds these files from here, before the push for
     // them is handed to the pages and, as the engine's build task still has
-    // the bundler, before a page's `import()` can be compiled against them.
-    // The dev server's own watcher reports the same files later (it waits
-    // for a quiet moment), which left a patch made meanwhile unheld.
-    // Not the files a page asked to be sent again: nothing wrote them, the
-    // editor flushes nothing for them, and no rebundle waits to hear of them.
-    let changed = hot.edits(changed);
+    // the bundler, before a page's pull can be rendered against them. The
+    // dev server's own watcher reports the same files later (it waits for a
+    // quiet moment), which left an update made meanwhile unheld.
     hot.hold(&changed);
-    let kind = if updates
-        .iter()
-        .any(|u| matches!(u.update, HmrUpdate::FullReload { .. }))
-    {
-        Seen::Reload
-    } else if updates
-        .iter()
-        .any(|u| matches!(u.update, HmrUpdate::Patch(_)))
-    {
-        Seen::Patch
-    } else {
-        Seen::Noop
+    let kind = match &update {
+        HmrUpdate::FullReload { .. } => Seen::Reload,
+        HmrUpdate::Changed { .. } => Seen::Patch,
+        HmrUpdate::Noop => Seen::Noop,
     };
     {
         let mut seen = events.seen.lock().unwrap();
         for file in changed {
-            seen.insert(
-                file,
-                if updates.is_empty() {
-                    Seen::Unseen
-                } else {
-                    kind
-                },
-            );
+            seen.insert(file, kind);
         }
     }
-    // Every page's patch for this edit is one change to the pages, which
-    // ends by naming the clients it covered: a page the engine left out (it
-    // registered mid-build) learns it is behind.
-    let change = updates
-        .iter()
-        .any(|u| matches!(u.update, HmrUpdate::Patch(_)))
-        .then(|| hot.begin_change());
-    let mut covered = Vec::with_capacity(updates.len());
-    // The pages holding the same modules get the same patch text: it is
-    // parsed for unresolved imports once, not once per page.
-    let mut checked: HashMap<(blake3::Hash, PathBuf), Option<BundleError>> = HashMap::new();
-    for u in updates {
-        let HmrUpdate::Patch(patch) = u.update else {
-            // Nothing to patch (or a reload, which the reload count carries).
-            covered.push(u.client_id);
-            continue;
-        };
-        // An import that never resolved fails the rebundle (the overlay),
-        // never the page that would run the patch. The page is still
-        // covered: the overlay is what it gets for this change, not a reload.
-        covered.push(u.client_id.clone());
-        let importer = root.join(patch.changed_ids.first().map(String::as_str).unwrap_or(""));
-        let unresolved = checked
-            .entry((blake3::hash(patch.code.as_bytes()), importer))
-            .or_insert_with_key(|(_, importer)| {
-                unresolved_in_patch(&patch.code, &importer.to_string_lossy(), declared)
-            });
-        if let Some(err) = unresolved {
-            *events.error.lock().unwrap() = Some(err.clone());
-            continue;
-        }
-        hot.accept(&Patch {
-            client: u.client_id,
-            filename: patch.filename,
-            seq: patch.seq,
-            changed_ids: patch.changed_ids,
-            code: patch.code,
+    // One push to every page: each walks its own graph from the changed
+    // modules and pulls what it lacks. The engine awaits the delivery only to
+    // delay the rebuild that follows a `Changed` update; the frame is on its
+    // way (or parked by the gate) by the time this returns.
+    if let HmrUpdate::Changed { generation, .. } = &update {
+        *events.pushed.lock().unwrap() = Some(*generation);
+    }
+    if let HmrUpdate::Changed {
+        changed_ids,
+        stale_ids,
+        generation,
+    } = update
+    {
+        hot.push(Update {
+            changed_ids,
+            stale_ids,
+            generation,
         });
     }
-    if let Some(change) = change {
-        hot.end_change(change, &covered);
-    }
+    Box::pin(async {})
 }
 
 /// Whether `spec` names no module of the output: not an output file, not a
@@ -669,7 +636,11 @@ fn unresolved_in_output(output: &[Output], declared: &Declared) -> Option<Bundle
 /// plain `import` / `export from` / `import()` of its specifier (the modules
 /// it bundles go through the runtime), so one in the patch is an import that
 /// never resolved. Read from the parsed module record, never the text.
-fn unresolved_in_patch(code: &str, importer: &str, declared: &Declared) -> Option<BundleError> {
+pub(crate) fn unresolved_in_patch(
+    code: &str,
+    importer: &str,
+    declared: &Declared,
+) -> Option<BundleError> {
     use oxc_allocator::Allocator;
     let allocator = Allocator::default();
     let parsed = oxc_parser::Parser::new(&allocator, code, oxc_span::SourceType::mjs()).parse();
@@ -939,10 +910,9 @@ mod tests {
             styles,
             loaded,
         };
-        let hot = Arc::new(HotUpdates::new("/"));
+        let hot = Arc::new(HotUpdates::new());
         let session = HotSession::start(
             parts,
-            &dir,
             &start.rolldown,
             runtime,
             Some(&serde_json::Value::Null),
@@ -950,7 +920,6 @@ mod tests {
             Arc::clone(&hot),
             none_declared(),
             &EngineSlot::default(),
-            || vec!["page".to_string()],
         )
         .await
         .unwrap();
@@ -981,6 +950,18 @@ mod tests {
         let _ = session.engine.get_bundle_state().await;
     }
 
+    /// `file` is deleted, and the engine's own watcher has taken the
+    /// deletion in as an update.
+    async fn deleted_and_seen(session: &HotSession, file: &Path) {
+        std::fs::remove_file(file).unwrap();
+        let name = file.to_string_lossy().into_owned();
+        until("the engine never saw the deletion", || {
+            session.events.seen.lock().unwrap().contains_key(&name)
+        });
+        let _ = session.engine.wait_for_ongoing_bundle().await;
+        let _ = session.engine.get_bundle_state().await;
+    }
+
     /// `file` is deleted, and the engine's update over it has failed.
     fn deleted_and_failed(session: &HotSession, file: &Path) {
         std::fs::remove_file(file).unwrap();
@@ -1002,13 +983,12 @@ mod tests {
 
     /// The engine watches on its own, ahead of the dev server's batches. A
     /// glob member deleted while the rebundle for an earlier batch is on its
-    /// way fails the engine's update (it loads the deleted member's module
-    /// again), and that rebundle finds the failure with every file of its
-    /// own batch in place. The failure is over a file that is gone: the
-    /// rebundle takes the full build, where the glob's importer expands to
-    /// the members there are, and reports no failure of the app.
+    /// way is an update of its own to the engine: the member's module counts
+    /// as deleted, the glob's importer expands to the members there are, and
+    /// the pages are patched. Each rebundle finds its batch's files seen,
+    /// and the output has the members there are.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_member_deleted_behind_a_rebundle_does_not_fail_it() {
+    async fn a_member_deleted_behind_a_rebundle_is_a_hot_update() {
         let (dir, session) = session_over(
             "glob-member-race",
             &[
@@ -1023,44 +1003,34 @@ mod tests {
         .await;
         let created = dir.join("src/notes/c.md");
         written_and_seen(&session, &created, "note-c\n").await;
-        deleted_and_failed(&session, &dir.join("src/notes/b.md"));
+        let deleted = dir.join("src/notes/b.md");
+        deleted_and_seen(&session, &deleted).await;
 
-        // The rebundle for the created member alone.
+        // The rebundle for the created member alone: hot.
         let settled = session.settle(std::slice::from_ref(&created), true).await;
         assert_eq!(
             settled.as_ref().map_err(|e| e.message.as_str()),
-            Ok(&false),
-            "the rebundle takes the full build"
+            Ok(&true),
+            "the created member was not a hot update"
         );
+        // The deletion's own batch, which comes after: hot too.
+        let settled = session.settle(std::slice::from_ref(&deleted), true).await;
+        assert_eq!(settled.map_err(|e| e.message), Ok(true));
         let (output, _) = session.latest_output().await.unwrap();
         let built = code(&output);
         assert!(
             built.contains("note-c") && !built.contains("note-b"),
             "{built}"
         );
-
-        // The rebundle for the deletion's own batch, which comes after: the
-        // build above read the files without the deleted member, so it has
-        // nothing to wait for and nothing to build.
-        let builds = session.events.outputs.load(Ordering::SeqCst);
-        let settled = session.settle(&[dir.join("src/notes/b.md")], true).await;
-        assert_eq!(settled.map_err(|e| e.message), Ok(false));
-        let (output, _) = session.latest_output().await.unwrap();
-        assert_eq!(
-            session.events.outputs.load(Ordering::SeqCst),
-            builds,
-            "the deletion's batch built again"
-        );
-        assert!(!code(&output).contains("note-b"));
         session.close(&EngineSlot::default()).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A file deleted behind a rebundle and written again before its own
-    /// batch is rebundled is a new file: that rebundle waits for what the
-    /// engine makes of it, and its output holds the new text.
+    /// A glob member deleted as a hot update and written again is a new
+    /// member: the engine reports the write, and the output holds the new
+    /// text.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_member_deleted_behind_a_rebundle_and_written_again_is_rebundled() {
+    async fn a_member_deleted_behind_a_rebundle_and_written_again_is_current() {
         let (dir, session) = session_over(
             "glob-member-back",
             &[
@@ -1076,14 +1046,19 @@ mod tests {
         let created = dir.join("src/notes/c.md");
         let deleted = dir.join("src/notes/b.md");
         written_and_seen(&session, &created, "note-c\n").await;
-        deleted_and_failed(&session, &deleted);
+        deleted_and_seen(&session, &deleted).await;
         let settled = session.settle(std::slice::from_ref(&created), true).await;
-        assert_eq!(settled.map_err(|e| e.message), Ok(false));
-        session.latest_output().await.unwrap();
+        assert_eq!(settled.map_err(|e| e.message), Ok(true));
+        // The deletion's own batch: its record is taken, so the file's next
+        // report is the write below.
+        let settled = session.settle(std::slice::from_ref(&deleted), true).await;
+        assert_eq!(settled.map_err(|e| e.message), Ok(true));
+        let (output, _) = session.latest_output().await.unwrap();
+        assert!(!code(&output).contains("note-b"));
         // The coordinator has taken the build's end in: its files are watched.
         let _ = session.engine.get_bundle_state().await;
 
-        std::fs::write(&deleted, "note-again\n").unwrap();
+        written_and_seen(&session, &deleted, "note-again\n").await;
         session
             .settle(std::slice::from_ref(&deleted), true)
             .await
@@ -1096,7 +1071,8 @@ mod tests {
     }
 
     /// The same deletion of a file a module still imports is the app's own
-    /// failure: the full build the rebundle takes reports it.
+    /// failure: the engine's update fails to resolve the import, naming the
+    /// importer, and the rebundle reports it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_deleted_behind_a_rebundle_that_is_still_imported_fails_it() {
         let (dir, session) = session_over(
@@ -1115,19 +1091,10 @@ mod tests {
         written_and_seen(&session, &edited, "export const other = 2;\n").await;
         deleted_and_failed(&session, &dir.join("src/notes/b.md"));
 
-        // The failed update is not the verdict: the full build is, and it
-        // names the import that no longer loads.
-        let settled = session.settle(std::slice::from_ref(&edited), true).await;
-        assert_eq!(
-            settled.map_err(|e| e.message),
-            Ok(false),
-            "the rebundle takes the full build"
-        );
-        let built = session
-            .latest_output()
+        let failure = session
+            .settle(std::slice::from_ref(&edited), true)
             .await
-            .map(|(output, _)| code(&output));
-        let failure = built.expect_err("the full build fails on the import of the deleted file");
+            .expect_err("the rebundle reports the import that no longer resolves");
         assert!(failure.message.contains("b.md?raw"), "{failure}");
         session.close(&EngineSlot::default()).await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -1230,17 +1197,23 @@ mod tests {
             "the batch built in full"
         );
         assert!(!temp.exists(), "the temp is back");
-        let mut patched = false;
+        let mut pushed = false;
         loop {
             match frames.try_recv() {
                 Ok(frame) => {
-                    patched |= frame.text.contains("\"oj:hmr\"") && frame.text.contains("entry.js");
+                    if let crate::start_hot::Frame::Push(push) = &*frame {
+                        pushed |= push
+                            .update
+                            .changed_ids
+                            .iter()
+                            .any(|id| id.ends_with("entry.js"));
+                    }
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
                 Err(_) => break,
             }
         }
-        assert!(patched, "no patch for the edit reached the pages");
+        assert!(pushed, "no update for the edit reached the pages");
         session.close(&EngineSlot::default()).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1307,12 +1280,12 @@ mod tests {
 
     // The engine's watcher reports an edit before the dev server's own does
     // (which waits for a quiet moment before it tells the gate): the gate
-    // holds the files from the engine's report, so the patch made with it
+    // holds the files from the engine's report, so the push made with it
     // waits for the flush instead of reaching the pages unheld.
     #[test]
-    fn a_patch_is_held_from_the_engines_report_of_its_files() {
+    fn a_push_is_held_from_the_engines_report_of_its_files() {
         use std::sync::atomic::AtomicBool;
-        let hot = Arc::new(HotUpdates::new(""));
+        let hot = Arc::new(HotUpdates::new());
         let held = Arc::new(AtomicBool::new(false));
         let told: Arc<Mutex<Vec<String>>> = Arc::default();
         hot.set_gate({
@@ -1327,34 +1300,68 @@ mod tests {
             })
         });
         let mut pages = hot.subscribe();
-        let update = rolldown_common::ClientHmrUpdate {
-            client_id: "c1".into(),
-            update: HmrUpdate::Patch(rolldown_common::HmrPatch {
-                code: "__rolldown_runtime__.registerFactory(\"src/a.tsx\", () => {});".into(),
-                filename: "hmr_patch_0.js".into(),
-                sourcemap: None,
-                sourcemap_filename: None,
-                changed_ids: vec!["src/a.tsx".into()],
-                seq: 1,
-                carried: Vec::new(),
-            }),
-        };
-        on_hmr_updates(
-            &Events::default(),
-            Path::new("/app"),
+        let events = Events::default();
+        drop(on_hmr_updates(
+            &events,
             &hot,
-            &none_declared(),
-            Ok((vec![update], vec!["/app/src/a.tsx".into()])),
-        );
+            Ok((
+                HmrUpdate::Changed {
+                    changed_ids: vec!["src/a.tsx".into()],
+                    stale_ids: vec!["src/a.tsx".into()],
+                    generation: 1,
+                },
+                vec!["/app/src/a.tsx".into()],
+            )),
+        ));
         assert_eq!(*told.lock().unwrap(), ["/app/src/a.tsx"]);
+        assert_eq!(
+            events.seen.lock().unwrap().get("/app/src/a.tsx"),
+            Some(&Seen::Patch)
+        );
         assert!(
             pages.try_recv().is_err(),
-            "the patch reached the pages while the gate holds its file"
+            "the push reached the pages while the gate holds its file"
         );
         assert!(hot.has_parked());
         hot.release();
-        let frame = pages.try_recv().expect("the flush sends the patch");
-        assert_eq!(frame.client.as_deref(), Some("c1"));
+        let frame = pages.try_recv().expect("the flush sends the push");
+        let crate::start_hot::Frame::Push(push) = &*frame else {
+            panic!("an update is a push");
+        };
+        assert_eq!(push.update.generation, 1);
+        assert_eq!(push.update.changed_ids, ["src/a.tsx"]);
+
+        // A reload and a no-op are noted as what they are, and push nothing.
+        drop(on_hmr_updates(
+            &events,
+            &hot,
+            Ok((
+                HmrUpdate::FullReload {
+                    reason: "tsconfig".into(),
+                },
+                vec!["/app/tsconfig.json".into()],
+            )),
+        ));
+        drop(on_hmr_updates(
+            &events,
+            &hot,
+            Ok((HmrUpdate::Noop, vec!["/app/src/noop.tsx".into()])),
+        ));
+        let seen = events.seen.lock().unwrap();
+        assert_eq!(seen.get("/app/tsconfig.json"), Some(&Seen::Reload));
+        assert_eq!(seen.get("/app/src/noop.tsx"), Some(&Seen::Noop));
+        drop(seen);
+        assert!(pages.try_recv().is_err(), "a reload or a no-op is no push");
+        // A failed update is the next rebundle's to report.
+        drop(on_hmr_updates(
+            &events,
+            &hot,
+            Err(vec![rolldown_error::BuildDiagnostic::unhandleable_error(
+                anyhow::anyhow!("broken"),
+            )]
+            .into()),
+        ));
+        assert!(events.error.lock().unwrap().is_some());
     }
 
     // An edit made while the engine is rebuilding is reported after that

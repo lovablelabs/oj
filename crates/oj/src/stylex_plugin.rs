@@ -37,12 +37,14 @@ impl Plugin for StylexTransform {
 
     fn resolve_id_meta(&self) -> Option<PluginHookMeta> {
         Some(PluginHookMeta {
+            cache: None,
             order: Some(PluginOrder::Pre),
         })
     }
 
     fn transform_meta(&self) -> Option<PluginHookMeta> {
         Some(PluginHookMeta {
+            cache: None,
             order: Some(PluginOrder::Pre),
         })
     }

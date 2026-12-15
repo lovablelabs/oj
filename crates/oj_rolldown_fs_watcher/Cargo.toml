@@ -1,6 +1,6 @@
-# Fork of rolldown_fs_watcher 1.3.2 (https://github.com/rolldown/rolldown,
+# Fork of rolldown_fs_watcher 1.5.0 (https://github.com/rolldown/rolldown,
 # crates/rolldown_fs_watcher) maintained for oj. Its sources are verbatim
-# 1.3.2; the one change is in this manifest: the event debouncer is oj's
+# 1.5.0; the one change is in this manifest: the event debouncer is oj's
 # fork of rolldown's (oj_notify_debouncer_full), whose thread sleeps while
 # no event is queued. Drop the fork once rolldown's debouncer carries that.
 # See README.md.
@@ -15,7 +15,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Fork of rolldown_fs_watcher 1.3.2 maintained for oj: verbatim upstream on a debouncer whose thread sleeps while idle. Use upstream rolldown_fs_watcher unless you need this."
+description = "Fork of rolldown_fs_watcher 1.5.0 maintained for oj: verbatim upstream on a debouncer whose thread sleeps while idle. Use upstream rolldown_fs_watcher unless you need this."
 homepage = "https://rolldown.rs/"
 readme = "README.md"
 license = "MIT"
@@ -27,7 +27,7 @@ path = "src/lib.rs"
 doctest = false
 
 [dependencies.globstar]
-version = "0.0.6"
+version = "0.0.7"
 
 [dependencies.rolldown-notify]
 version = "11.0.1"
@@ -38,13 +38,13 @@ version = "11.0.1"
 workspace = true
 
 [dependencies.rolldown_common]
-version = "=1.3.2"
+version = "=1.5.0"
 
 [dependencies.rolldown_error]
-version = "=1.3.2"
+version = "=1.5.0"
 
 [dependencies.rolldown_utils]
-version = "=1.3.2"
+version = "=1.5.0"
 
 [dependencies.rustc-hash]
 version = "2.1.3"
@@ -53,7 +53,7 @@ version = "2.1.3"
 version = "0.1.44"
 
 [dependencies.walkdir]
-version = "2.5.0"
+version = "=2.5.0"
 
 # The sources stay upstream's, so they are not held to oj's clippy lints, as
 # a registry build would not hold them either.

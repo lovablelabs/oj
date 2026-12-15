@@ -1,1 +1,2 @@
-export{a as default,o as frontmatter}from"./content-HASH.js";
+import{i as e,o as t}from"./index-HASH.js";var n=t({default:()=>o,frontmatter:()=>i}),r=e(),i={title:`Draft notes`,order:99};function a(e){let t={code:`code`,h1:`h1`,p:`p`,...e.components};return(0,r.jsxs)(r.Fragment,{children:[(0,r.jsx)(t.h1,{children:`Draft`}),`
+`,(0,r.jsxs)(t.p,{children:[`Excluded by the glob's negated pattern, reached by the plain `,(0,r.jsx)(t.code,{children:`*.mdx`}),` one.`]})]})}function o(e={}){let{wrapper:t}=e.components||{};return t?(0,r.jsx)(t,{...e,children:(0,r.jsx)(a,{...e})}):a(e)}export{i as n,n as t};

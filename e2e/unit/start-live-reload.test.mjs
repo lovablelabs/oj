@@ -244,18 +244,6 @@ function loadPage({
   };
 }
 
-// The bundle can import() before this script, the document's last tag, has
-// run: its runtime then waits on the bus to be told the stamps are there
-// (hmr-runtime.js `ojStampsKnown`).
-test("a runtime waiting for the page's stamps is told as soon as they are on the bus", () => {
-  const seen = [];
-  const bus = { onStamps: [() => seen.push([bus.stamp, bus.hotHas()]), () => seen.push("second")] };
-  loadPage({ stamp: '"1f-3"', hot: "2", bus });
-  // Told while the script ran, each once, with both stamps readable.
-  assert.deepEqual(seen, [["1f-3", 2], "second"]);
-  assert.deepEqual(bus.onStamps, []);
-});
-
 test("a plugin's custom frame reaches the page's hot.on listeners without a reload", async () => {
   const { log, open, receive } = loadPage();
   open();
@@ -636,36 +624,6 @@ test("frames the page applies raise the hot changes its next socket names", asyn
   await receive({ type: "oj:hmr", url: "/@oj-start/hmr/hmr_patch_1.js", seq: 2, change: 5 });
   assert.equal(reconnect(), "ws://localhost/@oj-start/hmr?g=1f-4&h=6");
   assert.equal(log.filter(([k]) => k === "reload").length, 0, "applying frames never reloads");
-});
-
-test("a change's end frame: named, the page has it; left out, it reloads unless its document is newer", async () => {
-  const reloads = async (hot, frame) => {
-    const { log, open, receive, reconnect } = loadPage({ stamp: '"1f-4"', hot });
-    open();
-    log.length = 0;
-    await receive(frame);
-    return { reloads: log.filter(([k]) => k === "reload").length, next: reconnect() };
-  };
-  // Named among the clients the change covered: it has the change.
-  assert.deepEqual(await reloads("3", { type: "oj:change", change: 4, clients: ["c1", "c2"] }), {
-    reloads: 0,
-    next: "ws://localhost/@oj-start/hmr?g=1f-4&h=4",
-  });
-  // Left out (its client registered while the change was built): reload.
-  assert.equal((await reloads("3", { type: "oj:change", change: 4, clients: ["c2"] })).reloads, 1);
-  // Left out, but the document was rendered after the change: nothing missing.
-  assert.equal((await reloads("4", { type: "oj:change", change: 4, clients: ["c2"] })).reloads, 0);
-  assert.equal((await reloads("5", { type: "oj:change", change: 4, clients: ["c2"] })).reloads, 0);
-});
-
-test("a style refresh that lands first cannot hide a change the page was left out of", async () => {
-  const { log, open, receive } = loadPage({ stamp: '"1f-4"', hot: "3" });
-  open();
-  log.length = 0;
-  // The refresh raises the page's count past change 4 before 4's end frame.
-  await receive({ type: "oj:css", relink: false, add: [], change: 5 });
-  await receive({ type: "oj:change", change: 4, clients: ["c2"] });
-  assert.equal(log.filter(([k]) => k === "reload").length, 1);
 });
 
 test("a page behind a hot change reloads once per document, so a cached document cannot loop", async () => {
@@ -1076,7 +1034,7 @@ test("a page told it is behind by its socket keeps the import()s it makes meanwh
 
 test("an uncaught failed import of a hot update or of the answer to an import() is no chunk gone from the server", async () => {
   for (const url of [
-    "http://localhost/@oj-start/hmr/lazy?id=%2Fapp%2Fsrc%2Fa.ts%3Frolldown-lazy%3D1&clientId=c1&n=1",
+    "http://localhost/@oj-start/hmr/patch.js?s=7&g=1&l=bAg&e=bAQ&n=1&oj_l=src%2Fa.ts&oj_c=c1",
     "http://localhost/@oj-start/hmr/hmr_patch_3.js",
   ]) {
     const page = loadPage({ stamp: '"1f-4"' });

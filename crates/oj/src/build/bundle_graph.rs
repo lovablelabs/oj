@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use rolldown_common::{ModuleId, ModuleInfo};
 use rolldown_plugin::PluginContext;
-use rolldown_utils::indexmap::FxIndexSet;
 
 /// The text of a bundle's outputs by file name, for the hooks that see the
 /// whole bundle (see [`RolldownGraph::set_output_texts`]).
@@ -88,19 +87,24 @@ impl oj_server::plugins::BundleGraph for RolldownGraph {
     }
 
     fn module_ids(&self) -> Vec<String> {
-        self.ctx
-            .get_module_ids()
-            .into_iter()
-            .map(|id| id.to_string())
-            .collect()
+        // The ids are the native context's; a NAPI context (rolldown's own
+        // JS plugins) never backs a bundle graph of oj's.
+        match &self.ctx {
+            rolldown_plugin::PluginContext::Native(ctx) => ctx
+                .get_module_ids()
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect(),
+            rolldown_plugin::PluginContext::Napi(_) => Vec::new(),
+        }
     }
 }
 
 /// Rollup's ModuleInfo fields but `code`. Rolldown records a module as it
 /// starts loading it; until it is parsed, its exports are unknown (null).
 pub(crate) fn graph_fields(info: &ModuleInfo) -> serde_json::Value {
-    fn ids(set: &FxIndexSet<ModuleId>) -> Vec<&str> {
-        set.iter().map(|m| m.as_str()).collect()
+    fn ids(list: &[ModuleId]) -> Vec<&str> {
+        list.iter().map(|m| m.as_str()).collect()
     }
     let parsed = info.code.is_some();
     let exports: Option<Vec<&str>> =

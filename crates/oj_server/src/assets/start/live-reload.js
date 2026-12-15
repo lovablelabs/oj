@@ -280,20 +280,6 @@
   const applied = (msg) => {
     if (typeof msg.change === "number" && (hotHas == null || msg.change > hotHas)) hotHas = msg.change;
   };
-  // For the bundle's runtime, which names them on each `import()` it asks
-  // the server for (hmr-runtime.js `lazyChunkUrl`).
-  bus.hotHas = () => hotHas;
-  // A change's end frame (oj:change): does this page still need it? Named
-  // among the clients it covered, it has it (patched, or nothing to patch).
-  // Left out, it needs it, unless its document was rendered after the
-  // change. Order-independent: the changes the page has applied (raised by
-  // style refreshes too) play no part.
-  // <oj:missed-change>
-  const missedChange = (msg, id, docHas) =>
-    typeof msg.change === "number" &&
-    !(id != null && Array.isArray(msg.clients) && msg.clients.includes(id)) &&
-    !(docHas != null && msg.change <= docHas);
-  // </oj:missed-change>
   const BEHIND_KEY = "oj:start:behind:" + location.pathname;
   // Whether this document may reload for being behind under `mark`: once.
   // One that comes back under the same mark was served from a cache (a
@@ -322,13 +308,9 @@
   // rejected here would put the app's error screen up over a page about to
   // be replaced.
   let leaving = false;
-  // Sent with each request for a module behind an `import()`: which run of
-  // the dev server rendered this document.
+  // Sent with each pull the bundle's runtime makes (hmr-runtime.js
+  // `patchUrl`): which run of the dev server rendered this document.
   bus.stamp = stamp;
-  // The bundle's runtime may have asked for a module before this script ran,
-  // naming neither stamp, and waits to ask again (hmr-runtime.js
-  // `ojAskedUnnamed`).
-  for (const known of bus.onStamps?.splice(0) ?? []) known();
   // For the answer to an `import()` made by a page another run of the dev
   // server rendered (the same reload its socket is told to make, under the
   // same guard); whether it reloads.
@@ -561,6 +543,8 @@
       // bundle failed, so the page keeps what it has and shows the overlay;
       // the fixed rebundle's update or reload clears it.
       if (msg && msg.type === "error") {
+        // An update older than the error must not clear it (hmr-runtime.js).
+        bus.runtime?.hmr?.recordError?.();
         await notify("vite:error", msg);
         showError(msg.err, msg.build === true);
         return;
@@ -599,6 +583,8 @@
         }
         return;
       }
+      // An update: the changed and stale modules and the generation, with
+      // this socket's sequence number. The page walks and pulls from there.
       if (msg && msg.type === "oj:hmr" && bus.runtime && bus.runtime.ojApply) {
         bus.runtime.ojApply(msg);
         applied(msg);
@@ -634,16 +620,6 @@
         }
         applied(msg);
         return;
-      }
-      // A change went out to the pages it names. Named, this page has it
-      // (its patch came first, or it had nothing to patch). Left out, its
-      // client was not there for it (registered while it was being built):
-      // reload onto it.
-      if (msg && msg.type === "oj:change") {
-        if (!missedChange(msg, bus.runtime ? bus.runtime.clientId : null, docHas)) {
-          applied(msg);
-          return;
-        }
       }
       // The page connected behind the server's changes: reload, once per
       // stamp. A document that comes back with the same stamp was served

@@ -1037,10 +1037,16 @@ fn map_fidelity(want: &str, got: &str) -> Result<MapFidelity, String> {
             }
         }
     }
-    let want_sources: BTreeMap<&str, Option<&str>> =
-        want.get_sources().zip(want.get_source_contents()).collect();
-    let got_sources: BTreeMap<&str, Option<&str>> =
-        got.get_sources().zip(got.get_source_contents()).collect();
+    let want_sources: BTreeMap<&str, Option<&str>> = want
+        .get_sources()
+        .zip(want.get_source_contents())
+        .filter_map(|(s, c)| Some((s?, c)))
+        .collect();
+    let got_sources: BTreeMap<&str, Option<&str>> = got
+        .get_sources()
+        .zip(got.get_source_contents())
+        .filter_map(|(s, c)| Some((s?, c)))
+        .collect();
     for (source, content) in &want_sources {
         match got_sources.get(source) {
             None => fidelity.missing_sources.push(source.to_string()),

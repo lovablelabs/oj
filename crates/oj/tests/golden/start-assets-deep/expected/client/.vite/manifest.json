@@ -3,6 +3,27 @@
     "file": "assets/style-HASH.css",
     "src": "/ROOT/vendor/ui/node_modules/ui-kit/style.css"
   },
+  "_draft-notes-HASH.js": {
+    "file": "assets/draft-notes-HASH.js",
+    "name": "draft-notes",
+    "imports": [
+      "src/client.tsx"
+    ]
+  },
+  "_post-HASH1.js": {
+    "file": "assets/post-HASH1.js",
+    "name": "post",
+    "imports": [
+      "src/client.tsx"
+    ]
+  },
+  "_setup-HASH.js": {
+    "file": "assets/setup-HASH.js",
+    "name": "setup",
+    "imports": [
+      "src/client.tsx"
+    ]
+  },
   "src/client.tsx": {
     "file": "assets/index-HASH.js",
     "name": "index",
@@ -21,24 +42,6 @@
       "assets/style-HASH.css"
     ]
   },
-  "src/content/guide/draft-notes.mdx": {
-    "file": "assets/draft-notes-HASH.js",
-    "name": "draft-notes",
-    "src": "src/content/guide/draft-notes.mdx",
-    "isDynamicEntry": true,
-    "imports": [
-      "src/routes/content.tsx?tsr-split=component"
-    ]
-  },
-  "src/content/guide/setup.mdx": {
-    "file": "assets/setup-HASH.js",
-    "name": "setup",
-    "src": "src/content/guide/setup.mdx",
-    "isDynamicEntry": true,
-    "imports": [
-      "src/routes/content.tsx?tsr-split=component"
-    ]
-  },
   "src/content/intro.md": {
     "file": "assets/intro-HASH1.js",
     "name": "intro",
@@ -55,15 +58,6 @@
     "isDynamicEntry": true,
     "imports": [
       "src/client.tsx"
-    ]
-  },
-  "src/content/post.mdx": {
-    "file": "assets/post-HASH1.js",
-    "name": "post",
-    "src": "src/content/post.mdx",
-    "isDynamicEntry": true,
-    "imports": [
-      "src/routes/content.tsx?tsr-split=component"
     ]
   },
   "src/content/post.mdx?raw": {
@@ -87,15 +81,18 @@
     "src": "src/routes/content.tsx?tsr-split=component",
     "isDynamicEntry": true,
     "imports": [
-      "src/client.tsx"
+      "src/client.tsx",
+      "_draft-notes-HASH.js",
+      "_setup-HASH.js",
+      "_post-HASH1.js"
     ],
     "dynamicImports": [
-      "src/content/guide/setup.mdx",
+      "_setup-HASH.js",
       "src/content/intro.md",
-      "src/content/post.mdx",
+      "_post-HASH1.js",
       "src/content/intro.md?raw",
       "src/content/post.mdx?raw",
-      "src/content/guide/draft-notes.mdx"
+      "_draft-notes-HASH.js"
     ]
   },
   "src/routes/index.tsx?tsr-split=component": {

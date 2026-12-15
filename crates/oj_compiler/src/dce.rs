@@ -661,7 +661,7 @@ fn pattern_names<'p, 'a>(pattern: &'p BindingPattern<'a>) -> Vec<&'p BindingIden
                 }
             }
             BindingPattern::ArrayPattern(a) => {
-                for el in a.elements.iter().flatten() {
+                for el in a.elements.iter().filter_map(|e| e.as_binding_pattern()) {
                     walk_p(el, out);
                 }
                 if let Some(rest) = &a.rest {
@@ -1234,7 +1234,7 @@ impl Removals<'_, '_, '_> {
             }
             BindingPattern::ArrayPattern(arr) => {
                 let mut any_left = false;
-                for el in arr.elements.iter().flatten() {
+                for el in arr.elements.iter().filter_map(|e| e.as_binding_pattern()) {
                     let mut inner = Vec::new();
                     if self.pattern(el, Place::Plain, &mut inner) {
                         // A hole keeps its comma.

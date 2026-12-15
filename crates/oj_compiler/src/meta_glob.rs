@@ -572,7 +572,10 @@ fn glob_args(src: &str, source_type: SourceType) -> Option<Option<(Vec<String>, 
                 };
                 let key = match &p.key {
                     PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-                    PropertyKey::StringLiteral(s) => crate::lit_str(s.value).to_string(),
+                    // Written plainly or computed from a literal: the same key.
+                    PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                        crate::lit_str(s.value).to_string()
+                    }
                     _ => return None,
                 };
                 Some((key, static_value(&p.value)?))
@@ -615,13 +618,13 @@ fn static_value(expr: &Expression) -> Option<Value> {
                 let ObjectPropertyKind::ObjectProperty(p) = prop else {
                     return None;
                 };
-                if p.computed {
+                if p.key.is_computed() {
                     return None;
                 }
                 let key = match &p.key {
                     PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-                    PropertyKey::StringLiteral(s) => crate::lit_str(s.value).to_string(),
-                    PropertyKey::NumericLiteral(n) => n.value.to_string(),
+                    PropertyKey::StaticStringLiteral(s) => crate::lit_str(s.value).to_string(),
+                    PropertyKey::StaticNumericLiteral(n) => n.value.to_string(),
                     _ => return None,
                 };
                 pairs.push((key, static_value(&p.value)?));

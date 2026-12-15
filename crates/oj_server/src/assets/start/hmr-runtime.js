@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: MIT
 
 // The Start dev client's HMR runtime: rolldown's `devMode.implement`, so it is
-// inlined into the client bundle right after rolldown's own `DevRuntime`
-// (a store and executor that makes no HMR decisions). The decisions follow
-// Vite's bundled dev client (client/bundledDevHmrClient.ts): a pushed patch
-// registers fresh factories, the change bubbles up the importers to the
-// modules that accept it, those re-run, and no boundary means a full reload.
-// The transport is the page's /@oj-start/hmr socket, owned by live-reload.js
+// inlined into the client bundle right after rolldown's own `DevRuntime` (the
+// store, the executor and the request helpers; it makes no HMR decisions).
+// The decisions follow Vite's bundled dev client (shared/bundledDevHmr.ts):
+// a push names the modules an edit changed, the ones whose factory it made
+// stale, and the generation of the rebuild. The page marks its factories
+// stale, walks its own graph from the changed modules up to the ones that
+// accept the change, pulls the code it lacks from the dev server with a
+// description of what it holds (`DevRuntime.ensureRunnable`), re-runs the
+// update, and reloads when no boundary accepts it. A lazy `import()` is a
+// pull too (`requestLazy`), with the module as a lazy root.
+// Pushes come over the page's /@oj-start/hmr socket, owned by live-reload.js
 // and reached through `globalThis.__ojStartHmr`: either script may load first.
 
 var __ojBus = (globalThis.__ojStartHmr ??= {});
@@ -15,6 +20,10 @@ var __ojBus = (globalThis.__ojStartHmr ??= {});
 // missing again, is not reloaded for: the reload did not bring it.
 var NO_FACTORY_AGAIN = 15000;
 
+// The generation of the output this document loaded, as the dev server wrote
+// it into the document (a page whose output is not the engine's has none).
+var GENERATION_META = "oj-start-generation";
+
 // rolldown's `MissingFactoryError`: a module the page was to run and has no
 // code for.
 function ojMissingFactory(err) {
@@ -22,10 +31,6 @@ function ojMissingFactory(err) {
     err instanceof Error && typeof err.id === "string" && err.message === `No factory registered for module ${err.id}`
   );
 }
-
-// How long a page waits for the importers it asked the server for
-// (`applyInvalidate`) before it reloads instead.
-var RESEND_WAIT = 10000;
 
 class OjHotContext {
   constructor(client, id) {
@@ -59,12 +64,15 @@ class OjHotContext {
     else if (Array.isArray(deps)) this.acceptDeps(deps, callback);
     else throw new Error("invalid hot.accept() usage.");
   }
-  acceptExports(_, callback) {
-    this.acceptDeps([this.id], ([mod]) => callback?.(mod));
+  // Vite's `acceptExports`: the module accepts an update that changes only
+  // these exports (plugin-react's refresh wrapper).
+  acceptExports(names, callback) {
+    const exports = typeof names === "string" ? [names] : [...names];
+    this.acceptDeps([this.id], ([mod]) => callback?.(mod), exports);
   }
-  acceptDeps(deps, fn = () => {}) {
+  acceptDeps(deps, fn = () => {}, exports) {
     const mod = this.client.hotModules.get(this.id) || { id: this.id, callbacks: [] };
-    mod.callbacks.push({ deps, fn });
+    mod.callbacks.push({ deps, fn, exports });
     this.client.hotModules.set(this.id, mod);
   }
   dispose(cb) {
@@ -75,14 +83,14 @@ class OjHotContext {
   }
   decline() {}
   // Bundled dev never sends `vite:invalidate` to the server: no rebuild
-  // happens, the page's runtime re-runs the importers itself.
+  // happens, the page re-runs the importers itself, pulling the code it
+  // lacks like any update.
   invalidate(message) {
-    this.client.notify("vite:invalidate", {
-      path: this.id,
-      message,
-      firstInvalidatedBy: this.client.firstInvalidatedBy ?? this.id,
-    });
-    this.client.invalidate(this.id, message);
+    // Read now: the queued walk runs after the update whose accept callback
+    // called this, and that update clears `currentFirstInvalidatedBy`.
+    const firstInvalidatedBy = this.client.currentFirstInvalidatedBy ?? this.id;
+    this.client.notify("vite:invalidate", { path: this.id, message, firstInvalidatedBy });
+    this.client.invalidateLocally(this.id, firstInvalidatedBy, message);
   }
   on(event, cb) {
     const add = (map) => {
@@ -113,6 +121,8 @@ class OjHotContext {
   }
 }
 
+// Vite's BundledDevHMRClient: the walk, the acceptance record, dispose and
+// data, the apply queue and the reload decision. The runtime is a store.
 class OjHmrClient {
   constructor(runtime) {
     this.runtime = runtime;
@@ -124,57 +134,76 @@ class OjHmrClient {
     // Each module's own listeners, by event (Vite's ctxToListenersMap).
     this.ownListeners = new Map();
     this.queue = Promise.resolve();
-    // Patches announced and not yet applied.
-    this.pending = [];
     this.lastSeq = 0;
-    // The last update applied (`lastSeq` counts one as soon as it is taken
-    // in), and how many `notify` calls are waiting for their listeners.
-    this.applied = 0;
-    this.listening = 0;
     this.reloadPending = false;
-    this.firstInvalidatedBy = undefined;
-    // Waiting for an update to be taken in (`OjDevRuntime.ojPatched`).
-    this.heard = [];
-  }
-
-  wake() {
-    for (const resolve of this.heard.splice(0)) resolve();
+    // The newest generation this page knew when the last build error came.
+    this.errorGen = -1;
+    // The newest generation a push announced, applied or still queued.
+    this.receivedGen = -1;
+    this.currentFirstInvalidatedBy = undefined;
   }
 
   async notify(event, data) {
     const cbs = this.listeners.get(event);
     if (!cbs) return;
-    // An `import()` a listener awaits must not wait for the update this
-    // call is part of, or for one queued behind it (`ojPatched`).
-    this.listening++;
-    this.wake();
-    try {
-      await Promise.allSettled(cbs.map((cb) => cb(data)));
-    } finally {
-      this.listening--;
-    }
+    await Promise.allSettled(cbs.map((cb) => cb(data)));
   }
 
-  selfAccepted(id) {
-    return this.hotModules.get(id)?.callbacks.some((c) => c.deps.includes(id)) ?? false;
+  // Call when a build error is shown. An update pulls its code first, and
+  // the pull can wait behind the next build. When that build fails, its
+  // error arrives before the older update is applied, and that update must
+  // not clear the error.
+  recordError() {
+    this.errorGen = Math.max(this.runtime.knownGen, this.receivedGen);
+  }
+
+  isSelfAccepted(id) {
+    return this.acceptsDep(id, id);
   }
 
   acceptsDep(parent, id) {
-    return this.hotModules.get(parent)?.callbacks.some((c) => c.deps.includes(id)) ?? false;
+    return this.hotModules.get(parent)?.callbacks.some((c) => !c.exports && c.deps.includes(id)) ?? false;
+  }
+
+  acceptedExports(id) {
+    let accepted;
+    for (const c of this.hotModules.get(id)?.callbacks ?? []) {
+      if (!c.exports) continue;
+      accepted ??= new Set();
+      for (const name of c.exports) accepted.add(name);
+    }
+    return accepted;
+  }
+
+  acceptsAllExports(id, accepted) {
+    const exports = this.runtime.loadExports(id);
+    if (typeof exports !== "object" || exports == null) return false;
+    return Object.keys(exports).every((name) => accepted.has(name));
+  }
+
+  importsOnlyAccepted(parent, id, accepted) {
+    return this.runtime.getImportedBindings(parent, id)?.every((name) => accepted.has(name)) ?? false;
   }
 
   // Vite's computeHmrUpdate: the modules to re-run and the boundaries that
-  // accept them, or the reason a full reload is needed.
-  compute(changedIds, firstInvalidatedBy) {
+  // accept them, or the reason a full reload is needed. `caughtUpIds` are
+  // walked after `changedIds` and without `firstInvalidatedBy`: a new edit
+  // of the module that called `invalidate()` is a normal update.
+  compute(changedIds, firstInvalidatedBy, caughtUpIds = []) {
     const boundaries = [];
     const updateSet = new Set();
     const seen = new Set();
-    for (const id of changedIds) {
-      if (!this.runtime.isExecuted(id)) continue;
-      const reload = this.bubble(id, [id], updateSet, boundaries, firstInvalidatedBy, seen);
-      if (reload) return { reload };
+    for (const [ids, by] of [
+      [changedIds, firstInvalidatedBy],
+      [caughtUpIds, undefined],
+    ]) {
+      for (const id of ids) {
+        if (!this.runtime.isExecuted(id)) continue;
+        const reload = this.bubble(id, [id], updateSet, boundaries, by, seen);
+        if (reload) return { reload };
+      }
     }
-    return boundaries.length ? { boundaries, updateSet: [...updateSet] } : null;
+    return { boundaries, updateSet: [...updateSet] };
   }
 
   bubble(id, stack, updateSet, boundaries, firstInvalidatedBy, seen) {
@@ -184,12 +213,17 @@ class OjHmrClient {
     if (firstInvalidatedBy !== undefined && id === firstInvalidatedBy) {
       return `update propagated back to ${firstInvalidatedBy}, which called import.meta.hot.invalidate()`;
     }
-    if (this.selfAccepted(id)) {
+    const acceptedExports = this.acceptedExports(id);
+    const selfAccepted =
+      this.isSelfAccepted(id) || (acceptedExports !== undefined && this.acceptsAllExports(id, acceptedExports));
+    if (selfAccepted || acceptedExports) {
       boundaries.push({ boundary: id, acceptedVia: id, circular: this.circular(id, stack), by: firstInvalidatedBy });
-      return;
+      if (selfAccepted) return;
     }
     const parents = this.runtime.getImporters(id).filter((p) => this.runtime.isExecuted(p));
-    if (!parents.length) return `no hmr boundary found for module ${id}`;
+    // No importer that ran: an entry, which `apply` handles, or a module
+    // that is no longer imported, where the update stops.
+    if (!parents.length) return;
     for (const parent of parents) {
       const chain = [...stack, parent];
       if (this.acceptsDep(parent, id)) {
@@ -201,6 +235,7 @@ class OjHmrClient {
         });
         continue;
       }
+      if (acceptedExports && this.importsOnlyAccepted(parent, id, acceptedExports)) continue;
       if (!stack.includes(parent)) {
         const reload = this.bubble(parent, chain, updateSet, boundaries, firstInvalidatedBy, seen);
         if (reload) return reload;
@@ -223,20 +258,35 @@ class OjHmrClient {
     return false;
   }
 
+  // A push from the server (an `oj:hmr` frame): the changed and stale
+  // modules, the generation, and this socket's sequence number.
   push(frame) {
-    this.pending.push(frame);
-    this.queue = this.queue.then(() => this.applyPending()).catch((err) => this.failed(err, frame.changedIds));
+    this.receivedGen = Math.max(this.receivedGen, frame.gen);
+    this.queue = this.queue.then(() => this.applyPush(frame)).catch((err) => this.failed(err, frame.changedIds));
   }
 
-  invalidate(id, message) {
+  // Pulls the missed updates and applies them, with the changes that a
+  // catch-up outside an update brought (a lazy load, for example). A push
+  // can come before the page ran its output, and the output then runs the
+  // code from before the push, so this also runs once the output ran.
+  catchUpMissedUpdates() {
+    return (this.queue = this.queue
+      .then(async () => {
+        if (this.reloadPending || (!this.runtime.missedUpdate() && !this.runtime.hasCaughtUpChanges())) return;
+        await this.runUpdate([]);
+      })
+      .catch((err) => this.failed(err, [])));
+  }
+
+  invalidateLocally(id, firstInvalidatedBy, message) {
     console.debug(`[oj] invalidate ${id}${message ? `: ${message}` : ""}`);
-    this.queue = this.queue.then(() => this.applyInvalidate(id)).catch((err) => this.failed(err, id));
+    this.queue = this.queue
+      .then(() => this.applyInvalidate(id, firstInvalidatedBy))
+      .catch((err) => this.failed(err, id));
   }
 
   // Vite's warnFailedUpdate: the page keeps running, the next edit retries.
   failed(err, path) {
-    this.applied = this.lastSeq;
-    this.wake();
     if (!(err instanceof Error) || !err.message.includes("fetch")) console.error("[oj]", err);
     console.error(
       `[oj] Failed to reload ${path}. This could be due to syntax errors or importing non-existent modules. (see errors above)`,
@@ -250,7 +300,7 @@ class OjHmrClient {
   }
 
   // Who invalidated is each boundary's own (`by`), as it is each entry's
-  // of Vite's update payload: an edit sent with the answer to an
+  // of Vite's update payload: an edit walked with the answer to an
   // invalidation has none.
   payload(boundaries) {
     return {
@@ -266,122 +316,22 @@ class OjHmrClient {
     };
   }
 
-  // Every patch in hand is one update: the editor's gate releases the
-  // patches of one change together (one per file it wrote, each built
-  // before the next write), and a page far from its server is sent the
-  // next while it still fetches this one. Applied one by one, as sent, a
-  // module re-run by the first would bind to another module's exports as
-  // they were before the edit (an export added in the same change is
-  // `undefined` there; a render that throws on it unmounts the page, and
-  // the next patch has nothing left to refresh). Vite invalidates every
-  // changed file in its module graph as the watcher reports it
-  // (server/index.ts onFileChange, hmr.ts updateModules), so the boundary
-  // its update re-imports loads each import fresh, and its client fetches
-  // every update queued in one tick before it runs any accept callback
-  // (shared/hmr.ts queueUpdate); here the patches are fetched first, then
-  // the changed modules re-run once, over all of them. Each batch keeps
-  // Vite's order for one update (client.ts `case 'update'`): the listeners
-  // hear vite:beforeUpdate, an overlay up before the first update reloads
-  // instead, and only then is the patch fetched.
-  async applyPending() {
-    if (this.reloadPending || !this.pending.length) return;
-    const changedIds = new Set();
-    const announced = new Set();
-    let update = null;
-    // An update the server sent for an invalidation (`applyInvalidate`)
-    // carries it on: every importer of the module that invalidated re-runs,
-    // the ones the page had a factory for with the ones just sent (run
-    // apart, a provider and its consumers would hold two copies of what
-    // they share), and one that comes back to that module reloads, as it
-    // does when the page re-runs the importers itself.
-    let by;
-    let answer;
-    // What re-runs for the changes so far. An answer's importers walk up
-    // with who invalidated; an edit that came with it walks up as any edit
-    // does (one to the module that invalidated is no loop).
-    const compute = () => {
-      if (!answer) return this.compute([...changedIds]);
-      const importers = this.runtime
-        .getImporters(answer.id)
-        .filter((p) => p !== answer.id && this.runtime.isExecuted(p));
-      const asked = this.compute(importers, by);
-      if (asked?.reload) return asked;
-      const edits = [...changedIds].filter((id) => !answer.ids.has(id));
-      const edited = edits.length ? this.compute(edits) : null;
-      if (edited?.reload || !asked || !edited) return edited ?? asked;
-      const known = new Set(asked.boundaries.map((b) => `${b.boundary}\n${b.acceptedVia}`));
-      return {
-        boundaries: [
-          ...asked.boundaries,
-          ...edited.boundaries.filter((b) => !known.has(`${b.boundary}\n${b.acceptedVia}`)),
-        ],
-        updateSet: [...new Set([...asked.updateSet, ...edited.updateSet])],
-      };
-    };
-    while (this.pending.length) {
-      const frames = this.pending.splice(0);
-      for (const { seq, changedIds: ids } of frames) {
-        if (seq !== this.lastSeq + 1)
-          return this.requestReload(`update sequence gap (expected ${this.lastSeq + 1}, got ${seq})`);
-        this.lastSeq = seq;
-        for (const id of ids) changedIds.add(id);
-      }
-      this.wake();
-      // Over every change so far: a boundary found by an earlier batch is
-      // found again, and re-run once at the end.
-      // Its answer ends the wait, alone or with an edit made meanwhile (the
-      // bundler sends both as one update, and the page takes the updates
-      // waiting for it together): another edit's update, arriving first,
-      // leaves the page still asking.
-      const resent = this.resent;
-      if (resent && [...resent.ids].every((id) => changedIds.has(id))) {
-        this.resent = undefined;
-        answer = resent;
-        by = resent.by;
-      }
-      const next = compute();
-      if (next?.reload) return this.requestReload(next.reload);
-      if (next) {
-        update = next;
-        const fresh = update.boundaries.filter((b) => !announced.has(`${b.boundary}\n${b.acceptedVia}`));
-        for (const b of fresh) announced.add(`${b.boundary}\n${b.acceptedVia}`);
-        if (fresh.length) {
-          await this.notify("vite:beforeUpdate", this.payload(fresh));
-          // A module a listener imported meanwhile runs here now.
-          const again = compute();
-          if (again?.reload) return this.requestReload(again.reload);
-          update = again ?? update;
-        }
-        if (this.beforeApply() === "reload") return;
-      }
-      // A patch nothing here runs yet is imported all the same: it holds
-      // the changed modules as they are now, and an earlier patch may have
-      // left this page their code from before (the bundler sends a changed
-      // module's importers along, loaded or not). Left with that, a later
-      // `import()` of one would run it without asking the server. Under
-      // Vite the change stops at a module no page loaded (hmr.ts
-      // propagateUpdate) and its `import()` is a request, answered with
-      // the module as it is then.
-      for (const { url, changedIds: ids } of frames) {
-        try {
-          await import(/* @vite-ignore */ url);
-        } catch {
-          if (next) return this.requestReload(`failed to import hmr patch ${url}`);
-          // Nothing to re-run, so nothing to reload for: without the
-          // patch, the changed modules are asked for when first imported.
-          for (const id of ids) if (!this.runtime.isExecuted(id)) this.runtime.factories?.delete(id);
-        }
-      }
+  async applyPush({ changedIds, staleIds, gen, seq }) {
+    if (this.reloadPending) return;
+    if (seq !== this.lastSeq + 1) {
+      return this.requestReload(`update sequence gap (expected ${this.lastSeq + 1}, got ${seq})`);
     }
-    if (update) await this.apply(update);
-    this.applied = this.lastSeq;
-    this.wake();
-    if (update) await this.notify("vite:afterUpdate", this.payload(update.boundaries));
+    this.lastSeq = seq;
+    const alreadyApplied = gen <= this.runtime.appliedGen;
+    this.runtime.markStale(staleIds, gen);
+    // A catch-up in an earlier answer already brought these changes.
+    if (!alreadyApplied) await this.runUpdate(changedIds);
+    // Not awaited: the next update does not wait for code that may never run.
+    if (!this.reloadPending) void this.runtime.refetchDropped();
   }
 
-  async applyInvalidate(id) {
+  async applyInvalidate(id, firstInvalidatedBy) {
     if (this.reloadPending) return;
-    const firstInvalidatedBy = this.firstInvalidatedBy ?? id;
     // Not the module itself, as Vite's server leaves self-imports out of an
     // invalidation's importers (server/environment.ts `invalidateModule`): a
     // Fast Refresh module imports itself to compare its exports
@@ -389,43 +339,103 @@ class OjHmrClient {
     // from it would find the invalidation back where it started and reload.
     const importers = this.runtime.getImporters(id).filter((p) => p !== id && this.runtime.isExecuted(p));
     if (!importers.length) return this.requestReload(`no importers to handle the invalidation of ${id}`);
-    const update = this.compute(importers, firstInvalidatedBy);
-    if (!update) return;
-    if (update.reload) return this.requestReload(update.reload);
-    // The page runs a module again from its factory, and holds none for a
-    // module of its first bundle (a patch or a lazy chunk registers one):
-    // the server is asked for those, and sends them as an update, which
-    // re-runs the same importers. Vite's client hands the invalidation to
-    // its server the same way (`vite:invalidate`, answered with an update
-    // for the importers).
-    const missing = update.updateSet.filter((m) => !this.runtime.hasFactory(m));
-    if (missing.length) {
-      if (!__ojBus.send || !__ojBus.send({ type: "oj:invalidate", path: id, modules: missing })) {
-        return this.requestReload(`no factory for module ${missing[0]}`);
-      }
-      const asked = (this.resent = { id, by: firstInvalidatedBy, ids: new Set(missing) });
-      // The update may never come (the importer on disk does not compile,
-      // or the server's bundler has no module under that name): the page
-      // would stay on its old importers, where Vite reloads.
-      if (typeof setTimeout === "function") {
-        setTimeout(() => {
-          if (this.resent !== asked) return;
-          this.resent = undefined;
-          this.requestReload(`the server sent no update for ${missing[0]}`);
-        }, RESEND_WAIT);
-      }
-      return;
-    }
-    const payload = this.payload(update.boundaries);
-    await this.notify("vite:beforeUpdate", payload);
-    if (this.beforeApply() === "reload") return;
-    await this.apply(update);
-    await this.notify("vite:afterUpdate", payload);
+    await this.runUpdate(importers, firstInvalidatedBy);
   }
 
-  async apply(update) {
-    for (const id of update.updateSet) {
-      if (!this.runtime.hasFactory(id)) return this.requestReload(`no factory for module ${id}`);
+  // Lazy loads and `loadDynamic` are not queued behind updates. When one of
+  // them changes the page during an `await`, `apply` finds the update
+  // outdated, and it is prepared again.
+  async runUpdate(changedIds, firstInvalidatedBy) {
+    let caughtUpIds = [];
+    for (let attempts = 1; ; attempts++) {
+      const update = await this.prepareUpdate(changedIds, caughtUpIds, firstInvalidatedBy);
+      if (!update) return;
+      // None of the changed modules has run in this page.
+      if (!update.updateSet.length) return this.markApplied(update);
+      const notify = update.boundaries.length > 0;
+      const payload = this.payload(update.boundaries);
+      if (notify) await this.notify("vite:beforeUpdate", payload);
+      if (update.gen > this.errorGen && this.beforeApply() === "reload") return;
+      if (await this.apply(update, firstInvalidatedBy)) {
+        if (notify) await this.notify("vite:afterUpdate", payload);
+        return;
+      }
+      if (attempts === 3) return this.requestReload("the page kept changing during the hmr update");
+      caughtUpIds = update.caughtUpIds;
+    }
+  }
+
+  // Walks from `changedIds` and makes sure every module of the update can
+  // run, pulling the missing code from the server. Nothing is removed from
+  // the module cache yet. `undefined` when a full reload was requested.
+  // An answer can report updates this page did not handle yet (a catch-up):
+  // their changed modules join the walk, which runs once more. A module that
+  // ran during the request may import a module of the update, so a changed
+  // `registerCount` also makes the walk run again.
+  async prepareUpdate(changedIds, caughtUpIds, firstInvalidatedBy) {
+    for (let catchUps = 0; ;) {
+      const registerCount = this.runtime.registerCount;
+      const update = this.compute(changedIds, firstInvalidatedBy, caughtUpIds);
+      if (update.reload) return this.requestReload(update.reload);
+      // A reload found with the old import edges saves the request; `apply`
+      // checks again with the new ones.
+      const entry = this.entryWithoutBoundary(update);
+      if (entry !== undefined) return this.requestReload(`no hmr boundary found for module ${entry}`);
+      let result;
+      try {
+        result = await this.runtime.ensureRunnable(new Set(update.updateSet));
+      } catch (err) {
+        return this.requestReload(`failed to request the hmr patch: ${err}`);
+      }
+      if (result.type === "ready") {
+        if (this.runtime.registerCount !== registerCount) continue;
+        return { ...update, caughtUpIds, gen: this.runtime.knownGen, registerCount };
+      }
+      if (result.type === "reload") return this.requestReload(result.reason);
+      // A pull that left before the push of this update can bring the push's
+      // own changes again, which adds nothing to the walk and is not counted.
+      const walked = new Set([...changedIds, ...caughtUpIds]);
+      const added = result.changedIds.filter((id) => !walked.has(id));
+      if (added.length > 0 && ++catchUps === 2) {
+        return this.requestReload("the server kept reporting missed hmr updates");
+      }
+      caughtUpIds = [...caughtUpIds, ...added];
+    }
+  }
+
+  // An entry of the update that nothing runs again: the page started each
+  // entry, and only a page load starts it again, so such an entry needs a
+  // reload. A boundary runs its accepted module again, and that module runs
+  // the static imports the update removed from the module cache.
+  entryWithoutBoundary(update) {
+    const entries = update.updateSet.filter((id) => this.runtime.isEntry(id));
+    if (entries.length === 0) return undefined;
+    const updateSet = new Set(update.updateSet);
+    const run = new Set();
+    const queue = update.boundaries.map((b) => b.acceptedVia);
+    while (queue.length) {
+      const id = queue.pop();
+      if (run.has(id) || !updateSet.has(id)) continue;
+      run.add(id);
+      // Only static imports count: an `import()` inside a function may not
+      // run again, and skipping a top-level one only costs a reload.
+      queue.push(...(this.runtime.staticImports.get(id)?.edges ?? []));
+    }
+    return entries.find((id) => !run.has(id));
+  }
+
+  // False, with nothing changed, when the update is outdated: a module ran
+  // or a catch-up dropped a factory after the walk. This check and the
+  // removal from the module cache stay in one synchronous step.
+  async apply(update, firstInvalidatedBy) {
+    if (this.runtime.registerCount !== update.registerCount || !this.runtime.canRun(new Set(update.updateSet))) {
+      return false;
+    }
+    // The patch may have removed an import that ran an entry again.
+    const entry = this.entryWithoutBoundary(update);
+    if (entry !== undefined) {
+      this.requestReload(`no hmr boundary found for module ${entry}`);
+      return true;
     }
     // Collected before the caches drop: re-execution registers new ones.
     const applies = update.boundaries.map((b) => ({
@@ -433,23 +443,32 @@ class OjHmrClient {
       callbacks: this.hotModules.get(b.boundary)?.callbacks.filter((c) => c.deps.includes(b.acceptedVia)) ?? [],
     }));
     for (const id of update.updateSet) this.runtime.removeModuleCache(id);
-    for (const { boundary, acceptedVia, circular, callbacks, by: firstInvalidatedBy } of applies) {
+    this.markApplied(update);
+    for (const { boundary, acceptedVia, circular, callbacks, by } of applies) {
       let fresh;
       try {
         this.runtime.initModule(acceptedVia);
         fresh = this.runtime.loadExports(acceptedVia);
       } catch (err) {
-        if (circular) return this.requestReload(`${acceptedVia} is within a circular import`);
+        if (circular) {
+          this.requestReload(`${acceptedVia} is within a circular import`);
+          return true;
+        }
         throw err;
       }
       try {
-        this.firstInvalidatedBy = firstInvalidatedBy;
+        this.currentFirstInvalidatedBy = by ?? firstInvalidatedBy;
         for (const { deps, fn } of callbacks) fn(deps.map((dep) => (dep === acceptedVia ? fresh : undefined)));
       } finally {
-        this.firstInvalidatedBy = undefined;
+        this.currentFirstInvalidatedBy = undefined;
       }
       console.debug(`[oj] hot updated: ${boundary === acceptedVia ? boundary : `${acceptedVia} via ${boundary}`}`);
     }
+    return true;
+  }
+
+  markApplied(update) {
+    this.runtime.appliedGen = Math.max(this.runtime.appliedGen, update.gen);
   }
 
   disposeModule(id) {
@@ -457,18 +476,15 @@ class OjHmrClient {
     if (dispose) dispose(this.dataMap.get(id));
   }
 
-  // The page was to run a module it has no factory for: the modules it
-  // holds are not the ones the server's output is made of (an update it
-  // took left one out, or it took an answer made for another page's
-  // state). Under Vite there is no such state, every module being a request
-  // the server answers as the file is now; here nothing the page holds can
-  // be trusted to run on, and the app is left on its error screen until
-  // someone reloads the tab. So the page reloads, onto the server's current
-  // output. Once: the same module missing again right after that reload is
-  // missing from the output itself, and reloading would only loop.
-  // Whether the page reloads.
+  // The page was to run a module it has no factory for: what it holds is
+  // not what the server's output is made of. Under Vite there is no such
+  // state, every module being a request the server answers as the file is
+  // now; here nothing the page holds can be trusted to run on, so the page
+  // reloads onto the server's current output. Once: the same module missing
+  // again right after that reload is missing from the output itself, and
+  // reloading would only loop.
   missingFactory(id) {
-    if (this.reloadPending) return true;
+    if (this.reloadPending) return;
     let key;
     let last = null;
     try {
@@ -477,13 +493,12 @@ class OjHmrClient {
     } catch {}
     if (last && last.id === id && Date.now() - last.at < NO_FACTORY_AGAIN) {
       console.warn(`[oj] no factory for module ${id}, and reloading did not bring it`);
-      return false;
+      return;
     }
     try {
       sessionStorage.setItem(key, JSON.stringify({ id, at: Date.now() }));
     } catch {}
     this.requestReload(`no factory for module ${id}`);
-    return true;
   }
 
   // The server reloads the page once its bundle output covers every change
@@ -491,75 +506,58 @@ class OjHmrClient {
   requestReload(reason) {
     if (this.reloadPending) return;
     this.reloadPending = true;
-    this.wake();
     console.debug(`[oj] full reload needed: ${reason}`);
     if (!__ojBus.send || !__ojBus.send({ type: "oj:reload-needed", reason })) location.reload();
   }
 }
 
-// Whether live-reload.js has run, once that is settled: it says so as it
-// runs, and a document that finished loading without it never will (the tag
-// was refused, or the document has none).
-function ojStampsKnown() {
-  if ("stamp" in __ojBus) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    (__ojBus.onStamps ??= []).push(() => resolve(true));
-    const loaded = () => resolve("stamp" in __ojBus);
-    if (typeof document === "undefined" || document.readyState === "complete") loaded();
-    else addEventListener("load", loaded, { once: true });
-  });
-}
 class OjDevRuntime extends DevRuntime {
   constructor(clientId) {
     super(clientId);
+    // Unknown until the document says which output it loaded (below): a
+    // request then leaves `g` out, and the server fills in the generation of
+    // the output it serves.
+    this.knownGen = -1;
     const hmr = (this.hmr = new OjHmrClient(this));
     this.hooks = {
       createModuleHotContext: (id) => new OjHotContext(hmr, id),
       onModuleCacheRemoval: (id) => hmr.disposeModule(id),
+      onMissingFactory: (id) => hmr.missingFactory(id),
+      onReloadNeeded: (reason) => hmr.requestReload(reason),
+      onCaughtUp: () => hmr.catchUpMissedUpdates(),
     };
+    const generation =
+      typeof document !== "undefined"
+        ? document.querySelector(`meta[name="${GENERATION_META}"]`)?.getAttribute("content")
+        : null;
+    if (generation) this.setOutputGeneration(Number(generation));
   }
-  // The module behind an `import()`, as the dev server has it now
-  // (rolldown's lazy boundary; the URL is the server's to choose). A URL of
-  // its own for each request: the browser keeps a module by URL, a failed
-  // one too.
-  loadLazyChunk(proxyModuleId) {
-    // Before live-reload.js has run, the request names neither of the
-    // page's stamps (it is the last tag of the document, and the bundle
-    // can import while the document still streams).
-    const unnamed = !("stamp" in __ojBus);
-    const chunk = this.ojImport(this.lazyChunkUrl(proxyModuleId));
-    return unnamed ? chunk.then(() => this.ojAskedUnnamed(proxyModuleId)) : chunk;
+  // The pull: an update's missing code, a lazy `import()`, a `loadDynamic`.
+  // `oj_s` names the run of the dev server that rendered the document (its
+  // stamp, as the socket names it), so a page of another run is told to
+  // reload rather than answered as one of this run's; `oj_c` is this
+  // page's id, as its socket announces it.
+  patchUrl(query) {
+    const stamp = __ojBus.stamp;
+    const run = stamp == null ? "" : `&oj_s=${encodeURIComponent(stamp)}`;
+    return `${__OJ_DEV_BASE__}/@oj-start/hmr/patch.js?${query}${run}&oj_c=${encodeURIComponent(this.clientId)}`;
   }
-  // The answer to a request that named no stamp was made for a page that
-  // has everything the server's newest output loads. A page behind a change
-  // (one that went out between its document and this request) lacks what
-  // that change made part of the output, and the module cannot run on it:
-  // it is asked for again once the page can say what it has, and answered
-  // then with all it lacks. Not waited for otherwise: the module of a page
-  // that is behind nothing runs as soon as its chunk is there.
-  async ojAskedUnnamed(proxyModuleId) {
-    const id = this.lazyTargets?.get(proxyModuleId);
-    if (id == null || this.isRunnableHere(id)) return;
-    if (await ojStampsKnown()) await this.ojImport(this.lazyChunkUrl(proxyModuleId));
+  haveUrl() {
+    return `${__OJ_DEV_BASE__}/@oj-start/hmr/have`;
   }
-  lazyChunkUrl(proxyModuleId) {
-    this.lazyAsked = (this.lazyAsked ?? 0) + 1;
-    // With the document's stamp: a page another run of the dev server
-    // rendered is told to reload, not answered as one of this run's.
-    const run = __ojBus.stamp == null ? "" : `&g=${encodeURIComponent(__ojBus.stamp)}`;
-    // With the hot changes the page has, as its socket names them: a page
-    // behind one (its patch held by the editor's gate, or missed while its
-    // socket was down) lacks what that change made part of the bundle.
-    const has = __ojBus.hotHas?.();
-    const hot = has == null ? "" : `&h=${has}`;
-    return `${__OJ_DEV_BASE__}/@oj-start/hmr/lazy?id=${encodeURIComponent(proxyModuleId)}&clientId=${this.clientId}&n=${this.lazyAsked}${run}${hot}`;
+  // The lazy roots by id as well as by number: a dev server that runs no
+  // engine yet (a boot that restored the bundle from the cache) knows no
+  // numbers, and answers from the bundle on disk by id.
+  encodeHave(updateIds, lazyIds, nonce) {
+    let query = super.encodeHave(updateIds, lazyIds, nonce);
+    if (lazyIds && lazyIds.size) query += `&oj_l=${[...lazyIds].map(encodeURIComponent).join(",")}`;
+    return query;
   }
   // A module with top-level `await` is an async factory, which rolldown's
   // runtime starts and does not wait for: its promise is kept, so an
   // `import()` of the module settles when it has finished evaluating, and
   // rejects if it threw, as the module's own `import()` does in a browser.
-  registerFactory(id, factory, stamp) {
-    if (this.heldSkip?.has(id)) return;
+  registerFactory(id, factory, gen, payload) {
     const runtime = this;
     return super.registerFactory(
       id,
@@ -575,25 +573,50 @@ class OjDevRuntime extends DevRuntime {
         }
         return result;
       },
-      stamp,
+      gen,
+      payload,
     );
   }
   removeModuleCache(id) {
     this.evaluating?.delete(id);
     super.removeModuleCache(id);
   }
-  // rolldown's runtime keeps a failed request for good, as `import()` keeps
-  // a module that threw. A module whose chunk never arrived (the server
-  // could not answer) has run nothing, so the next `import()` asks again:
-  // the request is dropped, if it is still the one that failed.
-  requestLazy(id, proxyModuleId, isNodeMode) {
-    (this.lazyTargets ??= new Map()).set(proxyModuleId, id);
-    const pending = super.requestLazy(id, proxyModuleId, isNodeMode);
-    const asked = this.lazyRequests.get(id);
-    pending.catch(() => {
-      if (!this.moduleCache.has(id) && this.lazyRequests.get(id) === asked) this.lazyRequests.delete(id);
-    });
+  // rolldown's `requestLazy`, with one step more: the catch-up a pull brought
+  // is applied before the module runs. A lazy module is compiled against the
+  // engine's graph as it is, and a module this page runs that the catch-up
+  // changed must run its new code first (the route reads an export the edit
+  // added, say): rolldown runs the module and applies the catch-up after it,
+  // so that an update does not race a running module; here nothing of the
+  // module has run yet. A catch-up that ends in a reload leaves the import
+  // pending, for the page about to be replaced.
+  requestLazy(id, isNodeMode) {
+    let pending = this.lazyRequests.get(id);
+    if (!pending) {
+      const loaded = Promise.resolve().then(async () => {
+        for (let loads = 0; loads < 2 && this.needsRequest(id); loads++) {
+          this.throwIfReloadNeeded();
+          if (!this.nums.has(id)) break;
+          await this.pullPatch(new Set(), new Set([id]));
+        }
+        this.throwIfMissing([id]);
+        await this.ojCaughtUp();
+      });
+      const started = loaded.then(() => {
+        try {
+          return this.initModule(id);
+        } finally {
+          this.notifyCaughtUp();
+        }
+      });
+      pending = started;
+      loaded.catch(() => {
+        if (this.lazyRequests.get(id) === started) this.lazyRequests.delete(id);
+        this.notifyCaughtUp();
+      });
+      this.lazyRequests.set(id, pending);
+    }
     return pending
+      .then((exports) => (this.moduleCache.get(id)?.isCommonJs ? this.__toESM(exports, isNodeMode) : exports))
       .then(async (exports) => {
         // The module, and the modules it imports statically, as far as they
         // are still evaluating (not everything that is: a module that awaits
@@ -601,132 +624,58 @@ class OjDevRuntime extends DevRuntime {
         const seen = new Set([id]);
         for (const current of seen) {
           await this.evaluating?.get(current);
-          for (const dep of this.staticImports?.get(current)?.edges ?? []) seen.add(dep);
+          for (const dep of this.staticImports.get(current)?.edges ?? []) seen.add(dep);
         }
         return exports;
       })
       .catch((err) => {
-        // The page reloads for it (`initModule`): the import waits for
+        // The page reloads for it (`missingFactory`): the import waits for
         // that, where its rejection would put the app's error screen up
         // over a page about to be replaced.
         if (ojMissingFactory(err) && this.hmr.reloadPending) return new Promise(() => {});
         throw err;
       });
   }
-  // A module with no factory reloads the page (`missingFactory`), whoever
-  // was to run it: the answer to an `import()`, a hot update's module, a
-  // module that imports it.
-  initModule(id) {
+  // rolldown's `pullAndInit` (a plain `import()` in a factory), with the
+  // catch-up applied before the module runs, as in `requestLazy`.
+  async pullAndInit(id) {
+    const roots = new Set([id]);
     try {
-      return super.initModule(id);
-    } catch (err) {
-      if (ojMissingFactory(err)) this.hmr.missingFactory(err.id);
-      throw err;
-    }
-  }
-  // The dev server compiled a module for an `import()` after it sent this
-  // page hot update number `seq`: the module must not run before the page
-  // has applied that update (it was compiled against it, and a frame can
-  // be slower than this answer). Bounded: a page whose socket is down gets
-  // no update at all, and reloads when it is back.
-  async ojPatched(seq) {
-    const hmr = this.hmr;
-    // Not while a listener is being waited for (`vite:beforeUpdate`, a
-    // custom event): the update cannot go on until the listener returns,
-    // so an `import()` the listener awaits would wait for itself. Under
-    // Vite that import is an ordinary request.
-    const ready = () => hmr.applied >= seq || hmr.reloadPending || hmr.listening > 0;
-    if (ready()) return;
-    // Woken as the page takes updates in (not by a timer of its own: a
-    // hidden tab's timers are slowed), up to a bound.
-    let timer;
-    const late = new Promise((resolve) => (timer = setTimeout(resolve, 10000, "late")));
-    for (;;) {
-      const heard = new Promise((resolve) => hmr.heard.push(resolve));
-      if (ready()) break;
-      if ((await Promise.race([heard, late])) === "late") {
-        console.warn(`[oj] hot update ${seq} did not reach this page in time; running the imported module without it`);
-        break;
+      for (let pulls = 0; pulls < 2 && this.needsRequest(id); pulls++) {
+        this.throwIfReloadNeeded();
+        await this.pullPatch(roots);
       }
-    }
-    clearTimeout(timer);
-  }
-  // The dev server compiled a module for an `import()` while the editor's
-  // gate holds a change, and the chunk at `url` carries the modules `held`
-  // of that change. If this page already runs them all, it takes the chunk,
-  // which leaves them alone (`ojSkipHeld`): a module that ran is not run
-  // again, so the chunk runs nothing of the held change. Otherwise it asks
-  // for the module again, to be answered after the flush, as it does for a
-  // kept chunk the server no longer has.
-  async ojLazyWhileHeld(held, url, proxyModuleId) {
-    if (!held.every((id) => this.moduleCache.has(id))) {
-      return this.ojImport(this.lazyChunkUrl(proxyModuleId) + "&held=1");
-    }
-    try {
-      await this.ojImport(url);
-    } catch {
-      // Not asked anew for another chunk to take (that answer would be
-      // one of these again, and so on): the import waits for the flush.
-      await this.ojImport(this.lazyChunkUrl(proxyModuleId) + "&held=1");
+      this.throwIfMissing(roots);
+      await this.ojCaughtUp();
+      return this.initModule(id);
+    } finally {
+      this.notifyCaughtUp();
     }
   }
-  ojImport(url) {
-    return import(/* @vite-ignore */ url);
-  }
-  // Called by a chunk the page takes during a hold, right before its
-  // registrations: for the rest of the chunk's evaluation (it is
-  // synchronous from here) the factories and graph rows of `held` are not
-  // taken. They are the held change's; the page keeps its own until the
-  // patch the flush releases brings them, or already has that patch's if
-  // the flush came while the chunk was on its way.
-  ojSkipHeld(held) {
-    // Ended by the chunk's last statement (`ojSkipHeld(null)`); the
-    // microtask is for a chunk that throws before it gets there.
-    this.heldSkip = held ? new Set(held) : null;
-    if (held) queueMicrotask(() => (this.heldSkip = null));
-  }
-  registerGraph(delta) {
-    const skip = this.heldSkip;
-    if (!skip || !delta.ids.slice(0, delta.localCount).some((id) => skip.has(id))) return super.registerGraph(delta);
-    // The same rows without the held modules': those move behind the
-    // local ones, where they are only referred to.
-    const local = [];
-    const held = [];
-    for (let i = 0; i < delta.localCount; i++) (skip.has(delta.ids[i]) ? held : local).push(i);
-    const order = [...local, ...held];
-    for (let i = delta.localCount; i < delta.ids.length; i++) order.push(i);
-    const moved = new Map(order.map((from, to) => [from, to]));
-    const rows = (of) => of && local.map((i) => of[i]);
-    const refs = (of) => of && local.map((i) => (of[i] ?? []).map((j) => moved.get(j)));
-    return super.registerGraph({
-      ...delta,
-      ids: order.map((i) => delta.ids[i]),
-      localCount: local.length,
-      edges: refs(delta.edges),
-      dynamicEdges: refs(delta.dynamicEdges),
-      bindings: rows(delta.bindings),
-      stamps:
-        delta.stamps &&
-        Object.fromEntries(local.flatMap((i, to) => (i in delta.stamps ? [[to, delta.stamps[i]]] : []))),
-      entries: delta.entries?.flatMap((i) => (local.includes(i) ? [local.indexOf(i)] : [])),
-    });
-  }
-  payloadDelivered(filename) {
-    __ojBus.send?.({ type: "oj:delivered", filename });
+  async ojCaughtUp() {
+    if (this.hasCaughtUpChanges()) await this.hmr.catchUpMissedUpdates();
+    if (this.hmr.reloadPending) await new Promise(() => {});
   }
   ojApply(frame) {
     this.hmr.push(frame);
   }
 }
 
-// The id starts with the tag of the engine that made this bundle: the dev
-// server tells a page that runs its engine's output from one that runs
-// another bundle (one restored from the cache, an earlier engine's). The
-// tag is set by the entry's first import, a module of its own: written
-// here, it would change this chunk's name, and with it the name of every
-// chunk that imports this one, each time an engine starts.
+// The id starts with the tag of the engine that made this bundle, which the
+// dev server tells its pages apart by. The tag is set by the entry's first
+// import, a module of its own: written here, it would change this chunk's
+// name, and with it the name of every chunk that imports this one, each time
+// an engine starts.
 globalThis.__rolldown_runtime__ ??= new OjDevRuntime(
   `${globalThis.__ojEngine ?? ""}.${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`,
 );
 __ojBus.runtime = globalThis.__rolldown_runtime__;
 __ojBus.onRuntime?.(globalThis.__rolldown_runtime__);
+// The bundle's module scripts run before `DOMContentLoaded`, and a push can
+// land while a large entry chunk still loads: the output then runs the code
+// from before the push, and the page asks for the catch-up once it ran.
+if (typeof document !== "undefined" && document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", () => __ojBus.runtime.hmr.catchUpMissedUpdates(), { once: true });
+} else {
+  __ojBus.runtime.hmr.catchUpMissedUpdates();
+}
