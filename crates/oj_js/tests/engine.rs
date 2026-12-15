@@ -119,20 +119,69 @@ async fn bare_import_resolves_from_node_modules() {
     assert_eq!(value, serde_json::json!("hello oj"));
 }
 
+const OVERLAPPING_IMPORTS: &str = r#"
+    const modules = await Promise.all(Array.from({ length: 32 }, () => import("oj-fixture")));
+    export default modules.every(m => m === modules[0] && m.default.greet("oj") === "hello oj");
+"#;
+
+// deno_core gives every import of a registered module the one module; what
+// this holds is that the copies of one shared read (the waiters' carry no
+// code-cache slot) register and evaluate as before.
 #[tokio::test]
-async fn overlapping_dynamic_imports_of_one_package_share_the_namespace() {
+async fn overlapping_dynamic_imports_of_one_package_evaluate_as_one_module() {
     let root = app_root();
     let engine = engine(root.path());
-    let value = within(engine.eval(
-        EvalInput::Source(
-            r#"
-            const modules = await Promise.all(Array.from({ length: 32 }, () => import("oj-fixture")));
-            export default modules.every(m => m === modules[0] && m.default.greet("oj") === "hello oj");
-            "#.into(),
-        ),
-        None,
-    )).await.unwrap();
+    let value = within(engine.eval(EvalInput::Source(OVERLAPPING_IMPORTS.into()), None))
+        .await
+        .unwrap();
     assert_eq!(value, serde_json::json!(true));
+}
+
+fn cache_entries(dir: &Path, suffix: &str) -> usize {
+    let suffix = format!("-{suffix}.bin");
+    std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(&suffix))
+            .count()
+    })
+}
+
+// Only the first read's copy of a shared source carries the code-cache slot,
+// so the module's bytecode is written only when deno_core registers that copy
+// ahead of the waiters'. Held against a run with one import of the package.
+#[tokio::test]
+async fn overlapping_dynamic_imports_still_fill_the_code_cache() {
+    let root = app_root();
+    let one = r#"
+        const m = await import("oj-fixture");
+        export default m.default.greet("oj") === "hello oj";
+    "#;
+    let mut counts = Vec::new();
+    for (dir, source) in [("one", one), ("many", OVERLAPPING_IMPORTS)] {
+        let cache_dir = root.path().join(dir);
+        let mut config = EngineConfig::new(root.path());
+        config.code_cache_dir = Some(cache_dir.clone());
+        let engine = JsEngine::spawn(config, None, None).unwrap();
+        let value = within(engine.eval(EvalInput::Source(source.into()), None))
+            .await
+            .unwrap();
+        assert_eq!(value, serde_json::json!(true));
+        drop(engine);
+        oj_js::code_cache::flush_at_exit();
+        counts.push((
+            cache_entries(&cache_dir, "esm"),
+            cache_entries(&cache_dir, "ana"),
+        ));
+    }
+    assert!(
+        counts[0].0 >= 1,
+        "one import leaves the package's bytecode: {counts:?}"
+    );
+    assert_eq!(
+        counts[0], counts[1],
+        "(bytecode, analysis) entries, one import vs 32: {counts:?}"
+    );
 }
 
 #[tokio::test]

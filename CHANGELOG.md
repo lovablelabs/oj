@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Overlapping dynamic imports of the same local module share its translation in the plugin host. This reduces peak memory use when a plugin imports a large dependency such as TypeScript for many files at once.
+- Overlapping dynamic imports of one local module share a single read and CommonJS translation in oj's JavaScript engines, the plugin host among them; every import started before the first one registered the module ran its own. This bounds peak memory when a plugin imports a large dependency such as TypeScript for many files at once.
 
 ## [0.5.15] - 2026-12-15
 

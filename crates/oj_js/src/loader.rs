@@ -79,8 +79,12 @@ pub(crate) struct EngineModuleLoader {
     pub stand_ins: crate::StandIns,
 }
 
-// deno_core can start a fresh CJS analysis for every import() before the first
-// one registers the module. A plugin importing TypeScript per file exhausts RAM.
+// deno_core registers a dynamically imported module once its load completes
+// and dedupes a second import on the module map only then, so every import()
+// of a module started before the first one registered ran the whole load
+// itself: the read, the CJS analysis (an swc parse on a blocking thread) and
+// a translated copy, N times over. A plugin importing TypeScript per file
+// exhausted RAM. Overlapping loads of one specifier share the first read.
 #[derive(Clone, Default)]
 pub(crate) struct PendingImports(Rc<RefCell<HashMap<Url, Weak<PendingImport>>>>);
 
@@ -545,5 +549,44 @@ mod tests {
             .unwrap();
         assert_eq!(source.code.as_bytes(), b"retry");
         assert!(imports.0.borrow().is_empty());
+    }
+
+    // The loader over a real file, as deno_core drives it: the overlapping
+    // loads all carry the text the first read found, a load after them reads
+    // the file again.
+    #[tokio::test]
+    async fn overlapping_dynamic_loads_of_one_file_share_the_first_read() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("shared.mjs");
+        std::fs::write(&file, "export default \"first\";").unwrap();
+        let loader = crate::worker::engine_loaders(root.path(), None, None, Default::default())
+            .unwrap()
+            .module_loader;
+        let specifier = deno_path_util::url_from_file_path(&file).unwrap();
+        let load = || {
+            let options = deno_core::ModuleLoadOptions {
+                is_dynamic_import: true,
+                is_synchronous: false,
+                requested_module_type: RequestedModuleType::None,
+            };
+            match loader.load(&specifier, None, options) {
+                ModuleLoadResponse::Async(load) => load,
+                ModuleLoadResponse::Sync(_) => panic!("a file is read asynchronously"),
+            }
+        };
+        let mut loads: Vec<_> = (0..32).map(|_| load()).collect();
+        let first = loads.remove(0).await.unwrap();
+        assert_eq!(first.code.as_bytes(), b"export default \"first\";");
+        std::fs::write(&file, "export default \"second\";").unwrap();
+        for load in loads {
+            assert_eq!(
+                load.await.unwrap().code.as_bytes(),
+                b"export default \"first\";"
+            );
+        }
+        assert_eq!(
+            load().await.unwrap().code.as_bytes(),
+            b"export default \"second\";"
+        );
     }
 }
