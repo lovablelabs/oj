@@ -99,7 +99,11 @@ try {
   await waitUp(`http://localhost:${port}/`, { proc: server });
 
   const main = await (await fetch(`http://localhost:${port}/main.jsx`)).text();
-  for (const dep of ["react-dom_client", "icons", "cjs-lib"]) {
+  // `app-icons` too: the plugin that resolves it runs after the core
+  // resolver, and the pre-bundle the scan made is the core resolver's answer
+  // (Vite's tryOptimizedResolve), so the plugin's file is never served
+  // one by one.
+  for (const dep of ["react-dom_client", "icons", "app-icons", "cjs-lib"]) {
     assert.match(
       main,
       new RegExp(`"/@oj-deps/${dep}(__oj_named)?\\.mjs\\?v=[0-9a-f]{8}"`),

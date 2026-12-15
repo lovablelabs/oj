@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `oj dev` writes an import a plugin's `resolveId` answers for as the url of what it answered, as Vite's import analysis does, in Vite's order around its own resolver: a hook before it (`enforce: "pre"`, `order: "pre"`) sees a relative or root-absolute import first, oj's resolver answers what it can of the rest, and the other hooks see only what it cannot; a file is named by its url (its query kept), a virtual id by its own, a remote url as is. Before, a relative import a `resolveId` filter admitted, and a bare import only a hook after the core resolver could answer, went to `/@id/<spec>?importer=<file>` and were resolved at request time, under one url per importer: two importers of one module evaluated it twice, and a module-level singleton (a React context, a store) split in two, its provider never reaching the other copy's consumers. Such a relative import also went to the hooks ahead of oj's resolver whatever their order, so a hook after the core resolver answered for a file oj resolves. An answer naming a stylesheet or an asset carries the mark oj's own import of the file carries (`?import`, `?url`), as Vite marks every import that is neither JS nor CSS whoever resolved it; an import that is already a filesystem path (`/@fs/` or bare) is oj's resolver's, as it is vite:resolve's, and no later hook's; a hook that throws leaves its import to the request, whose response carries the error.
+
 ## [0.5.14] - 2026-12-14
 
 ### Changed

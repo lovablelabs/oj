@@ -343,7 +343,7 @@ jobs:
         run: node e2e/plugin-html-ctx.mjs
       - name: buildEnd(error) and closeBundle on failed builds and dev close
         run: node e2e/plugin-close-hooks.mjs
-      - name: relative imports claimed by a resolveId filter go to the plugins first
+      - name: relative imports a resolveId filter admits take the plugins in Vite's order and one url
         run: node e2e/plugin-resolve-relative.mjs
       - name: Vite config adoption and lazy warmup
         run: node e2e/vite-config-adoption.mjs

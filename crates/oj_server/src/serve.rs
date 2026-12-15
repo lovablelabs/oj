@@ -521,7 +521,13 @@ async fn serve_bare_asset(
         if wants_module_import(headers, query) {
             let url = url_of(&state.root, file);
             let query = without_import_flag(query);
-            if state.svg_may_be_componentized(file) {
+            // The id the load filters see carries the query, as under Vite
+            // (a resolveId's `icon.svg?react-component` names its loader).
+            let id = match query.as_deref() {
+                Some(q) => format!("{}?{q}", file.display()),
+                None => file.to_string_lossy().into_owned(),
+            };
+            if state.svg_id_may_be_componentized(&id) {
                 return serve_compiled(state, file, &url, query.as_deref(), headers).await;
             }
             // No plugin can componentize it: a module import of an svg (relative,

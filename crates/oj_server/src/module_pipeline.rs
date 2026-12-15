@@ -48,12 +48,15 @@ pub(crate) async fn ensure_module_as(
             .is_some_and(|(_, q)| q.split('&').any(|kv| kv == "react"));
     let is_svelte = ext == Some("svelte");
     let is_stylesheet = ext.is_some_and(is_style_ext);
+    // The id the plugin hooks see, once for every hook of this request.
+    let hook = hook_id(file, url);
     // A plain `.svg` a load or transform plugin may componentize (svgr):
     // route it through the plugin hooks; unmatched svg falls back to a URL
-    // asset.
+    // asset. The id the filters see is the one with its query (a
+    // resolveId's `icon.svg?react-component`, which a load filter names).
     let svgr_candidate = !react_svg
         && ext == Some("svg")
-        && state.svg_may_be_componentized(file)
+        && state.svg_id_may_be_componentized(&hook)
         && query_asset_kind(url.split_once('?').map(|(_, q)| q)).is_none();
 
     // An asset import is its url module, unless a plugin's `load` claims the
@@ -61,8 +64,6 @@ pub(crate) async fn ensure_module_as(
     // container asks every `load` before vite:asset's answers with the url,
     // so the plugin's module wins when it returns one. The read below is
     // the plugin's alone: an asset's bytes are no source.
-    // The id the plugin hooks see, once for every hook of this request.
-    let hook = hook_id(file, url);
     let asset = !react_svg && !svgr_candidate && is_asset_path(&state.root, file);
     if asset && !plugin_claims_asset(state, &hook, url) {
         return Ok(register_uncached(
@@ -336,21 +337,30 @@ pub(crate) async fn ensure_module_as(
         file.to_path_buf()
     };
     let kind = kind_of_ext(ext);
-    let (dep_map, pre_resolved, unresolved_bare) = match kind {
+    let (dep_map, pre_resolved, unresolved_bare, paths_asked) = match kind {
         CompileKind::Script => {
             let dep_map = state.optimized.ready().await;
-            let pre_resolved = pre_resolve_bare(state, file, &source, &dep_map).await;
-            let unresolved = if is_dep || is_server {
-                HashSet::new()
+            let literals = oj_compiler::interop::import_literals(&source);
+            let (mut pre_resolved, paths) = futures_util::future::join(
+                pre_resolve_bare(state, file, &literals.bare, &dep_map),
+                pre_resolve_paths(state, file, &literals.paths),
+            )
+            .await;
+            let bare = if is_dep || is_server {
+                BareProbe::default()
             } else {
-                unresolved_bare(state, file, &source, &pre_resolved).await
+                probe_bare(state, file, &literals.bare, &pre_resolved, &dep_map).await
             };
-            (dep_map, pre_resolved, unresolved)
+            pre_resolved.extend(bare.claimed);
+            pre_resolved.extend(paths.answers);
+            let paths_asked = literals.complete && paths.every_asked;
+            (dep_map, pre_resolved, bare.unresolved, paths_asked)
         }
         _ => (
             Arc::new(optimize::DepMap::new()),
             HashMap::new(),
             HashSet::new(),
+            true,
         ),
     };
     let job = CompileJob {
@@ -373,6 +383,7 @@ pub(crate) async fn ensure_module_as(
         dep_map,
         pre_resolved,
         unresolved_bare,
+        paths_asked,
     };
     let compiled = tokio::task::spawn_blocking(move || job.run()).await;
 
@@ -1157,7 +1168,8 @@ enum CompileKind {
     Script,
 }
 
-/// A `pre` plugin's resolveId answer for a bare import.
+/// A plugin's resolveId answer for an import, asked ahead of the compile
+/// (see [`pre_resolve_bare`], [`probe_bare`] and [`pre_resolve_paths`]).
 #[derive(Clone)]
 pub struct PreAnswer {
     pub id: String,
@@ -1169,66 +1181,227 @@ pub struct PreAnswer {
     pub resolver: bool,
 }
 
-/// Vite runs `pre` plugins' resolveId before its own resolver, so each bare
-/// import their filters admit is offered to them first. An answer naming oj's
-/// own resolution, or the specifier's own pre-bundle (a `this.resolve`
-/// passthrough), is dropped so the import takes
-/// oj's dep handling unchanged.
-/// The bare imports of `source` nothing resolves, as Vite's import analysis
-/// finds them (`this.resolve` through every plugin, then its own resolver,
-/// which fails the importer): not a `pre` plugin's answer, not oj's
-/// resolver, and not the rest of the app's resolveId hooks. Asked only for
-/// what oj's resolver misses, and only when a plugin has resolveId at all.
-async fn unresolved_bare(
+/// What the plugins' resolveId hooks make of the bare imports oj's own
+/// resolver misses (see [`probe_bare`]).
+#[derive(Default)]
+struct BareProbe {
+    /// Nothing resolves them: not a `pre` plugin, not oj's resolver, not
+    /// the rest of the hooks. Vite's import analysis fails the importer.
+    unresolved: HashSet<String>,
+    /// A hook answered: the import is written as the answer's url, as Vite
+    /// writes `this.resolve`'s answer, one url for every importer. Before,
+    /// it went to `/@id/<spec>?importer=<file>` and was resolved at request
+    /// time, under one url per importer: two importers of a plugin's
+    /// virtual module evaluated it twice.
+    claimed: HashMap<String, PreAnswer>,
+}
+
+/// The bare imports oj's resolver misses, asked of the plugins' resolveId
+/// hooks as Vite's import analysis asks them (`this.resolve` through every
+/// plugin, then its own resolver, which fails the importer). Asked only for
+/// what oj's resolver left, and only when a plugin has resolveId at all.
+/// Every hook is asked, in its order: a `pre` hook whose filter the gate
+/// ahead of [`pre_resolve_bare`] matched more narrowly than the host does
+/// still gets its import, and one that threw there throws here, where the
+/// import is left to the request, which reports the error. A bare import
+/// the optimizer knows (one the dep scan discovered through a plugin and
+/// pre-bundled) is the core resolver's: vite:resolve answers it from the
+/// optimizer's metadata (tryOptimizedResolve) before any later hook.
+async fn probe_bare(
     state: &ServerState,
     file: &Path,
-    source: &str,
+    bare: &[String],
     pre_resolved: &HashMap<String, PreAnswer>,
-) -> HashSet<String> {
+    dep_map: &optimize::DepMap,
+) -> BareProbe {
     let Some(host) = state
         .plugins
         .as_ref()
         .filter(|_| state.plugins_have_resolve_id)
     else {
-        return HashSet::new();
+        return BareProbe::default();
     };
     let importer = file.to_string_lossy().into_owned();
     let dir = file.parent().unwrap_or(Path::new(""));
-    let missed: Vec<String> = oj_compiler::interop::bare_import_specifiers(source)
-        .into_iter()
-        .filter(|spec| {
-            is_bare_specifier(spec)
-                && !state.virtual_ids.contains(spec)
-                && !pre_resolved.contains_key(spec)
-                && crate::rewrite::bare_import_unresolved_in(
-                    crate::rewrite::Importer {
-                        dir,
-                        file: Some(file),
-                    },
-                    &state.resolver,
-                    spec,
-                )
-        })
-        .collect();
-    let answers = futures_util::future::join_all(missed.into_iter().map(|spec| {
+    let missed = bare.iter().filter(|spec| {
+        is_bare_specifier(spec)
+            && !state.virtual_ids.contains(spec.as_str())
+            && !pre_resolved.contains_key(spec.as_str())
+            && dep_map.get(spec.as_str()).is_none()
+            && state.optimized.meta_now(spec).is_none()
+            && crate::rewrite::bare_import_unresolved_in(
+                crate::rewrite::Importer {
+                    dir,
+                    file: Some(file),
+                },
+                &state.resolver,
+                spec,
+            )
+    });
+    let answers = futures_util::future::join_all(missed.map(|spec| {
         let importer = &importer;
         async move {
-            let answered = !matches!(host.resolve_id(&spec, importer).await, Ok(None));
-            (spec, answered)
+            let answer = host.resolve_id_phase(spec, importer, "all", false).await;
+            (spec, answer)
         }
     }))
     .await;
-    answers
-        .into_iter()
-        .filter(|(_, answered)| !answered)
-        .map(|(spec, _)| spec)
-        .collect()
+    let mut probe = BareProbe::default();
+    for (spec, answer) in answers {
+        match answer {
+            Ok(None) => {
+                probe.unresolved.insert(spec.clone());
+            }
+            Ok(Some(resolved)) => {
+                probe.claimed.insert(spec.clone(), plugin_answer(resolved));
+            }
+            Err(e) => eprintln!("oj: resolveId of {spec} from {importer} failed: {e}"),
+        }
+    }
+    probe
 }
 
+/// A plugin's resolveId answer as the import rewrite takes it: Vite's import
+/// analysis keeps a remote URL as is, whatever its `external` flag, and
+/// rewrites any other answer like a module id (its `external` dropped).
+fn plugin_answer(resolved: crate::plugins::ResolvedId) -> PreAnswer {
+    PreAnswer {
+        external: is_external_url(&resolved.id),
+        id: resolved.id,
+        resolver: false,
+    }
+}
+
+/// What the plugins' resolveId hooks make of the relative and root-absolute
+/// imports a filter admits (see [`pre_resolve_paths`]).
+#[derive(Default)]
+pub(crate) struct PathAnswers {
+    /// The answers the rewrite writes: a file's url, a plugin id's, a
+    /// remote url as is. An import no hook claims, or one a hook answers
+    /// with what oj's resolver finds, has no entry and takes oj's own
+    /// resolution as any other.
+    pub(crate) answers: HashMap<String, PreAnswer>,
+    /// Every import got its answer or its decline. False when a hook threw:
+    /// the import is then resolved at request time, which reports the
+    /// error, as the import rewrite's `/@id/` arm says.
+    pub(crate) every_asked: bool,
+}
+
+/// Vite's import analysis resolves a relative or root-absolute import while
+/// it transforms the importer, through the plugins' resolveId hooks in their
+/// order around its own resolver (`this.resolve`: the `pre` hooks, then
+/// vite:resolve, then the rest), and writes the url of what they answered:
+/// two importers of one module name it by one url, and the page evaluates
+/// it once. Asked here, ahead of the compile, for the imports a resolveId
+/// filter admits, as the bare ones are (see [`pre_resolve_bare`]): the
+/// `pre` hooks for one oj's resolver finds, every hook for one it does not
+/// (Vite's order, as vite:resolve declines it too).
+pub(crate) async fn pre_resolve_paths(
+    state: &ServerState,
+    file: &Path,
+    paths: &[String],
+) -> PathAnswers {
+    let mut out = PathAnswers {
+        every_asked: true,
+        ..PathAnswers::default()
+    };
+    let Some(host) = state
+        .plugins
+        .as_ref()
+        .filter(|_| state.plugins_have_resolve_id)
+    else {
+        return out;
+    };
+    if state.resolve_id_res.is_empty() {
+        return out;
+    }
+    let importer = file.to_string_lossy().into_owned();
+    // Not a remote url, which Vite's import analysis keeps as is without
+    // asking, nor an import the rewrite answers itself ahead of the hooks:
+    // Vite's own client urls and a pre-bundle's.
+    let specs = paths.iter().filter(|spec| {
+        !is_bare_specifier(spec)
+            && !is_external_url(spec)
+            && state.oj_paths.vite_alias(spec).is_none()
+            && spec.as_str() != "/@react-refresh"
+            && vite_dep_id(state, spec).is_none()
+            && state.resolve_id_res.iter().any(|re| re.is_match(spec))
+    });
+    // Asked on every compile, as Vite asks on every transform; the compiled
+    // module is what oj caches.
+    let answers = futures_util::future::join_all(specs.map(|spec| {
+        let importer = &importer;
+        async move {
+            let native = native_path_resolution(state, file, spec);
+            let phase = if native.is_some() { "pre" } else { "all" };
+            let answer = host
+                .resolve_id_phase(spec, importer, phase, false)
+                .await
+                .map(|answer| {
+                    answer.map(plugin_answer).filter(|answer| {
+                        // The file oj's resolver finds, under the plugin's
+                        // name for it: the import takes oj's own resolution.
+                        answer.external
+                            || !native
+                                .as_deref()
+                                .is_some_and(|native| same_file(native, Path::new(&answer.id)))
+                    })
+                });
+            (spec, answer)
+        }
+    }))
+    .await;
+    for (spec, answer) in answers {
+        match answer {
+            Ok(Some(answer)) => {
+                out.answers.insert(spec.clone(), answer);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("oj: resolveId of {spec} from {importer} failed: {e}");
+                out.every_asked = false;
+            }
+        }
+    }
+    out
+}
+
+/// The file oj's resolver finds for a relative or root-absolute import, as
+/// vite:resolve finds it (a root-absolute one from the root, or as the
+/// filesystem path it is, `/@fs/` or bare), with any query left aside.
+/// `None` where it finds none, which hands the import on to the hooks after
+/// the core resolver.
+fn native_path_resolution(state: &ServerState, file: &Path, spec: &str) -> Option<PathBuf> {
+    let base = spec.split('?').next().unwrap_or(spec);
+    if let Some(rel) = base.strip_prefix('/') {
+        if rel.starts_with('/') {
+            return None;
+        }
+        if let Ok(found) = state.resolver.resolve(&state.root, &format!("./{rel}")) {
+            return Some(found);
+        }
+        let absolute = Path::new(base.strip_prefix("/@fs").unwrap_or(base));
+        return absolute.is_file().then(|| absolute.to_path_buf());
+    }
+    state.resolver.resolve_from(file, base).ok()
+}
+
+/// Whether two paths name one file, through symlinks.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canonical(a) == canonical(b)
+}
+
+/// Vite runs `pre` plugins' resolveId before its own resolver, so each bare
+/// import their filters admit is offered to them first. An answer naming oj's
+/// own resolution, or the specifier's own pre-bundle (a `this.resolve`
+/// passthrough), is dropped so the import takes oj's dep handling unchanged.
+/// A hook that threw leaves no entry: [`probe_bare`] asks it again, and the
+/// import is left to the request, which reports the error.
 pub(crate) async fn pre_resolve_bare(
     state: &ServerState,
     file: &Path,
-    source: &str,
+    bare: &[String],
     dep_map: &optimize::DepMap,
 ) -> HashMap<String, PreAnswer> {
     let Some(host) = state.plugins.as_ref() else {
@@ -1239,12 +1412,12 @@ pub(crate) async fn pre_resolve_bare(
         return HashMap::new();
     }
     let importer = file.to_string_lossy().into_owned();
-    let specs = oj_compiler::interop::bare_import_specifiers(source)
-        .into_iter()
-        .filter(|spec| is_bare_specifier(spec) && !state.virtual_ids.contains(spec))
+    let specs = bare
+        .iter()
+        .filter(|spec| is_bare_specifier(spec) && !state.virtual_ids.contains(spec.as_str()))
         .map(|spec| {
-            let aliased = crate::ssr::apply_alias(&state.aliases, &spec);
-            (spec, aliased)
+            let aliased = crate::ssr::apply_alias(&state.aliases, spec);
+            (spec.clone(), aliased)
         })
         .filter(|(spec, aliased)| {
             filters.is_none_or(|res| {
@@ -1349,11 +1522,20 @@ struct CompileJob {
     /// runs once, first, and tags nothing a transform adds.
     text_tagged: bool,
     dep_map: Arc<optimize::DepMap>,
-    /// Bare specifiers a `pre` plugin's resolveId claimed, to its answers.
+    /// The specifiers a plugin's resolveId answered for ahead of the
+    /// compile, to the answers: bare ones a `pre` hook claimed
+    /// ([`pre_resolve_bare`]) or any hook claimed once oj's resolver missed
+    /// them ([`probe_bare`]), and the relative or root-absolute ones a
+    /// filter admits ([`pre_resolve_paths`]).
     pre_resolved: HashMap<String, PreAnswer>,
     /// Bare specifiers nothing resolves: not oj's resolver, not any plugin's
-    /// resolveId (see [`unresolved_bare`]).
+    /// resolveId (see [`probe_bare`]).
     unresolved_bare: HashSet<String>,
+    /// Every relative or root-absolute import a filter admits was asked of
+    /// the hooks: an import of the kind with no answer was declined. False
+    /// when the scan could not read a literal or a hook threw: such an
+    /// import without an answer is resolved at request time, from `/@id/`.
+    paths_asked: bool,
 }
 
 impl CompileJob {
@@ -1665,9 +1847,17 @@ impl ImportRewrite<'_> {
             }
             return Some(self.pre_resolved_url(&answer.id));
         }
-        // Vite runs plugins' resolveId before its own resolver: a non-bare import
-        // a filter claims goes to /@id/, which falls back to disk on decline.
+        // A relative or root-absolute import a resolveId filter admits was
+        // asked of the hooks ahead of the compile, in Vite's order around its
+        // core resolver (see `pre_resolve_paths`): an answer is in
+        // `pre_resolved`, written above; a decline (or an answer naming oj's
+        // own resolution) takes oj's resolution below, as vite:resolve's.
+        // One the compile could not ask (a literal with an escape the scan
+        // does not read, a hook that threw) is resolved at request time,
+        // from `/@id/`, which reports the error; `require()` in a CommonJS
+        // dep reaches here unscanned too.
         if plugin_fallback
+            && !job.paths_asked
             && !is_bare_specifier(spec)
             && state.resolve_id_res.iter().any(|re| re.is_match(spec))
         {
@@ -1739,16 +1929,10 @@ impl ImportRewrite<'_> {
             // itself (`./logo.svg?url`) keeps it, as under Vite, where the
             // plugin's filter does not match the query form and vite:asset
             // answers.
-            let url = match url.strip_suffix(".svg?url") {
-                Some(base) if !spec.contains('?') => {
-                    let plain = format!("{base}.svg");
-                    if state.svg_url_may_be_componentized(&plain) {
-                        format!("{plain}?import")
-                    } else {
-                        url
-                    }
-                }
-                _ => url,
+            let url = if spec.contains('?') {
+                url
+            } else {
+                componentizable_svg_import(state, url)
             };
             // Vite's importAnalysis appends `?t=<lastHMRTimestamp>` to imports of
             // HMR-invalidated modules so the importer loads the new version
@@ -1988,6 +2172,23 @@ pub(crate) fn register_missing_import(
     state.optimized.register_missing(spec, needs_interop)
 }
 
+/// The `?import` mark in place of `?url` on an `.svg` a load or transform
+/// plugin may componentize (see the import rewrite's own svg arm for why
+/// the bare url is never the module's).
+fn componentizable_svg_import(state: &ServerState, url: String) -> String {
+    match url.strip_suffix(".svg?url") {
+        Some(base) => {
+            let plain = format!("{base}.svg");
+            if state.svg_url_may_be_componentized(&plain) {
+                format!("{plain}?import")
+            } else {
+                url
+            }
+        }
+        None => url,
+    }
+}
+
 /// A real file goes through the module pipeline under its own url, so every
 /// importer shares one module instance; any other id is plugin-loaded.
 pub(crate) fn pre_resolved_url(state: &ServerState, id: &str) -> String {
@@ -2008,7 +2209,21 @@ pub(crate) fn pre_resolved_url(state: &ServerState, id: &str) -> String {
     // Vite's safe module paths: a file an import resolved to is servable.
     allow_root(&state.fs_allow, path.to_path_buf());
     let url = url_of(&state.root, path);
-    let stamp = state.graph.lock().unwrap().hmr_timestamp(Path::new(&url));
+    // Vite's import analysis marks every import that is neither JS nor CSS
+    // `?import` (isExplicitImportRequired), whoever resolved it; oj marks a
+    // plugin's answer as it marks its own resolution of the same file.
+    let url = match query {
+        Some(_) => url,
+        None => {
+            let url = crate::rewrite::mark_css_import(&state.root, url, path, true);
+            componentizable_svg_import(state, url)
+        }
+    };
+    let stamp = state
+        .graph
+        .lock()
+        .unwrap()
+        .hmr_timestamp(Path::new(url.split('?').next().unwrap_or(&url)));
     let url = stamp_module_import(state, &url, stamp);
     match query {
         Some(q) if url.contains('?') => format!("{url}&{q}"),

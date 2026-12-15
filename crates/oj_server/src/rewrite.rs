@@ -404,7 +404,12 @@ fn find_relative_on_disk(dir: &Path, dir_cache: &Mutex<DirCache>, spec: &str) ->
 }
 
 /// Marks a style import `?import` and an asset import `?url`, when requested.
-fn mark_css_import(root: &Path, url: String, file: &Path, css_import_marker: bool) -> String {
+pub(crate) fn mark_css_import(
+    root: &Path,
+    url: String,
+    file: &Path,
+    css_import_marker: bool,
+) -> String {
     if css_import_marker && is_style_url(&url) {
         format!("{url}?import")
     } else if css_import_marker && is_asset_path(root, file) {

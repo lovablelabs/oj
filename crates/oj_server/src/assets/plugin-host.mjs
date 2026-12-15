@@ -8696,12 +8696,13 @@ async function run(hook, args, c) {
   }
   if (hook === "getResolveIdFilters") {
     // Object-form `resolveId` hooks' `filter.id` include patterns. Vite offers
-    // every import (relative and absolute too) to plugin resolveId before its
-    // own resolver; oj resolves natively first and routes a non-bare import
-    // through the plugins only when one of these patterns claims it. A filter
-    // with no include (exclude-only) claims nothing, like a function-form
-    // hook: both stay plugin fallbacks for what oj cannot resolve, since
-    // claiming every import would route the whole graph through /@id/.
+    // every import (relative and absolute too) to the plugins' resolveId in
+    // their order around its own resolver; oj offers a non-bare import the
+    // same way only when one of these patterns claims it (the rest it
+    // resolves itself, with no round trip to the host). A filter with no
+    // include (exclude-only) claims nothing, like a function-form hook: both
+    // stay plugin fallbacks for what oj cannot resolve, since claiming every
+    // import would ask the host about the whole graph.
     const pats = [];
     for (const p of c.plugins) {
       const r = p && p.resolveId;

@@ -68,9 +68,17 @@ async fn compile_plugin_source(
     compile_opts.source_tags = None;
     let stylex_id = importer.trim_start_matches('\0').to_string();
     let st = Arc::clone(state);
-    // Its bare imports reach the `pre` resolveId hooks as app source's do.
+    // Its imports reach the resolveId hooks as app source's do: the bare
+    // ones the `pre` hooks, the relative ones a filter admits every hook in
+    // Vite's order around the resolver.
     let dep_map = state.optimized.ready().await;
-    let claimed = pre_resolve_bare(state, Path::new(&importer), &source, &dep_map).await;
+    let literals = oj_compiler::interop::import_literals(&source);
+    let (mut claimed, paths) = futures_util::future::join(
+        pre_resolve_bare(state, Path::new(&importer), &literals.bare, &dep_map),
+        pre_resolve_paths(state, Path::new(&importer), &literals.paths),
+    )
+    .await;
+    claimed.extend(paths.answers);
     let claim_state = Arc::clone(state);
     let compiled = tokio::task::spawn_blocking(move || {
         // Recorded even when the plugin passes over the module: one that
