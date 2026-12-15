@@ -339,6 +339,23 @@ pub fn is_tanstack_start_app(root: &Path) -> bool {
                 .is_some_and(|s| s.contains("tanstackStart(")))
 }
 
+/// The editor flag tags in every mode. React Three Fiber interprets dashed props as nested paths.
+pub fn dev_source_tags(
+    root: &Path,
+    config: &oj_config::OjConfig,
+    mode: &str,
+    requested: bool,
+) -> Option<Arc<oj_compiler::source_tags::SourceTags>> {
+    let plugin = config.vite_source_tags.as_ref();
+    if !requested && (mode != "development" || plugin.is_none()) {
+        return None;
+    }
+    let mut tags = oj_compiler::source_tags::SourceTags::new(root);
+    tags.exclude = Some(oj_cache::cache_base(root));
+    tags.ignore_react_three = requested || plugin.is_some_and(|fact| fact.ignore_react_three);
+    Some(Arc::new(tags))
+}
+
 type Defines = Vec<(String, String)>;
 
 /// The define under which Start's server render links its dev styles; see
@@ -353,10 +370,7 @@ pub struct DevServer {
     pub port: Option<u16>,
     pub host: Option<String>,
     pub config: Option<PathBuf>,
-    /// `--source-tags`: tag every JSX element of an app module with its
-    /// source in a development serve (oj_compiler's source_tags), as
-    /// TanStack Devtools' Vite plugin does; a config with that plugin gets
-    /// it without the flag.
+    /// Tag JSX elements for the editor in any mode, skipping React Three Fiber files.
     pub source_tags: bool,
     /// Skip the eager graph crawl; compile modules on demand (Vite's default).
     pub lazy: bool,
@@ -2698,22 +2712,7 @@ impl DevServer {
                 })
             })));
         }
-        // Source tags for an editor: asked for by `--source-tags` or by the
-        // config's TanStack Devtools plugin, in a development serve (the
-        // plugin's `apply`).
-        // The flag tags in any mode; the plugin only in development (its
-        // `apply`).
-        let source_tags = (self.source_tags
-            || (dev_mode == "development" && config.vite_source_tags.is_some()))
-        .then(|| {
-            let mut tags = oj_compiler::source_tags::SourceTags::new(root.clone());
-            tags.exclude = Some(oj_cache::cache_base(&root));
-            tags.ignore_react_three = config
-                .vite_source_tags
-                .as_ref()
-                .is_some_and(|fact| fact.ignore_react_three);
-            Arc::new(tags)
-        });
+        let source_tags = dev_source_tags(&root, &config, &dev_mode, self.source_tags);
         let state = Arc::new(ServerState {
             engine_registry: engine_registry.clone(),
             root: root.clone(),

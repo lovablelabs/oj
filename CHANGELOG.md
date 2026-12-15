@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `oj dev --source-tags` skips React Three Fiber files even without the TanStack Devtools plugin. This prevents a crash when the renderer interprets `data-tsd-source` as a nested property.
+
 ## [0.5.15] - 2026-12-15
 
 ### Fixed

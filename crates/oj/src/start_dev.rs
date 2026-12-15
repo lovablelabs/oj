@@ -507,19 +507,7 @@ pub async fn start_dev(
             mode: mode.clone(),
             stylex: oj_server::stylex::plugin_for(&root, &inputs.config, "serve")
                 .map_err(|e| anyhow::anyhow!(e))?,
-            // As the dev server: the flag or the config's plugin, in development.
-            source_tags: (source_tags
-                || (mode == "development" && inputs.config.vite_source_tags.is_some()))
-            .then(|| {
-                let mut tags = oj_compiler::source_tags::SourceTags::new(root.clone());
-                tags.exclude = Some(oj_cache::cache_base(&root));
-                tags.ignore_react_three = inputs
-                    .config
-                    .vite_source_tags
-                    .as_ref()
-                    .is_some_and(|fact| fact.ignore_react_three);
-                Arc::new(tags)
-            }),
+            source_tags: oj_server::dev_source_tags(&root, &inputs.config, &mode, source_tags),
             import_protection: import_protection.clone(),
             config: inputs.config,
             app_env: inputs.app_env,

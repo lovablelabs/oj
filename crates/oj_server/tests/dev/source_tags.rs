@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Raphael Amorim
 
-//! Source tags (`oj_compiler::source_tags`): in a development serve, every
-//! JSX element of an app module carries `data-tsd-source="file:line:col"`,
+//! Eligible JSX elements carry `data-tsd-source="file:line:col"`,
 //! the attribute TanStack Devtools' Vite plugin writes, so an editor maps a
 //! rendered element back to its source. Asked for by `--source-tags`, or by
 //! that plugin in the config, which oj then does itself with no plugin host.
@@ -72,9 +71,10 @@ export default {
 "#;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_flag_tags_every_element_of_an_app_module_in_development() {
+async fn the_flag_tags_dom_elements_but_skips_react_three_without_a_plugin() {
     crate::require_fixture!("react");
     let app = app("export default {};\n");
+    app.write(&[("src/Scene.jsx", "export const Scene = () => <mesh />;\n")]);
     let mut dev = app.dev();
     dev.source_tags = true;
     let server = crate::serve(dev).await;
@@ -84,6 +84,17 @@ async fn the_flag_tags_every_element_of_an_app_module_in_development() {
             && module.contains("\"data-tsd-source\": \"/src/App.jsx:1:45\""),
         "both elements tagged with their source:\n{module}"
     );
+    for path in [
+        "/src/Scene.jsx".to_string(),
+        format!(
+            "/@ssr-module?id={}",
+            app.root.join("src/Scene.jsx").display()
+        ),
+    ] {
+        let scene = server.text(&path).await;
+        assert!(scene.contains("mesh"), "{scene}");
+        assert!(!scene.contains("data-tsd-source"), "{scene}");
+    }
 
     // Without the flag (and no plugin), nothing is tagged.
     let server = app.serve().await;
