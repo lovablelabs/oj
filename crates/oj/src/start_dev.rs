@@ -6195,19 +6195,19 @@ async fn pull_patch(state: &StartState, query: Option<&str>) -> Response {
             serde_json::Value::String(reason.to_string())
         ))
     };
-    let Some(query) = query.filter(|q| !q.is_empty()) else {
+    let Some(request) = query.filter(|q| !q.is_empty()) else {
         return (StatusCode::BAD_REQUEST, "oj start: patch: a query").into_response();
     };
-    let Some(query) = state.bundler.hot.have().resolve(query) else {
+    // The page's own keys ride on the request (hmr-runtime.js `patchUrl`),
+    // beside the token when the have-set was posted: read before the token
+    // is resolved to the posted query, which carries neither.
+    let client = query_param(request, "oj_c")
+        .map(percent_decode)
+        .unwrap_or_default();
+    let stamp_query = query_param(request, "oj_s").map(|s| format!("g={}", percent_decode(s)));
+    let Some(query) = state.bundler.hot.have().resolve(request) else {
         return reload("the have-set token is unknown or expired");
     };
-    let param = |name: &str| {
-        query.split('&').find_map(|kv| {
-            let (k, v) = kv.split_once('=')?;
-            (k == name).then(|| percent_decode(v))
-        })
-    };
-    let client = param("oj_c").unwrap_or_default();
     // A tab left open across a restart of the dev server runs a bundle this
     // run never made: no module of this one fits it. It is told to reload
     // as its socket reconnects; a pull it makes before that reloads it too,
@@ -6218,7 +6218,6 @@ async fn pull_patch(state: &StartState, query: Option<&str>) -> Response {
     // The request says which run rendered its page (the document's stamp,
     // as its socket does): the socket of such a tab may not have come back
     // yet, or may never open.
-    let stamp_query = param("oj_s").map(|s| format!("g={s}"));
     if state.reloads.another_run(stamp_query.as_deref())
         || (!client.is_empty() && state.bundler.page_from_another_run(&client))
     {
@@ -6229,26 +6228,23 @@ async fn pull_patch(state: &StartState, query: Option<&str>) -> Response {
                 .to_string(),
         );
     }
-    let lazy_ids: Vec<String> = param("oj_l")
-        .map(|ids| ids.split(',').map(percent_decode).collect())
-        .unwrap_or_default();
+    let lazy_ids = lazy_ids_of(&query);
     let end = tokio::time::Instant::now() + LAZY_WAIT_CAP;
     // When a flush was seen with its pushes still to be sent.
     let mut flushed_at: Option<tokio::time::Instant> = None;
+    // In a task of its own: a page that goes away mid-request must not
+    // cancel a render half-way (the engine's scan is not written to be
+    // cancelled). Its waits (for a bundle run, for the engine) end with the
+    // cap all the same; the task ends on its own.
+    let render = |query: String| {
+        let (bundler, lazy_ids) = (Arc::clone(&state.bundler), lazy_ids.clone());
+        tokio::spawn(async move { bundler.pull(&query, &lazy_ids).await })
+    };
     let answer = loop {
         // Subscribed before the gate is read: a flush between the two is
         // not missed.
         let mut flushes = state.gate.as_ref().map(|gate| gate.subscribe_flush());
-        // In a task of its own: a page that goes away mid-request must not
-        // cancel a render half-way (the engine's scan is not written to be
-        // cancelled). Its waits (for a bundle run, for the engine) end with
-        // the cap all the same; the task ends on its own.
-        let render = {
-            let (bundler, query, lazy_ids) =
-                (Arc::clone(&state.bundler), query.clone(), lazy_ids.clone());
-            tokio::spawn(async move { bundler.pull(&query, &lazy_ids).await })
-        };
-        let answer = match tokio::time::timeout_at(end, render).await {
+        let answer = match tokio::time::timeout_at(end, render(query.clone())).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) | Err(_) => {
                 PullAnswer::Unavailable(crate::start_bundle::errors::BundleError::from_message(
@@ -6289,11 +6285,21 @@ async fn pull_patch(state: &StartState, query: Option<&str>) -> Response {
                 if gate.reload_is_held() {
                     let root = state.bundler.root();
                     let pending = gate.pending_paths();
+                    // By the path, or by the file behind it: the gate names
+                    // the file as the editor reported it, the id is joined to
+                    // the root as configured, and either may go through a
+                    // symlink.
                     let carries_held = |code: &str| {
-                        payload_factories(code).any(|id| {
+                        crate::start_bundle::dev::payload_factories(code).any(|id| {
                             let file = crate::start_bundle::dev::module_id_of(root, id);
-                            let file = file.split(['?', '#']).next().unwrap_or(&file);
-                            pending.iter().any(|p| p == Path::new(file))
+                            let file = Path::new(file.split(['?', '#']).next().unwrap_or(&file));
+                            pending.iter().any(|p| {
+                                p.as_path() == file
+                                    || std::fs::canonicalize(p)
+                                        .ok()
+                                        .zip(std::fs::canonicalize(file).ok())
+                                        .is_some_and(|(a, b)| a == b)
+                            })
                         })
                     };
                     let engine_generation = state.bundler.engine_generation().await;
@@ -6310,11 +6316,12 @@ async fn pull_patch(state: &StartState, query: Option<&str>) -> Response {
                             break answer;
                         }
                     } else if let Some(generation) = engine_generation {
-                        let as_current = state
-                            .bundler
-                            .pull(&with_generation(&query, generation), &lazy_ids)
-                            .await;
-                        if let PullAnswer::Payload { code, .. } = &as_current {
+                        let as_current = tokio::time::timeout_at(
+                            end,
+                            render(with_generation(&query, generation)),
+                        )
+                        .await;
+                        if let Ok(Ok(PullAnswer::Payload { code, .. })) = &as_current {
                             if !carries_held(code) {
                                 if let Ok(Some(code)) = state.bundler.served_lazy_module(&lazy_ids)
                                 {
@@ -6411,6 +6418,23 @@ async fn pull_patch(state: &StartState, query: Option<&str>) -> Response {
 /// waiting for them to go out.
 const PARKED_AFTER_FLUSH: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The raw value of `name` in the query `query`, if any.
+fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == name).then_some(v)
+    })
+}
+
+/// The lazy roots a pull names by id (`oj_l`): each encoded on its own and
+/// joined with commas (hmr-runtime.js `encodeHave`), so the list is split
+/// before an id is decoded.
+fn lazy_ids_of(query: &str) -> Vec<String> {
+    query_param(query, "oj_l")
+        .map(|ids| ids.split(',').map(percent_decode).collect())
+        .unwrap_or_default()
+}
+
 /// The generation a pull's query names (`g`), if any.
 fn query_generation(query: &str) -> Option<u32> {
     query
@@ -6431,16 +6455,6 @@ fn with_generation(query: &str, generation: u32) -> String {
         .collect();
     parts.push(format!("g={generation}"));
     parts.join("&")
-}
-
-/// The modules a payload carries, by the ids the page's registry knows them
-/// by: one `registerFactory("<id>", …)` statement each (rolldown's
-/// `render_patch`; the rows name the modules it refers to as well, so they
-/// are not read).
-fn payload_factories(code: &str) -> impl Iterator<Item = &str> {
-    code.split("registerFactory(\"")
-        .skip(1)
-        .filter_map(|rest| rest.split('"').next())
 }
 
 /// `POST /@oj-start/hmr/have`: a pull's query too long for a request line
@@ -9533,6 +9547,20 @@ mod tests {
         assert_eq!(with_generation("s=7&n=1", 3), "s=7&n=1&g=3");
         assert_eq!(query_generation("s=7&g=12&n=1"), Some(12));
         assert_eq!(query_generation("s=7&n=1"), None);
+    }
+
+    #[test]
+    fn a_pulls_lazy_ids_are_split_before_they_are_decoded() {
+        assert_eq!(
+            lazy_ids_of("s=7&oj_l=src%2Froutes%2Fa%2Cb.tsx,src%2Fc.tsx&n=1"),
+            ["src/routes/a,b.tsx", "src/c.tsx"]
+        );
+        assert!(lazy_ids_of("s=7&n=1").is_empty());
+        // The page's keys on a request that carries a token for its query.
+        let request = "t=0a1b&n=1&oj_s=1f-4&oj_c=engine.x";
+        assert_eq!(query_param(request, "oj_s"), Some("1f-4"));
+        assert_eq!(query_param(request, "oj_c"), Some("engine.x"));
+        assert_eq!(query_param(request, "oj_l"), None);
     }
 
     #[test]

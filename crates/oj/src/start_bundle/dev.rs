@@ -559,8 +559,12 @@ impl DevBundler {
                 // in a payload is an import that never resolved).
                 let declared =
                     declared_externals(self.host().await.ok().flatten(), &self.fn_externals);
+                // Named for the error's frame: the route asked for, or for
+                // an update the first module the payload carries.
                 let importer = lazy_ids
                     .first()
+                    .map(String::as_str)
+                    .or_else(|| payload_factories(&patch.code).next())
                     .map(|id| module_id_of(&self.start.root, id))
                     .unwrap_or_default();
                 if let Some(err) =
@@ -1013,11 +1017,10 @@ impl DevBundler {
             *session = Some(live);
         }
         let live = session.as_ref().expect("a live session");
-        let (output, notes) = live.latest_output().await?;
-        self.note_built(&notes, &output);
         // The documents name this output's generation once it is written
         // (below), and the module map read for a lazy pull is this output's.
-        let generation = live.output_generation();
+        let (output, notes, generation) = live.latest_output().await?;
+        self.note_built(&notes, &output);
         let module_ids: Vec<String> = live
             .engine
             .get_module_ids()
@@ -1763,6 +1766,16 @@ impl PageSockets {
     pub(crate) fn ids(&self) -> Vec<String> {
         self.open.keys().cloned().collect()
     }
+}
+
+/// The modules a payload carries, by the ids the page's registry knows them
+/// by: one `registerFactory("<id>", …)` statement each (rolldown's
+/// `render_patch`; the rows name the modules it refers to as well, so they
+/// are not read).
+pub(crate) fn payload_factories(code: &str) -> impl Iterator<Item = &str> {
+    code.split("registerFactory(\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
 }
 
 #[cfg(test)]

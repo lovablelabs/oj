@@ -247,7 +247,15 @@
       withoutDevClient();
     }
   }
-  bus.onRuntime = (runtime) => send({ type: "oj:client", id: runtime.clientId });
+  bus.onRuntime = (runtime) => {
+    send({ type: "oj:client", id: runtime.clientId });
+    // The pushes that came while the bundle was loading (the runtime is in
+    // it), in order. Vite's client script runs ahead of the chunks and takes
+    // them as they come: the runtime applies each against what ran so far,
+    // and catches up what the output then ran from before them.
+    if (runtime.ojApply) for (const msg of bus.hmrBacklog ?? []) runtime.ojApply(msg);
+    bus.hmrBacklog = null;
+  };
   const notify = (event, data) => bus.runtime?.hmr?.notify(event, data);
 
   // Vite's clearOverlayOrReloadOnFirstUpdate: an overlay up before the first
@@ -504,6 +512,9 @@
       heard();
       if (bus.runtime) send({ type: "oj:client", id: bus.runtime.clientId });
       while (outbox.length && send(outbox[0])) outbox.shift();
+      // The server numbers the pushes of each socket from one: the runtime
+      // counts from there again, behind the frames the old socket brought.
+      inbox = inbox.then(() => bus.runtime?.hmr?.socketOpened?.());
     };
     // One message at a time, as Vite's createHMRHandler queues them: a
     // listener awaited for one finishes before the next message runs.
@@ -585,10 +596,21 @@
       }
       // An update: the changed and stale modules and the generation, with
       // this socket's sequence number. The page walks and pulls from there.
-      if (msg && msg.type === "oj:hmr" && bus.runtime && bus.runtime.ojApply) {
-        bus.runtime.ojApply(msg);
-        applied(msg);
-        return;
+      if (msg && msg.type === "oj:hmr") {
+        if (bus.runtime && bus.runtime.ojApply) {
+          bus.runtime.ojApply(msg);
+          applied(msg);
+          return;
+        }
+        // Before the bundle's runtime ran (it is in the bundle, and pushes go
+        // to every socket, this one open since the document was parsed):
+        // kept for it, applied in order once it runs (`bus.onRuntime`). A
+        // page a hundred pushes behind while still loading reloads (below).
+        if ((bus.hmrBacklog ??= []).length < 100) {
+          bus.hmrBacklog.push(msg);
+          applied(msg);
+          return;
+        }
       }
       if (msg && msg.type === "oj:css") {
         if (msg.relink !== false) refreshStyles();

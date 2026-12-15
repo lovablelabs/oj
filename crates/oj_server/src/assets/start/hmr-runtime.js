@@ -134,6 +134,8 @@ class OjHmrClient {
     // Each module's own listeners, by event (Vite's ctxToListenersMap).
     this.ownListeners = new Map();
     this.queue = Promise.resolve();
+    // How many `notify` calls are waiting on their listeners (`ojCaughtUp`).
+    this.listening = 0;
     this.lastSeq = 0;
     this.reloadPending = false;
     // The newest generation this page knew when the last build error came.
@@ -143,10 +145,17 @@ class OjHmrClient {
     this.currentFirstInvalidatedBy = undefined;
   }
 
+  // An `import()` a listener awaits must not wait for the update this call
+  // is part of (`ojCaughtUp`): the update is waiting for the listener.
   async notify(event, data) {
     const cbs = this.listeners.get(event);
     if (!cbs) return;
-    await Promise.allSettled(cbs.map((cb) => cb(data)));
+    this.listening++;
+    try {
+      await Promise.allSettled(cbs.map((cb) => cb(data)));
+    } finally {
+      this.listening--;
+    }
   }
 
   // Call when a build error is shown. An update pulls its code first, and
@@ -263,6 +272,15 @@ class OjHmrClient {
   push(frame) {
     this.receivedGen = Math.max(this.receivedGen, frame.gen);
     this.queue = this.queue.then(() => this.applyPush(frame)).catch((err) => this.failed(err, frame.changedIds));
+  }
+
+  // The page opened a new socket (live-reload.js): the server numbers the
+  // pushes of each socket from one. Queued, behind the pushes the old
+  // socket brought.
+  socketOpened() {
+    this.queue = this.queue.then(() => {
+      this.lastSeq = 0;
+    });
   }
 
   // Pulls the missed updates and applies them, with the changes that a
@@ -652,8 +670,13 @@ class OjDevRuntime extends DevRuntime {
       this.notifyCaughtUp();
     }
   }
+  // The catch-up a pull brought, applied before the module runs. Not when
+  // the importer is a listener of an update under way: the catch-up would
+  // queue behind that update, which is waiting for the listener. The module
+  // then runs as it is, as under Vite, and the catch-up follows the update
+  // (`notifyCaughtUp`).
   async ojCaughtUp() {
-    if (this.hasCaughtUpChanges()) await this.hmr.catchUpMissedUpdates();
+    if (this.hasCaughtUpChanges() && !this.hmr.listening) await this.hmr.catchUpMissedUpdates();
     if (this.hmr.reloadPending) await new Promise(() => {});
   }
   ojApply(frame) {

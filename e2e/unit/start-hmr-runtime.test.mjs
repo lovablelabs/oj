@@ -253,6 +253,68 @@ test("a push out of sequence asks the server for a reload", async () => {
   assert.equal(log.length, 1);
 });
 
+test("a new socket numbers the server's pushes from one again", async () => {
+  const page = bootedPage();
+  const { runtime, urls, log } = page;
+  runtime.createModuleHotContext("app").accept();
+  let gen = 1;
+  urls.set(PATCH, (runtime, query) => page.payload(runtime, query, gen));
+  runtime.ojApply({ changedIds: ["a"], staleIds: ["a"], gen: 1, seq: 1 });
+  await settle(runtime);
+  // The page's socket was replaced (live-reload.js): the server counts the
+  // pushes of the new one from one.
+  runtime.hmr.socketOpened();
+  gen = 2;
+  runtime.ojApply({ changedIds: ["a"], staleIds: ["a"], gen: 2, seq: 1 });
+  await settle(runtime);
+  assert.equal(runtime.loadExports("a").v, 3);
+  assert.deepEqual(
+    said(log).filter((l) => !l.startsWith("fetch")),
+    [],
+  );
+});
+
+test("a lazy import() a listener of the update awaits does not wait for that update", async () => {
+  const page = bootedPage();
+  const { runtime, urls, ran, log } = page;
+  runtime.createModuleHotContext("app").accept();
+  // `app` imports `a` and `b`, and `about` lazily.
+  runtime.registerGraph({
+    ids: ["app", "a", "b", "about"],
+    localCount: 1,
+    edges: [[1, 2]],
+    dynamicEdges: { 0: [3] },
+    nums: [0, 1, 2, 9],
+  });
+  urls.set(PATCH, (runtime, query) => {
+    if (!params(query).get("l")) return page.payload(runtime, query, 1);
+    // The route's pull, made during the update of generation 1: an edit of
+    // `b` (generation 2) reached the engine meanwhile, and the payload
+    // brings its catch-up, which cannot apply before the update ends.
+    const scope = runtime.beginPayload(2, nonceOf(query));
+    scope.catchUp([{ gen: 2, changedIds: ["b"], staleIds: ["b"] }]);
+    scope.registerGraph({ ids: ["app", "b", "about"], localCount: 3, edges: [[1], [], []], nums: [0, 2, 9] });
+    scope.registerFactory("b", (id) => {
+      runtime.registerModule(id, { exports: { v: 2 } });
+      ran.push("b v2");
+    });
+    scope.registerFactory("about", (id) => {
+      runtime.registerModule(id, { exports: { ok: true } });
+      ran.push("about");
+    });
+  });
+  let about;
+  runtime.createModuleHotContext("b").on("vite:beforeUpdate", async () => {
+    about = await runtime.requestLazy("about");
+  });
+  runtime.ojApply({ changedIds: ["a"], staleIds: ["a"], gen: 1, seq: 1 });
+  const late = new Promise((_, reject) => setTimeout(() => reject(new Error("the update never ended")), 2000));
+  await Promise.race([settle(runtime), late]);
+  assert.equal(about?.ok, true, "the import settled while the update waited for its listener");
+  assert.ok(ran.includes("a v2") && ran.includes("about"), ran.join());
+  assert.ok(!log.some((l) => l && l.type === "oj:reload-needed"), JSON.stringify(log));
+});
+
 test("an update no boundary accepts reloads: the entry would run again", async () => {
   const { runtime, log, urls } = bootedPage();
   urls.set(PATCH, () => assert.fail("a reload needs no pull"));

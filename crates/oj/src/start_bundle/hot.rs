@@ -47,7 +47,7 @@ pub(crate) type Declared = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// An output of the engine (or the error of its build) and the load notes
 /// taken with it.
-type NotedOutput = (Result<Vec<Output>, BundleError>, Notes);
+type NotedOutput = (Result<Vec<Output>, BundleError>, Notes, Option<u32>);
 
 #[derive(Default)]
 struct Events {
@@ -56,7 +56,10 @@ struct Events {
     /// that reports it.
     error: Mutex<Option<BundleError>>,
     /// The engine's last output, with the load notes as they were when it
-    /// was produced (the engine loads again after it, for the next patch).
+    /// was produced (the engine loads again after it, for the next patch)
+    /// and its HMR generation, which the documents that load it name: read
+    /// with the output, as a build landing between two reads would pair an
+    /// older output with a newer generation.
     output: Mutex<Option<NotedOutput>>,
     outputs: AtomicU64,
     /// The engine's tasks that ended: its builds and its updates.
@@ -180,7 +183,8 @@ impl HotSession {
                     // Inside the engine's build task, before a queued update
                     // can load a module the build read.
                     events.tasks.fetch_add(1, Ordering::SeqCst);
-                    record_output(&events, recorded, loaded.snapshot());
+                    let generation = *events.generation.lock().unwrap();
+                    record_output(&events, recorded, loaded.snapshot(), generation);
                 },
             )
         };
@@ -220,12 +224,6 @@ impl HotSession {
     pub async fn close(self, slot: &EngineSlot) {
         slot.set(None);
         let _ = self.engine.close().await;
-    }
-
-    /// The HMR generation of the engine's last output, for the documents
-    /// that load it.
-    pub fn output_generation(&self) -> Option<u32> {
-        *self.events.generation.lock().unwrap()
     }
 
     /// The engine's HMR generation: its last update's, else its last
@@ -419,14 +417,15 @@ impl HotSession {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|(_, notes)| notes.contains_key(id))
+            .is_some_and(|(_, notes, _)| notes.contains_key(id))
     }
 
-    /// The engine's current output: what a rebundle writes for reloads and
-    /// the bundle cache. Waits out a build the engine still owes; after a
-    /// failed update, forces the full build that recovers it (Vite does when
-    /// a page needs the output).
-    pub async fn latest_output(&self) -> Result<(Vec<Output>, Notes), BundleError> {
+    /// The engine's current output, with its load notes and its HMR
+    /// generation: what a rebundle writes for reloads and the bundle cache.
+    /// Waits out a build the engine still owes; after a failed update, forces
+    /// the full build that recovers it (Vite does when a page needs the
+    /// output).
+    pub async fn latest_output(&self) -> Result<(Vec<Output>, Notes, Option<u32>), BundleError> {
         // Every build the engine owes, not only the one running: a change
         // that arrived during a build waits for it and starts as it ends,
         // and the build it waited for says the output is current.
@@ -471,7 +470,7 @@ impl HotSession {
             }
         }
         match self.events.output.lock().unwrap().clone() {
-            Some((result, notes)) => result.map(|output| (output, notes)),
+            Some((result, notes, generation)) => result.map(|output| (output, notes, generation)),
             None => Err(BundleError::from_message(
                 "the client bundle produced no output",
             )),
@@ -521,11 +520,16 @@ fn deleted_file_behind(err: &BundleError) -> Option<String> {
 /// build, and that a second update over the same file failed again) is no
 /// longer the app's state, and the next rebundle would otherwise take it for
 /// a fresh failure and build in full where a patch does.
-fn record_output(events: &Events, recorded: Result<Vec<Output>, BundleError>, notes: Notes) {
+fn record_output(
+    events: &Events,
+    recorded: Result<Vec<Output>, BundleError>,
+    notes: Notes,
+    generation: Option<u32>,
+) {
     if recorded.is_ok() {
         *events.error.lock().unwrap() = None;
     }
-    *events.output.lock().unwrap() = Some((recorded, notes));
+    *events.output.lock().unwrap() = Some((recorded, notes, generation));
     events.outputs.fetch_add(1, Ordering::SeqCst);
     events.changed.notify_waiters();
 }
@@ -830,9 +834,10 @@ mod tests {
             &events,
             Err(BundleError::from_message("the build failed")),
             Notes::default(),
+            None,
         );
         assert_eq!(*events.error.lock().unwrap(), failed());
-        record_output(&events, Ok(Vec::new()), Notes::default());
+        record_output(&events, Ok(Vec::new()), Notes::default(), None);
         assert_eq!(*events.error.lock().unwrap(), None);
         assert_eq!(events.outputs.load(Ordering::SeqCst), 2);
     }
@@ -1016,7 +1021,7 @@ mod tests {
         // The deletion's own batch, which comes after: hot too.
         let settled = session.settle(std::slice::from_ref(&deleted), true).await;
         assert_eq!(settled.map_err(|e| e.message), Ok(true));
-        let (output, _) = session.latest_output().await.unwrap();
+        let (output, ..) = session.latest_output().await.unwrap();
         let built = code(&output);
         assert!(
             built.contains("note-c") && !built.contains("note-b"),
@@ -1053,7 +1058,7 @@ mod tests {
         // report is the write below.
         let settled = session.settle(std::slice::from_ref(&deleted), true).await;
         assert_eq!(settled.map_err(|e| e.message), Ok(true));
-        let (output, _) = session.latest_output().await.unwrap();
+        let (output, ..) = session.latest_output().await.unwrap();
         assert!(!code(&output).contains("note-b"));
         // The coordinator has taken the build's end in: its files are watched.
         let _ = session.engine.get_bundle_state().await;
@@ -1063,7 +1068,7 @@ mod tests {
             .settle(std::slice::from_ref(&deleted), true)
             .await
             .unwrap();
-        let (output, _) = session.latest_output().await.unwrap();
+        let (output, ..) = session.latest_output().await.unwrap();
         let code = code(&output);
         assert!(code.contains("note-again"), "{code}");
         session.close(&EngineSlot::default()).await;
@@ -1248,7 +1253,7 @@ mod tests {
         let built = session
             .latest_output()
             .await
-            .map(|(output, _)| code(&output));
+            .map(|(output, ..)| code(&output));
         let failure = built.expect_err("the full build fails on the import of the deleted file");
         assert!(failure.message.contains("b.md?raw"), "{failure}");
         session.close(&EngineSlot::default()).await;

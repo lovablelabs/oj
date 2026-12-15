@@ -27,6 +27,8 @@ function loadPage({
   fetch = async () => ({ ok: true }),
   // The urls of the document's stylesheet links, in document order.
   sheets = [],
+  // Whether the bundle's runtime has run (it puts itself on the bus).
+  withRuntime = true,
 } = {}) {
   const log = [];
   // The document's stylesheet links, in order: each its rel, href, load and
@@ -152,11 +154,13 @@ function loadPage({
     },
     setInterval: (fn, ms) => intervals.push({ fn, ms }),
     __ojStartHmr: Object.assign(bus, {
-      runtime: {
-        clientId: "c1",
-        hmr: { notify: async (event, data) => log.push(["notify", event, data && { ...data }]) },
-        ojApply: (msg) => log.push(["apply", msg.change]),
-      },
+      runtime: withRuntime
+        ? {
+            clientId: "c1",
+            hmr: { notify: async (event, data) => log.push(["notify", event, data && { ...data }]) },
+            ojApply: (msg) => log.push(["apply", msg.change]),
+          }
+        : null,
     }),
   };
   page.window = { addEventListener() {}, scrollX: 0, scrollY: 0 };
@@ -624,6 +628,37 @@ test("frames the page applies raise the hot changes its next socket names", asyn
   await receive({ type: "oj:hmr", url: "/@oj-start/hmr/hmr_patch_1.js", seq: 2, change: 5 });
   assert.equal(reconnect(), "ws://localhost/@oj-start/hmr?g=1f-4&h=6");
   assert.equal(log.filter(([k]) => k === "reload").length, 0, "applying frames never reloads");
+});
+
+test("pushes that come before the bundle's runtime ran wait for it, in order", async () => {
+  const { bus, log, open, receive, reconnect } = loadPage({ stamp: '"1f-4"', hot: "3", withRuntime: false });
+  open();
+  await receive({ type: "oj:hmr", seq: 1, change: 4 });
+  await receive({ type: "oj:hmr", seq: 2, change: 5 });
+  assert.deepEqual(log, [], "a page still loading is neither reloaded nor asked anything");
+  // The bundle ran: its runtime puts itself on the bus (hmr-runtime.js).
+  const applied = [];
+  bus.runtime = { clientId: "c1", hmr: {}, ojApply: (msg) => applied.push(msg.seq) };
+  bus.onRuntime(bus.runtime);
+  assert.deepEqual(applied, [1, 2]);
+  assert.deepEqual(log, [["send", { type: "oj:client", id: "c1" }]]);
+  // Applied, so the next socket names them: the server does not reload the
+  // page for them.
+  assert.equal(reconnect(), "ws://localhost/@oj-start/hmr?g=1f-4&h=5");
+});
+
+test("a new socket tells the runtime, whose count of the server's pushes starts over", async () => {
+  const { bus, log, open, reconnect } = loadPage();
+  bus.runtime.hmr.socketOpened = () => log.push(["socket opened"]);
+  open();
+  await new Promise((r) => setImmediate(r));
+  reconnect();
+  open();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(
+    log.filter(([k]) => k === "socket opened"),
+    [["socket opened"], ["socket opened"]],
+  );
 });
 
 test("a page behind a hot change reloads once per document, so a cached document cannot loop", async () => {
