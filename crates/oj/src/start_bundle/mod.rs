@@ -655,22 +655,42 @@ pub(crate) fn server_fn_reads_file(dev: bool) -> &'static str {
 /// directory as Node resolves its import (its real directory under pnpm,
 /// whose siblings are its dependencies, then up), else a hoisted copy from
 /// the root up. None with no Start installed.
+///
+/// The file is named under the root when a path there reaches it: the
+/// resolver's cache is keyed on the file's spelling, and a `node_modules`
+/// that is a symlink to a directory outside the root gave the file two
+/// (its real path, and the root-relative one the generation recorded), so
+/// a boot asked the cache for one key and left its entry under another.
 pub(crate) fn start_resolver_template(root: &Path) -> Option<PathBuf> {
     const TEMPLATE: &str = "dist/esm/start-compiler/server-fn-resolver-module.js";
     let plugin = |dir: &Path| dir.join("node_modules/@tanstack/start-plugin-core");
-    let react_start = root
+    let react_start_link = root
         .ancestors()
         .map(|dir| dir.join("node_modules/@tanstack/react-start"))
-        .find(|dir| dir.join("package.json").is_file())
+        .find(|dir| dir.join("package.json").is_file());
+    let react_start = react_start_link
+        .clone()
         .map(|dir| dir.canonicalize().unwrap_or(dir));
     let from_react_start = react_start
         .iter()
         .flat_map(|dir| dir.ancestors().map(plugin).collect::<Vec<_>>());
     let hoisted = root.ancestors().map(plugin);
-    from_react_start
+    let found = from_react_start
         .chain(hoisted)
         .map(|plugin| plugin.join(TEMPLATE))
-        .find(|file| file.is_file())
+        .find(|file| file.is_file())?;
+    if found.starts_with(root) {
+        return Some(found);
+    }
+    let real = found.canonicalize().ok();
+    let under_root = react_start_link
+        .iter()
+        .flat_map(|dir| dir.ancestors().map(plugin).collect::<Vec<_>>())
+        .chain(std::iter::once(plugin(root)))
+        .filter(|plugin| plugin.starts_with(root))
+        .map(|plugin| plugin.join(TEMPLATE))
+        .find(|file| file.is_file() && file.canonicalize().ok() == real);
+    Some(under_root.unwrap_or(found))
 }
 
 /// Whether the app's Start resolves a server function's module with
