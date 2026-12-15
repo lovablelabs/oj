@@ -305,7 +305,7 @@ fn react_app_configs_read_in_rust_equal_the_engine_evaluation() {
         assert_eq!(
             read["sourceTags"],
             if tagged {
-                serde_json::json!({ "ignoreReactThree": false })
+                serde_json::json!({ "ignoreReactThree": true })
             } else {
                 serde_json::Value::Null
             },

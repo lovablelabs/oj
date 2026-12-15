@@ -45,7 +45,11 @@ leaves unset, alias entries resolve alongside tsconfig `paths`, in both `oj dev`
 
 ## Source tags
 
-`oj dev --source-tags` gives every JSX element of an app module a `data-tsd-source="file:line:col"` attribute, the attribute TanStack Devtools' Vite plugin (`@tanstack/devtools-vite`, `injectSource`) writes, so an editor or a devtools panel can map a rendered element back to its source. A development-mode config that carries that plugin gets the same without the flag, and the plugin host leaves the plugin out: oj tags on the AST its compile parses anyway, or in the module's text ahead of a transform that must see the tagged source, in the dev server, the SSR pipeline and a TanStack Start app's client bundle alike. The plugin's rules hold (only JSX inside a function, never a Fragment or an element that spreads the enclosing function's props, the file from the root with a leading slash, 1-based line and UTF-16 column, nothing under `node_modules`, `dist` or `build`); a source file a plugin loads is tagged, a virtual module or a generated component (an svg's, an MDX page's) is not; whether the plugin leaves files that use react-three-fiber alone is asked of the instance, its other `ignore` patterns are not read. oj itself tags nothing in a build.
+`oj dev --source-tags` adds `data-tsd-source="file:line:col"` to JSX elements so an editor can locate their source. The flag works in every mode and needs no plugin. It skips files that use React Three Fiber, which reads dashed attributes as nested property paths, whatever a plugin in the config says.
+
+In development, a config with `@tanstack/devtools-vite` and `injectSource` also enables source tags. Without the flag, oj follows the plugin's React Three Fiber setting. It does not read other `ignore` patterns. The plugin host leaves this plugin out. oj tags the parsed AST or the text before a transform that needs the tagged source. This covers the dev server, SSR and a TanStack Start app's client bundle.
+
+Paths are relative to the project root, with a leading slash. Lines and UTF-16 columns start at one. Only JSX inside a function is eligible. oj skips fragments, elements that already carry the attribute, elements that spread the enclosing function's props, and files under `node_modules`, `dist` or `build`. A source file that a plugin loads is eligible. Virtual modules and generated components such as SVG and MDX output are excluded. oj adds no tags in a build.
 
 ## Runtime env
 

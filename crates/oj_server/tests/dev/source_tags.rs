@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Raphael Amorim
 
-//! Source tags (`oj_compiler::source_tags`): in a development serve, every
-//! JSX element of an app module carries `data-tsd-source="file:line:col"`,
+//! Eligible JSX elements carry `data-tsd-source="file:line:col"`,
 //! the attribute TanStack Devtools' Vite plugin writes, so an editor maps a
 //! rendered element back to its source. Asked for by `--source-tags`, or by
 //! that plugin in the config, which oj then does itself with no plugin host.
@@ -72,9 +71,10 @@ export default {
 "#;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_flag_tags_every_element_of_an_app_module_in_development() {
+async fn the_flag_tags_dom_elements_but_skips_react_three_without_a_plugin() {
     crate::require_fixture!("react");
     let app = app("export default {};\n");
+    app.write(&[("src/Scene.jsx", "export const Scene = () => <mesh />;\n")]);
     let mut dev = app.dev();
     dev.source_tags = true;
     let server = crate::serve(dev).await;
@@ -84,11 +84,66 @@ async fn the_flag_tags_every_element_of_an_app_module_in_development() {
             && module.contains("\"data-tsd-source\": \"/src/App.jsx:1:45\""),
         "both elements tagged with their source:\n{module}"
     );
+    for path in [
+        "/src/Scene.jsx".to_string(),
+        format!(
+            "/@ssr-module?id={}",
+            app.root.join("src/Scene.jsx").display()
+        ),
+    ] {
+        let scene = server.text(&path).await;
+        // The element, compiled, and no tag on it.
+        assert!(scene.contains("\"mesh\""), "{scene}");
+        assert!(!scene.contains("data-tsd-source"), "{scene}");
+    }
 
     // Without the flag (and no plugin), nothing is tagged.
     let server = app.serve().await;
     let module = server.text("/src/App.jsx").await;
     assert!(!module.contains("data-tsd-source"), "{module}");
+}
+
+/// The flag leaves a react-three-fiber file alone even beside a plugin that
+/// tags such files (the plugin's `ignore` is the config's, the flag an
+/// editor's); without the flag, the plugin's own setting holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_flag_skips_react_three_beside_a_plugin_that_tags_it() {
+    crate::require_fixture!("react");
+    let tags_everything = SOURCE_TAGS_PLUGIN.replace(
+        "if (text.includes(\"@react-three/\") || /<(?:mesh|group)\\b/.test(text)) return null;\n",
+        "",
+    );
+    assert_ne!(
+        tags_everything, SOURCE_TAGS_PLUGIN,
+        "the plugin's ignore is gone"
+    );
+    let app = app(&tags_everything);
+    app.write(&[("src/Scene.jsx", "export const Scene = () => <mesh />;\n")]);
+
+    let mut dev = app.dev();
+    dev.source_tags = true;
+    let server = crate::serve(dev).await;
+    assert!(
+        server.built.plugin_host.is_none(),
+        "the plugin's work is oj's"
+    );
+    let module = server.text("/src/App.jsx").await;
+    assert!(
+        module.contains("\"data-tsd-source\": \"/src/App.jsx:1:26\""),
+        "{module}"
+    );
+    let scene = server.text("/src/Scene.jsx").await;
+    assert!(
+        scene.contains("\"mesh\"") && !scene.contains("data-tsd-source"),
+        "the flag leaves the react-three file alone:\n{scene}"
+    );
+
+    let server = app.serve().await;
+    let scene = server.text("/src/Scene.jsx").await;
+    assert!(
+        scene.contains("\"data-tsd-source\": \"/src/Scene.jsx:1:28\""),
+        "without the flag, the plugin's setting holds:\n{scene}"
+    );
 }
 
 /// The flag tags in any mode (an editor's choice); the plugin in the config

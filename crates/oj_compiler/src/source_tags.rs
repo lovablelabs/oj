@@ -80,10 +80,14 @@ impl SourceTags {
 }
 
 /// A file that uses react-three-fiber: an import of `@react-three/*` or
-/// `three`, or one of R3F's intrinsic elements.
+/// `three`, or one of R3F's intrinsic elements. Its lights are named one by
+/// one: a `Light` suffix would take SVG's lighting filter primitives
+/// (`<fePointLight>`, `<feSpotLight>`, `<feDistantLight>`) for R3F's, and
+/// leave a DOM file that draws a glow untagged. The name ends at a space, a
+/// slash or the `>`: a custom element (`<color-picker>`) is no R3F one.
 static REACT_THREE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?:\bfrom|\bimport)\s*["'](?:@react-three/|three["'/])|<(?:mesh|group|color|fog|fogExp2|instancedMesh|points|lineSegments|primitive|[a-z]\w*(?:Geometry|Material|Light|Camera|Helper))\b"#,
+        r#"(?:\bfrom|\bimport)\s*["'](?:@react-three/|three["'/])|<(?:mesh|group|color|fog|fogExp2|instancedMesh|points|lineSegments|primitive|ambientLight|directionalLight|pointLight|spotLight|hemisphereLight|rectAreaLight|lightProbe|[a-z]\w*(?:Geometry|Material|Camera|Helper))(?:[\s/>]|$)"#,
     )
     .expect("a valid pattern")
 });
@@ -897,6 +901,23 @@ mod tests {
         assert_eq!(
             tagged(source, "src/A.jsx", &ignoring),
             pairs(&[("div", "/src/A.jsx:1:23")])
+        );
+        // By its elements alone: R3F's lights, not SVG's lighting filter
+        // primitives, which a DOM file draws a glow with.
+        let light = "function A() { return <pointLight />; }\n";
+        assert_eq!(tagged(light, "src/Light.jsx", &ignoring), pairs(&[]));
+        let glow = "function A() { return <filter><feDistantLight /></filter>; }\n";
+        assert_eq!(
+            tagged(glow, "src/Glow.jsx", &ignoring),
+            pairs(&[
+                ("filter", "/src/Glow.jsx:1:23"),
+                ("feDistantLight", "/src/Glow.jsx:1:31")
+            ])
+        );
+        let custom = "function A() { return <color-picker />; }\n";
+        assert_eq!(
+            tagged(custom, "src/Pick.jsx", &ignoring),
+            pairs(&[("color-picker", "/src/Pick.jsx:1:23")])
         );
         // oj's own files, under its cache.
         let mut excluding = app();

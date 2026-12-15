@@ -2286,14 +2286,17 @@ async function hasReactRefresh(raw) {
 // development serve (its `apply`): whether a file that uses react-three-fiber
 // is left alone, asked by running its transform on such a file (an editor's
 // config lists those files in `ignore.files` with a matcher of its own, which
-// no option names). lovable-tagger listed (`LOVABLE_TAGGER_PLUGIN`) ignores
-// nothing: it is not asked. null: no such plugin, or not a development serve.
+// no option names). lovable-tagger listed (`LOVABLE_TAGGER_PLUGIN`) is not
+// asked: it tags at run time, through a ref, and writes no attribute, so the
+// attribute oj writes in its stead must leave react-three-fiber alone (R3F
+// reads a dashed prop as a nested path). null: no such plugin, or not a
+// development serve.
 async function sourceTagsOf(raw) {
   if (command !== "serve" || !raw) return null;
   let plugin;
   try {
     const plugins = await flattenPlugins(raw.plugins);
-    if (plugins.some((p) => p && p.name === LOVABLE_TAGGER_PLUGIN)) return { ignoreReactThree: false };
+    if (plugins.some((p) => p && p.name === LOVABLE_TAGGER_PLUGIN)) return { ignoreReactThree: true };
     plugin = plugins.find(isSourceTagsPlugin);
   } catch {
     return null;
