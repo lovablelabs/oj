@@ -688,11 +688,13 @@ pub(crate) fn server_fn_reads_file(dev: bool) -> &'static str {
 /// whose siblings are its dependencies, then up), else a hoisted copy from
 /// the root up. None with no Start installed.
 ///
-/// The file is named under the root when a path there reaches it: the
-/// resolver's cache is keyed on the file's spelling, and a `node_modules`
-/// that is a symlink to a directory outside the root gave the file two
-/// (its real path, and the root-relative one the generation recorded), so
-/// a boot asked the cache for one key and left its entry under another.
+/// The file is named under the root when a path there reaches it (one from
+/// a package directory under the root, or through a `node_modules` that is
+/// a link): the resolver's cache is keyed on the file's spelling, and a
+/// `node_modules` that is a symlink to a directory outside the root gave
+/// the file two (its real path, and the root-relative one the generation
+/// recorded), so a boot asked the cache for one key and left its entry
+/// under another.
 pub(crate) fn start_resolver_template(root: &Path) -> Option<PathBuf> {
     const TEMPLATE: &str = "dist/esm/start-compiler/server-fn-resolver-module.js";
     let plugin = |dir: &Path| dir.join("node_modules/@tanstack/start-plugin-core");
@@ -715,12 +717,22 @@ pub(crate) fn start_resolver_template(root: &Path) -> Option<PathBuf> {
         return Some(found);
     }
     let real = found.canonicalize().ok();
+    // The file spelled through the link itself when it lies under the
+    // directory `node_modules` links to: pnpm's copy is in the store's
+    // `.pnpm/<package>/node_modules/`, which no walk from a package
+    // directory under the root reaches.
+    let node_modules = root.join("node_modules");
+    let through_link = node_modules.canonicalize().ok().and_then(|real_dir| {
+        let rest = found.strip_prefix(&real_dir).ok()?;
+        Some(node_modules.join(rest))
+    });
     let under_root = react_start_link
         .iter()
         .flat_map(|dir| dir.ancestors().map(plugin).collect::<Vec<_>>())
         .chain(std::iter::once(plugin(root)))
         .filter(|plugin| plugin.starts_with(root))
         .map(|plugin| plugin.join(TEMPLATE))
+        .chain(through_link)
         .find(|file| file.is_file() && file.canonicalize().ok() == real);
     Some(under_root.unwrap_or(found))
 }

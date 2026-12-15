@@ -10764,6 +10764,44 @@ mod tests {
         store.restore(&inputs, &outputs).unwrap().key
     }
 
+    const TEMPLATE_TEXT: &str = "const resolveModule = opts.memoizeModules ? \"a\" : \"b\";\n";
+
+    /// Start's plugin as pnpm lays it out: a link beside `react-start`'s
+    /// copy in the store's `.pnpm`, where Node resolves it from.
+    const PNPM_PLUGIN: &str =
+        ".pnpm/@tanstack+react-start@1/node_modules/@tanstack/start-plugin-core";
+
+    /// Start installed as pnpm installs it: the packages' copies under
+    /// `.pnpm`, the app's `@tanstack/react-start` a link to its copy, the
+    /// plugin a link beside that copy.
+    #[cfg(unix)]
+    fn write_pnpm_start(node_modules: &Path) {
+        let packages = node_modules.join(".pnpm");
+        let plugin =
+            packages.join("@tanstack+start-plugin-core@1/node_modules/@tanstack/start-plugin-core");
+        write_app(
+            &packages,
+            &[(
+                "@tanstack+react-start@1/node_modules/@tanstack/react-start/package.json",
+                "{}",
+            )],
+        );
+        write_app(
+            &plugin,
+            &[(
+                "dist/esm/start-compiler/server-fn-resolver-module.js",
+                TEMPLATE_TEXT,
+            )],
+        );
+        std::fs::create_dir_all(node_modules.join("@tanstack")).unwrap();
+        std::os::unix::fs::symlink(
+            packages.join("@tanstack+react-start@1/node_modules/@tanstack/react-start"),
+            node_modules.join("@tanstack/react-start"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(plugin, node_modules.join(PNPM_PLUGIN)).unwrap();
+    }
+
     /// Start installed where `node_modules` holds it, the app's files, the
     /// resolver generated once; the key before that generation and after it.
     fn resolver_keys_around_a_generation(
@@ -10774,12 +10812,16 @@ mod tests {
             node_modules,
             &[
                 ("@tanstack/react-start/package.json", "{}"),
-                (
-                    RESOLVER_TEMPLATE,
-                    "const resolveModule = opts.memoizeModules ? \"a\" : \"b\";\n",
-                ),
+                (RESOLVER_TEMPLATE, TEMPLATE_TEXT),
             ],
         );
+        resolver_keys_of_the_app(root)
+    }
+
+    /// The app's files written and its resolver generated once, with Start
+    /// installed where `root` resolves it; the key before that generation
+    /// and after it.
+    fn resolver_keys_of_the_app(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
         write_app(
             root,
             &[
@@ -10858,12 +10900,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    // pnpm under a linked `node_modules`: the template's copy is in the
+    // store's `.pnpm`, and its one path under the root runs through the
+    // link into `.pnpm`, which no package directory under the root reaches.
+    #[test]
+    #[cfg(unix)]
+    fn a_pnpm_node_modules_linked_outside_the_root_keys_the_resolver_as_a_plain_one_does() {
+        let base = tmp("resolver-linked-pnpm");
+        let root = base.join("app");
+        let store = base.join("store/node_modules");
+        std::fs::create_dir_all(&root).unwrap();
+        write_pnpm_start(&store);
+        std::os::unix::fs::symlink(&store, root.join("node_modules")).unwrap();
+        let (before, after) = resolver_keys_of_the_app(&root);
+        let template = root
+            .join("node_modules")
+            .join(PNPM_PLUGIN)
+            .join("dist/esm/start-compiler/server-fn-resolver-module.js");
+        assert_eq!(
+            crate::start_bundle::start_resolver_template(&root),
+            Some(template.clone())
+        );
+        assert!(before.contains(&template), "{before:?}");
+        assert!(same_files(&before, &after), "{before:?} vs {after:?}");
+
+        let plain = base.join("plain");
+        write_pnpm_start(&plain.join("node_modules"));
+        resolver_keys_of_the_app(&plain);
+        assert_eq!(
+            resolver_key(&root, &root.join(".oj-cache")),
+            resolver_key(&plain, &plain.join(".oj-cache")),
+            "one key for both layouts"
+        );
+        assert!(seeded_entry_restores(&root));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     // Start hoisted above the root (a workspace's `node_modules`): the
     // template is keyed by its path, and the reads file names it `../`-up
-    // from the root, which keyed the same file a second time.
+    // from the root, which keyed the same file a second time. The template
+    // has no path under the root, so it is keyed by its real one, and the
+    // temp directory may be reached through a link (macOS's `/var`).
     #[test]
     fn a_resolver_template_above_the_root_is_keyed_once() {
-        let base = tmp("resolver-hoisted-template");
+        let base = tmp("resolver-hoisted-template").canonicalize().unwrap();
         let root = base.join("app");
         let (before, after) = resolver_keys_around_a_generation(&root, &base.join("node_modules"));
         let template = base.join("node_modules").join(RESOLVER_TEMPLATE);
