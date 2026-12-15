@@ -1351,7 +1351,7 @@ export default defineConfig(({ mode }) => ({
         );
         assert_eq!(
             out["sourceTags"],
-            serde_json::json!({ "ignoreReactThree": false })
+            serde_json::json!({ "ignoreReactThree": true })
         );
         assert_eq!(out["activePlugins"], 0);
         assert_eq!(out["stylex"], serde_json::Value::Null);
@@ -1370,7 +1370,7 @@ export default defineConfig(({ mode }) => ({
         let react = "import react from \"@vitejs/plugin-react\";\n";
         let tagger = "import { componentTagger } from \"lovable-tagger\";\n";
         let define = "import { defineConfig } from \"vite\";\n";
-        let tagged = serde_json::json!({ "ignoreReactThree": false });
+        let tagged = serde_json::json!({ "ignoreReactThree": true });
         let shapes: &[(&str, bool, Option<u16>)] = &[
             // (config, the tagger is active, server.port)
             ("export default () => ({ plugins: [react(), componentTagger()] });\n", true, None),
