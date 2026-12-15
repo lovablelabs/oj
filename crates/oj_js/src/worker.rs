@@ -50,8 +50,8 @@ fn boot(e: impl std::fmt::Display) -> EngineError {
 /// The byonm resolution stack every isolate gets. Built once for the main
 /// worker and rebuilt per worker thread from this ONE recipe, so main-thread
 /// and worker resolution semantics can never drift apart.
-struct EngineLoaders {
-    module_loader: Rc<EngineModuleLoader>,
+pub(crate) struct EngineLoaders {
+    pub(crate) module_loader: Rc<EngineModuleLoader>,
     node_services: NodeExtInitServices<DenoInNpmPackageChecker, NpmResolver<Sys>, Sys>,
     code_cache: Option<Arc<FsCodeCache>>,
     sys: Sys,
@@ -61,7 +61,7 @@ struct EngineLoaders {
 static PACKAGE_JSONS: std::sync::LazyLock<Arc<crate::package_json_memo::PackageJsonMemo>> =
     std::sync::LazyLock::new(Default::default);
 
-fn engine_loaders(
+pub(crate) fn engine_loaders(
     root: &Path,
     code_cache_dir: Option<PathBuf>,
     host: Option<ModuleHost>,
@@ -105,6 +105,7 @@ fn engine_loaders(
     let root_url = deno_path_util::url_from_directory_path(root).map_err(boot)?;
     let virtual_referrer = root_url.join("__oj_virtual__.mjs").unwrap_or(root_url);
     let module_loader = Rc::new(EngineModuleLoader {
+        pending_imports: Default::default(),
         node_resolver: node_resolver.clone(),
         npm_module_loader,
         virtual_referrer,
