@@ -10941,6 +10941,22 @@ mod tests {
     // from the root, which keyed the same file a second time. The template
     // has no path under the root, so it is keyed by its real one, and the
     // temp directory may be reached through a link (macOS's `/var`).
+    #[test]
+    fn a_resolver_template_above_the_root_is_keyed_once() {
+        let base = tmp("resolver-hoisted-template").canonicalize().unwrap();
+        let root = base.join("app");
+        let (before, after) = resolver_keys_around_a_generation(&root, &base.join("node_modules"));
+        let template = base.join("node_modules").join(RESOLVER_TEMPLATE);
+        assert_eq!(
+            crate::start_bundle::start_resolver_template(&root),
+            Some(template.clone())
+        );
+        assert!(before.contains(&template), "{before:?}");
+        assert!(same_files(&before, &after), "{before:?} vs {after:?}");
+        assert!(seeded_entry_restores(&root));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     // The root reached through a linked ancestor (macOS's `/var` for
     // `/private/var`, a linked home), Start hoisted above it: the template
     // is found by its real path, which no path under the root respells, and
@@ -10949,7 +10965,10 @@ mod tests {
     #[cfg(unix)]
     fn a_root_under_a_linked_ancestor_keys_a_hoisted_template_once() {
         let real = tmp("resolver-linked-ancestor").canonicalize().unwrap();
-        let link = real.parent().unwrap().join("resolver-linked-ancestor-link");
+        let link = real.with_file_name(format!(
+            "{}-link",
+            real.file_name().unwrap().to_string_lossy()
+        ));
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let root = link.join("base/app");
@@ -10965,22 +10984,6 @@ mod tests {
         assert!(seeded_entry_restores(&root));
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_dir_all(&real);
-    }
-
-    #[test]
-    fn a_resolver_template_above_the_root_is_keyed_once() {
-        let base = tmp("resolver-hoisted-template").canonicalize().unwrap();
-        let root = base.join("app");
-        let (before, after) = resolver_keys_around_a_generation(&root, &base.join("node_modules"));
-        let template = base.join("node_modules").join(RESOLVER_TEMPLATE);
-        assert_eq!(
-            crate::start_bundle::start_resolver_template(&root),
-            Some(template.clone())
-        );
-        assert!(before.contains(&template), "{before:?}");
-        assert!(same_files(&before, &after), "{before:?} vs {after:?}");
-        assert!(seeded_entry_restores(&root));
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     // The package.json and tsconfig nearest a module decide what its
