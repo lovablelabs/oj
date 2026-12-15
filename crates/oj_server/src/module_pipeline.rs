@@ -349,7 +349,7 @@ pub(crate) async fn ensure_module_as(
             let bare = if is_dep || is_server {
                 BareProbe::default()
             } else {
-                probe_bare(state, file, &literals.bare, &pre_resolved).await
+                probe_bare(state, file, &literals.bare, &pre_resolved, &dep_map).await
             };
             pre_resolved.extend(bare.claimed);
             pre_resolved.extend(paths.answers);
@@ -1203,12 +1203,16 @@ struct BareProbe {
 /// Every hook is asked, in its order: a `pre` hook whose filter the gate
 /// ahead of [`pre_resolve_bare`] matched more narrowly than the host does
 /// still gets its import, and one that threw there throws here, where the
-/// import is left to the request, which reports the error.
+/// import is left to the request, which reports the error. A bare import
+/// the optimizer knows (one the dep scan discovered through a plugin and
+/// pre-bundled) is the core resolver's: vite:resolve answers it from the
+/// optimizer's metadata (tryOptimizedResolve) before any later hook.
 async fn probe_bare(
     state: &ServerState,
     file: &Path,
     bare: &[String],
     pre_resolved: &HashMap<String, PreAnswer>,
+    dep_map: &optimize::DepMap,
 ) -> BareProbe {
     let Some(host) = state
         .plugins
@@ -1223,6 +1227,8 @@ async fn probe_bare(
         is_bare_specifier(spec)
             && !state.virtual_ids.contains(spec.as_str())
             && !pre_resolved.contains_key(spec.as_str())
+            && dep_map.get(spec.as_str()).is_none()
+            && state.optimized.meta_now(spec).is_none()
             && crate::rewrite::bare_import_unresolved_in(
                 crate::rewrite::Importer {
                     dir,
