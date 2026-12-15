@@ -1,24 +1,9 @@
 {
-  "_fileRoute-HASH.js": {
-    "file": "assets/fileRoute-HASH.js",
-    "name": "fileRoute",
-    "imports": [
-      "_rolldown-runtime-HASH.js"
-    ]
-  },
-  "_rolldown-runtime-HASH.js": {
-    "file": "assets/rolldown-runtime-HASH.js",
-    "name": "rolldown-runtime"
-  },
   "src/client.tsx": {
     "file": "assets/index-HASH.js",
     "name": "index",
     "src": "src/client.tsx",
     "isEntry": true,
-    "imports": [
-      "_rolldown-runtime-HASH.js",
-      "_fileRoute-HASH.js"
-    ],
     "dynamicImports": [
       "src/routes/index.tsx?tsr-split=component",
       "src/routes/catalog.lazy.tsx"
@@ -37,7 +22,7 @@
     "src": "src/routes/catalog.lazy.tsx",
     "isDynamicEntry": true,
     "imports": [
-      "_fileRoute-HASH.js"
+      "src/client.tsx"
     ],
     "assets": [
       "assets/catalog-large-HASH.json"
@@ -49,7 +34,6 @@
     "src": "src/routes/index.tsx?tsr-split=component",
     "isDynamicEntry": true,
     "imports": [
-      "_fileRoute-HASH.js",
       "src/client.tsx"
     ]
   }

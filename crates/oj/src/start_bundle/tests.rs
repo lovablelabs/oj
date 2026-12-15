@@ -642,6 +642,7 @@ async fn the_manifest_lists_a_chunks_css_and_assets_as_the_hooks_left_them() {
     emitter.note_module_asset("/app/src/other.tsx", &c);
     let file = |url: &str| url.trim_start_matches('/').to_string();
     let chunk = |name: &str, module: &str| rolldown_common::OutputChunk {
+        immutable: false,
         name: name.into(),
         is_entry: true,
         is_dynamic_entry: false,

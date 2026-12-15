@@ -683,7 +683,7 @@ fn walk_binding_pattern<'a, H: Hooks<'a>>(hooks: &mut H, pattern: &'a BindingPat
         BindingPattern::BindingIdentifier(_) => {}
         BindingPattern::ObjectPattern(p) => {
             for prop in &p.properties {
-                if prop.computed
+                if prop.key.is_computed()
                     && let Some(key) = prop.key.as_expression()
                 {
                     walk_expression(hooks, key, ExprParent::Other);
@@ -695,7 +695,7 @@ fn walk_binding_pattern<'a, H: Hooks<'a>>(hooks: &mut H, pattern: &'a BindingPat
             }
         }
         BindingPattern::ArrayPattern(p) => {
-            for element in p.elements.iter().flatten() {
+            for element in p.elements.iter().filter_map(|e| e.as_binding_pattern()) {
                 walk_binding_pattern(hooks, element);
             }
             if let Some(rest) = &p.rest {
@@ -736,7 +736,7 @@ fn walk_class<'a, H: Hooks<'a>>(hooks: &mut H, class: &'a oxc_ast::ast::Class<'a
     for element in &class.body.body {
         match element {
             ClassElement::MethodDefinition(m) => {
-                if m.computed
+                if m.key.is_computed()
                     && let Some(key) = m.key.as_expression()
                 {
                     walk_expression(hooks, key, ExprParent::Other);
@@ -744,7 +744,7 @@ fn walk_class<'a, H: Hooks<'a>>(hooks: &mut H, class: &'a oxc_ast::ast::Class<'a
                 walk_function(hooks, &m.value);
             }
             ClassElement::PropertyDefinition(p) => {
-                if p.computed
+                if p.key.is_computed()
                     && let Some(key) = p.key.as_expression()
                 {
                     walk_expression(hooks, key, ExprParent::Other);
@@ -789,7 +789,11 @@ fn walk_assignment_target<'a, H: Hooks<'a>>(
         At::TSNonNullExpression(e) => walk_expression(hooks, &e.expression, ExprParent::Other),
         At::TSTypeAssertion(e) => walk_expression(hooks, &e.expression, ExprParent::Other),
         At::ArrayAssignmentTarget(arr) => {
-            for element in arr.elements.iter().flatten() {
+            for element in arr
+                .elements
+                .iter()
+                .filter_map(|e| e.as_assignment_target_maybe_default())
+            {
                 walk_assignment_target_maybe(hooks, element);
             }
             if let Some(rest) = &arr.rest {
@@ -806,7 +810,7 @@ fn walk_assignment_target<'a, H: Hooks<'a>>(
                         }
                     }
                     Atp::AssignmentTargetPropertyProperty(p) => {
-                        if p.computed
+                        if p.name.is_computed()
                             && let Some(key) = p.name.as_expression()
                         {
                             walk_expression(hooks, key, ExprParent::Other);
@@ -1016,12 +1020,20 @@ fn walk_expression<'a, H: Hooks<'a>>(
             for property in &o.properties {
                 match property {
                     ObjectPropertyKind::ObjectProperty(p) => {
-                        if p.computed
+                        if p.key.is_computed()
                             && let Some(key) = p.key.as_expression()
                         {
                             walk_expression(hooks, key, ExprParent::Other);
                         }
                         walk_expression(hooks, &p.value, ExprParent::Other);
+                    }
+                    ObjectPropertyKind::MethodProperty(m) => {
+                        if m.key.is_computed()
+                            && let Some(key) = m.key.as_expression()
+                        {
+                            walk_expression(hooks, key, ExprParent::Other);
+                        }
+                        walk_function(hooks, &m.value);
                     }
                     ObjectPropertyKind::SpreadProperty(spread) => {
                         walk_expression(hooks, &spread.argument, ExprParent::Other);

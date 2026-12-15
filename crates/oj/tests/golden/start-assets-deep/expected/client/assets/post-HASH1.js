@@ -1,1 +1,2 @@
-export{t as default,n as frontmatter}from"./content-HASH.js";
+import{i as e,o as t}from"./index-HASH.js";var n=t({default:()=>o,frontmatter:()=>i}),r=e(),i={title:`A post`,order:2};function a(e){let t={h1:`h1`,p:`p`,...e.components};return(0,r.jsxs)(r.Fragment,{children:[(0,r.jsx)(t.h1,{children:i.title}),`
+`,(0,r.jsx)(t.p,{children:`An MDX page with an exported frontmatter object.`})]})}function o(e={}){let{wrapper:t}=e.components||{};return t?(0,r.jsx)(t,{...e,children:(0,r.jsx)(a,{...e})}):a(e)}export{n,i as t};

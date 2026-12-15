@@ -29,8 +29,8 @@ use oxc_ast::ast::{
     AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingPattern, BindingProperty, Class,
     Declaration, ExportDefaultDeclarationKind, Expression, Function, IdentifierReference,
     ImportDeclaration, ImportDeclarationSpecifier, ModuleExportName, ObjectAssignmentTarget,
-    ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey, PropertyKind,
-    Statement, VariableDeclaration, VariableDeclarator,
+    ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey, Statement,
+    VariableDeclaration, VariableDeclarator,
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
@@ -1422,18 +1422,20 @@ fn object_properties<'p, 'a>(
 }
 
 /// Whether oxc's property is Babel's ObjectProperty (not an ObjectMethod).
-pub(crate) fn is_value_property(prop: &ObjectProperty<'_>) -> bool {
-    !prop.method && prop.kind == PropertyKind::Init
+/// Since oxc 0.161 a method or an accessor is an `ObjectMethodProperty` of
+/// its own, so every `ObjectProperty` is one.
+pub(crate) fn is_value_property(_prop: &ObjectProperty<'_>) -> bool {
+    true
 }
 
 /// `getObjectPropertyKeyName`.
 fn prop_key<'p>(prop: &'p ObjectProperty<'_>) -> Option<&'p str> {
-    if prop.computed || !is_value_property(prop) {
+    if prop.key.is_computed() || !is_value_property(prop) {
         return None;
     }
     match &prop.key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
-        PropertyKey::StringLiteral(lit) => Some(crate::lit_str(lit.value)),
+        PropertyKey::StaticStringLiteral(lit) => Some(crate::lit_str(lit.value)),
         _ => None,
     }
 }
@@ -1492,7 +1494,7 @@ fn pattern_names<'p>(pattern: &'p BindingPattern<'_>) -> Vec<&'p str> {
                 }
             }
             BindingPattern::ArrayPattern(a) => {
-                for el in a.elements.iter().flatten() {
+                for el in a.elements.iter().filter_map(|e| e.as_binding_pattern()) {
                     walk_p(el, out);
                 }
                 if let Some(rest) = &a.rest {
@@ -2144,7 +2146,11 @@ fn assignment_targets(target: &AssignmentTarget<'_>, out: &mut HashSet<u32>) {
 }
 
 fn array_assignment_targets(array: &ArrayAssignmentTarget<'_>, out: &mut HashSet<u32>) {
-    for element in array.elements.iter().flatten() {
+    for element in array
+        .elements
+        .iter()
+        .filter_map(|e| e.as_assignment_target_maybe_default())
+    {
         maybe_default_targets(element, out);
     }
     if let Some(rest) = &array.rest {

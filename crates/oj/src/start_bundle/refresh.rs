@@ -88,6 +88,7 @@ impl Plugin for RefreshPreamble {
 
     fn resolve_id_meta(&self) -> Option<PluginHookMeta> {
         Some(PluginHookMeta {
+            cache: None,
             order: Some(PluginOrder::Pre),
         })
     }
@@ -384,6 +385,7 @@ impl Plugin for SourceTagsPre {
     // tags go in ahead of it, as on the server.
     fn transform_meta(&self) -> Option<PluginHookMeta> {
         Some(PluginHookMeta {
+            cache: None,
             order: Some(PluginOrder::Pre),
         })
     }

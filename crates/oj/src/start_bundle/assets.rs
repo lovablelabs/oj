@@ -3336,6 +3336,7 @@ impl Plugin for StartAssetsPlugin {
                 args.bundle.retain(|out| out.filename() != name.as_str());
                 args.bundle.push(rolldown_common::Output::Asset(Arc::new(
                     rolldown_common::OutputAsset {
+                        immutable: false,
                         names: vec![],
                         original_file_names: vec![],
                         filename: name.as_str().into(),
@@ -3416,6 +3417,7 @@ impl Plugin for StartAssetsPlugin {
         let empty_map = (is_style_path(&path_str) && !matches!(tag, Some(AssetTag::Url)))
             || matches!(tag, Some(AssetTag::Raw | AssetTag::Worker { .. }));
         Ok(code.map(|code| HookLoadOutput {
+            declared_module_size: None,
             code: arcstr::ArcStr::from(code),
             module_type: Some(ModuleType::Js),
             // A plugin-served sheet stays in its chunk, as Vite keeps CSS

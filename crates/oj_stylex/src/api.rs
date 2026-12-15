@@ -362,7 +362,7 @@ fn render_sourcemap(
         Some(filename.into()),
         Vec::new(),
         None,
-        vec![filename.into()],
+        vec![Some(filename.into())],
         vec![source_text.map(Into::into)],
         tokens.into_boxed_slice(),
         None,

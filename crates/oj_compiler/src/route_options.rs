@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, BindingPattern, CallExpression, Declaration, Expression, ObjectExpression,
-    ObjectPropertyKind, PropertyKey, PropertyKind, Statement, VariableDeclarator,
+    ObjectPropertyKind, PropertyKey, Statement, VariableDeclarator,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -95,14 +95,12 @@ impl<'a> Visit<'a> for FileRouteProps {
                                     return None;
                                 };
                                 // Babel's `isObjectProperty`: a method or an
-                                // accessor is an ObjectMethod, no prop.
-                                if p.method || p.kind != PropertyKind::Init {
-                                    return None;
-                                }
+                                // accessor is an ObjectMethod, no prop (oxc's
+                                // own `MethodProperty`, left out above).
                                 match &p.key {
-                                    _ if p.computed => None,
+                                    _ if p.key.is_computed() => None,
                                     PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
-                                    PropertyKey::StringLiteral(lit) => {
+                                    PropertyKey::StaticStringLiteral(lit) => {
                                         lit.value.as_str().map(str::to_string)
                                     }
                                     _ => None,
@@ -187,9 +185,9 @@ pub(crate) fn deleted_property_spans(
         }
         // getObjectPropertyKeyName: a non-computed identifier or string key.
         let name = match &p.key {
-            _ if p.computed => None,
+            _ if p.key.is_computed() => None,
             PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
-            PropertyKey::StringLiteral(lit) => lit.value.as_str(),
+            PropertyKey::StaticStringLiteral(lit) => lit.value.as_str(),
             _ => None,
         };
         if !name.is_some_and(|n| deleted.contains(&n)) {

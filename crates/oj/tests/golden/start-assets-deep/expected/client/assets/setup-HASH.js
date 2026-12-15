@@ -1,1 +1,2 @@
-export{r as default,i as frontmatter}from"./content-HASH.js";
+import{i as e,o as t}from"./index-HASH.js";var n=t({default:()=>o,frontmatter:()=>i}),r=e(),i={title:`Setup`,order:1};function a(e){let t={code:`code`,h1:`h1`,p:`p`,...e.components};return(0,r.jsxs)(r.Fragment,{children:[(0,r.jsx)(t.h1,{children:`Setup`}),`
+`,(0,r.jsxs)(t.p,{children:[`Nested under a directory the glob reaches with `,(0,r.jsx)(t.code,{children:`**`}),`.`]})]})}function o(e={}){let{wrapper:t}=e.components||{};return t?(0,r.jsx)(t,{...e,children:(0,r.jsx)(a,{...e})}):a(e)}export{n,i as t};

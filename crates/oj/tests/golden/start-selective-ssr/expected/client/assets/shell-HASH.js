@@ -1,1 +1,1 @@
-import{t as e}from"./index-HASH.js";import{t}from"./jsx-runtime-HASH.js";var n=t();function r(){let{rows:t}=e.useLoaderData();return(0,n.jsx)(`ul`,{children:t.map(e=>(0,n.jsx)(`li`,{children:e},e))})}export{r as component};
+import{i as e,t}from"./index-HASH.js";var n=e();function r(){let{rows:e}=t.useLoaderData();return(0,n.jsx)(`ul`,{children:e.map(e=>(0,n.jsx)(`li`,{children:e},e))})}export{r as component};

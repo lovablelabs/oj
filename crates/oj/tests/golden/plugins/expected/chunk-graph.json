@@ -28,24 +28,6 @@
       "bytes": 2772
     },
     {
-      "file": "assets/x-panel-HASH.js",
-      "name": "analytics-panel",
-      "isEntry": false,
-      "isDynamicEntry": true,
-      "facade": "src/analytics-panel.js",
-      "imports": [
-        "assets/index-HASH.js"
-      ],
-      "dynamicImports": [],
-      "modules": [
-        "src/analytics-panel.js"
-      ],
-      "exports": [
-        "panel"
-      ],
-      "bytes": 93
-    },
-    {
       "file": "assets/x-HASH.js",
       "name": "tracking",
       "isEntry": false,
@@ -63,6 +45,24 @@
         "track"
       ],
       "bytes": 100
+    },
+    {
+      "file": "assets/x-panel-HASH.js",
+      "name": "analytics-panel",
+      "isEntry": false,
+      "isDynamicEntry": true,
+      "facade": "src/analytics-panel.js",
+      "imports": [
+        "assets/index-HASH.js"
+      ],
+      "dynamicImports": [],
+      "modules": [
+        "src/analytics-panel.js"
+      ],
+      "exports": [
+        "panel"
+      ],
+      "bytes": 93
     }
   ],
   "moduleCount": 8,

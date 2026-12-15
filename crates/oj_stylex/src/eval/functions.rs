@@ -76,8 +76,7 @@ impl EvalCallables for StubCallables {
 // ---- theming (defineVars / createTheme) evaluator support ------------------
 
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, CallExpression, Expression, ObjectPropertyKind, PropertyKind,
-    UnaryOperator,
+    Argument, ArrayExpressionElement, CallExpression, Expression, ObjectPropertyKind, UnaryOperator,
 };
 use oxc_span::GetSpan;
 
@@ -319,11 +318,9 @@ impl<'p> DepTracker<'p> {
                         ObjectPropertyKind::SpreadProperty(spread) => {
                             self.walk(ev, &spread.argument)?;
                         }
+                        ObjectPropertyKind::MethodProperty(_) => return None,
                         ObjectPropertyKind::ObjectProperty(prop) => {
-                            if prop.method || prop.kind != PropertyKind::Init {
-                                return None;
-                            }
-                            if prop.computed {
+                            if prop.key.is_computed() {
                                 let key_expr = prop.key.as_expression()?;
                                 self.walk(ev, key_expr)?;
                                 let key_value = self.eval_value(ev, key_expr)?;

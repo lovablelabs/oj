@@ -408,16 +408,21 @@ impl CjsAnalyzer {
             }
             Expression::ObjectExpression(obj) => {
                 for prop in &obj.properties {
-                    if let ObjectPropertyKind::ObjectProperty(p) = prop {
-                        match &p.key {
-                            PropertyKey::StaticIdentifier(id) => {
-                                self.named_exports.push(id.name.to_string());
-                            }
-                            PropertyKey::StringLiteral(s) => {
-                                self.named_exports.push(crate::lit_str(s.value).to_string());
-                            }
-                            _ => {}
+                    // A method or accessor (`foo() {}`, `get foo() {}`) names an
+                    // export like a value does (oxc 0.162 keeps them apart).
+                    let key = match prop {
+                        ObjectPropertyKind::ObjectProperty(p) => &p.key,
+                        ObjectPropertyKind::MethodProperty(m) => &m.key,
+                        ObjectPropertyKind::SpreadProperty(_) => continue,
+                    };
+                    match key {
+                        PropertyKey::StaticIdentifier(id) => {
+                            self.named_exports.push(id.name.to_string());
                         }
+                        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                            self.named_exports.push(crate::lit_str(s.value).to_string());
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -608,6 +613,18 @@ impl ExportNameReader<'_> {
         }
     }
 
+    /// A property of the exports object names an export when its key is a
+    /// plain identifier or string; any other key makes the object opaque.
+    fn export_name(&mut self, key: &PropertyKey) {
+        match key {
+            PropertyKey::StaticIdentifier(id) => self.out.names.push(id.name.to_string()),
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                self.out.names.push(crate::lit_str(s.value).to_string())
+            }
+            _ => self.opaque = true,
+        }
+    }
+
     fn reexport(&mut self, value: &Expression) -> bool {
         match value.without_parentheses() {
             Expression::CallExpression(call) => match require_specifier(call) {
@@ -679,13 +696,9 @@ impl ExportNameReader<'_> {
         };
         for prop in &obj.properties {
             match prop {
-                ObjectPropertyKind::ObjectProperty(p) => match &p.key {
-                    PropertyKey::StaticIdentifier(id) => self.out.names.push(id.name.to_string()),
-                    PropertyKey::StringLiteral(s) => {
-                        self.out.names.push(crate::lit_str(s.value).to_string())
-                    }
-                    _ => self.opaque = true,
-                },
+                // A method (`foo() {}`) names an export like a value does.
+                ObjectPropertyKind::ObjectProperty(p) => self.export_name(&p.key),
+                ObjectPropertyKind::MethodProperty(m) => self.export_name(&m.key),
                 ObjectPropertyKind::SpreadProperty(spread) => {
                     if !self.reexport(&spread.argument) {
                         self.opaque = true;
@@ -1074,12 +1087,17 @@ exports.named = 1;
 
     #[test]
     fn object_literal_module_exports_yield_named_exports() {
-        let src = r#"module.exports = { alpha: 1, "beta": 2, [computed]: 3 };"#;
+        let src = r#"module.exports = { alpha: 1, "beta": 2, [computed]: 3, gamma() {}, get delta() { return 1; }, "eps-ilon"() {} };"#;
         let mut resolve = |_: &str| None;
         let out = wrap_cjs(Path::new("o.js"), "/n/o.js", src, &mut resolve).unwrap();
         assert!(out.code.contains("as alpha }"), "{}", out.code);
         assert!(out.code.contains("as beta }"), "{}", out.code);
         assert!(!out.code.contains("computed }"), "computed keys skipped");
+        // Methods and accessors name exports too (oxc 0.162 parses them as
+        // `MethodProperty`, apart from the values).
+        assert!(out.code.contains("as gamma }"), "{}", out.code);
+        assert!(out.code.contains("as delta }"), "{}", out.code);
+        assert!(!out.code.contains("eps-ilon }"), "a key that is no identifier is skipped: {}", out.code);
     }
 
     #[test]

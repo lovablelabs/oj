@@ -24,12 +24,14 @@ var __exportAll = (all, flags) => {
 	return flags & 2 ? target : Object.preventExtensions(target);
 };
 var __copyProps = (to, from, except, desc) => {
-	if (from && typeof from === "object" || typeof from === "function") for (var keys = __getOwnPropNames(from), i = 0, n = keys.length, key; i < n; i++) {
-		key = keys[i];
-		if (!__hasOwnProp.call(to, key) && key !== except) __defProp(to, key, {
-			get: ((k) => from[k]).bind(null, key),
-			enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable
-		});
+	if (from && typeof from === "object" || typeof from === "function") {
+		for (let key of __getOwnPropNames(from)) if (!__hasOwnProp.call(to, key) && key !== except) {
+			desc = __getOwnPropDesc(from, key);
+			__defProp(to, key, {
+				get: desc && desc.get && !desc.configurable ? desc.get : () => from[key],
+				enumerable: !desc || desc.enumerable
+			});
+		}
 	}
 	return to;
 };
@@ -38,6 +40,16 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 	enumerable: true
 }) : target, mod));
 var __toCommonJS = (mod) => __hasOwnProp.call(mod, "module.exports") ? mod["module.exports"] : __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+var __requireESM = /* @__PURE__ */ (() => {
+	var cache = /* @__PURE__ */ new WeakMap();
+	return (mod) => {
+		var value = cache.get(mod);
+		if (value) return value;
+		value = __toCommonJS(mod);
+		cache.set(mod, value);
+		return value;
+	};
+})();
 // \0vite/modulepreload-HASH.js
 (function polyfill() {
 	const relList = document.createElement("link").relList;
@@ -95,7 +107,7 @@ var init___vite_optional_peer_dep_missing_peer_motion_like = __esmMin((() => {
 // vendor/consumer/node_modules/motion-like/dist/index.mjs
 var isValidProp = () => true;
 try {
-	isValidProp = (init___vite_optional_peer_dep_missing_peer_motion_like(), __toCommonJS(__vite_optional_peer_dep_missing_peer_motion_like_exports)).default;
+	isValidProp = (init___vite_optional_peer_dep_missing_peer_motion_like(), __requireESM(__vite_optional_peer_dep_missing_peer_motion_like_exports)).default;
 } catch {}
 function animate(name) {
 	return `motion-like:import ${name} valid=${isValidProp(name)}`;

@@ -247,7 +247,31 @@
       withoutDevClient();
     }
   }
-  bus.onRuntime = (runtime) => send({ type: "oj:client", id: runtime.clientId });
+  bus.onRuntime = (runtime) => {
+    send({ type: "oj:client", id: runtime.clientId });
+    // The pushes that came while the bundle was loading (the runtime is in
+    // it), in order. Vite's client script runs ahead of the chunks and takes
+    // them as they come: the runtime applies each against what ran so far,
+    // and catches up what the output then ran from before them.
+    if (runtime.ojApply) {
+      for (const msg of bus.hmrBacklog ?? []) {
+        runtime.ojApply(msg);
+        applied(msg);
+      }
+    }
+    bus.hmrBacklog = null;
+  };
+  // A document that finished loading with no runtime (it loads no bundle: a
+  // server route's HTML, an error page; or its entry failed) is reloaded by
+  // the pushes kept for the runtime, as each would have reloaded it.
+  const loadedWithoutRuntime = () => {
+    if (bus.runtime || !(bus.hmrBacklog ?? []).length) return;
+    bus.hmrBacklog = null;
+    snapshot();
+    location.reload();
+  };
+  if (document.readyState === "complete") loadedWithoutRuntime();
+  else addEventListener("load", loadedWithoutRuntime);
   const notify = (event, data) => bus.runtime?.hmr?.notify(event, data);
 
   // Vite's clearOverlayOrReloadOnFirstUpdate: an overlay up before the first
@@ -280,20 +304,6 @@
   const applied = (msg) => {
     if (typeof msg.change === "number" && (hotHas == null || msg.change > hotHas)) hotHas = msg.change;
   };
-  // For the bundle's runtime, which names them on each `import()` it asks
-  // the server for (hmr-runtime.js `lazyChunkUrl`).
-  bus.hotHas = () => hotHas;
-  // A change's end frame (oj:change): does this page still need it? Named
-  // among the clients it covered, it has it (patched, or nothing to patch).
-  // Left out, it needs it, unless its document was rendered after the
-  // change. Order-independent: the changes the page has applied (raised by
-  // style refreshes too) play no part.
-  // <oj:missed-change>
-  const missedChange = (msg, id, docHas) =>
-    typeof msg.change === "number" &&
-    !(id != null && Array.isArray(msg.clients) && msg.clients.includes(id)) &&
-    !(docHas != null && msg.change <= docHas);
-  // </oj:missed-change>
   const BEHIND_KEY = "oj:start:behind:" + location.pathname;
   // Whether this document may reload for being behind under `mark`: once.
   // One that comes back under the same mark was served from a cache (a
@@ -322,13 +332,9 @@
   // rejected here would put the app's error screen up over a page about to
   // be replaced.
   let leaving = false;
-  // Sent with each request for a module behind an `import()`: which run of
-  // the dev server rendered this document.
+  // Sent with each pull the bundle's runtime makes (hmr-runtime.js
+  // `patchUrl`): which run of the dev server rendered this document.
   bus.stamp = stamp;
-  // The bundle's runtime may have asked for a module before this script ran,
-  // naming neither stamp, and waits to ask again (hmr-runtime.js
-  // `ojAskedUnnamed`).
-  for (const known of bus.onStamps?.splice(0) ?? []) known();
   // For the answer to an `import()` made by a page another run of the dev
   // server rendered (the same reload its socket is told to make, under the
   // same guard); whether it reloads.
@@ -522,6 +528,9 @@
       heard();
       if (bus.runtime) send({ type: "oj:client", id: bus.runtime.clientId });
       while (outbox.length && send(outbox[0])) outbox.shift();
+      // The server numbers the pushes of each socket from one: the runtime
+      // counts from there again, behind the frames the old socket brought.
+      inbox = inbox.then(() => bus.runtime?.hmr?.socketOpened?.());
     };
     // One message at a time, as Vite's createHMRHandler queues them: a
     // listener awaited for one finishes before the next message runs.
@@ -561,6 +570,8 @@
       // bundle failed, so the page keeps what it has and shows the overlay;
       // the fixed rebundle's update or reload clears it.
       if (msg && msg.type === "error") {
+        // An update older than the error must not clear it (hmr-runtime.js).
+        bus.runtime?.hmr?.recordError?.();
         await notify("vite:error", msg);
         showError(msg.err, msg.build === true);
         return;
@@ -599,10 +610,25 @@
         }
         return;
       }
-      if (msg && msg.type === "oj:hmr" && bus.runtime && bus.runtime.ojApply) {
-        bus.runtime.ojApply(msg);
-        applied(msg);
-        return;
+      // An update: the changed and stale modules and the generation, with
+      // this socket's sequence number. The page walks and pulls from there.
+      if (msg && msg.type === "oj:hmr") {
+        if (bus.runtime && bus.runtime.ojApply) {
+          bus.runtime.ojApply(msg);
+          applied(msg);
+          return;
+        }
+        // Before the bundle's runtime ran (it is in the entry, an async
+        // module script the document's load event waits for; pushes go to
+        // every socket, this one open since the document was parsed): kept
+        // for it, applied in order once it runs (`bus.onRuntime`). A
+        // document loaded with no runtime reloads on a push, as it did
+        // (`loadedWithoutRuntime`); so does a page a hundred pushes behind
+        // while still loading (below).
+        if (document.readyState !== "complete" && (bus.hmrBacklog ??= []).length < 100) {
+          bus.hmrBacklog.push(msg);
+          return;
+        }
       }
       if (msg && msg.type === "oj:css") {
         if (msg.relink !== false) refreshStyles();
@@ -634,16 +660,6 @@
         }
         applied(msg);
         return;
-      }
-      // A change went out to the pages it names. Named, this page has it
-      // (its patch came first, or it had nothing to patch). Left out, its
-      // client was not there for it (registered while it was being built):
-      // reload onto it.
-      if (msg && msg.type === "oj:change") {
-        if (!missedChange(msg, bus.runtime ? bus.runtime.clientId : null, docHas)) {
-          applied(msg);
-          return;
-        }
       }
       // The page connected behind the server's changes: reload, once per
       // stamp. A document that comes back with the same stamp was served

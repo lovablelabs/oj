@@ -421,7 +421,7 @@ fn bound_names<'a>(pattern: &'a BindingPattern<'a>, f: &mut impl FnMut(&'a Bindi
             }
         }
         BindingPattern::ArrayPattern(array) => {
-            for element in array.elements.iter().flatten() {
+            for element in array.elements.iter().filter_map(|e| e.as_binding_pattern()) {
                 bound_names(element, f);
             }
             if let Some(rest) = &array.rest {
@@ -711,6 +711,7 @@ impl<'a> Builder<'a> {
         bound_names(&decl.id, &mut |ident| {
             let name = ident.name;
             let mut declared = None;
+            let mut catch_param = None;
             let mut scope = innermost;
             while scope != target {
                 // A type-only binding lives in its own declaration space: a
@@ -718,6 +719,19 @@ impl<'a> Builder<'a> {
                 if let Some(symbol) = self.check_redeclaration(scope, name)
                     && self.model.symbols[symbol as usize].flags.is_value()
                 {
+                    // A catch parameter can be redeclared by `var`, but the
+                    // `var` is a binding of its own in the var scope as well
+                    // (the initializer assigns to the parameter). The
+                    // innermost parameter is the one redeclared; the scopes
+                    // above are still checked.
+                    if self.model.symbols[symbol as usize]
+                        .flags
+                        .is_catch_variable()
+                    {
+                        catch_param.get_or_insert(symbol);
+                        scope = self.model.scopes[scope as usize].parent;
+                        continue;
+                    }
                     self.model.symbols[symbol as usize].redeclared = true;
                     declared = Some(symbol);
                     if !self.scope_has_binding(target, name) {
@@ -737,6 +751,9 @@ impl<'a> Builder<'a> {
                     DeclSite::Declarator(decl),
                 )
             });
+            if let Some(catch_param) = catch_param {
+                self.model.symbols[catch_param as usize].redeclared = true;
+            }
             let mut scope = innermost;
             while scope != target {
                 self.set_hoisted(scope, name, symbol);
@@ -1491,7 +1508,7 @@ impl<'a> Visit<'a> for Builder<'a> {
     fn visit_ts_method_signature(&mut self, sig: &TSMethodSignature<'a>) {
         let kind = AstKind::TSMethodSignature(self.alloc(sig));
         self.enter_node(kind);
-        if sig.computed {
+        if sig.key.is_computed() {
             self.reference_flags = ReferenceFlags::ValueAsType;
         }
         self.visit_property_key(&sig.key);
@@ -1515,7 +1532,7 @@ impl<'a> Visit<'a> for Builder<'a> {
         let kind = AstKind::MethodDefinition(self.alloc(method));
         self.enter_node(kind);
         self.visit_decorators(&method.decorators);
-        if method.computed && (method.r#type.is_abstract() || self.in_ambient_context()) {
+        if method.key.is_computed() && (method.r#type.is_abstract() || self.in_ambient_context()) {
             self.reference_flags = ReferenceFlags::ValueAsType;
         }
         self.visit_property_key(&method.key);
@@ -1535,7 +1552,7 @@ impl<'a> Visit<'a> for Builder<'a> {
         self.enter_node(kind);
         self.visit_decorators(&prop.decorators);
         self.enter_ambient(prop.declare);
-        if prop.computed && (prop.r#type.is_abstract() || self.in_ambient_context()) {
+        if prop.key.is_computed() && (prop.r#type.is_abstract() || self.in_ambient_context()) {
             self.reference_flags = ReferenceFlags::ValueAsType;
         }
         self.visit_property_key(&prop.key);

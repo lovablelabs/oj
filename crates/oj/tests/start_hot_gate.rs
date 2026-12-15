@@ -8,9 +8,8 @@
 //! loading, used to miss it for good while another page took it in place.
 //! Each document is stamped with the hot changes it has (`h`), the page
 //! raises it as it applies frames, and a socket that connects behind gets
-//! `{"type":"oj:behind","hot":true}`. Each change also ends with an
-//! `oj:change` frame naming the pages it covered, so a page whose client
-//! registered while the change was being built, and was left out, reloads.
+//! `{"type":"oj:behind","hot":true}`. A page a push left out (its socket
+//! was down as the push went out) connects behind the count and reloads.
 //! The browser tests skip without Chrome, unless `OJ_REQUIRE_BROWSER` is set.
 
 #[path = "../../oj_server/tests/dev/browser.rs"]
@@ -284,51 +283,6 @@ async fn a_page_whose_socket_dropped_during_a_hot_change_still_gets_it() {
     );
     a.close().await;
     b.close().await;
-}
-
-/// The client's rule for a change's end frame, run from the shipped script:
-/// named, the page has the change; left out, it needs it unless its document
-/// was rendered after it. Whatever else the page applied meanwhile (a style
-/// refresh raises its count too) plays no part.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_client_decides_a_missed_change_by_its_document_not_by_order() {
-    if browser::skip() {
-        return;
-    }
-    let _one_at_a_time = BROWSER.lock().await;
-    let script = include_str!("../../oj_server/src/assets/start/live-reload.js");
-    let rule = script
-        .split("// <oj:missed-change>")
-        .nth(1)
-        .and_then(|rest| rest.split("// </oj:missed-change>").next())
-        .expect("the missed-change rule's markers in live-reload.js");
-    let page = Page::open("about:blank").await;
-    let cases = [
-        // (change, clients, page id, document's changes, missed)
-        ("3", r#"["a","b"]"#, r#""a""#, "1", false),
-        ("3", r#"["b"]"#, r#""a""#, "1", true),
-        // Left out, but rendered after the change: nothing missing.
-        ("3", r#"["b"]"#, r#""a""#, "3", false),
-        ("3", r#"["b"]"#, r#""a""#, "4", false),
-        // No client yet (still loading) and a document from before it.
-        ("3", r#"["b"]"#, "null", "2", true),
-        // A document that names nothing: a page left out needs it.
-        ("3", r#"["b"]"#, r#""a""#, "null", true),
-        ("3", r#"["a"]"#, r#""a""#, "null", false),
-        // Not a change frame this rule can read.
-        ("null", r#"["b"]"#, r#""a""#, "1", false),
-    ];
-    for (change, clients, id, doc, missed) in cases {
-        let expr = format!(
-            "(() => {{ {rule}; return missedChange({{ change: {change}, clients: {clients} }}, {id}, {doc}); }})()"
-        );
-        assert_eq!(
-            page.eval::<bool>(&expr).await,
-            missed,
-            "change {change}, clients {clients}, page {id}, document {doc}"
-        );
-    }
-    page.close().await;
 }
 
 /// A page the change does not touch (another route) is named among the

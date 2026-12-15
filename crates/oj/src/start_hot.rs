@@ -1,23 +1,39 @@
-//! Start dev hot updates: the client bundle's DevEngine patches
-//! (start_bundle::hot) on their way to the pages, as Vite's bundled dev
-//! serves them (server/bundledDev.ts). The page a patch belongs to gets an
-//! `oj:hmr` frame on /@oj-start/hmr and fetches the patch from
-//! /@oj-start/hmr/<file>.
+// SPDX-License-Identifier: MIT
 
-use axum::http::{header, StatusCode};
-use axum::response::{IntoResponse, Response};
+//! Start dev hot updates: the client bundle's DevEngine updates
+//! (start_bundle::hot) on their way to the pages, as Vite's bundled dev
+//! serves them (server/bundledDev.ts). An update is one `oj:hmr` frame to
+//! every page on /@oj-start/hmr, naming the modules the edit changed, the
+//! ones whose factory it made stale, and the generation of the rebuild. Each
+//! page walks its own graph from there and pulls the code it lacks from
+//! /@oj-start/hmr/patch.js, describing what it holds in the request
+//! (rolldown's `DevEngine::render_patch`); a lazy `import()` is a pull too.
+//! The server keeps no record of what any page holds.
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
-/// Where a page fetches its patches.
-pub(crate) const PATCH_PREFIX: &str = "/@oj-start/hmr/";
-/// Where a page asks for the module behind an `import()`
-/// (`?id=<proxy id>&clientId=<runtime id>`).
-pub(crate) const LAZY_PATH: &str = "/@oj-start/hmr/lazy";
+use crate::ssr_host::percent_decode;
+
+/// Where a page pulls a payload: an update's missing code, a lazy
+/// `import()`, a `loadDynamic`. The query describes the page
+/// (`ClientHave::parse_query`), plus oj's own keys: `oj_l`, the lazy roots
+/// by id, and `oj_s`, the stamp of the document's run.
+pub(crate) const PATCH_PATH: &str = "/@oj-start/hmr/patch.js";
+/// Where a page posts a query too long for a request line, for a one-use
+/// token the pull then carries (`t=<token>`).
+pub(crate) const HAVE_PATH: &str = "/@oj-start/hmr/have";
 /// The module the client entry imports first, `?t=<tag>`: it sets the tag
 /// of the engine that made the bundle, before the bundle's runtime reads it.
 pub(crate) const ENGINE_PATH: &str = "/@oj-start/engine.js";
+
+/// The media type of a have-set post, which no plain form and no `no-cors`
+/// fetch can send: a page on another origin needs a preflight first.
+pub(crate) const HAVE_CONTENT_TYPE: &str = "application/x-rolldown-hmr-have";
+/// The longest query a have-set post may carry (about two million module
+/// numbers, far more than an app has).
+pub(crate) const HAVE_MAX_BYTES: usize = 1024 * 1024;
 
 /// The module at [`ENGINE_PATH`] for the `t` in `query`: the tag is the
 /// request's own, so the entry of a bundle restored from the cache gets the
@@ -27,47 +43,50 @@ pub(crate) fn engine_module(query: Option<&str>) -> Option<String> {
     (!tag.is_empty() && tag.len() <= 32 && tag.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| format!("globalThis.__ojEngine = \"{tag}\";\nexport {{}};\n"))
 }
-/// Patches a page fetches right after its frame; older ones only matter to a
-/// page far behind, which the sequence check reloads anyway.
-const KEPT_PATCHES: usize = 64;
 
-/// One page's hot update, as the dev engine made it.
-#[derive(Debug, Clone)]
-pub(crate) struct Patch {
-    pub client: String,
-    pub filename: String,
-    pub seq: u32,
+/// One update for every page, as the dev engine made it
+/// (`HmrUpdate::Changed`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Update {
+    /// The modules whose own output changed: the seed of each page's walk.
     pub changed_ids: Vec<String>,
-    pub code: String,
+    /// Every module stamped at `generation`, whose factory a page drops.
+    pub stale_ids: Vec<String>,
+    pub generation: u32,
 }
 
-/// A frame for the pages: one page's patch, or (client `None`) every page's.
+/// A frame for the pages.
 #[derive(Debug)]
-pub(crate) struct Frame {
-    pub client: Option<String>,
-    /// The frame's text as the socket sends it: every page's socket takes
-    /// its own handle on the one buffer.
-    pub text: axum::extract::ws::Utf8Bytes,
-    /// For a patch, its number in its page's sequence.
-    pub seq: Option<u32>,
+pub(crate) enum Frame {
+    /// Text every page's socket sends as it is.
+    Text(axum::extract::ws::Utf8Bytes),
+    /// An update every page walks (`oj:hmr`): each socket numbers it in its
+    /// own sequence as it sends it ([`Push::frame`]), so a page that missed
+    /// one sees the gap and reloads.
+    Push(Push),
 }
 
-/// An answer kept for one page (see [`HotUpdates::keep`]).
-struct Kept {
-    name: String,
-    client: String,
-    code: axum::body::Bytes,
+#[derive(Debug)]
+pub(crate) struct Push {
+    pub update: Update,
+    /// The change this push is (see [`HotUpdates::changes`]).
+    pub change: u64,
 }
 
-/// What kept answers go by, beside the patches.
-const KEPT_PREFIX: &str = "lazy_held_";
-/// How much the kept answers may hold together.
-const KEPT_BYTES: usize = 32 * 1024 * 1024;
-
-/// How long a file the engine was asked to send again counts as that: the
-/// engine answers within a build, and the page that asked gives up sooner
-/// (hmr-runtime.js `RESEND_WAIT`).
-const RESEND_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+impl Push {
+    /// The frame's text for one socket, as its `seq`th push.
+    pub(crate) fn frame(&self, seq: u32) -> String {
+        serde_json::json!({
+            "type": "oj:hmr",
+            "changedIds": self.update.changed_ids,
+            "staleIds": self.update.stale_ids,
+            "gen": self.update.generation,
+            "seq": seq,
+            "change": self.change,
+        })
+        .to_string()
+    }
+}
 
 /// Tells the editor's gate of files that changed.
 pub(crate) type Holder = Arc<dyn Fn(&[String]) + Send + Sync>;
@@ -127,37 +146,110 @@ fn stamp_now(update: serde_json::Value) -> (serde_json::Value, u64) {
     (update, oj_server::hmr_now())
 }
 
+/// How long a posted query waits for the pull that uses it. A pull's GET
+/// starts only after its POST answered, and waits in the browser's queue
+/// behind other requests, so it can come many seconds later.
+const HAVE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How many posted queries wait at most, and how much they may hold
+/// together: past that a post is refused rather than an older query dropped
+/// (its pull would otherwise reload the page).
+const HAVE_MAX_QUERIES: usize = 1024;
+const HAVE_MAX_TOTAL: usize = 64 * 1024 * 1024;
+
+/// The queries of pulls that were too long for a request line (Vite's
+/// `HaveQueryStore`). The page posts such a query first and the pull carries
+/// a token instead (`DevRuntime.requestQuery`); a token works once.
+#[derive(Default)]
+pub(crate) struct HaveQueries {
+    queries: Mutex<VecDeque<HaveQuery>>,
+}
+
+struct HaveQuery {
+    token: String,
+    query: String,
+    expires: std::time::Instant,
+}
+
+impl HaveQueries {
+    /// Keeps `query`; its token, or `None` when the store is full.
+    pub(crate) fn add(&self, query: String) -> Option<String> {
+        let mut queries = self
+            .queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        // Every query has the same life, so the oldest expire first.
+        while queries.front().is_some_and(|q| q.expires <= now) {
+            queries.pop_front();
+        }
+        let total: usize = queries.iter().map(|q| q.query.len()).sum();
+        if queries.len() >= HAVE_MAX_QUERIES || total + query.len() > HAVE_MAX_TOTAL {
+            return None;
+        }
+        let token = new_token();
+        queries.push_back(HaveQuery {
+            token: token.clone(),
+            query,
+            expires: now + HAVE_TTL,
+        });
+        Some(token)
+    }
+
+    /// The query kept under `token`, taken out; `None` for a token unknown
+    /// or expired.
+    pub(crate) fn take(&self, token: &str) -> Option<String> {
+        let mut queries = self
+            .queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        let at = queries.iter().position(|q| q.token == token)?;
+        let found = queries.remove(at)?;
+        (found.expires > now).then_some(found.query)
+    }
+
+    /// The query a pull stands for: the kept one when it carries a token
+    /// `t`, else itself. `None` when the token is unknown or expired.
+    pub(crate) fn resolve(&self, query: &str) -> Option<String> {
+        match query.split('&').find_map(|kv| kv.strip_prefix("t=")) {
+            Some(token) => self.take(&percent_decode(token)),
+            None => Some(query.to_string()),
+        }
+    }
+}
+
+/// A token nobody can guess from the ones before it: two hashes of the
+/// clock under keys the process picked at random, in hex.
+fn new_token() -> String {
+    use std::hash::BuildHasher;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let a = std::collections::hash_map::RandomState::new().hash_one(now);
+    let b = std::collections::hash_map::RandomState::new().hash_one(now ^ 0x5bd1_e995);
+    format!("{a:016x}{b:016x}")
+}
+
 pub(crate) struct HotUpdates {
     tx: broadcast::Sender<Arc<Frame>>,
-    patches: Mutex<VecDeque<(String, axum::body::Bytes)>>,
-    /// Patches sent so far. A patch outruns the client output (the next
+    /// Updates sent so far. An update outruns the client output (the next
     /// written output carries it), so each one marks that output stale
     /// until an output generated after it is served.
     generation: std::sync::atomic::AtomicU64,
     stale: tokio::sync::watch::Sender<bool>,
-    /// Where pages fetch a patch: [`PATCH_PREFIX`] under the dev `base`.
-    patch_prefix: String,
-    /// Changes sent to the pages in place: one per batch of patches (every
-    /// page's patch for one edit) and one per style refresh. Each frame
-    /// carries its change; a page reports the newest it applied when its
-    /// socket connects, and one that is behind reloads ([`HotUpdates::behind`]).
-    /// A frame goes once, to whoever is connected: the count is what makes
-    /// a page that missed one (a socket that dropped, a document still
-    /// loading) find out, as the reload count does for reloads.
+    /// Changes sent to the pages in place: one per update and one per style
+    /// or route refresh. Each frame carries its change; a page reports the
+    /// newest it applied when its socket connects, and one that is behind
+    /// reloads ([`HotUpdates::behind`]). A frame goes once, to whoever is
+    /// connected: the count is what makes a page that missed one (a socket
+    /// that dropped, a document still loading) find out, as the reload count
+    /// does for reloads.
     changes: std::sync::atomic::AtomicU64,
     /// The editor's granular HMR gate: while it holds, frames park here
     /// until its flush ([`HotUpdates::release`]). The check and the push share the
     /// lock a release drains under, so a frame is never stranded by a flush
     /// landing between them.
     gate: std::sync::OnceLock<crate::start_reloads::Held>,
-    /// Answers kept for their pages to take ([`HotUpdates::keep`]), and how
-    /// many so far, for their names.
-    answers: Mutex<VecDeque<Kept>>,
-    kept: std::sync::atomic::AtomicU64,
-    /// Each connected page's last patch sent (see [`HotUpdates::sent_seq`]).
-    sent_seq: Mutex<std::collections::HashMap<String, u32>>,
-    /// Pages a patch was made for while they had no socket open.
-    unheard: Mutex<std::collections::HashSet<String>>,
     /// Takes the gate's hold for changed files (see [`HotUpdates::hold`]).
     holder: std::sync::OnceLock<Holder>,
     parked: Mutex<Vec<Arc<Frame>>>,
@@ -165,58 +257,37 @@ pub(crate) struct HotUpdates {
     /// pages' (see [`HotUpdates::tell_editor`]).
     editor: std::sync::OnceLock<Editor>,
     parked_editor: Mutex<Vec<EditorUpdate>>,
-    /// Files the engine was asked to send again (see [`HotUpdates::resend`]).
-    resent: Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// The posted queries of long pulls (see [`HAVE_PATH`]).
+    have: HaveQueries,
+}
+
+impl Default for HotUpdates {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HotUpdates {
-    pub(crate) fn new(url_base: &str) -> HotUpdates {
+    pub(crate) fn new() -> HotUpdates {
         HotUpdates {
-            patch_prefix: format!("{url_base}{PATCH_PREFIX}"),
             tx: broadcast::channel(64).0,
-            patches: Mutex::new(VecDeque::new()),
             generation: std::sync::atomic::AtomicU64::new(0),
             stale: tokio::sync::watch::Sender::new(false),
             gate: std::sync::OnceLock::new(),
-            answers: Mutex::new(VecDeque::new()),
-            kept: std::sync::atomic::AtomicU64::new(0),
-            sent_seq: Mutex::default(),
-            unheard: Mutex::default(),
             holder: std::sync::OnceLock::new(),
             parked: Mutex::new(Vec::new()),
             editor: std::sync::OnceLock::new(),
             parked_editor: Mutex::new(Vec::new()),
-            resent: Mutex::default(),
             changes: std::sync::atomic::AtomicU64::new(0),
+            have: HaveQueries::default(),
         }
     }
 
-    /// A new change for the pages, before its frames go out: the batch of
-    /// patches one edit makes (one per page), counted once.
+    /// A new change for the pages, before its frame goes out.
     pub(crate) fn begin_change(&self) -> u64 {
         self.changes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1
-    }
-
-    /// `change` went out: every page hears which clients it covered (a
-    /// patch, nothing to patch, or a patch held back for a build error the
-    /// overlay shows). A page left out (its client registered while the
-    /// change was being built) is behind and reloads; a page named in it has
-    /// the change. After the change's
-    /// patches, through the same gate, so it never overtakes them.
-    pub(crate) fn end_change(&self, change: u64, covered: &[String]) {
-        let text = serde_json::json!({
-            "type": "oj:change",
-            "change": change,
-            "clients": covered,
-        })
-        .to_string();
-        self.send(Frame {
-            client: None,
-            text: text.into(),
-            seq: None,
-        });
     }
 
     /// The changes sent so far.
@@ -241,56 +312,16 @@ impl HotUpdates {
         let _ = self.holder.set(holder);
     }
 
-    /// The engine is asked to send `files` again, for a page that invalidated
-    /// a module (see `DevBundler::resend`): no edit, so the update it makes
-    /// for them is nothing the editor's gate holds.
-    pub(crate) fn resend(&self, files: &[String]) {
-        let now = std::time::Instant::now();
-        self.resent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(files.iter().map(|file| (file.clone(), now)));
-    }
-
-    /// Whether the engine was asked to send `file` again, not long ago: an
-    /// update that never came for it (the engine names the file another
-    /// way) must not make the file's next edit pass for one.
-    pub(crate) fn resending(&self, file: &str) -> bool {
-        self.resent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(file)
-            .is_some_and(|asked| asked.elapsed() < RESEND_WINDOW)
-    }
-
-    /// The engine's update failed: it names no file, so nothing asked for
-    /// stays asked for, and the next change of each is an edit.
-    pub(crate) fn resend_failed(&self) {
-        self.resent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-    }
-
-    /// The files of an engine update that are edits: `changed` without the
-    /// ones it was asked to send again, each of which is taken once.
-    pub(crate) fn edits(&self, changed: Vec<String>) -> Vec<String> {
-        let mut resent = self
-            .resent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        resent.retain(|_, asked| asked.elapsed() < RESEND_WINDOW);
-        changed
-            .into_iter()
-            .filter(|file| resent.remove(file).is_none())
-            .collect()
-    }
-
     /// The engine saw `files` change: the gate, if there is one, holds them.
     pub(crate) fn hold(&self, files: &[String]) {
         if let Some(holder) = self.holder.get() {
             holder(files);
         }
+    }
+
+    /// Whether the editor's gate holds the pages' frames now.
+    pub(crate) fn held(&self) -> bool {
+        self.gate.get().is_some_and(|held| held())
     }
 
     /// Where frames for the editor go: the socket it reads beside the
@@ -314,7 +345,7 @@ impl HotUpdates {
             .parked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.gate.get().is_some_and(|held| held()) {
+        if self.held() {
             self.parked_editor
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -325,7 +356,7 @@ impl HotUpdates {
     }
 
     /// The gate flushed: send what it held, in order. Sent under the lock, so
-    /// a frame made after the flush cannot overtake them (a patch sequence
+    /// a frame made after the flush cannot overtake them (a push sequence
     /// gap reloads the page).
     pub(crate) fn release(&self) {
         let mut parked = self
@@ -333,7 +364,6 @@ impl HotUpdates {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for frame in parked.drain(..) {
-            self.sent(&frame);
             let _ = self.tx.send(frame);
         }
         let held: Vec<EditorUpdate> = self
@@ -350,67 +380,6 @@ impl HotUpdates {
                 .flat_map(EditorUpdate::frames)
                 .for_each(|frame| editor(frame));
         }
-    }
-
-    /// Notes the patch a frame on its way to the pages carries, for a page
-    /// whose socket is open (a page that left, or never connected, has
-    /// nothing to apply it with).
-    fn sent(&self, frame: &Frame) {
-        if let (Some(client), Some(seq)) = (&frame.client, frame.seq) {
-            if let Some(last) = self
-                .sent_seq
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_mut(client)
-            {
-                *last = (*last).max(seq);
-            }
-        }
-    }
-
-    /// The last patch sent to the page `client`, by its number in the
-    /// page's sequence (0: none, or no socket). A module compiled for the
-    /// page now was compiled against it, so the page must have applied it
-    /// before it runs the module; a patch the gate still holds is not
-    /// counted.
-    pub(crate) fn sent_seq(&self, client: &str) -> u32 {
-        self.sent_seq
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(client)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    /// The page `client` opened its socket. Whether a patch was made for it
-    /// before that (the bundler knew it from an `import()` it made first):
-    /// that patch went to no socket, so the page is behind it.
-    pub(crate) fn connected(&self, client: &str) -> bool {
-        self.sent_seq
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(client.to_string())
-            .or_insert(0);
-        self.unheard
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(client)
-    }
-
-    /// The page `client` is gone.
-    pub(crate) fn forget(&self, client: &str) {
-        self.answers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|k| k.client != client);
-        self.sent_seq
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(client);
-        self.unheard
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(client);
     }
 
     /// Whether the gate still holds frames for the pages.
@@ -441,20 +410,23 @@ impl HotUpdates {
             .parked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.gate.get().is_some_and(|held| held()) {
+        if self.held() {
             parked.push(frame);
         } else {
-            self.sent(&frame);
             let _ = self.tx.send(frame);
         }
+    }
+
+    fn send_text(&self, text: String) {
+        self.send(Frame::Text(text.into()));
     }
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// An output generated after `generation` patches is now served: fresh,
-    /// unless a patch went out meanwhile.
+    /// An output generated after `generation` updates is now served: fresh,
+    /// unless an update went out meanwhile.
     pub(crate) fn served_output_of(&self, generation: u64) {
         self.stale.send_if_modified(|stale| {
             let fresh = self.generation() == generation;
@@ -474,170 +446,54 @@ impl HotUpdates {
         self.tx.subscribe()
     }
 
+    /// The posted queries of long pulls.
+    pub(crate) fn have(&self) -> &HaveQueries {
+        &self.have
+    }
+
     /// Every page's stylesheets after an update applied in place: `relink`
     /// re-links the ones it has (a Tailwind sheet's rules follow the sources
     /// the update changed), `add` links the ones it newly imported.
     pub(crate) fn refresh_styles(&self, relink: bool, add: &[String]) {
         let change = self.begin_change();
-        let text = serde_json::json!({
-            "type": "oj:css",
-            "relink": relink,
-            "add": add,
-            "change": change,
-        })
-        .to_string();
-        self.send(Frame {
-            client: None,
-            text: text.into(),
-            seq: None,
-        });
+        self.send_text(
+            serde_json::json!({
+                "type": "oj:css",
+                "relink": relink,
+                "add": add,
+                "change": change,
+            })
+            .to_string(),
+        );
     }
 
     /// Every page's routes after an update applied in place to a module that
     /// declares a server function: the router loads its matches again, so a
     /// loader that calls the function shows what the edited handler answers.
-    /// The client's copy of such a module holds no handler, and a patch
+    /// The client's copy of such a module holds no handler, and an update
     /// re-runs only the modules whose code changed: the route module is the
     /// same, and nothing else tells the router. Vite re-runs every module of
     /// an edited file, the route's among them, and its accept handler
     /// refreshes the router (`handleRouteUpdate`, `router._refreshRoute`).
     pub(crate) fn refresh_routes(&self) {
         let change = self.begin_change();
-        let text = serde_json::json!({
-            "type": "oj:routes",
-            "change": change,
-        })
-        .to_string();
-        self.send(Frame {
-            client: None,
-            text: text.into(),
-            seq: None,
-        });
+        self.send_text(
+            serde_json::json!({
+                "type": "oj:routes",
+                "change": change,
+            })
+            .to_string(),
+        );
     }
 
-    /// A patch for its page: kept for the page to fetch, announced on its
-    /// socket, and marking the written client output stale.
-    pub(crate) fn accept(&self, patch: &Patch) {
-        let filename = patch.filename.as_str();
-        if filename.contains('/') {
-            return;
-        }
-        // For a page with no socket open: nothing will carry it there.
-        if !self
-            .sent_seq
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(&patch.client)
-        {
-            self.unheard
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(patch.client.clone());
-        }
-        // Vite's payloadDeliveredAck: the page reports the patch once its
-        // factories registered, never on the response alone. The trailing
-        // export keeps it an ES module, which a classic script cannot load
-        // cross-origin (Vite's guard against GHSA-4v9v-hfq4-rm2v).
-        let body = format!(
-            "{}\n;__rolldown_runtime__.payloadDelivered({});\n; export {{}}",
-            patch.code,
-            serde_json::to_string(filename).unwrap_or_default()
-        );
-        {
-            let mut kept = self
-                .patches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if kept.len() >= KEPT_PATCHES {
-                kept.pop_front();
-            }
-            kept.push_back((filename.to_string(), body.into()));
-        }
-        let text = serde_json::json!({
-            "type": "oj:hmr",
-            "url": format!("{}{filename}", self.patch_prefix),
-            "seq": patch.seq,
-            "changedIds": patch.changed_ids,
-            "change": self.changes(),
-        })
-        .to_string();
+    /// An update for every page: announced on every socket (each numbers it
+    /// in its sequence), and marking the written client output stale.
+    pub(crate) fn push(&self, update: Update) {
+        let change = self.begin_change();
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.stale.send_replace(true);
-        self.send(Frame {
-            client: Some(patch.client.clone()),
-            text: text.into(),
-            seq: Some(patch.seq),
-        });
-    }
-
-    /// Keeps `code`, compiled for the page `client`, for that page to take
-    /// once; its url.
-    pub(crate) fn keep(&self, client: &str, code: String) -> String {
-        let name = format!(
-            "{KEPT_PREFIX}{}.js",
-            self.kept.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        );
-        // A store of its own (an answer must not push out a patch a page
-        // has yet to fetch), bounded by what it holds.
-        let mut answers = self
-            .answers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        answers.push_back(Kept {
-            name: name.clone(),
-            client: client.to_string(),
-            code: code.into(),
-        });
-        while answers.len() > 1 && answers.iter().map(|k| k.code.len()).sum::<usize>() > KEPT_BYTES
-        {
-            answers.pop_front();
-        }
-        format!("{}{name}", self.patch_prefix)
-    }
-
-    /// The answer kept as `name` for the page `client`, which is its last
-    /// use; `None` for a name that is no kept answer's.
-    pub(crate) fn take(&self, name: &str, client: Option<&str>) -> Option<Response> {
-        if !name.starts_with(KEPT_PREFIX) {
-            return None;
-        }
-        let mut answers = self
-            .answers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let at = answers
-            .iter()
-            .position(|k| k.name == name && Some(k.client.as_str()) == client);
-        Some(match at.and_then(|at| answers.remove(at)) {
-            Some(kept) => (
-                [
-                    (header::CONTENT_TYPE, "text/javascript"),
-                    (header::CACHE_CONTROL, "no-store"),
-                ],
-                kept.code,
-            )
-                .into_response(),
-            None => (StatusCode::NOT_FOUND, "oj start: no such answer").into_response(),
-        })
-    }
-
-    pub(crate) fn serve(&self, name: &str) -> Response {
-        let kept = self
-            .patches
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match kept.iter().rev().find(|(n, _)| n == name) {
-            Some((_, body)) => (
-                [
-                    (header::CONTENT_TYPE, "text/javascript"),
-                    (header::CACHE_CONTROL, "no-store"),
-                ],
-                body.clone(),
-            )
-                .into_response(),
-            None => (StatusCode::NOT_FOUND, "oj start: no such hot update").into_response(),
-        }
+        self.send(Frame::Push(Push { update, change }));
     }
 }
 
@@ -654,15 +510,11 @@ pub(crate) fn hot_change_in(query: Option<&str>) -> Option<u64> {
 /// What a page says on /@oj-start/hmr.
 #[derive(Debug, PartialEq)]
 pub(crate) enum PageMessage {
-    /// The page's runtime id (hmr-runtime.js), its address for patches.
+    /// The page's runtime id (hmr-runtime.js).
     Client(String),
-    /// The page ran a patch.
-    Delivered(String),
-    /// The page found no boundary for an update and needs a reload.
+    /// The page found no boundary for an update (or no code to run it) and
+    /// needs a reload.
     ReloadNeeded,
-    /// A module of the page called `import.meta.hot.invalidate()` and the
-    /// page cannot run these importers again from what it holds.
-    Invalidate(Vec<String>),
     /// `import.meta.hot.send(event, data)`, the data as JSON.
     Custom { event: String, data: String },
 }
@@ -674,15 +526,7 @@ pub(crate) fn page_message(text: &str) -> Option<PageMessage> {
         "oj:client" => field("id")
             .filter(|id| !id.is_empty())
             .map(PageMessage::Client),
-        "oj:delivered" => field("filename").map(PageMessage::Delivered),
         "oj:reload-needed" => Some(PageMessage::ReloadNeeded),
-        "oj:invalidate" => Some(PageMessage::Invalidate(
-            v.get("modules")?
-                .as_array()?
-                .iter()
-                .filter_map(|m| m.as_str().map(str::to_string))
-                .collect(),
-        )),
         "custom" => Some(PageMessage::Custom {
             event: field("event")?,
             data: v
@@ -698,120 +542,53 @@ pub(crate) fn page_message(text: &str) -> Option<PageMessage> {
 mod tests {
     use super::*;
 
-    fn patch(client: &str, file: &str, seq: u32) -> Patch {
-        Patch {
-            client: client.into(),
-            filename: file.into(),
-            seq,
-            changed_ids: vec!["src/a.tsx".into()],
-            code: "__rolldown_runtime__.registerFactory(\"src/a.tsx\", () => {});".into(),
+    fn update(changed: &str, generation: u32) -> Update {
+        Update {
+            changed_ids: vec![changed.into()],
+            stale_ids: vec![changed.into(), "src/b.tsx".into()],
+            generation,
         }
     }
 
-    // The number a module compiled for a page must wait for is the last
-    // patch that went to the page's socket: not one the gate still holds,
-    // not one made for a page with no socket, never a lower one.
-    #[tokio::test]
-    async fn the_last_patch_sent_counts_what_reached_a_connected_page() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let hot = HotUpdates::new("");
-        let held = Arc::new(AtomicBool::new(false));
-        hot.set_gate({
-            let held = Arc::clone(&held);
-            Arc::new(move || held.load(Ordering::SeqCst))
-        });
-        // No socket yet: the patch is made (the bundler knew the page from
-        // an import), reaches nobody, and is not waited for.
-        hot.accept(&patch("c1", "hmr_patch_0.js", 1));
-        assert_eq!(hot.sent_seq("c1"), 0);
-        // The socket opens: the page is behind that patch.
-        assert!(
-            hot.connected("c1"),
-            "a patch was made before the socket opened"
-        );
-        assert!(!hot.connected("c1"), "said once");
-        assert!(!hot.connected("c2"));
-
-        hot.accept(&patch("c1", "hmr_patch_1.js", 2));
-        assert_eq!(hot.sent_seq("c1"), 2);
-        // Held by the gate: not sent, not counted, until the flush.
-        held.store(true, Ordering::SeqCst);
-        hot.accept(&patch("c1", "hmr_patch_2.js", 3));
-        assert_eq!(hot.sent_seq("c1"), 2);
-        held.store(false, Ordering::SeqCst);
-        hot.release();
-        assert_eq!(hot.sent_seq("c1"), 3);
-        // Never a lower number.
-        hot.accept(&patch("c1", "hmr_patch_3.js", 2));
-        assert_eq!(hot.sent_seq("c1"), 3);
-
-        // A page that left: a patch still parked for it is released to
-        // nobody and leaves nothing behind.
-        held.store(true, Ordering::SeqCst);
-        hot.accept(&patch("c1", "hmr_patch_4.js", 4));
-        hot.forget("c1");
-        held.store(false, Ordering::SeqCst);
-        hot.release();
-        assert_eq!(hot.sent_seq("c1"), 0);
-        assert!(!hot.connected("c1"), "forgotten with its unheard patches");
+    fn text(frame: &Frame) -> serde_json::Value {
+        match frame {
+            Frame::Text(text) => serde_json::from_str(text).unwrap(),
+            Frame::Push(push) => serde_json::from_str(&push.frame(1)).unwrap(),
+        }
     }
 
     #[tokio::test]
-    async fn a_patch_goes_to_its_page_and_is_served_with_the_delivery_ack() {
-        let hot = HotUpdates::new("");
+    async fn a_push_goes_to_every_page_and_each_socket_numbers_it() {
+        let hot = HotUpdates::new();
         let mut rx = hot.subscribe();
-        hot.accept(&patch("c1", "hmr_patch_0.js", 1));
+        hot.push(update("src/a.tsx", 3));
         let frame = rx.recv().await.unwrap();
-        assert_eq!(frame.client.as_deref(), Some("c1"));
-        let v: serde_json::Value = serde_json::from_str(&frame.text).unwrap();
+        let Frame::Push(push) = &*frame else {
+            panic!("an update is a push frame");
+        };
+        let v: serde_json::Value = serde_json::from_str(&push.frame(7)).unwrap();
         assert_eq!(v["type"], "oj:hmr");
-        assert_eq!(v["url"], "/@oj-start/hmr/hmr_patch_0.js");
-        assert_eq!(v["seq"], 1);
-        assert_eq!(v["changedIds"][0], "src/a.tsx");
-
-        let resp = hot.serve("hmr_patch_0.js");
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        // Under a dev `base`, pages fetch the patch there.
-        let based = HotUpdates::new("/app");
-        let mut rx = based.subscribe();
-        based.accept(&patch("c1", "hmr_patch_1.js", 1));
-        let v: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap().text).unwrap();
-        assert_eq!(v["url"], "/app/@oj-start/hmr/hmr_patch_1.js");
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body = String::from_utf8(body.to_vec()).unwrap();
-        assert!(body.starts_with("__rolldown_runtime__.registerFactory"));
-        assert!(body.contains("__rolldown_runtime__.payloadDelivered(\"hmr_patch_0.js\")"));
-        assert!(body.ends_with("export {}"));
-        assert_eq!(hot.serve("hmr_patch_9.js").status(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn only_recent_patches_are_kept_and_escaping_names_are_dropped() {
-        let hot = HotUpdates::new("");
-        for i in 0..(KEPT_PATCHES as u32 + 5) {
-            hot.accept(&patch("c1", &format!("hmr_patch_{i}.js"), i + 1));
-        }
-        assert_eq!(hot.serve("hmr_patch_0.js").status(), StatusCode::NOT_FOUND);
-        assert_eq!(
-            hot.serve(&format!("hmr_patch_{}.js", KEPT_PATCHES + 4))
-                .status(),
-            StatusCode::OK
-        );
-        hot.accept(&patch("c1", "../escape.js", 1));
-        assert_eq!(hot.serve("../escape.js").status(), StatusCode::NOT_FOUND);
+        assert_eq!(v["changedIds"], serde_json::json!(["src/a.tsx"]));
+        assert_eq!(v["staleIds"], serde_json::json!(["src/a.tsx", "src/b.tsx"]));
+        assert_eq!(v["gen"], 3);
+        assert_eq!(v["seq"], 7);
+        assert_eq!(v["change"], 1);
+        // Another socket numbers the same push in its own sequence.
+        let again: serde_json::Value = serde_json::from_str(&push.frame(1)).unwrap();
+        assert_eq!(again["seq"], 1);
+        // The written output is stale until one generated after it is served.
+        assert!(*hot.stale().borrow());
+        assert_eq!(hot.generation(), 1);
+        hot.served_output_of(1);
+        assert!(!*hot.stale().borrow());
     }
 
     #[tokio::test]
     async fn a_style_refresh_tells_every_page_what_to_relink_and_link() {
-        let hot = HotUpdates::new("");
+        let hot = HotUpdates::new();
         let mut rx = hot.subscribe();
         hot.refresh_styles(false, &["/@oj-start/fs/app/src/new.css".to_string()]);
-        let frame = rx.recv().await.unwrap();
-        assert_eq!(frame.client, None);
-        let v: serde_json::Value = serde_json::from_str(&frame.text).unwrap();
+        let v = text(&rx.recv().await.unwrap());
         assert_eq!(v["type"], "oj:css");
         assert_eq!(v["relink"], false);
         assert_eq!(v["add"][0], "/@oj-start/fs/app/src/new.css");
@@ -819,35 +596,32 @@ mod tests {
 
     #[tokio::test]
     async fn a_held_gate_parks_frames_until_its_flush_releases_them_in_order() {
-        let hot = HotUpdates::new("");
+        let hot = HotUpdates::new();
         let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let h = Arc::clone(&held);
         hot.set_gate(Arc::new(move || {
             h.load(std::sync::atomic::Ordering::SeqCst)
         }));
         let mut rx = hot.subscribe();
-        hot.accept(&patch("c1", "hmr_patch_0.js", 1));
+        hot.push(update("src/a.tsx", 1));
         hot.refresh_styles(true, &[]);
         assert!(
             rx.try_recv().is_err(),
             "nothing reaches the pages while held"
         );
-        // The patch is fetchable already: only its announcement waits.
-        assert_eq!(hot.serve("hmr_patch_0.js").status(), StatusCode::OK);
+        assert!(hot.has_parked());
 
         held.store(false, std::sync::atomic::Ordering::SeqCst);
         hot.release();
-        let first: serde_json::Value =
-            serde_json::from_str(&rx.recv().await.unwrap().text).unwrap();
-        let second: serde_json::Value =
-            serde_json::from_str(&rx.recv().await.unwrap().text).unwrap();
+        let first = text(&rx.recv().await.unwrap());
+        let second = text(&rx.recv().await.unwrap());
         assert_eq!(first["type"], "oj:hmr");
         assert_eq!(second["type"], "oj:css");
 
         // Released, the gate passes frames straight through.
-        hot.accept(&patch("c1", "hmr_patch_1.js", 2));
-        let v: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap().text).unwrap();
-        assert_eq!(v["seq"], 2);
+        hot.push(update("src/a.tsx", 2));
+        let v = text(&rx.recv().await.unwrap());
+        assert_eq!(v["gen"], 2);
         hot.release();
         assert!(
             rx.try_recv().is_err(),
@@ -856,72 +630,42 @@ mod tests {
 
         // A flush that reloads the pages drops what was parked.
         held.store(true, std::sync::atomic::Ordering::SeqCst);
-        hot.accept(&patch("c1", "hmr_patch_2.js", 3));
+        hot.push(update("src/a.tsx", 3));
         held.store(false, std::sync::atomic::Ordering::SeqCst);
         hot.discard();
         hot.release();
-        assert!(rx.try_recv().is_err(), "a discarded patch reached the page");
+        assert!(rx.try_recv().is_err(), "a discarded push reached the page");
     }
 
     #[tokio::test]
-    async fn every_frame_carries_its_change_and_one_edit_is_one_change() {
-        let hot = HotUpdates::new("");
+    async fn every_frame_carries_its_change_and_one_update_is_one_change() {
+        let hot = HotUpdates::new();
         let mut rx = hot.subscribe();
-        // One edit, two pages: one change, a patch for each.
-        let change = hot.begin_change();
-        hot.accept(&patch("c1", "hmr_patch_0.js", 1));
-        hot.accept(&patch("c2", "hmr_patch_1.js", 1));
-        for _ in 0..2 {
-            let v: serde_json::Value =
-                serde_json::from_str(&rx.recv().await.unwrap().text).unwrap();
-            assert_eq!(v["change"], change);
-        }
+        hot.push(update("src/a.tsx", 1));
+        let v = text(&rx.recv().await.unwrap());
+        assert_eq!(v["change"], 1);
         // A style refresh is a change of its own.
         hot.refresh_styles(true, &[]);
-        let v: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap().text).unwrap();
+        let v = text(&rx.recv().await.unwrap());
         assert_eq!(v["type"], "oj:css");
-        assert_eq!(v["change"], change + 1);
-        assert_eq!(hot.changes(), change + 1);
+        assert_eq!(v["change"], 2);
+        hot.refresh_routes();
+        let v = text(&rx.recv().await.unwrap());
+        assert_eq!(v["type"], "oj:routes");
+        assert_eq!(v["change"], 3);
+        assert_eq!(hot.changes(), 3);
     }
 
     #[tokio::test]
-    async fn a_change_ends_by_naming_every_page_it_covered_after_its_patches() {
-        let hot = HotUpdates::new("");
+    async fn a_flush_that_reloads_drops_the_parked_frames_but_counts_them() {
+        let hot = HotUpdates::new();
         let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let h = Arc::clone(&held);
         hot.set_gate(Arc::new(move || {
             h.load(std::sync::atomic::Ordering::SeqCst)
         }));
         let mut rx = hot.subscribe();
-        let change = hot.begin_change();
-        hot.accept(&patch("c1", "hmr_patch_0.js", 1));
-        hot.end_change(change, &["c1".to_string(), "c2".to_string()]);
-        assert!(rx.try_recv().is_err(), "held like the patches");
-        held.store(false, std::sync::atomic::Ordering::SeqCst);
-        hot.release();
-        let first: serde_json::Value =
-            serde_json::from_str(&rx.recv().await.unwrap().text).unwrap();
-        let end = rx.recv().await.unwrap();
-        assert_eq!(first["type"], "oj:hmr", "the patch first");
-        assert_eq!(end.client, None, "every page hears it");
-        let end: serde_json::Value = serde_json::from_str(&end.text).unwrap();
-        assert_eq!(end["type"], "oj:change");
-        assert_eq!(end["change"], change);
-        assert_eq!(end["clients"], serde_json::json!(["c1", "c2"]));
-    }
-
-    #[tokio::test]
-    async fn a_flush_that_reloads_drops_the_parked_change_frames_too() {
-        let hot = HotUpdates::new("");
-        let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let h = Arc::clone(&held);
-        hot.set_gate(Arc::new(move || {
-            h.load(std::sync::atomic::Ordering::SeqCst)
-        }));
-        let mut rx = hot.subscribe();
-        let change = hot.begin_change();
-        hot.accept(&patch("c1", "hmr_patch_0.js", 1));
-        hot.end_change(change, &["c1".to_string()]);
+        hot.push(update("src/a.tsx", 1));
         hot.refresh_styles(true, &[]);
         held.store(false, std::sync::atomic::Ordering::SeqCst);
         hot.discard();
@@ -932,12 +676,12 @@ mod tests {
         );
         // The count still moved: a page that reconnects after the reload
         // names the changes its new document has.
-        assert_eq!(hot.changes(), change + 1);
+        assert_eq!(hot.changes(), 2);
     }
 
     #[test]
     fn a_page_is_behind_only_when_a_change_it_never_applied_went_out() {
-        let hot = HotUpdates::new("");
+        let hot = HotUpdates::new();
         // A page that names nothing is left to the reload count.
         assert!(!hot.behind(None));
         assert!(!hot.behind(Some(0)));
@@ -966,10 +710,6 @@ mod tests {
             Some(PageMessage::Client("abc".into()))
         );
         assert_eq!(
-            page_message(r#"{"type":"oj:delivered","filename":"hmr_patch_1.js"}"#),
-            Some(PageMessage::Delivered("hmr_patch_1.js".into()))
-        );
-        assert_eq!(
             page_message(r#"{"type":"oj:reload-needed","reason":"x"}"#),
             Some(PageMessage::ReloadNeeded)
         );
@@ -989,7 +729,43 @@ mod tests {
         );
         assert_eq!(page_message(r#"{"type":"custom","data":1}"#), None);
         assert_eq!(page_message(r#"{"type":"oj:client","id":""}"#), None);
+        // The page keeps no server record now: nothing to deliver or resend.
+        assert_eq!(
+            page_message(r#"{"type":"oj:delivered","filename":"hmr_patch_1.js"}"#),
+            None
+        );
         assert_eq!(page_message("ping"), None);
+    }
+
+    // A long pull's query is posted first and taken once by its token; a
+    // pull without a token stands for itself.
+    #[test]
+    fn a_posted_query_is_taken_once_by_its_token() {
+        let have = HaveQueries::default();
+        let token = have.add("s=1&g=2&e=bAQ".to_string()).unwrap();
+        assert!(
+            token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{token}"
+        );
+        let other = have.add("s=1&g=3".to_string()).unwrap();
+        assert_ne!(token, other);
+        assert_eq!(
+            have.resolve(&format!("t={token}&n=4")).as_deref(),
+            Some("s=1&g=2&e=bAQ")
+        );
+        assert_eq!(have.resolve(&format!("t={token}&n=5")), None, "once");
+        assert_eq!(have.resolve("t=nope&n=1"), None);
+        assert_eq!(have.resolve("s=1&g=2&n=6").as_deref(), Some("s=1&g=2&n=6"));
+        assert_eq!(have.take(&other).as_deref(), Some("s=1&g=3"));
+    }
+
+    #[test]
+    fn a_full_have_store_refuses_rather_than_drops() {
+        let have = HaveQueries::default();
+        let big = "x".repeat(HAVE_MAX_TOTAL / 2 + 1);
+        assert!(have.add(big.clone()).is_some());
+        assert!(have.add(big).is_none(), "over the byte budget");
+        assert!(have.add("small".to_string()).is_some());
     }
 
     // The editor hears of an update when the pages do: at once with no
@@ -1002,7 +778,7 @@ mod tests {
         fn update(path: &str) -> EditorUpdate {
             EditorUpdate::new(vec![serde_json::json!({ "path": path })]).unwrap()
         }
-        let hot = HotUpdates::new("");
+        let hot = HotUpdates::new();
         // No editor socket: nothing to tell, nothing kept.
         hot.tell_editor(update("lost"));
         let frames = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
@@ -1099,43 +875,5 @@ mod tests {
         hot.discard();
         hot.release();
         assert_eq!(heard().len(), 3, "a flush that reloads drops it");
-    }
-
-    // A file the engine is asked to send again is no edit: its update is
-    // taken out of what the gate holds, once.
-    #[test]
-    fn a_file_sent_again_is_not_one_of_an_updates_edits() {
-        let hot = HotUpdates::new("");
-        assert!(!hot.resending("/app/src/a.tsx"));
-        hot.resend(&["/app/src/a.tsx".to_string()]);
-        assert!(hot.resending("/app/src/a.tsx"));
-        let changed = || vec!["/app/src/a.tsx".to_string(), "/app/src/b.tsx".to_string()];
-        assert_eq!(hot.edits(changed()), ["/app/src/b.tsx"]);
-        assert!(!hot.resending("/app/src/a.tsx"));
-        assert_eq!(
-            hot.edits(changed()),
-            changed(),
-            "the next change of it is an edit"
-        );
-
-        // An update that failed names no file: nothing stays asked for.
-        hot.resend(&["/app/src/a.tsx".to_string()]);
-        hot.resend_failed();
-        assert!(!hot.resending("/app/src/a.tsx"));
-        assert_eq!(hot.edits(changed()), changed());
-    }
-
-    #[test]
-    fn a_page_names_the_importers_it_cannot_run_again() {
-        assert_eq!(
-            page_message(
-                r#"{"type":"oj:invalidate","path":"src/a.tsx","modules":["src/app.tsx","src/b.tsx"]}"#
-            ),
-            Some(PageMessage::Invalidate(vec![
-                "src/app.tsx".to_string(),
-                "src/b.tsx".to_string()
-            ]))
-        );
-        assert_eq!(page_message(r#"{"type":"oj:invalidate"}"#), None);
     }
 }

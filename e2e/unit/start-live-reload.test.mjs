@@ -27,6 +27,8 @@ function loadPage({
   fetch = async () => ({ ok: true }),
   // The urls of the document's stylesheet links, in document order.
   sheets = [],
+  // Whether the bundle's runtime has run (it puts itself on the bus).
+  withRuntime = true,
 } = {}) {
   const log = [];
   // The document's stylesheet links, in order: each its rel, href, load and
@@ -152,11 +154,13 @@ function loadPage({
     },
     setInterval: (fn, ms) => intervals.push({ fn, ms }),
     __ojStartHmr: Object.assign(bus, {
-      runtime: {
-        clientId: "c1",
-        hmr: { notify: async (event, data) => log.push(["notify", event, data && { ...data }]) },
-        ojApply: (msg) => log.push(["apply", msg.change]),
-      },
+      runtime: withRuntime
+        ? {
+            clientId: "c1",
+            hmr: { notify: async (event, data) => log.push(["notify", event, data && { ...data }]) },
+            ojApply: (msg) => log.push(["apply", msg.change]),
+          }
+        : null,
     }),
   };
   page.window = { addEventListener() {}, scrollX: 0, scrollY: 0 };
@@ -221,6 +225,11 @@ function loadPage({
     resume: () => emit(docListeners, "resume"),
     pagehide: (persisted) => emit(listeners, "pagehide", { persisted }),
     pageshow: (persisted) => emit(listeners, "pageshow", { persisted }),
+    // The document finished loading (its async entry ran, or failed).
+    load: () => {
+      page.document.readyState = "complete";
+      emit(listeners, "load");
+    },
     said,
     warned,
     online: () => emit(listeners, "online"),
@@ -243,18 +252,6 @@ function loadPage({
     elapse: () => timers.splice(0).forEach((fn) => fn()),
   };
 }
-
-// The bundle can import() before this script, the document's last tag, has
-// run: its runtime then waits on the bus to be told the stamps are there
-// (hmr-runtime.js `ojStampsKnown`).
-test("a runtime waiting for the page's stamps is told as soon as they are on the bus", () => {
-  const seen = [];
-  const bus = { onStamps: [() => seen.push([bus.stamp, bus.hotHas()]), () => seen.push("second")] };
-  loadPage({ stamp: '"1f-3"', hot: "2", bus });
-  // Told while the script ran, each once, with both stamps readable.
-  assert.deepEqual(seen, [["1f-3", 2], "second"]);
-  assert.deepEqual(bus.onStamps, []);
-});
 
 test("a plugin's custom frame reaches the page's hot.on listeners without a reload", async () => {
   const { log, open, receive } = loadPage();
@@ -638,34 +635,59 @@ test("frames the page applies raise the hot changes its next socket names", asyn
   assert.equal(log.filter(([k]) => k === "reload").length, 0, "applying frames never reloads");
 });
 
-test("a change's end frame: named, the page has it; left out, it reloads unless its document is newer", async () => {
-  const reloads = async (hot, frame) => {
-    const { log, open, receive, reconnect } = loadPage({ stamp: '"1f-4"', hot });
-    open();
-    log.length = 0;
-    await receive(frame);
-    return { reloads: log.filter(([k]) => k === "reload").length, next: reconnect() };
-  };
-  // Named among the clients the change covered: it has the change.
-  assert.deepEqual(await reloads("3", { type: "oj:change", change: 4, clients: ["c1", "c2"] }), {
-    reloads: 0,
-    next: "ws://localhost/@oj-start/hmr?g=1f-4&h=4",
-  });
-  // Left out (its client registered while the change was built): reload.
-  assert.equal((await reloads("3", { type: "oj:change", change: 4, clients: ["c2"] })).reloads, 1);
-  // Left out, but the document was rendered after the change: nothing missing.
-  assert.equal((await reloads("4", { type: "oj:change", change: 4, clients: ["c2"] })).reloads, 0);
-  assert.equal((await reloads("5", { type: "oj:change", change: 4, clients: ["c2"] })).reloads, 0);
+test("pushes that come before the bundle's runtime ran wait for it, in order", async () => {
+  const { bus, log, open, receive, reconnect } = loadPage({ stamp: '"1f-4"', hot: "3", withRuntime: false });
+  open();
+  await receive({ type: "oj:hmr", seq: 1, change: 4 });
+  await receive({ type: "oj:hmr", seq: 2, change: 5 });
+  assert.deepEqual(log, [], "a page still loading is neither reloaded nor asked anything");
+  // The bundle ran: its runtime puts itself on the bus (hmr-runtime.js).
+  const applied = [];
+  bus.runtime = { clientId: "c1", hmr: {}, ojApply: (msg) => applied.push(msg.seq) };
+  bus.onRuntime(bus.runtime);
+  assert.deepEqual(applied, [1, 2]);
+  assert.deepEqual(log, [["send", { type: "oj:client", id: "c1" }]]);
+  // Applied, so the next socket names them: the server does not reload the
+  // page for them.
+  assert.equal(reconnect(), "ws://localhost/@oj-start/hmr?g=1f-4&h=5");
 });
 
-test("a style refresh that lands first cannot hide a change the page was left out of", async () => {
-  const { log, open, receive } = loadPage({ stamp: '"1f-4"', hot: "3" });
+test("a document loaded with no runtime is reloaded by a push, as before", async () => {
+  // A server route's HTML, an error page: live-reload.js is in every
+  // document the dev server renders, the bundle's runtime only in those
+  // that load the bundle.
+  const { bus, log, open, receive, load } = loadPage({ stamp: '"1f-4"', hot: "3", withRuntime: false });
+  load();
   open();
-  log.length = 0;
-  // The refresh raises the page's count past change 4 before 4's end frame.
-  await receive({ type: "oj:css", relink: false, add: [], change: 5 });
-  await receive({ type: "oj:change", change: 4, clients: ["c2"] });
-  assert.equal(log.filter(([k]) => k === "reload").length, 1);
+  await receive({ type: "oj:hmr", seq: 1, change: 4 });
+  assert.deepEqual(log, [["reload"]]);
+  assert.equal(bus.hmrBacklog ?? null, null, "nothing is kept for a runtime that is not coming");
+});
+
+test("pushes kept while loading reload a document that finishes loading without the runtime", async () => {
+  const { log, open, receive, load, reconnect } = loadPage({ stamp: '"1f-4"', hot: "3", withRuntime: false });
+  open();
+  await receive({ type: "oj:hmr", seq: 1, change: 4 });
+  await receive({ type: "oj:hmr", seq: 2, change: 5 });
+  assert.deepEqual(log, [], "still loading: kept for the runtime");
+  load();
+  assert.deepEqual(log, [["reload"]]);
+  // Not applied: a socket opened meanwhile still names the document's changes.
+  assert.equal(reconnect(), "ws://localhost/@oj-start/hmr?g=1f-4&h=3");
+});
+
+test("a new socket tells the runtime, whose count of the server's pushes starts over", async () => {
+  const { bus, log, open, reconnect } = loadPage();
+  bus.runtime.hmr.socketOpened = () => log.push(["socket opened"]);
+  open();
+  await new Promise((r) => setImmediate(r));
+  reconnect();
+  open();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(
+    log.filter(([k]) => k === "socket opened"),
+    [["socket opened"], ["socket opened"]],
+  );
 });
 
 test("a page behind a hot change reloads once per document, so a cached document cannot loop", async () => {
@@ -1076,7 +1098,7 @@ test("a page told it is behind by its socket keeps the import()s it makes meanwh
 
 test("an uncaught failed import of a hot update or of the answer to an import() is no chunk gone from the server", async () => {
   for (const url of [
-    "http://localhost/@oj-start/hmr/lazy?id=%2Fapp%2Fsrc%2Fa.ts%3Frolldown-lazy%3D1&clientId=c1&n=1",
+    "http://localhost/@oj-start/hmr/patch.js?s=7&g=1&l=bAg&e=bAQ&n=1&oj_l=src%2Fa.ts&oj_c=c1",
     "http://localhost/@oj-start/hmr/hmr_patch_3.js",
   ]) {
     const page = loadPage({ stamp: '"1f-4"' });

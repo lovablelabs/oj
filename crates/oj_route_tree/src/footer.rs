@@ -200,12 +200,12 @@ fn statement(s: &Statement<'_>, text: &str) -> Option<Stmt> {
                 let TSSignature::TSPropertySignature(p) = member else {
                     return None;
                 };
-                if p.computed || p.optional || p.readonly {
+                if p.key.is_computed() || p.optional || p.readonly {
                     return None;
                 }
                 let (key, key_width) = match &p.key {
                     PropertyKey::StaticIdentifier(id) => (id.name.to_string(), id.name.len()),
-                    PropertyKey::StringLiteral(s) => {
+                    PropertyKey::StaticStringLiteral(s) => {
                         let key = js_str(s.value);
                         let width = key.len() + 2;
                         (key, width)

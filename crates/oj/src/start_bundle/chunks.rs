@@ -333,8 +333,8 @@ fn infos_to_send(ids: &[String], ctx: &ChunkingContext) -> Batch {
         };
     }
     let fresh = std::mem::take(&mut sent.fresh);
-    let list = |set: &rolldown_utils::indexmap::FxIndexSet<rolldown_common::ModuleId>| {
-        set.iter()
+    let list = |ids: &[rolldown_common::ModuleId]| {
+        ids.iter()
             .map(|m| m.as_str().to_string())
             .collect::<Vec<_>>()
     };
@@ -602,30 +602,25 @@ mod tests {
             .flat_map(|(a, b)| [*a, *b])
             .chain(lone.iter().copied())
             .collect();
-        let map = rolldown_utils::dashmap::FxDashMap::default();
+        let map = rolldown_common::ModuleInfoMap::default();
         for id in ids {
-            let mut info = ModuleInfo {
-                code: None,
-                id: ModuleId::new(id),
-                is_entry: false,
-                importers: Default::default(),
-                dynamic_importers: Default::default(),
-                imported_ids: Default::default(),
-                dynamically_imported_ids: Default::default(),
-                exports: Vec::new(),
-                input_format: Default::default(),
-            };
-            for (importer, imported) in edges {
-                if *imported == id {
-                    info.importers.insert(ModuleId::new(*importer));
-                }
-                if *importer == id {
-                    info.imported_ids.insert(ModuleId::new(*imported));
-                }
-            }
+            let mut info = ModuleInfo::placeholder(ModuleId::new(id), false, None);
+            info.importers = edges
+                .iter()
+                .filter(|(_, imported)| *imported == id)
+                .map(|(importer, _)| ModuleId::new(*importer))
+                .collect();
+            info.imported_ids = edges
+                .iter()
+                .filter(|(importer, _)| *importer == id)
+                .map(|(_, imported)| ModuleId::new(*imported))
+                .collect();
             map.insert(arcstr::ArcStr::from(id), Arc::new(info));
         }
-        ChunkingContext::new(Arc::new(map))
+        ChunkingContext::new(
+            Arc::new(map),
+            Arc::new(rolldown_common::ModuleSideEffectsOverrides::default()),
+        )
     }
 
     fn sent_ids(json: Option<String>) -> Vec<String> {

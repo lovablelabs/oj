@@ -1345,8 +1345,19 @@ fn hot_has_now(state: &StartState) -> Option<u64> {
 /// The live-reload client's tag, under the dev `base` prefix, with the
 /// document's stamp (see start_reloads) and the document's CSP nonce when it
 /// has one (see [`inject_reload_client`]), written as Vite's
-/// `injectNonceAttributeTagHook` writes it on the tags it injects.
-fn reload_client(url_base: &str, stamp: &str, nonce: Option<&str>, page_hmr: bool) -> String {
+/// `injectNonceAttributeTagHook` writes it on the tags it injects. Ahead of
+/// it, the HMR generation of the client output the document loads
+/// (`generation`, the engine's), as Vite writes its
+/// `vite-bundled-dev-generation` meta: the page's runtime starts counting
+/// updates from it (hmr-runtime.js), and a page whose output is not the
+/// engine's (one restored from the cache) gets none.
+fn reload_client(
+    url_base: &str,
+    stamp: &str,
+    nonce: Option<&str>,
+    page_hmr: bool,
+    generation: Option<u32>,
+) -> String {
     // The stamp's query (`g`, then `&h=`) sits in an attribute: `&` escaped.
     let stamp = stamp.replace('&', "&amp;");
     let nonce = nonce.map_or(String::new(), |n| format!(" nonce=\"{n}\""));
@@ -1358,8 +1369,11 @@ fn reload_client(url_base: &str, stamp: &str, nonce: Option<&str>, page_hmr: boo
     } else {
         ""
     };
+    let generation = generation.map_or(String::new(), |g| {
+        format!("<meta name=\"oj-start-generation\" content=\"{g}\">")
+    });
     format!(
-        "<script type=\"module\" src=\"{url_base}/@oj-start/live-reload.js?g={stamp}\"{nonce}{hmr}></script>"
+        "{generation}<script type=\"module\" src=\"{url_base}/@oj-start/live-reload.js?g={stamp}\"{nonce}{hmr}></script>"
     )
 }
 
@@ -5318,21 +5332,11 @@ async fn serve_start_url(
             None => (StatusCode::NOT_FOUND, "oj start: no such engine tag").into_response(),
         });
     }
-    if path == crate::start_hot::LAZY_PATH {
+    if path == crate::start_hot::PATCH_PATH {
         if req.method != Method::GET {
-            return Some((StatusCode::METHOD_NOT_ALLOWED, "oj start: lazy: GET").into_response());
+            return Some((StatusCode::METHOD_NOT_ALLOWED, "oj start: patch: GET").into_response());
         }
-        return Some(lazy_chunk(state, req.uri.query()).await);
-    }
-    if let Some(name) = path.strip_prefix(crate::start_hot::PATCH_PREFIX) {
-        let client = req.uri.query().and_then(|q| {
-            q.split('&')
-                .find_map(|kv| kv.strip_prefix("clientId=").map(percent_decode))
-        });
-        if let Some(kept) = state.bundler.hot.take(name, client.as_deref()) {
-            return Some(kept);
-        }
-        return Some(state.bundler.hot.serve(name));
+        return Some(pull_patch(state, req.uri.query()).await);
     }
     if let Some(rest) = path.strip_prefix("/@oj-start/fs/") {
         return Some(serve_fs_asset(state, &format!("/{rest}")).await);
@@ -5403,17 +5407,8 @@ async fn start_route(State(state): State<Arc<StartState>>, req: Request, next: N
                 let has = crate::start_hot::hot_change_in(parts.uri.query());
                 let hot = state.bundler.hot_enabled().then(|| {
                     let weak = Arc::downgrade(&state);
-                    let owed = {
-                        let weak = weak.clone();
-                        let query = parts.uri.query().map(str::to_string);
-                        Arc::new(move || {
-                            weak.upgrade()
-                                .is_some_and(|state| state.reloads.owed(query.as_deref()))
-                        })
-                    };
                     HotPage {
                         has,
-                        owed,
                         another_run: state.reloads.another_run(parts.uri.query()),
                         bundler: Arc::clone(&state.bundler),
                         frames: state.bundler.hot.subscribe(),
@@ -5459,6 +5454,9 @@ async fn start_route(State(state): State<Arc<StartState>>, req: Request, next: N
             }
             Err(e) => e.into_response(),
         };
+    }
+    if path == crate::start_hot::HAVE_PATH {
+        return have_query(&state, req).await;
     }
     let (parts, body) = req.into_parts();
     let own = serve_start_url(&state, path, &parts).await;
@@ -5534,9 +5532,8 @@ async fn start_route(State(state): State<Arc<StartState>>, req: Request, next: N
     }
 }
 
-/// A page's end of the hot updates: its patches arrive here, and what it
-/// says (its runtime id, a delivered patch, a reload it needs) goes to the
-/// bundler.
+/// A page's end of the hot updates: the pushes arrive here, and what it
+/// says (its runtime id, a reload it needs) goes to the bundler.
 struct HotPage {
     bundler: Arc<ClientBundler>,
     frames: broadcast::Receiver<Arc<crate::start_hot::Frame>>,
@@ -5545,8 +5542,6 @@ struct HotPage {
     has: Option<u64>,
     /// Its document was served by another run of the dev server.
     another_run: bool,
-    /// Whether a reload is owed to it now (see [`crate::start_reloads::Epochs::owed`]).
-    owed: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 type ToPlugins = Arc<dyn Fn(&str, &str) + Send + Sync>;
@@ -5654,6 +5649,8 @@ async fn start_hmr_socket(
         }
     }
     let mut page: Option<String> = None;
+    // This socket's count of the pushes it sent: the page reloads on a gap.
+    let mut seq: u32 = 0;
     loop {
         let frame = async {
             match hot.as_mut() {
@@ -5722,10 +5719,15 @@ async fn start_hmr_socket(
                 }
             },
             frame = frame => {
-                let text = match frame {
-                    Ok(f) if f.client.is_none() || f.client == page => f.text.clone(),
-                    Ok(_) => continue,
-                    // A missed patch leaves the page behind: reload it.
+                let text: axum::extract::ws::Utf8Bytes = match frame {
+                    Ok(f) => match &*f {
+                        crate::start_hot::Frame::Text(text) => text.clone(),
+                        crate::start_hot::Frame::Push(push) => {
+                            seq += 1;
+                            push.frame(seq).into()
+                        }
+                    },
+                    // A missed push leaves the page behind: reload it.
                     Err(broadcast::error::RecvError::Lagged(_)) => "reload".into(),
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
@@ -5771,30 +5773,9 @@ async fn start_hmr_socket(
                                 if let Some(old) = page.replace(id.clone()) {
                                     h.bundler.page_gone(&old);
                                 }
-                                // A patch made for it before its socket
-                                // opened (the bundler knew the page from an
-                                // `import()` it made first) reached no
-                                // socket: the page reloads onto it.
-                                if h.bundler.page_connected(
-                                    &id,
-                                    h.another_run,
-                                    (h.owed)() || h.bundler.hot.behind(h.has),
-                                )
-                                    && socket
-                                        .send(Message::Text(HOT_BEHIND_FRAME.into()))
-                                        .await
-                                        .is_err()
-                                {
-                                    break;
-                                }
+                                h.bundler.page_connected(&id, h.another_run);
                             }
-                            Some(PageMessage::Delivered(file)) => h.bundler.patch_delivered(&file),
                             Some(PageMessage::ReloadNeeded) => (h.reload_needed)(),
-                            Some(PageMessage::Invalidate(modules)) => {
-                                if !h.bundler.resend(&modules) {
-                                    (h.reload_needed)();
-                                }
-                            }
                             Some(PageMessage::Custom { .. }) | None => {}
                         }
                     }
@@ -5854,6 +5835,7 @@ async fn forward_document(
                     &stamp,
                     state.csp_nonce.as_deref(),
                     true,
+                    state.bundler.output_generation(),
                 );
             }
             // A middleware rewrote `req.url` and passed the request on: the
@@ -5999,6 +5981,7 @@ async fn forward_with_body(state: &Arc<StartState>, req: Request) -> Response {
             &stamp,
             state.csp_nonce.as_deref(),
             state.lazy_runner(),
+            state.bundler.output_generation(),
         ),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("oj start: {e}")).into_response(),
     }
@@ -6190,25 +6173,20 @@ fn render_live_reload(
     )
 }
 
-/// `GET /@oj-start/hmr/lazy?id=<proxy id>&clientId=<runtime id>`: the module
-/// behind an open page's `import()`, as it is now. Under Vite's dev server
-/// the page's `import()` is a request for the module itself, which the
-/// transform middleware answers `no-cache` with the module's current code
-/// (and import analysis has given the importer the module's url with the
-/// `?t=` of its last hot update); here the page's bundle holds a call into
-/// its module registry, which asks for the module, and the static imports
-/// the page lacks, by id.
-async fn lazy_chunk(state: &StartState, query: Option<&str>) -> Response {
-    use crate::start_bundle::dev::LazyAnswer;
-    let param = |name: &str| {
-        query.unwrap_or("").split('&').find_map(|kv| {
-            let (k, v) = kv.split_once('=')?;
-            (k == name).then(|| percent_decode(v))
-        })
-    };
-    let (Some(id), Some(client)) = (param("id"), param("clientId")) else {
-        return (StatusCode::BAD_REQUEST, "oj start: lazy: id and clientId").into_response();
-    };
+/// `GET /@oj-start/hmr/patch.js?<query>`: a page's pull (hmr-runtime.js
+/// `pullPatch`), the code it lacks for an update, a lazy `import()` or a
+/// `loadDynamic`, rendered for what the query says it holds (rolldown's
+/// `DevEngine::render_patch`, through [`ClientBundler::pull`]). Under Vite's
+/// dev server a page's `import()` is a request for the module itself, which
+/// the transform middleware answers `no-cache` with the module's current
+/// code; here the page's bundle holds a call into its module registry, which
+/// asks for the module, and the static imports the page lacks, by number.
+/// A query too long for a request line was posted first ([`have_query`]) and
+/// comes as a token. The page's own keys: `oj_l` (the lazy roots by id, for
+/// a dev server that runs no engine yet), `oj_s` (its document's stamp) and
+/// `oj_c` (its runtime id).
+async fn pull_patch(state: &StartState, query: Option<&str>) -> Response {
+    use crate::start_bundle::dev::PullAnswer;
     let module = |code: String| {
         (
             [
@@ -6219,17 +6197,41 @@ async fn lazy_chunk(state: &StartState, query: Option<&str>) -> Response {
         )
             .into_response()
     };
+    // The answer to a page the engine cannot serve: served as a module that
+    // asks for a reload, status 200. A failed import would only reject the
+    // `import()` that made the request, and the page would not reload.
+    let reload = |reason: &str| {
+        module(format!(
+            "__rolldown_runtime__.reloadNeeded({});\nexport {{}};\n",
+            serde_json::Value::String(reason.to_string())
+        ))
+    };
+    let Some(request) = query.filter(|q| !q.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "oj start: patch: a query").into_response();
+    };
+    // The page's own keys ride on the request (hmr-runtime.js `patchUrl`),
+    // beside the token when the have-set was posted: read before the token
+    // is resolved to the posted query, which carries neither.
+    let client = query_param(request, "oj_c")
+        .map(percent_decode)
+        .unwrap_or_default();
+    let stamp_query = query_param(request, "oj_s").map(|s| format!("g={}", percent_decode(s)));
+    let Some(query) = state.bundler.hot.have().resolve(request) else {
+        return reload("the have-set token is unknown or expired");
+    };
     // A tab left open across a restart of the dev server runs a bundle this
     // run never made: no module of this one fits it. It is told to reload
-    // as its socket reconnects; an `import()` it makes before that reloads
-    // it too, through the same guard (once per stamp: a document that comes
-    // back from a cache under the same stamp is not reloaded again), and
-    // stays pending while it does. Past the guard the import rejects.
+    // as its socket reconnects; a pull it makes before that reloads it too,
+    // through the same guard (once per stamp: a document that comes back
+    // from a cache under the same stamp is not reloaded again), and stays
+    // pending while it does. Past the guard the import rejects.
     //
     // The request says which run rendered its page (the document's stamp,
     // as its socket does): the socket of such a tab may not have come back
     // yet, or may never open.
-    if state.reloads.another_run(query) || state.bundler.page_from_another_run(&client) {
+    if state.reloads.another_run(stamp_query.as_deref())
+        || (!client.is_empty() && state.bundler.page_from_another_run(&client))
+    {
         return module(
             "if (globalThis.__ojStartHmr?.reloadBehind?.()) await new Promise(() => {});\n\
              throw new Error(\"[oj] this page was served by another run of the dev server: reload it\");\n\
@@ -6237,56 +6239,54 @@ async fn lazy_chunk(state: &StartState, query: Option<&str>) -> Response {
                 .to_string(),
         );
     }
-    // The engine forgets a page with no socket open some time after its
-    // last request ends, however it ends.
-    let _forget = ForgetUnconnected {
-        bundler: Arc::clone(&state.bundler),
-        client: client.clone(),
-    };
+    let lazy_ids = lazy_ids_of(&query);
     let end = tokio::time::Instant::now() + LAZY_WAIT_CAP;
-    // When a flush was seen with its patches still to be sent.
+    // When a flush was seen with its pushes still to be sent.
     let mut flushed_at: Option<tokio::time::Instant> = None;
+    // In a task of its own: a page that goes away mid-request must not
+    // cancel a render half-way (the engine's scan is not written to be
+    // cancelled). Its waits (for a bundle run, for the engine) end with the
+    // cap all the same; the task ends on its own.
+    let render = |query: String| {
+        let (bundler, lazy_ids) = (Arc::clone(&state.bundler), lazy_ids.clone());
+        tokio::spawn(async move { bundler.pull(&query, &lazy_ids).await })
+    };
     let answer = loop {
         // Subscribed before the gate is read: a flush between the two is
         // not missed.
         let mut flushes = state.gate.as_ref().map(|gate| gate.subscribe_flush());
-        // In a task of its own: a page that goes away mid-request must not
-        // cancel a compile half-way (the engine's scan is not written to be
-        // cancelled). Its waits (for a bundle run, for the engine) end with
-        // the cap all the same; the task ends on its own.
-        let compile = {
-            let (bundler, id, client) = (Arc::clone(&state.bundler), id.clone(), client.clone());
-            // Behind a reload, or behind a hot change (one the gate holds,
-            // or one its socket missed): either way the bundler's newest
-            // output is not what the page runs.
-            let owed = state.reloads.owed(query)
-                || state
-                    .bundler
-                    .hot
-                    .behind(crate::start_hot::hot_change_in(query));
-            // Named by the request, or not yet known to the page (its
-            // live-reload client, the document's last tag, has not run).
-            let named = param("g").is_some() || param("h").is_some();
-            tokio::spawn(async move { bundler.lazy_chunk(&id, &client, owed, named).await })
-        };
-        let answer = match tokio::time::timeout_at(end, compile).await {
+        let answer = match tokio::time::timeout_at(end, render(query.clone())).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) | Err(_) => {
-                LazyAnswer::Unavailable(crate::start_bundle::errors::BundleError::from_message(
-                    "the dev server did not compile the module in time",
+                PullAnswer::Unavailable(crate::start_bundle::errors::BundleError::from_message(
+                    "the dev server did not render the payload in time",
                 ))
             }
         };
         let now = tokio::time::Instant::now();
         match &answer {
-            // While the editor's gate holds changes, a chunk that carries a
-            // module among them would run code the gate has not released,
-            // next to the modules whose patches it holds. Its answer waits
-            // for the flush (the editor's, or the hold cap's) and for the
-            // patches the flush releases to go out, and is compiled again:
-            // the rule is asked again of what it carries then (another
-            // change may be held by now).
-            LazyAnswer::Compiled(code) if now < end => {
+            // While the editor's gate holds changes, a payload that carries
+            // a module among them would run code the gate has not released,
+            // next to the modules whose push it holds (the engine's graph
+            // already holds the held edit). A page behind the engine's
+            // generation missed those pushes (parked), and its payload
+            // carries their catch-up, which would run the held code the page
+            // has (the page pulls it as an update): the route is rendered
+            // for a page that missed nothing instead, and when that carries
+            // none of the held modules (the page runs them all, or the route
+            // reads none), the page is answered from the bundle it runs, the
+            // chunks holding the roots as they are on disk, as a boot that
+            // restored the bundle answers. The route loads during the hold
+            // against the modules as the page has them, and the flush
+            // updates both in place. A payload that carries a held module
+            // the page lacks waits for the flush (the editor's, or the hold
+            // cap's) and for the pushes the flush releases to go out, and is
+            // rendered again: the rule is asked again of what it carries
+            // then (another change may be held by now). A page at the
+            // engine's generation (nothing parked for it) is served a payload
+            // that carries no held module as it is. An update's pull is never
+            // held: its push already went out.
+            PullAnswer::Payload { code, .. } if !lazy_ids.is_empty() && now < end => {
                 let Some(gate) = &state.gate else {
                     break answer;
                 };
@@ -6294,57 +6294,59 @@ async fn lazy_chunk(state: &StartState, query: Option<&str>) -> Response {
                     break answer;
                 }
                 if gate.reload_is_held() {
-                    let held = held_modules(code, state.bundler.root(), &gate.pending_paths());
-                    let Some(held) = held else {
-                        // Factories with no list of what they are: waited
-                        // for, as carrying a held module.
-                        flushed_at = None;
-                        if let Some(flushes) = &mut flushes {
-                            let _ = tokio::time::timeout_at(end, flushes.recv()).await;
-                        }
-                        continue;
+                    let root = state.bundler.root();
+                    let pending = gate.pending_paths();
+                    // By the path, or by the file behind it: the gate names
+                    // the file as the editor reported it, the id is joined to
+                    // the root as configured, and either may go through a
+                    // symlink.
+                    let carries_held = |code: &str| {
+                        crate::start_bundle::dev::payload_factories(code).any(|id| {
+                            let file = crate::start_bundle::dev::module_id_of(root, id);
+                            let file = Path::new(file.split(['?', '#']).next().unwrap_or(&file));
+                            pending.iter().any(|p| {
+                                p.as_path() == file
+                                    || std::fs::canonicalize(p)
+                                        .ok()
+                                        .zip(std::fs::canonicalize(file).ok())
+                                        .is_some_and(|(a, b)| a == b)
+                            })
+                        })
                     };
-                    if held.is_empty() {
-                        break answer;
-                    }
-                    // The chunk carries modules of the held change. A page
-                    // that already runs every one of them may take it: a
-                    // module that ran is not run again, and the chunk's
-                    // registrations of the held modules are skipped, so
-                    // the chunk runs none of the held change's own code.
-                    // (What it does run was compiled against the change:
-                    // a held edit that turns a module from an ES module
-                    // into a CommonJS one, or back, changes how its
-                    // importers are compiled, and such an importer is
-                    // taken against the page's instance of the old shape
-                    // until the flush. That case is not detected.) Only
-                    // the page knows what it has run (a patch can carry a
-                    // module it never ran), so it is asked: it takes the
-                    // kept chunk, or asks for the module again with
-                    // `held=1` to wait for the flush.
-                    if param("held").as_deref() != Some("1") {
-                        let kept = format!(
-                            "await __rolldown_runtime__.ojPatched({});\n__rolldown_runtime__.ojSkipHeld({});\n{code}\n;__rolldown_runtime__.ojSkipHeld(null);\n",
-                            state.bundler.hot.sent_seq(&client),
-                            serde_json::json!(held),
-                        );
-                        let take = format!(
-                            "{}?clientId={client}",
-                            state.bundler.hot.keep(&client, kept)
-                        );
-                        return module(format!(
-                            "await __rolldown_runtime__.ojLazyWhileHeld({}, {}, {});\nexport {{}};\n",
-                            serde_json::json!(held),
-                            serde_json::Value::String(take),
-                            serde_json::Value::String(id.clone()),
-                        ));
+                    let engine_generation = state.bundler.engine_generation().await;
+                    let behind = match (query_generation(&query), engine_generation) {
+                        (Some(page), Some(engine)) => page < engine,
+                        // A page that left `g` out (its document named no
+                        // generation): the engine fills in its last output's,
+                        // which under a hold is from before the hold's edit.
+                        (None, Some(_)) => true,
+                        (_, None) => false,
+                    };
+                    if !behind {
+                        if !carries_held(code) {
+                            break answer;
+                        }
+                    } else if let Some(generation) = engine_generation {
+                        let as_current = tokio::time::timeout_at(
+                            end,
+                            render(with_generation(&query, generation)),
+                        )
+                        .await;
+                        if let Ok(Ok(PullAnswer::Payload { code, .. })) = &as_current {
+                            if !carries_held(code) {
+                                if let Ok(Some(code)) = state.bundler.served_lazy_module(&lazy_ids)
+                                {
+                                    break PullAnswer::Restored(code);
+                                }
+                            }
+                        }
                     }
                     flushed_at = None;
                     if let Some(flushes) = &mut flushes {
                         let _ = tokio::time::timeout_at(end, flushes.recv()).await;
                     }
                 } else {
-                    // Flushed, its patches not sent yet (a flush that lands
+                    // Flushed, its pushes not sent yet (a flush that lands
                     // while a rebundle runs releases at the run's end): a
                     // moment, and bounded, so that frames no run comes to
                     // release cannot keep an import waiting.
@@ -6355,25 +6357,34 @@ async fn lazy_chunk(state: &StartState, query: Option<&str>) -> Response {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             }
-            // The engine compiled nothing: some module does not compile (an
-            // edit mid-way), and the engine then fails every compile with
-            // that module's error; the overlay shows it to every page from
-            // the rebundle that failed. An import of the module the error
-            // is about rejects with it at once, as the request for a module
-            // that does not transform does under Vite. One of another
-            // module waits for a bundle that builds: the engine cannot
-            // compile it meanwhile, and failing it for an error that is not
-            // its own would be worse than the wait.
-            LazyAnswer::Unavailable(e) if now < end => {
+            // The engine rendered nothing: some module does not compile (an
+            // edit mid-way), and the engine then fails every route with that
+            // module's error; the overlay shows it to every page from the
+            // rebundle that failed. An import of the module the error is
+            // about rejects with it at once, as the request for a module
+            // that does not transform does under Vite. One of another module
+            // waits for a bundle that builds: the engine cannot render it
+            // meanwhile, and failing it for an error that is not its own
+            // would be worse than the wait. An update's pull is not waited
+            // for: the page's update fails and the next edit retries.
+            PullAnswer::Unavailable(e) if now < end && !lazy_ids.is_empty() => {
+                let root = state.bundler.root().to_path_buf();
                 // The bundle's recorded failure first: after a failed full
                 // build the engine's own error names the module asked for
                 // whatever is broken ("cannot compile …: the last full build
                 // failed").
-                if let Some(own) = build_error_of(state, &id) {
-                    break LazyAnswer::Failed(own);
+                if let Some(own) = lazy_ids.iter().find_map(|id| {
+                    build_error_of(state, &crate::start_bundle::dev::module_id_of(&root, id))
+                }) {
+                    break PullAnswer::Failed(own);
                 }
                 if !e.message.contains("the last full build failed")
-                    && names_module(&e.payload(), &id)
+                    && lazy_ids.iter().any(|id| {
+                        names_module(
+                            &e.payload(),
+                            &crate::start_bundle::dev::module_id_of(&root, id),
+                        )
+                    })
                 {
                     break answer;
                 }
@@ -6383,22 +6394,30 @@ async fn lazy_chunk(state: &StartState, query: Option<&str>) -> Response {
         }
     };
     match answer {
-        // Compiled against every patch sent to the page so far: the page
-        // applies them before it runs the module (a frame can be slower than
-        // this answer).
-        LazyAnswer::Compiled(code) => module(format!(
-            "await __rolldown_runtime__.ojPatched({});\n{code}",
-            state.bundler.hot.sent_seq(&client)
-        )),
-        LazyAnswer::Restored(code) => module(code),
-        LazyAnswer::Unknown => (StatusCode::NOT_FOUND, "oj start: no such module").into_response(),
+        // The trailing export keeps it an ES module, which a classic script
+        // cannot load cross-origin (Vite's guard against GHSA-4v9v-hfq4-rm2v).
+        // The map, when the bundle writes them, is inlined: a payload has no
+        // file, and no store of maps to keep.
+        PullAnswer::Payload { code, map } => {
+            let mut body = code;
+            if let Some(map) = map {
+                use base64::Engine as _;
+                body.push_str("\n//# sourceMappingURL=data:application/json;base64,");
+                body.push_str(&base64::engine::general_purpose::STANDARD.encode(map));
+            }
+            body.push_str("\n; export {}");
+            module(body)
+        }
+        PullAnswer::Reload(reason) => reload(&reason),
+        PullAnswer::Restored(code) => module(code),
+        PullAnswer::Unknown => (StatusCode::NOT_FOUND, "oj start: no such module").into_response(),
         // A module that throws, with the error as the bundler gave it, after
         // showing it in the overlay of the page that asked (Vite's client
         // shows the error of a failed transform).
         // A module, like the other answers: the `export` makes it a syntax
         // error as a classic script, so a page of another origin cannot run
         // it with a `<script>` and read the error (see `start_hot`).
-        LazyAnswer::Unavailable(e) | LazyAnswer::Failed(e) => module(format!(
+        PullAnswer::Unavailable(e) | PullAnswer::Failed(e) => module(format!(
             "globalThis.__ojStartHmr?.showBuildError?.({});\nthrow new Error({});\nexport {{}};\n",
             e.payload(),
             serde_json::Value::String(e.message.clone())
@@ -6410,31 +6429,107 @@ async fn lazy_chunk(state: &StartState, query: Option<&str>) -> Response {
 /// waiting for them to go out.
 const PARKED_AFTER_FLUSH: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Tells the bundler, ten seconds after a request for a module ends, to
-/// forget the page that made it unless its socket is open by then (it
-/// would otherwise render a patch at every edit for a page that left, or
-/// whose proxy passes no socket).
-struct ForgetUnconnected {
-    bundler: Arc<ClientBundler>,
-    client: String,
+/// The raw value of `name` in the query `query`, if any.
+fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == name).then_some(v)
+    })
 }
 
-impl Drop for ForgetUnconnected {
-    fn drop(&mut self) {
-        let (bundler, client) = (Arc::clone(&self.bundler), std::mem::take(&mut self.client));
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-            bundler.forget_unconnected(&client);
+/// The lazy roots a pull names by id (`oj_l`): each encoded on its own and
+/// joined with commas (hmr-runtime.js `encodeHave`), so the list is split
+/// before an id is decoded.
+fn lazy_ids_of(query: &str) -> Vec<String> {
+    query_param(query, "oj_l")
+        .map(|ids| ids.split(',').map(percent_decode).collect())
+        .unwrap_or_default()
+}
+
+/// The generation a pull's query names (`g`), if any.
+fn query_generation(query: &str) -> Option<u32> {
+    query
+        .split('&')
+        .find_map(|part| part.strip_prefix("g="))?
+        .parse()
+        .ok()
+}
+
+/// The pull's query as a page that knows the engine's generation
+/// `generation` would send it (hmr-runtime.js `encodeHave`: `g`, the newest
+/// rebuild the page heard of).
+fn with_generation(query: &str, generation: u32) -> String {
+    let mut parts: Vec<String> = query
+        .split('&')
+        .filter(|part| !part.starts_with("g=") && !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    parts.push(format!("g={generation}"));
+    parts.join("&")
+}
+
+/// `POST /@oj-start/hmr/have`: a pull's query too long for a request line
+/// (hmr-runtime.js `requestQuery`), kept for the pull that follows, which
+/// carries the token this answers (see `start_hot::HaveQueries`).
+async fn have_query(state: &StartState, req: Request) -> Response {
+    if req.method() != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, "oj start: have: POST").into_response();
+    }
+    // A plain form or a no-cors fetch cannot send this type, so a page on
+    // another origin needs a CORS preflight first.
+    let media_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|c| c.to_str().ok())
+        .map(|c| {
+            c.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
         });
+    if media_type.as_deref() != Some(crate::start_hot::HAVE_CONTENT_TYPE) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "oj start: have: the media type",
+        )
+            .into_response();
+    }
+    let too_large = || (StatusCode::PAYLOAD_TOO_LARGE, "oj start: have: too long").into_response();
+    if req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|c| c.to_str().ok()?.parse::<usize>().ok())
+        .is_some_and(|len| len > crate::start_hot::HAVE_MAX_BYTES)
+    {
+        return too_large();
+    }
+    let body = match axum::body::to_bytes(req.into_body(), crate::start_hot::HAVE_MAX_BYTES).await {
+        Ok(body) => body,
+        Err(_) => return too_large(),
+    };
+    let query = String::from_utf8_lossy(&body).into_owned();
+    match state.bundler.hot.have().add(query) {
+        Some(token) => (
+            [
+                (header::CONTENT_TYPE, "text/plain"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            token,
+        )
+            .into_response(),
+        // Full: refused rather than an older query dropped, whose pull
+        // would reload its page.
+        None => (StatusCode::SERVICE_UNAVAILABLE, "oj start: have: full").into_response(),
     }
 }
 
-/// The client bundle's failure, when it is about the module `proxy` stands
-/// for (the error names its file): what an `import()` of that module
-/// rejects with while the bundle does not build.
+/// The client bundle's failure, when it is about the module `id` (a module
+/// id, or the lazy proxy of one; the error names its file): what an
+/// `import()` of that module rejects with while the bundle does not build.
 fn build_error_of(
     state: &StartState,
-    proxy: &str,
+    id: &str,
 ) -> Option<crate::start_bundle::errors::BundleError> {
     let frame = state
         .build_error
@@ -6442,7 +6537,7 @@ fn build_error_of(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()?;
     let err = serde_json::from_str::<serde_json::Value>(&frame).ok()?;
-    names_module(&err["err"], proxy).then(|| {
+    names_module(&err["err"], id).then(|| {
         let mut own = crate::start_bundle::errors::BundleError::from_message(
             err["err"]["message"].as_str().unwrap_or_default(),
         );
@@ -6454,10 +6549,8 @@ fn build_error_of(
 
 /// Whether the error payload `err` (Vite's shape) is about the file of the
 /// module `proxy` stands for.
-fn names_module(err: &serde_json::Value, proxy: &str) -> bool {
-    let Some(target) = rolldown_common::lazy_proxy_target(proxy) else {
-        return false;
-    };
+fn names_module(err: &serde_json::Value, id: &str) -> bool {
+    let target = rolldown_common::lazy_proxy_target(id).unwrap_or(id);
     let file = target.split('?').next().unwrap_or(target);
     let about = |v: &serde_json::Value| {
         v.as_str()
@@ -6496,50 +6589,6 @@ fn changed_files(reported: &[String], tree: &Path) -> Vec<PathBuf> {
 /// How long a page's `import()` waits at most, for the editor's gate (past
 /// the gate's own hold cap, which flushes) or for a bundle that builds.
 const LAZY_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// The modules a lazy chunk carries whose files are among `pending` (the
-/// changes the editor's gate holds), by the ids the page's registry knows
-/// them by; `None` for a chunk with factories and no list of what they are
-/// (taken as carrying a held module, not as carrying none). The chunk
-/// opens with rolldown's `registerGraph({ids:[…],localCount:N,…})`: its
-/// first `localCount` ids are the modules it carries, each a path from the
-/// app root with the module's query. (The engine's own list of what a
-/// chunk carries is emptied before the chunk is returned.)
-fn held_modules(code: &str, root: &Path, pending: &[PathBuf]) -> Option<Vec<String>> {
-    let Some(at) = code.find("registerGraph({ids:") else {
-        return (!code.contains("registerFactory(")).then(Vec::new);
-    };
-    let rest = &code[at + "registerGraph({ids:".len()..];
-    let mut ids = serde_json::Deserializer::from_str(rest).into_iter::<Vec<String>>();
-    let Some(Ok(list)) = ids.next() else {
-        return None;
-    };
-    let after = &rest[ids.byte_offset()..];
-    let local = after
-        .strip_prefix(",localCount:")
-        .map(|s| {
-            s.chars()
-                .take_while(char::is_ascii_digit)
-                .collect::<String>()
-        })
-        .and_then(|n| n.parse::<usize>().ok())
-        .unwrap_or(list.len());
-    Some(
-        list.into_iter()
-            .take(local)
-            .filter(|id| {
-                let file = root.join(id.split('?').next().unwrap_or(id));
-                pending.iter().any(|p| {
-                    *p == file
-                        || std::fs::canonicalize(p)
-                            .ok()
-                            .zip(std::fs::canonicalize(&file).ok())
-                            .is_some_and(|(a, b)| a == b)
-                })
-            })
-            .collect(),
-    )
-}
 
 /// `GET /@oj/tanstack/routes.json`: the generated route tree's routes, read
 /// when asked (the generator rewrites the file as routes come and go).
@@ -6980,6 +7029,7 @@ async fn forward(
             stamp,
             state.csp_nonce.as_deref(),
             false,
+            state.bundler.output_generation(),
         ),
         Err(e) => {
             // The runner's 500 page shape (Vite's errorMiddleware): message +
@@ -7058,6 +7108,7 @@ fn inject_reload_client(
     stamp: &str,
     config_nonce: Option<&str>,
     page_hmr: bool,
+    generation: Option<u32>,
 ) -> Response {
     use tokio_stream::StreamExt;
     let is_html = resp
@@ -7085,6 +7136,7 @@ fn inject_reload_client(
                 &stamp,
                 document_nonce.or(config_nonce.as_deref()),
                 page_hmr,
+                generation,
             )
         }
     };
@@ -7690,7 +7742,6 @@ mod tests {
                                 reload_needed: Arc::new(|| {}),
                                 has: None,
                                 another_run: false,
-                                owed: Arc::new(|| false),
                             });
                             ws.on_upgrade(move |socket| async move {
                                 if let Some(gate) = gate {
@@ -8876,27 +8927,34 @@ mod tests {
             b.body(axum::body::Body::from("<html></html>")).unwrap()
         };
         // Under the dev `base`, as Vite's urls are.
-        let tag = reload_client("/app", "1f-3", None, false);
+        let tag = reload_client("/app", "1f-3", None, false, None);
+        // The output's generation goes ahead of the tag, when the engine has one.
+        let numbered = reload_client("/app", "1f-3", None, false, Some(4));
+        assert!(
+            numbered.starts_with("<meta name=\"oj-start-generation\" content=\"4\"><script"),
+            "{numbered}"
+        );
+        assert!(!tag.contains("oj-start-generation"), "{tag}");
         assert!(
             tag.contains("src=\"/app/@oj-start/live-reload.js?g=1f-3\""),
             "{tag}"
         );
         assert!(!tag.contains("nonce"), "{tag}");
         // With the hot changes it has: the query's `&` escaped in the attribute.
-        let hot = reload_client("/app", "1f-3&h=7", None, false);
+        let hot = reload_client("/app", "1f-3&h=7", None, false, None);
         assert!(
             hot.contains("src=\"/app/@oj-start/live-reload.js?g=1f-3&amp;h=7\""),
             "{hot}"
         );
         // A worker-rendered document: marked, so the page's own dev client
         // keeps its socket (page-client.js, client.js and live-reload.js read it).
-        let page = reload_client("/app", "1f-3", None, true);
+        let page = reload_client("/app", "1f-3", None, true, None);
         assert!(
             page.contains("live-reload.js?g=1f-3\" data-oj-hmr=\"page\"></script>"),
             "{page}"
         );
         assert!(!tag.contains("data-oj-hmr"), "{tag}");
-        let inject = |r| body_of(inject_reload_client(r, "/app", "1f-3", None, false));
+        let inject = |r| body_of(inject_reload_client(r, "/app", "1f-3", None, false, None));
         assert!(inject(resp("text/html", None)).contains(&tag));
         assert!(!inject(resp("text/html", Some("gzip"))).contains(&tag));
         assert!(inject(resp("text/html", Some("identity"))).contains(&tag));
@@ -8939,6 +8997,7 @@ mod tests {
                 "1f-3",
                 config,
                 false,
+                None,
             )))
         };
         // Start's `<Scripts>` writes the router's nonce double-quoted; its
@@ -9205,7 +9264,9 @@ mod tests {
             &err,
             "/app/src/routes/about.tsx?tsr-split=component?rolldown-lazy=1"
         ));
-        assert!(!names_module(&err, "/app/src/lib/note.ts"));
+        // A lazy root is asked for by the module's own id as well.
+        assert!(names_module(&err, "/app/src/lib/note.ts"));
+        assert!(!names_module(&err, "/app/src/lib/other.ts"));
         // By its file alone, and through a query on either side.
         let by_loc =
             serde_json::json!({ "message": "x", "loc": { "file": "/app/src/routes/about.tsx" } });
@@ -9276,40 +9337,6 @@ mod tests {
             changed_files(&reported, tree),
             [PathBuf::from("/app/src/a.tsx")]
         );
-    }
-
-    // The modules a lazy chunk carries are the first `localCount` ids of its
-    // `registerGraph` prelude; the rest are modules it only refers to.
-    #[test]
-    fn the_held_modules_a_lazy_chunk_carries_are_told_from_those_it_refers_to() {
-        let root = Path::new("/app");
-        let chunk = |local: usize| {
-            format!(
-                "__rolldown_runtime__.registerGraph({{ids:[\"src/routes/about.tsx?tsr-split=component\",\"src/lib/event.ts\"],localCount:{local},edges:[[1],[]],stamps:{{}}}});\n//#region src/routes/about.tsx"
-            )
-        };
-        let about = [PathBuf::from("/app/src/routes/about.tsx")];
-        let event = [PathBuf::from("/app/src/lib/event.ts")];
-        let both = [about[0].clone(), event[0].clone()];
-        let held = |code: &str, pending: &[PathBuf]| held_modules(code, root, pending);
-        assert_eq!(
-            held(&chunk(1), &about).unwrap(),
-            ["src/routes/about.tsx?tsr-split=component"]
-        );
-        assert!(held(&chunk(1), &event).unwrap().is_empty());
-        assert_eq!(held(&chunk(2), &event).unwrap(), ["src/lib/event.ts"]);
-        assert_eq!(held(&chunk(2), &both).unwrap().len(), 2);
-        assert!(held(&chunk(2), &[]).unwrap().is_empty());
-        // Factories without the list: held, not let through.
-        assert!(held(
-            "__rolldown_runtime__.registerFactory(\"src/routes/about.tsx\", () => {});",
-            &event
-        )
-        .is_none());
-        // A restored chunk imported by name carries nothing compiled now.
-        assert!(held("import \"../about-abc.js\";\nexport {};\n", &about)
-            .unwrap()
-            .is_empty());
     }
 
     #[test]
@@ -9522,6 +9549,32 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_query_is_made_current_by_its_generation_alone() {
+        assert_eq!(
+            with_generation("s=7&g=0&l=diQE&e=b_&n=2&oj_l=a", 3),
+            "s=7&l=diQE&e=b_&n=2&oj_l=a&g=3"
+        );
+        // A page that left `g` out names it now.
+        assert_eq!(with_generation("s=7&n=1", 3), "s=7&n=1&g=3");
+        assert_eq!(query_generation("s=7&g=12&n=1"), Some(12));
+        assert_eq!(query_generation("s=7&n=1"), None);
+    }
+
+    #[test]
+    fn a_pulls_lazy_ids_are_split_before_they_are_decoded() {
+        assert_eq!(
+            lazy_ids_of("s=7&oj_l=src%2Froutes%2Fa%2Cb.tsx,src%2Fc.tsx&n=1"),
+            ["src/routes/a,b.tsx", "src/c.tsx"]
+        );
+        assert!(lazy_ids_of("s=7&n=1").is_empty());
+        // The page's keys on a request that carries a token for its query.
+        let request = "t=0a1b&n=1&oj_s=1f-4&oj_c=engine.x";
+        assert_eq!(query_param(request, "oj_s"), Some("1f-4"));
+        assert_eq!(query_param(request, "oj_c"), Some("engine.x"));
+        assert_eq!(query_param(request, "oj_l"), None);
+    }
+
+    #[test]
     fn classify_documents_vs_passes() {
         let no_proxy: Vec<String> = vec![];
         assert!(matches!(
@@ -9602,7 +9655,7 @@ mod tests {
             "/@oj/client.js",
             "/@oj/posts",
             crate::start_routes::PATH,
-            crate::start_hot::PATCH_PREFIX,
+            crate::start_hot::PATCH_PATH,
             crate::start_bundle::assets::DEV_ID_BASE,
         ] {
             assert_eq!(html(path), Route::StaticOrDocument, "{path}");

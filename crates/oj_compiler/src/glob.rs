@@ -1854,7 +1854,9 @@ fn collect_options(arg: &Argument) -> Option<GlobOptions> {
         };
         let key = match &p.key {
             PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-            PropertyKey::StringLiteral(s) => crate::lit_str(s.value),
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                crate::lit_str(s.value)
+            }
             _ => continue,
         };
         let string = match &p.value {

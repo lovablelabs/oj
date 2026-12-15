@@ -138,7 +138,9 @@ impl Plugin for BuildImportAnalysisPlugin {
     ) -> HookTransformAstReturn {
         let mut ast = args.ast;
         let is_modern = ctx.options().format.is_esm();
-        ast.program.with_mut(|fields| {
+        // The program alone changes: its source and allocator stay, which is
+        // what the accessor asks of its caller.
+        unsafe { ast.program_cell_mut() }.with_mut(|fields| {
             let mut visitor = ImportAnalysisVisitor {
                 ast_builder: AstBuilder::new(fields.allocator),
                 scope_stack: Vec::new(),
@@ -344,7 +346,6 @@ impl<'a, 's> ImportAnalysisVisitor<'a, 's> {
                         PropertyKey::new_static_identifier(SPAN, key, self),
                         BindingPattern::new_binding_identifier(SPAN, value, self),
                         true,
-                        false,
                         self,
                     )],
                     None,
