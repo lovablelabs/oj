@@ -6,8 +6,8 @@ use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    AssignmentTargetPropertyIdentifier, BlockStatement, Program, SimpleAssignmentTarget,
-    StaticBlock, SwitchCase,
+    AssignmentTargetPropertyIdentifier, BlockStatement, Directive, FunctionBody, Program,
+    SimpleAssignmentTarget, StaticBlock, SwitchCase,
 };
 use oxc_ast::ast::{
     BindingPattern, Declaration, ExportAllDeclaration, ExportDefaultDeclaration,
@@ -26,13 +26,11 @@ struct Edit {
     text: String,
 }
 
+/// Whether `s` may follow a `.` as a member name: a JS identifier name
+/// (ID_Start and ID_Continue, not Rust's alphabetic classes, which take
+/// `Ⓐ` and `²`), else the member is written in brackets, as Vite writes it.
 fn is_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c == '_' || c == '$' || c.is_alphabetic() => {}
-        _ => return false,
-    }
-    chars.all(|c| c == '_' || c == '$' || c.is_alphanumeric())
+    oxc_syntax::identifier::is_identifier_name(s)
 }
 
 fn json_str(s: &str) -> String {
@@ -92,19 +90,26 @@ impl<'b> RefCollector<'b> {
     /// `;` once rewritten, since a rewritten reference opens with `(` and
     /// a bare `a()` on the next line of a semicolon-less module would read as
     /// a call of the line before. Function, class and block statements and
-    /// imports (hoisted away) are left as they are, as Vite leaves them.
-    fn end_statements(&mut self, stmts: &[Statement]) {
-        for stmt in stmts.iter().take(stmts.len().saturating_sub(1)) {
-            if matches!(
-                stmt,
-                Statement::FunctionDeclaration(_)
-                    | Statement::ClassDeclaration(_)
-                    | Statement::BlockStatement(_)
-                    | Statement::ImportDeclaration(_)
-            ) {
-                continue;
-            }
-            let end = stmt.span().end;
+    /// imports (hoisted away) are left as they are, as Vite leaves them. The
+    /// body's directives come first (oxc keeps them apart from its
+    /// statements; Vite's walker sees them as statements): `'use client'` on a
+    /// line of its own is a string the next line would call.
+    fn end_statements(&mut self, directives: &[Directive], stmts: &[Statement]) {
+        let ends = directives
+            .iter()
+            .map(|d| Some(d.span.end))
+            .chain(stmts.iter().map(|stmt| {
+                (!matches!(
+                    stmt,
+                    Statement::FunctionDeclaration(_)
+                        | Statement::ClassDeclaration(_)
+                        | Statement::BlockStatement(_)
+                        | Statement::ImportDeclaration(_)
+                ))
+                .then(|| stmt.span().end)
+            }));
+        let count = directives.len() + stmts.len();
+        for end in ends.take(count.saturating_sub(1)).flatten() {
             if self.source.as_bytes().get(end as usize - 1) != Some(&b';') {
                 self.edits.push(Edit {
                     start: end,
@@ -133,22 +138,29 @@ impl<'b> RefCollector<'b> {
 
 impl<'a> Visit<'a> for RefCollector<'_> {
     fn visit_program(&mut self, it: &Program<'a>) {
-        self.end_statements(&it.body);
+        self.end_statements(&it.directives, &it.body);
         walk::walk_program(self, it);
     }
 
+    // A function's body (a method's, an arrow's, a constructor's too) is no
+    // block statement in oxc.
+    fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+        self.end_statements(&it.directives, &it.statements);
+        walk::walk_function_body(self, it);
+    }
+
     fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
-        self.end_statements(&it.body);
+        self.end_statements(&[], &it.body);
         walk::walk_block_statement(self, it);
     }
 
     fn visit_static_block(&mut self, it: &StaticBlock<'a>) {
-        self.end_statements(&it.body);
+        self.end_statements(&[], &it.body);
         walk::walk_static_block(self, it);
     }
 
     fn visit_switch_case(&mut self, it: &SwitchCase<'a>) {
-        self.end_statements(&it.consequent);
+        self.end_statements(&[], &it.consequent);
         walk::walk_switch_case(self, it);
     }
 
@@ -680,6 +692,49 @@ mod tests {
             o.contains("console.log((0, __vite_ssr_import_0__.a))"),
             "a read stays wrapped: {o}"
         );
+    }
+
+    // Vite's walker sees a function body as a block: its statements end in `;`
+    // too, and so do the directives ahead of a body's statements (oxc keeps
+    // them apart), since `'use client'` on a line of its own would call the
+    // rewritten line after it.
+    #[test]
+    fn statements_of_a_function_body_and_directives_end_in_a_semicolon() {
+        let o = t("'use client'\n'use strict'\nimport { a } from './a'\na()\nexport function f() {\n  'use strict'\n  const x = 1\n  a()\n}\nconst g = () => {\n  let y = 2\n  a.b()\n}\nclass K { m() { const z = 3\n a() } }\na()");
+        assert!(
+            o.contains("'use client';\n'use strict';\n\n(0, __vite_ssr_import_0__.a)();\n"),
+            "{o}"
+        );
+        assert!(
+            o.contains("{\n  'use strict';\n  const x = 1;\n  (0, __vite_ssr_import_0__.a)()\n}"),
+            "{o}"
+        );
+        assert!(
+            o.contains("{\n  let y = 2;\n  (0, __vite_ssr_import_0__.a).b()\n};"),
+            "an arrow's body too, and the `const` it is the initializer of: {o}"
+        );
+        assert!(
+            o.contains("{ const z = 3;\n (0, __vite_ssr_import_0__.a)() }"),
+            "a method's body too: {o}"
+        );
+        assert_eq!(o.matches('\n').count(), 15, "lines kept: {o}");
+        // A directive that ends in `;` keeps the one it has; a body's last
+        // node, directive or not, is left alone.
+        let o = t("'use strict';\nimport { a } from './a'\nfunction f() { 'use strict' }\nexport const n = a");
+        assert!(o.contains("'use strict';\n\nfunction f() { 'use strict' }\n"), "{o}");
+        assert!(!o.contains(";;"), "{o}");
+    }
+
+    // A member name is a JS identifier name, else the bracket form, as Vite
+    // writes it: Rust's alphabetic classes take `Ⓐ` and `²`, and `.Ⓐ` is a
+    // syntax error for the whole module.
+    #[test]
+    fn a_non_identifier_import_name_takes_the_bracket_form() {
+        let o = t("import { 'Ⓐ' as c, 'a²' as s, 'a-b' as d, ünïcode } from './a';\nconsole.log(c, s, d, ünïcode)");
+        assert!(o.contains("__vite_ssr_import_0__[\"Ⓐ\"]"), "{o}");
+        assert!(o.contains("__vite_ssr_import_0__[\"a²\"]"), "{o}");
+        assert!(o.contains("__vite_ssr_import_0__[\"a-b\"]"), "{o}");
+        assert!(o.contains("__vite_ssr_import_0__.ünïcode)"), "{o}");
     }
 
     // A lexer error ends oxc's parse with a program cut off at the error and no

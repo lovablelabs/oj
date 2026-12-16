@@ -54,6 +54,32 @@ fn transform(src: &str) -> String {
     oj_compiler::ssr::ssr_transform(src, Path::new("m.js"))
 }
 
+/// Runs `./main.js`'s `run()` over the rewritten modules in the harness and
+/// returns what it resolved to; panics with the harness's stderr and the
+/// modules when the run failed.
+fn run_in_harness(modules: &[(&str, &str)]) -> serde_json::Value {
+    let codes = serde_json::json!(modules);
+    let mut codes_file = tempfile::NamedTempFile::new().unwrap();
+    codes_file.write_all(codes.to_string().as_bytes()).unwrap();
+    let mut harness = tempfile::Builder::new().suffix(".cjs").tempfile().unwrap();
+    harness.write_all(HARNESS.as_bytes()).unwrap();
+    let out = Command::new("node")
+        .arg(harness.path())
+        .arg(codes_file.path())
+        .output()
+        .expect("run node harness");
+    assert!(
+        out.status.success(),
+        "harness failed: {}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        modules
+            .iter()
+            .map(|(id, code)| format!("--- {id} ---\n{code}\n"))
+            .collect::<String>()
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
 #[test]
 fn ssr_output_executes_with_live_bindings_and_reexports() {
     if !node_available() {
@@ -208,6 +234,26 @@ fn ssr_output_serves_a_function_export_inside_an_import_cycle() {
     let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["result"], "ok");
     assert_eq!(result["seen"], "ok");
+}
+
+// A function body is no block statement in oxc, and a directive no statement:
+// without the `;` Vite's walker gives them, `const x = 1` ahead of a rewritten
+// `(0, ns.a)()` reads as `1(...)` when the function runs, and `'use client'`
+// on its own line calls the line after it as the module evaluates.
+#[test]
+fn ssr_output_of_semicolon_less_function_bodies_and_directives_executes() {
+    if !node_available() {
+        eprintln!("SKIP ssr_exec: node not available");
+        return;
+    }
+    let dep = transform("export const a = () => 1\nexport const o = { b: () => 2 }");
+    let main = transform(
+        "'use client'\nimport { a, o } from './dep.js'\na()\nexport function f() {\n  'use strict'\n  const x = 1\n  a()\n  return x\n}\nconst g = () => {\n  let y = 2\n  o.b()\n  return y\n}\nclass K {\n  m() {\n    const z = 3\n    a()\n    return z\n  }\n}\nexport async function run() {\n  return { f: f(), g: g(), m: new K().m() }\n}",
+    );
+    let result = run_in_harness(&[("./dep.js", &dep), ("./main.js", &main)]);
+    assert_eq!(result["f"], 1);
+    assert_eq!(result["g"], 2);
+    assert_eq!(result["m"], 3);
 }
 
 #[test]

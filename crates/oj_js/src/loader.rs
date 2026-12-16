@@ -295,6 +295,7 @@ impl ModuleLoader for EngineModuleLoader {
                         .await
                         .map_err(JsErrorBox::from_err)?;
                     let loaded = with_dropped_cjs_names(loaded);
+                    let loaded = with_source_patches(loaded);
                     let module_type =
                         module_type_from_media_and_requested_type(loaded.media_type, &requested);
                     // ESM code cache: keyed by the FOUND specifier — that is the
@@ -468,6 +469,22 @@ fn with_dropped_cjs_names(
         loaded.source = LoadedModuleSource::String(
             crate::cjs_names::with_names(wrapper.as_ref(), &names).into(),
         );
+    }
+    loaded
+}
+
+/// A module of a package oj patches one expression of ([`crate::source_patches`]).
+fn with_source_patches(
+    mut loaded: deno_resolver::loader::LoadedModule<'_>,
+) -> deno_resolver::loader::LoadedModule<'_> {
+    let text: Cow<'_, str> = match &loaded.source {
+        LoadedModuleSource::String(text) => Cow::Borrowed(text.as_ref()),
+        LoadedModuleSource::ArcStr(text) => Cow::Borrowed(text.as_ref()),
+        LoadedModuleSource::ArcBytes(bytes) => String::from_utf8_lossy(bytes),
+        LoadedModuleSource::Bytes(bytes) => String::from_utf8_lossy(bytes),
+    };
+    if let Some(patched) = crate::source_patches::patched(&loaded.specifier, &text) {
+        loaded.source = LoadedModuleSource::String(patched.into());
     }
     loaded
 }

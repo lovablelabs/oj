@@ -23,6 +23,7 @@ mod isolate;
 mod loader;
 mod package_json_memo;
 mod scheduler;
+mod source_patches;
 mod stand_ins;
 mod watchdog;
 mod worker;

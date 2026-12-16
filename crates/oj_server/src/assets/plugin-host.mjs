@@ -4009,8 +4009,8 @@ async function buildEnvironments(server) {
   // runner defines from the Vite release that exports `ssrExportNameKey`
   // (the runner workerd evaluates with is the Cloudflare plugin's copy of a
   // runner at least as new as the app's); an app on an older runner keeps
-  // Vite's transform, and so does an environment whose config turned the
-  // runner transform off.
+  // Vite's transform, and so does an environment whose config set the
+  // runner transform itself, either way.
   const runnerModule = await loadAppModuleRunner();
   const nativeRunnerTransform = runnerModule?.ssrExportNameKey === "__vite_ssr_exportName__";
   for (const [name, envOpts] of Object.entries(rc.environments || {})) {
@@ -4019,7 +4019,7 @@ async function buildEnvironments(server) {
     if (consumer === "client") continue;
     if (!envOpts.dev || typeof envOpts.dev !== "object") envOpts.dev = {};
     if (!userSetPreTransformRequests(name)) envOpts.dev.preTransformRequests = true;
-    if (nativeRunnerTransform && envOpts.dev.moduleRunnerTransform !== false) {
+    if (nativeRunnerTransform && !userSetModuleRunnerTransform(name)) {
       envOpts.dev.moduleRunnerTransform = false;
       nativeRunnerEnvironments.add(name);
     }
@@ -4057,6 +4057,52 @@ async function buildEnvironments(server) {
   return environments;
 }
 
+// Vite's module runner, as @cloudflare/vite-plugin hands its bundled copy to
+// workerd (oj's loader routes the plugin's read of it through this hook,
+// oj_js source_patches): the runner asks the server about every module it
+// already holds each time another module imports it (`fetchModule` with
+// `cached: true`, answered `{ cache: true }`), one round trip through
+// Miniflare's loopback per import edge, and on a large app's first render
+// those are most of the round trips (about 12,000 of 17,000 for 5,000
+// modules). Invalidation reaches the runner by push (an `update`,
+// `full-reload` or `prune` payload over its HMR channel), so a module
+// fetched since the last such payload is as the server has it: the patched
+// runner keeps a generation that those payloads advance, stamps each module
+// with the generation it was fetched in, and asks again only for a module
+// from an earlier one. A runner whose text moved from the three places this
+// edits is handed over as it is, revalidating as Vite's does.
+const RUNNER_PATCHES = [
+  [
+    "\t\tlet isCached = !!(typeof cachedModule == \"object\" && cachedModule.meta), fetchedModule = url.startsWith(\"data:\") || this.isBuiltin?.(url) ? {",
+    "\t\tif (typeof cachedModule == \"object\" && cachedModule.meta && cachedModule.__ojGeneration === this.__ojGeneration) return cachedModule;\n" +
+      "\t\tlet isCached = !!(typeof cachedModule == \"object\" && cachedModule.meta), fetchedModule = url.startsWith(\"data:\") || this.isBuiltin?.(url) ? {",
+  ],
+  [
+    "fetchedModule.url = moduleUrl, fetchedModule.id = moduleId, module.meta = fetchedModule, module;",
+    "fetchedModule.url = moduleUrl, fetchedModule.id = moduleId, module.__ojGeneration = this.__ojGeneration, module.meta = fetchedModule, module;",
+  ],
+  [
+    "\treturn createHMRHandler(async (payload) => {",
+    "\treturn createHMRHandler(async (payload) => {\n" +
+      "\t\tif (payload.type === \"update\" || payload.type === \"full-reload\" || payload.type === \"prune\") runner.__ojGeneration = (runner.__ojGeneration ?? 0) + 1;",
+  ],
+];
+function patchModuleRunner(bytes) {
+  const text = typeof bytes === "string" ? bytes : Buffer.from(bytes).toString("utf8");
+  let out = text;
+  for (const [from, to] of RUNNER_PATCHES) {
+    const at = out.indexOf(from);
+    if (at < 0 || out.indexOf(from, at + from.length) >= 0) {
+      hostPhase("runner revalidation: as Vite's (the runner's text moved)");
+      return bytes;
+    }
+    out = out.slice(0, at) + to + out.slice(at + from.length);
+  }
+  hostPhase("runner revalidation: off until a hot update");
+  return out;
+}
+globalThis.__ojRunnerModule = patchModuleRunner;
+
 // The server environments whose module runner transform is oj's rewrite.
 const nativeRunnerEnvironments = new Set();
 // One rewrite per transform result: Vite's transformRequest dedups a module's
@@ -4071,7 +4117,16 @@ const nativeRunnerRewrites = new WeakMap();
 // every line where it was, so the pipeline's sourcemap stays the module's,
 // with no combine (Vite's ssrTransform generates a map and merges it).
 function installNativeRunnerTransform(env) {
-  if (!env || typeof env.transformRequest !== "function") return;
+  if (!env || typeof env.transformRequest !== "function") {
+    // buildEnvironments turned Vite's transform off for this environment on
+    // its options object, the one `env.config.dev` reads: back on, since
+    // nothing here rewrites what this environment serves.
+    if (env?.config?.dev) env.config.dev.moduleRunnerTransform = true;
+    process.stderr.write(
+      `${OJ} plugin host: ${env?.name ?? "an environment"} has no transformRequest; Vite's module runner transform kept\n`,
+    );
+    return;
+  }
   const transformRequest = env.transformRequest.bind(env);
   const rewritten = (url, result) => {
     let rewrite = nativeRunnerRewrites.get(result);
@@ -4606,6 +4661,18 @@ function pluginHookUtils(plugins) {
 
 function hostPhase(label) {
   if (initial.bootPhases) process.stderr.write(`[oj-phase] ${Date.now()} ${label}\n`);
+}
+
+// Whether the user's config sets `dev.moduleRunnerTransform` for the
+// environment, or for every environment at the top level: a value set either
+// way is kept.
+function userSetModuleRunnerTransform(name) {
+  for (const cfg of [userViteConfig, initial.config]) {
+    if (!cfg) continue;
+    if (cfg.environments?.[name]?.dev?.moduleRunnerTransform !== undefined) return true;
+    if (cfg.dev?.moduleRunnerTransform !== undefined) return true;
+  }
+  return false;
 }
 
 function userSetPreTransformRequests(name) {
