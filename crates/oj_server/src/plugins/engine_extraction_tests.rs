@@ -765,6 +765,58 @@ export default { define: { __PATH__: JSON.stringify(picked.PATH ?? "") } };"#);
     assert!(serves(root, config, &env_with(&[("OLDPWD", "/elsewhere")])));
 }
 
+// A walk's read of a var a config may mean stays a read by name beside a
+// copy: before the copy (the listing closes without becoming one and hands
+// its reads over), after it (past the first skipped key a walk is no
+// sweep), and right after a listing with no reads at all (`Object.keys`,
+// then `process.env._`: the last key's descriptor was the listing's).
+#[test]
+fn a_walk_s_read_of_a_var_the_config_may_mean_keys_the_entry_beside_a_copy() {
+    let _g = lock();
+    let config = "vite.config.mjs";
+    let before = app(r#"let root = "";
+for (const k in process.env) if (k === "PWD") root = process.env[k];
+const all = { ...process.env };
+export default { define: { __R__: JSON.stringify(root), __N__: String(Object.keys(all).length) } };"#);
+    let after = app(r#"const all = { ...process.env };
+let root = "";
+for (const k in process.env) if (k === "PWD") root = process.env[k];
+export default { define: { __R__: JSON.stringify(root), __N__: String(Object.keys(all).length) } };"#);
+    for (dir, what) in [(&before, "before the copy"), (&after, "after the copy")] {
+        let root = dir.path();
+        extract_vite_values_with(root, None, "serve", "development", true).unwrap();
+        let json = cached_output(root, config);
+        assert_eq!(json["__envEnumerated"], true, "{what}: {json}");
+        assert_eq!(
+            json["__envReads"],
+            serde_json::json!(["PWD"]),
+            "{what}: {json}"
+        );
+        assert!(serves(root, config, &env_with(&[])), "{what}");
+        assert!(
+            !serves(root, config, &env_with(&[("PWD", "/elsewhere")])),
+            "{what}: the directory the walk read"
+        );
+        assert!(
+            serves(root, config, &env_with(&[("_", "/usr/bin/bun")])),
+            "{what}"
+        );
+    }
+
+    let listed = app(r#"const n = Object.keys(process.env).length;
+const launcher = process.env._ ?? "";
+export default { define: { __L__: JSON.stringify(launcher), __N__: String(n) } };"#);
+    let root = listed.path();
+    extract_vite_values_with(root, None, "serve", "development", true).unwrap();
+    let json = cached_output(root, config);
+    assert_eq!(json["__envEnumerated"], false, "{json}");
+    assert_eq!(json["__envReads"], serde_json::json!(["_"]), "{json}");
+    assert!(
+        !serves(root, config, &env_with(&[("_", "/usr/bin/bun")])),
+        "the launcher the config read"
+    );
+}
+
 // Vite's `loadEnv` spreads `process.env` whatever the prefix, then walks it
 // again for the prefixed keys, so a config that calls it reads every value:
 // a copy, like a spread of its own; what it reads by name beside the call
@@ -815,13 +867,15 @@ export function loadEnv(mode, envDir, prefixes = "VITE_") {
         config,
         &env_with(&[("OJ_EXTRACT_TEST_API_URL", "https://b")])
     ));
-    assert!(
-        !serves(
+    // Keyed on presence: a login appearing misses, another login's value hits.
+    assert_eq!(
+        serves(
             root,
             config,
             &env_with(&[("SSH_CONNECTION", "10.0.0.2 4 10.0.0.1 22")])
         ),
-        "the login the config read"
+        std::env::var_os("SSH_CONNECTION").is_some(),
+        "the login the config tested"
     );
     assert!(serves(
         root,

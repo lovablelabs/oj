@@ -237,19 +237,30 @@ let observedEnvListed = false;
 // name that add up to a copy: enumerated, with `PWD` and `_` keyed too (a
 // miss per directory, never a stale hit). A write inside a for-in body
 // breaks the walk's order and turns the rest into reads by name likewise.
+// A walk's reads belong to its listing: when the next listing starts, or at
+// the end, a listing that did not become a copy hands its reads over to
+// the reads by name, so a `for (k in env) if (k === "PWD")` before a
+// `loadEnv` still keys `PWD`. A read counts as the walk's only while the
+// walk has been a pure sweep so far (every key read right after its
+// descriptor): after `Object.keys`, or past the first key a filtering
+// for-in skipped, a read is by name, the one of the listing's last key too.
 let observedEnvEnumerated = false;
 // Config code listed the env and then, in a sweep or by name, read every
 // name it listed: a copy. Set once, kept: a later listing that sees a key
-// the toolchain wrote since does not unmake it.
+// the toolchain wrote since does not unmake it. `listingCopied` is the same
+// for the current listing alone.
 let observedEnvCopied = false;
+let listingCopied = false;
 // The names the last listing by config code returned, and whether the last
 // listing (by anyone) was config code's: a toolchain sweep is not a copy.
 let listingByConfig = null;
 let listingIsConfigs = false;
-// The keys a config-code walk read so far, and the key whose in-order
-// descriptor was just asked (its value read next is the walk's).
+// The keys the current config-code listing's walk read so far, the key whose
+// in-order descriptor was just asked (its value read next is the walk's),
+// and whether the walk has read every key right after its descriptor so far.
 const sweptKeys = new Set();
 let sweepKey = null;
+let walkSweeping = true;
 // The keys the last listing returned: V8 asks the descriptor of each, in this
 // order, for its enumerable bit (Object.keys, for-in, a spread), which is the
 // listing's own step, not a read of the value; a descriptor asked out of that
@@ -308,12 +319,23 @@ function readByConfigCode() {
   });
 }
 
+/** A listing that did not become a copy hands its walk's reads to the reads by name. */
+function closeListing() {
+  if (!listingCopied) for (const k of sweptKeys) observedEnvReads.add(k);
+  sweptKeys.clear();
+  listingCopied = false;
+  walkSweeping = true;
+}
+
 function recordingEnv(env) {
   // Whether the last listing by config code is read through by now.
   const noteCopy = () => {
-    if (observedEnvCopied || listingByConfig === null) return;
+    if (listingCopied || listingByConfig === null) return;
     if (sweptKeys.size + observedEnvReads.size < listingByConfig.length) return;
-    if (listingByConfig.every((k) => sweptKeys.has(k) || observedEnvReads.has(k))) observedEnvCopied = true;
+    if (listingByConfig.every((k) => sweptKeys.has(k) || observedEnvReads.has(k))) {
+      listingCopied = true;
+      observedEnvCopied = true;
+    }
   };
   const note = (key) => {
     if (!capturing || typeof key !== "string" || observedEnvReads.has(key)) return;
@@ -328,7 +350,7 @@ function recordingEnv(env) {
   };
   return new Proxy(env, {
     get(target, key, receiver) {
-      if (sweepKey !== null && sweepKey === key && listingIsConfigs) {
+      if (sweepKey !== null && sweepKey === key && listingIsConfigs && walkSweeping) {
         // The walk's own read of the key whose descriptor it just asked. (A
         // toolchain walk's goes to `note`, which asks whose frame it is.)
         if (capturing && typeof key === "string") {
@@ -349,6 +371,8 @@ function recordingEnv(env) {
     getOwnPropertyDescriptor(target, key) {
       if (listedKeys && listedKeys[listedAt] === key) {
         if (++listedAt === listedKeys.length) listedKeys = null;
+        // The key before went unread: the walk is no sweep.
+        if (sweepKey !== null) walkSweeping = false;
         sweepKey = key;
       } else {
         listedKeys = null;
@@ -359,6 +383,7 @@ function recordingEnv(env) {
     },
     ownKeys(target) {
       const keys = Reflect.ownKeys(target);
+      closeListing();
       listedKeys = keys.length ? keys : null;
       listedAt = 0;
       sweepKey = null;
@@ -371,11 +396,6 @@ function recordingEnv(env) {
       return keys;
     },
   });
-}
-
-/** The env read by name: a walk's reads too, unless the walks added up to a copy. */
-function envReadsByName() {
-  return observedEnvCopied ? [...observedEnvReads] : [...new Set([...observedEnvReads, ...sweptKeys])];
 }
 
 // Vite's defaultNodeEnv follows the COMMAND, never the mode (node.js
@@ -2480,10 +2500,12 @@ async function extractValues(input) {
   observedEnvListed = false;
   observedEnvEnumerated = false;
   observedEnvCopied = false;
+  listingCopied = false;
   listingByConfig = null;
   listingIsConfigs = false;
   sweptKeys.clear();
   sweepKey = null;
+  walkSweeping = true;
   listedKeys = null;
   isolateProcessForExtraction();
   defaultNodeEnv = command === "build" ? "production" : "development";
@@ -2594,6 +2616,7 @@ async function extractValues(input) {
         typeof c.mode === "string" ? c.mode : mode,
         c.envDir === false || c.envFile === false ? false : typeof c.envDir === "string" ? c.envDir : null,
       );
+      closeListing();
       return {
         __ok: true,
         // Config imports plus the config-shaped files (.json/.jsonc/.toml,
@@ -2606,7 +2629,7 @@ async function extractValues(input) {
         // The env the evaluation read by name (see recordingEnv; a copy's
         // sweep is __envEnumerated instead): the Rust cache stamps these
         // values, so another value is a miss as Vite re-reads them.
-        __envReads: envReadsByName().sort(),
+        __envReads: [...observedEnvReads].sort(),
         __envProbed: [...observedEnvProbed].sort(),
         __envListed: observedEnvListed,
         __envEnumerated: observedEnvEnumerated || observedEnvCopied,

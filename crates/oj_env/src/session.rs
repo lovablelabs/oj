@@ -72,12 +72,17 @@ const SESSION_PREFIXES: &[&str] = &[
 
 /// The session vars a config can mean to read: `process.env.PWD ??
 /// process.cwd()` for a root or an output dir (the extractor pins `cwd`, not
-/// `PWD`), the shell's last argv, and whether the shell is an SSH login
-/// (`open: !process.env.SSH_CONNECTION`). Read by name or probed they key the
+/// `PWD`), and the shell's last argv. Read by name or probed they key the
 /// entry, beside a copy of the env or not; the copy itself (a child
 /// inherited it, a spread, `loadEnv`) leaves them out with the rest.
-const SESSION_VARS_A_CONFIG_MAY_MEAN: &[&str] =
-    &["PWD", "_", "SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"];
+const SESSION_VARS_A_CONFIG_MAY_MEAN: &[&str] = &["PWD", "_"];
+
+/// The session vars a config can mean to test, never to use: whether the
+/// shell is an SSH login (`open: !process.env.SSH_CONNECTION`). Their values
+/// change with every login (the client's port, the pty), and a library reads
+/// them at module scope (`is-in-ssh`, under `open`), so a read by name keys
+/// the entry on their presence, as a probe does, not their value.
+const SESSION_VARS_A_CONFIG_MAY_TEST: &[&str] = &["SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"];
 
 /// Whether `k` is a session var an env a child inherited whole, or a listing
 /// of the env's names, leaves out of a cached config evaluation's key.
@@ -89,7 +94,14 @@ pub fn session_var(k: &str) -> bool {
 /// the libraries a config loads read these on their own, and the config's
 /// output does not depend on them, apart from colour in what it printed.
 pub fn session_var_read(k: &str) -> bool {
-    session_var(k) && !SESSION_VARS_A_CONFIG_MAY_MEAN.contains(&k)
+    session_var(k)
+        && !SESSION_VARS_A_CONFIG_MAY_MEAN.contains(&k)
+        && !SESSION_VARS_A_CONFIG_MAY_TEST.contains(&k)
+}
+
+/// Whether a read by name of `k` keys the entry on its presence alone.
+pub fn session_var_tested(k: &str) -> bool {
+    SESSION_VARS_A_CONFIG_MAY_TEST.contains(&k)
 }
 
 #[cfg(test)]
@@ -129,6 +141,12 @@ mod tests {
     fn a_read_of_a_var_a_config_may_mean_counts_and_an_inherited_copy_of_it_does_not() {
         for k in ["PWD", "_", "SSH_CONNECTION"] {
             assert!(session_var(k) && !session_var_read(k), "{k}");
+        }
+        for k in ["SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"] {
+            assert!(session_var_tested(k), "{k}");
+        }
+        for k in ["PWD", "_", "SSH_AUTH_SOCK", "HOME"] {
+            assert!(!session_var_tested(k), "{k}");
         }
         for k in [
             "OLDPWD",

@@ -28,7 +28,7 @@ pub struct CachedExtract {
 pub struct EnvReads {
     /// Every var the config or a plugin read by name (`process.env.X`),
     /// present then or not. A copy's sweep (a spread) is `enumerated`, not
-    /// a read of each.
+    /// a read of each; a walk that stopped short of a copy is.
     pub names: Vec<String>,
     /// The resolved `envPrefix`: Vite's loadEnv takes every process var that
     /// starts with one into `config.env`.
@@ -45,7 +45,7 @@ pub struct EnvReads {
     pub enumerated: bool,
 }
 
-use oj_env::{session_var, session_var_read};
+use oj_env::{session_var, session_var_read, session_var_tested};
 
 impl EnvReads {
     /// The values of what the evaluation read, in `env`.
@@ -59,6 +59,10 @@ impl EnvReads {
             hasher.update(b"\0n");
             hasher.update(name.as_bytes());
             match env.var(name) {
+                // An SSH login's vars are tested, not used: present or not.
+                Some(_) if session_var_tested(name) => {
+                    hasher.update(&[1]);
+                }
                 Some(v) => {
                     hasher.update(&[1]);
                     hasher.update(v.as_bytes());
@@ -66,7 +70,7 @@ impl EnvReads {
                 None => {
                     hasher.update(&[0]);
                 }
-            }
+            };
         }
         for name in self.probed.iter().filter(|n| !session_var_read(n)) {
             hasher.update(b"\0p");
@@ -621,8 +625,8 @@ mod tests {
     // launched oj, not what the config resolves to, so on a config that never
     // copied the env another shell, pane, terminal or agent session hits the
     // entry. A var the config read that is not session bookkeeping still keys
-    // it, and so do the ones a config can mean to read (`PWD`, `_`, an SSH
-    // login's `SSH_CONNECTION`), the bare agent detectors (`CLAUDECODE`),
+    // it, and so do the ones a config can mean to read (`PWD`, `_`; an SSH
+    // login's `SSH_CONNECTION` by presence), the bare agent detectors (`CLAUDECODE`),
     // which are not under the agent prefix and which a config or plugin
     // branches on by hand (Vite's own detection reads from a toolchain frame,
     // never recorded), and `TERM_PROGRAM`, which that detection reads.
@@ -662,7 +666,6 @@ mod tests {
         for name in [
             "OJ_TEST_EXTRACT_API_URL",
             "PWD",
-            "SSH_CONNECTION",
             "CLAUDECODE",
             "TERM_PROGRAM",
         ] {
@@ -689,7 +692,7 @@ mod tests {
     #[test]
     fn a_var_read_by_name_beside_a_copied_env_keys_the_entry() {
         let reads = EnvReads {
-            names: vec!["PWD".into(), "SSH_CONNECTION".into(), "TERM".into()],
+            names: vec!["PWD".into(), "TERM".into()],
             enumerated: true,
             ..Default::default()
         };
@@ -697,8 +700,32 @@ mod tests {
         let hit = |env: &oj_env::Env| store.lookup_in(env, &config, "serve", "development");
         assert!(hit(&env_with(&[])).is_some());
         assert!(hit(&env_with(&[("PWD", "/elsewhere")])).is_none());
-        assert!(hit(&env_with(&[("SSH_CONNECTION", "10.0.0.2 4 10.0.0.1 22")])).is_none());
         assert!(hit(&env_with(&[("TERM", "dumb"), ("_", "/usr/bin/bun")])).is_some());
+    }
+
+    // An SSH login's vars are tested (`open: !process.env.SSH_CONNECTION`),
+    // and a library reads them at module scope (`is-in-ssh`): a read by name
+    // keys the entry on their presence, as a probe does, not on a value that
+    // changes with every login.
+    #[test]
+    fn an_ssh_login_s_var_read_by_name_keys_on_its_presence() {
+        let reads = EnvReads {
+            names: vec!["SSH_CONNECTION".into()],
+            ..Default::default()
+        };
+        let login = |v: &str| reads.digest(&env_with(&[("SSH_CONNECTION", v)]));
+        assert_eq!(
+            login("10.0.0.2 4 10.0.0.1 22"),
+            login("10.0.0.9 5 10.0.0.1 22"),
+            "another login"
+        );
+        // The process may itself be an SSH login: then its absence is not on hand.
+        if std::env::var_os("SSH_CONNECTION").is_none() {
+            assert_ne!(
+                reads.digest(&env_with(&[])),
+                login("10.0.0.2 4 10.0.0.1 22")
+            );
+        }
     }
 
     // Vite's loadEnv takes every var under `envPrefix` into `config.env`.
