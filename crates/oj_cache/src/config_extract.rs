@@ -26,8 +26,9 @@ pub struct CachedExtract {
 /// input like any file the config imported.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EnvReads {
-    /// Every var the config or a plugin read (`process.env.X`, `"X" in
-    /// process.env`), present then or not.
+    /// Every var the config or a plugin read by name (`process.env.X`),
+    /// present then or not. A copy's sweep (a spread) is `enumerated`, not
+    /// a read of each.
     pub names: Vec<String>,
     /// The resolved `envPrefix`: Vite's loadEnv takes every process var that
     /// starts with one into `config.env`.
@@ -50,11 +51,11 @@ impl EnvReads {
     /// The values of what the evaluation read, in `env`.
     fn digest(&self, env: &oj_env::Env) -> String {
         let mut hasher = blake3::Hasher::new();
-        // A library the config loads reads a session var by name on its own;
-        // a copy of the env (a child inherited it, a spread) took every
-        // session var with it, the ones a config may mean to read included.
-        let dropped = |n: &str| session_var_read(n) || (self.enumerated && session_var(n));
-        for name in self.names.iter().filter(|n| !dropped(n)) {
+        // A library the config loads reads a session var by name on its own.
+        // A copy of the env (a child inherited it, a spread) is `enumerated`,
+        // not a read by name of each var: `names` holds what code read by
+        // name, so `PWD` beside a copy keys the entry as it does alone.
+        for name in self.names.iter().filter(|n| !session_var_read(n)) {
             hasher.update(b"\0n");
             hasher.update(name.as_bytes());
             match env.var(name) {
@@ -680,6 +681,24 @@ mod tests {
         ]))
         .is_some());
         assert!(hit(&env_with(&[("OJ_TEST_EXTRACT_API_URL", "https://b")])).is_none());
+    }
+
+    // A read by name beside a copy of the env (`process.env.PWD` next to a
+    // spread or `loadEnv`) keys the entry as it does alone; a library's
+    // `TERM` does not, and the copy's own sweep is not a read by name.
+    #[test]
+    fn a_var_read_by_name_beside_a_copied_env_keys_the_entry() {
+        let reads = EnvReads {
+            names: vec!["PWD".into(), "SSH_CONNECTION".into(), "TERM".into()],
+            enumerated: true,
+            ..Default::default()
+        };
+        let (store, config) = stored_with("env-copy-read", reads);
+        let hit = |env: &oj_env::Env| store.lookup_in(env, &config, "serve", "development");
+        assert!(hit(&env_with(&[])).is_some());
+        assert!(hit(&env_with(&[("PWD", "/elsewhere")])).is_none());
+        assert!(hit(&env_with(&[("SSH_CONNECTION", "10.0.0.2 4 10.0.0.1 22")])).is_none());
+        assert!(hit(&env_with(&[("TERM", "dumb"), ("_", "/usr/bin/bun")])).is_some());
     }
 
     // Vite's loadEnv takes every var under `envPrefix` into `config.env`.

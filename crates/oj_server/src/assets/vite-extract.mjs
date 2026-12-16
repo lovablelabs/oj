@@ -219,15 +219,26 @@ const observedEnvProbed = new Set();
 // coming or going is a change, a value is not until something reads it.
 let observedEnvListed = false;
 // The evaluation took every value (a child inherited the env). A copy of
-// the env (`{ ...process.env }`, `Object.entries`, Vite's own `loadEnv`
-// called from the config, which spreads it) is the same thing read another
-// way: a listing by config code, then a read of every name it listed
-// (envCopied). Either way the key is the whole env, less the session
-// bookkeeping (oj_env::session), so the shell's `PWD` and `_` leave the key
-// that a read by name of either would keep.
+// the env (`{ ...process.env }`, `Object.entries`, `Object.assign`, a for-in
+// reading each key, Vite's own `loadEnv` called from the config, which
+// spreads it) is the same thing read another way: a listing by config code,
+// then a sweep that reads every name it listed (envCopied). Either way the
+// key is the whole env, less the session bookkeeping (oj_env::session), so
+// the shell's `PWD` and `_` leave the key. A sweep's reads are not reads by
+// name: V8 asks each key's descriptor and then its value, in listing order,
+// so the value read right after a key's in-order descriptor is the copy's
+// (sweptKeys), and `__envReads` keeps only what code read by name, before,
+// after or beside the copy (`process.env.PWD` next to `loadEnv`), which the
+// digest keys on whether the env was copied or not.
 let observedEnvEnumerated = false;
-// The names the last listing by config code returned.
+// The names the last listing by config code returned, and whether the last
+// listing (by anyone) was config code's: a toolchain sweep is not a copy.
 let listingByConfig = null;
+let listingIsConfigs = false;
+// The keys a config-code sweep read so far, and the key whose in-order
+// descriptor was just asked (its value read next is the sweep's).
+const sweptKeys = new Set();
+let sweepKey = null;
 // The keys the last listing returned: V8 asks the descriptor of each, in this
 // order, for its enumerable bit (Object.keys, for-in, a spread), which is the
 // listing's own step, not a read of the value; a descriptor asked out of that
@@ -297,18 +308,27 @@ function recordingEnv(env) {
   };
   return new Proxy(env, {
     get(target, key, receiver) {
-      note(key);
+      if (sweepKey !== null && sweepKey === key) {
+        // The copy's own read of the key whose descriptor it just asked.
+        if (capturing && listingIsConfigs && typeof key === "string") sweptKeys.add(key);
+      } else {
+        note(key);
+      }
+      sweepKey = null;
       return Reflect.get(target, key, receiver);
     },
     has(target, key) {
+      sweepKey = null;
       probe(key);
       return Reflect.has(target, key);
     },
     getOwnPropertyDescriptor(target, key) {
       if (listedKeys && listedKeys[listedAt] === key) {
         if (++listedAt === listedKeys.length) listedKeys = null;
+        sweepKey = key;
       } else {
         listedKeys = null;
+        sweepKey = null;
         note(key);
       }
       return Reflect.getOwnPropertyDescriptor(target, key);
@@ -317,7 +337,9 @@ function recordingEnv(env) {
       const keys = Reflect.ownKeys(target);
       listedKeys = keys.length ? keys : null;
       listedAt = 0;
-      if (capturing && readByConfigCode()) {
+      sweepKey = null;
+      listingIsConfigs = capturing && readByConfigCode();
+      if (listingIsConfigs) {
         observedEnvListed = true;
         listingByConfig = keys.filter((k) => typeof k === "string");
       }
@@ -326,9 +348,16 @@ function recordingEnv(env) {
   });
 }
 
-/** Whether config code listed the env and then read every name it listed: a copy. */
+/**
+ * Whether config code listed the env and then read every name it listed, in
+ * a sweep or by name: a copy. (`Object.keys(env).map((k) => env[k])` reads
+ * after the whole listing, by name: a copy too, keyed on each name's value.)
+ */
 function envCopied() {
-  return listingByConfig !== null && listingByConfig.every((k) => observedEnvReads.has(k));
+  return (
+    listingByConfig !== null &&
+    listingByConfig.every((k) => sweptKeys.has(k) || observedEnvReads.has(k))
+  );
 }
 
 // Vite's defaultNodeEnv follows the COMMAND, never the mode (node.js
@@ -2433,6 +2462,9 @@ async function extractValues(input) {
   observedEnvListed = false;
   observedEnvEnumerated = false;
   listingByConfig = null;
+  listingIsConfigs = false;
+  sweptKeys.clear();
+  sweepKey = null;
   listedKeys = null;
   isolateProcessForExtraction();
   defaultNodeEnv = command === "build" ? "production" : "development";
@@ -2552,8 +2584,9 @@ async function extractValues(input) {
         // The recorder overflowed: __deps is incomplete, so the caller must
         // not cache this extraction under it (absent when the stamp is whole).
         ...(observedReadsTruncated ? { __depsTruncated: true } : {}),
-        // The env the evaluation read (see recordingEnv): the Rust cache stamps
-        // these values, so another value is a miss as Vite re-reads them.
+        // The env the evaluation read by name (see recordingEnv; a copy's
+        // sweep is __envEnumerated instead): the Rust cache stamps these
+        // values, so another value is a miss as Vite re-reads them.
         __envReads: [...observedEnvReads].sort(),
         __envProbed: [...observedEnvProbed].sort(),
         __envListed: observedEnvListed,
