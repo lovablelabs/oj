@@ -2801,10 +2801,14 @@ impl Edits {
     /// from the old offsets.
     fn apply(mut self, code: &str) -> (String, EditMap) {
         // Overlapping edits: an inner one (inside a statement that goes
-        // whole) is dropped.
+        // whole) is dropped. An insertion where a replacement starts goes
+        // ahead of it (the head of a module whose first statement goes:
+        // behind it, the code from the replacement's end back to its start
+        // is no range), and insertions at one position apply in rank order.
         self.list.sort_by(|a, b| {
             a.start
                 .cmp(&b.start)
+                .then_with(|| (a.start < a.end).cmp(&(b.start < b.end)))
                 .then_with(|| b.end.cmp(&a.end))
                 .then_with(|| a.rank.cmp(&b.rank))
         });
@@ -3270,6 +3274,269 @@ export const Route = createFileRoute('/x')({
         );
         let comp = split(code, SplitNode::Component, false).unwrap();
         assert!(comp.contains("export { comp as component };"), "{comp}");
+    }
+
+    /// The import of a component used as a route option alone goes from
+    /// the route module, and the head (the lazy import, the importer) is
+    /// inserted where the module's statements start. An import on the
+    /// first line starts at 0, where the head goes too: the edit order put
+    /// the removal first, and `apply` sliced the code from the removal's
+    /// end back to 0 (`byte range starts at 57 but ends at 0`), a panic
+    /// that failed every request of the route. The head goes ahead of the
+    /// removed import, on its line. (An import declaring both components
+    /// loses them one specifier at a time, inside the statement, and the
+    /// dead-bindings pass takes the rest: those two shapes never collided.)
+    #[test]
+    fn a_removed_import_on_the_first_line_has_the_head_ahead_of_it() {
+        let rest = "import { createFileRoute } from '@tanstack/react-router'
+export const Route = createFileRoute('/x')({
+  component: Page,
+  errorComponent: RouteError,
+})
+";
+        for first in [
+            "import { RouteError } from './route-error'\nimport Page from './page'\n",
+            "import Page from './page'\nimport { RouteError } from './route-error'\n",
+            "import Page, { RouteError } from './page'\n",
+            "import { RouteError, Page } from './page'\n",
+        ] {
+            let code = format!("{first}{rest}");
+            for dev in [false, true] {
+                let out = reference(&code, dev).expect("the options split");
+                parses(&out);
+                assert!(!out.contains("./page"), "{out}");
+                assert!(!out.contains("./route-error"), "{out}");
+                if dev {
+                    assert!(out.contains("component: TSRSplitComponent,"), "{out}");
+                    assert!(
+                        out.contains("errorComponent: TSRSplitErrorComponent,"),
+                        "{out}"
+                    );
+                } else {
+                    assert!(
+                        out.contains(
+                            "component: lazyRouteComponent($$splitComponentImporter, 'component'),"
+                        ),
+                        "{out}"
+                    );
+                    assert!(
+                        out.contains(
+                            "errorComponent: lazyRouteComponent($$splitErrorComponentImporter, 'errorComponent'),"
+                        ),
+                        "{out}"
+                    );
+                }
+                let first_line = out.lines().next().unwrap();
+                assert!(
+                    first_line.starts_with("const $$splitErrorComponentImporter = () => import("),
+                    "the head takes the first line: {out}"
+                );
+                assert!(
+                    first_line
+                        .contains("import { lazyRouteComponent } from '@tanstack/react-router'"),
+                    "{out}"
+                );
+                if !dev {
+                    assert_eq!(out.lines().count(), code.lines().count(), "{out}");
+                }
+            }
+            let err = split(&code, SplitNode::ErrorComponent, false).unwrap();
+            parses(&err);
+            assert!(err.contains("{ RouteError } from '"), "{err}");
+            assert!(
+                err.contains("const SplitErrorComponent = RouteError;"),
+                "{err}"
+            );
+            assert!(
+                err.contains("export { SplitErrorComponent as errorComponent };"),
+                "{err}"
+            );
+            let comp = split(&code, SplitNode::Component, false).unwrap();
+            parses(&comp);
+            assert!(comp.contains(" from './page'"), "{comp}");
+            assert!(comp.contains("const SplitComponent = Page;"), "{comp}");
+            assert!(
+                comp.contains("export { SplitComponent as component };"),
+                "{comp}"
+            );
+        }
+    }
+
+    /// The head goes after the directive prologue and after a hashbang's
+    /// line: where the removed import starts right there (a terminated
+    /// directive and the import on one line, the line after a hashbang),
+    /// the same two edits meet, and the head goes ahead. A directive on a
+    /// line of its own meets nothing; the import's line stays blank.
+    #[test]
+    fn a_removed_import_right_after_a_directive_or_a_hashbang_has_the_head_ahead_of_it() {
+        let rest = "import { createFileRoute } from '@tanstack/react-router'
+export const Route = createFileRoute('/x')({ errorComponent: RouteError })
+";
+        let import = "import { RouteError } from './route-error'";
+        for (lead, head_prefix, head_line, import_line) in [
+            ("'use client';", "'use client';", 0, 0),
+            ("'use client'\n", "'use client';", 0, 1),
+            ("#!/usr/bin/env node\n", "", 1, 1),
+        ] {
+            let code = format!("{lead}{import}\n{rest}");
+            let out = reference(&code, false).unwrap();
+            parses(&out);
+            let lines: Vec<&str> = out.lines().collect();
+            assert_eq!(lines.len(), code.lines().count(), "{out}");
+            assert!(!out.contains("./route-error"), "{out}");
+            let expected = format!("{head_prefix}const $$splitErrorComponentImporter");
+            assert!(lines[head_line].starts_with(&expected), "{out}");
+            if head_line > 0 {
+                assert_eq!(lines[0], lead.trim_end_matches('\n'), "{out}");
+            }
+            if import_line > head_line {
+                assert_eq!(lines[import_line], "", "the import's line: {out}");
+            }
+        }
+    }
+
+    /// The route statement first in the file, its options reading a shared
+    /// binding: the split modules put the shared import at 0 and replace
+    /// the statement at 0 (the shared import ahead), and the reference
+    /// compile puts its head at 0 ahead of the statement's rewritten
+    /// options.
+    #[test]
+    fn a_route_statement_on_the_first_line_has_the_split_modules_head_ahead_of_it() {
+        let code = "export const Route = createFileRoute('/x')({
+  component: () => <div>{label}</div>,
+  errorComponent: () => <p>{label}</p>,
+})
+import { createFileRoute } from '@tanstack/react-router'
+const label = 'x'
+";
+        for node in [SplitNode::Component, SplitNode::ErrorComponent] {
+            let out = split(code, node, false).unwrap();
+            parses(&out);
+            assert!(
+                out.starts_with("import { label } from '"),
+                "the shared import takes the first line: {out}"
+            );
+            assert!(!out.contains("createFileRoute("), "{out}");
+            assert!(out.contains("{label}"), "{out}");
+        }
+        for dev in [false, true] {
+            let out = reference(code, dev).unwrap();
+            parses(&out);
+            assert!(
+                out.starts_with("const $$splitErrorComponentImporter = "),
+                "{out}"
+            );
+            assert!(
+                out.contains("export const Route = createFileRoute('/x')({"),
+                "{out}"
+            );
+        }
+    }
+
+    /// A stable component declared beside the route in one `export const`
+    /// (exported, so not split, and renamed by the dev client, which blanks
+    /// the statement's `export` and re-exports the names after it, as
+    /// Babel's `splitExportDeclaration` does), with an option that splits:
+    /// its refresh piece goes in ahead of the statement, at the blanked
+    /// keyword's start. The piece goes first, whatever the statement's line.
+    #[test]
+    fn the_refresh_piece_goes_ahead_of_a_route_statement_whose_export_is_blanked() {
+        let code = "import { createFileRoute } from '@tanstack/react-router'
+export const page = () => <div />, Route = createFileRoute('/x')({
+  component: page,
+  errorComponent: () => <p />,
+})
+";
+        let out = reference(code, true).unwrap();
+        parses(&out);
+        assert!(!out.contains("export const page"), "{out}");
+        assert!(out.contains("component: TSRComponent,"), "{out}");
+        assert!(
+            out.contains("errorComponent: TSRSplitErrorComponent,"),
+            "{out}"
+        );
+        assert!(
+            out.contains("export { TSRComponent as page, Route };"),
+            "{out}"
+        );
+        let statement = out
+            .find("const TSRComponent = () => <div />, Route = ")
+            .unwrap();
+        let piece = out.find("const TSRSplitErrorComponent = ").unwrap();
+        assert!(
+            piece < statement,
+            "the refresh piece ahead of the statement: {out}"
+        );
+    }
+
+    /// A shared binding declared by the module's first statement: the
+    /// split module imports it from the shared module, by a head inserted
+    /// at 0, and replaces the declaration, at 0 too. The import goes ahead.
+    #[test]
+    fn a_shared_declaration_on_the_first_line_has_the_split_modules_head_ahead_of_it() {
+        let code = "export const label = 'x'
+import { createFileRoute } from '@tanstack/react-router'
+export const Route = createFileRoute('/x')({
+  component: () => <div>{label}</div>,
+  errorComponent: () => <p>{label}</p>,
+})
+";
+        let shared = split_module(code, &shared_id("route.tsx"), client(false))
+            .unwrap()
+            .expect("label is shared");
+        parses(&shared);
+        assert!(shared.contains("const label = 'x'"), "{shared}");
+        assert!(shared.contains("export { label };"), "{shared}");
+        for node in [SplitNode::Component, SplitNode::ErrorComponent] {
+            let out = split(code, node, false).unwrap();
+            parses(&out);
+            let first = out.lines().next().unwrap();
+            assert!(
+                first.starts_with("import { label } from '"),
+                "the shared import takes the first line: {out}"
+            );
+            assert!(!out.contains("export const label"), "{out}");
+            assert!(out.contains("{label}"), "{out}");
+        }
+        // The reference: head at 0, the removed export at 0. Nothing left in
+        // it reads `label`, so the dead-bindings pass drops the shared import
+        // the head led with, and the importers lead.
+        let out = reference(code, false).unwrap();
+        parses(&out);
+        assert!(
+            out.starts_with("const $$splitErrorComponentImporter = "),
+            "{out}"
+        );
+        assert!(out.contains("export { label } from '"), "{out}");
+        assert!(!out.contains("export const label"), "{out}");
+    }
+
+    /// `Edits::apply` with an insertion at a replaced range's start: the
+    /// insertion lands ahead of the replacement, one at its end after it,
+    /// and the positions map past them.
+    #[test]
+    fn an_insertion_at_a_replaced_ranges_start_goes_ahead_of_it() {
+        let code = "aaa\nbbb\nccc\n";
+        let mut edits = Edits::default();
+        edits.blank(0, 4);
+        edits.insert(Insert { at: 0, prefix: "" }, "head;".to_string(), 0);
+        edits.insert(Insert { at: 4, prefix: "" }, "after;".to_string(), 1);
+        edits.replace(Span::new(4, 7), "BBB".to_string());
+        edits.insert(Insert { at: 4, prefix: "" }, "before;".to_string(), 0);
+        let (out, map) = edits.apply(code);
+        assert_eq!(out, "head;\nbefore;after;BBB\nccc\n");
+        assert_eq!(map.map(0), None, "inside the removed range");
+        assert_eq!(map.map(8).map(|at| &out[at as usize..]), Some("ccc\n"));
+        assert_eq!(map.map(12), Some(out.len() as u32));
+
+        // A removal at 0 alone, and insertions at 0 alone, as before.
+        let mut edits = Edits::default();
+        edits.blank(0, 4);
+        assert_eq!(edits.apply(code).0, "\nbbb\nccc\n");
+        let mut edits = Edits::default();
+        edits.insert(Insert { at: 0, prefix: "" }, "b;".to_string(), 1);
+        edits.insert(Insert { at: 0, prefix: "" }, "a;".to_string(), 0);
+        assert_eq!(edits.apply(code).0, "a;b;aaa\nbbb\nccc\n");
     }
 }
 
