@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.18] - 2026-12-16
+
 ### Fixed
 
 - The route splitter no longer panics on a route file whose first statement goes whole in a compile: an import on the first line of a component used as a route option alone (`import { RouteError } from './route-error'` first, then `errorComponent: RouteError`), which the reference compile removes, or an exported declaration on the first line that both split groups read, which the split modules replace by an import from the shared module. The compile inserts its head (the lazy import, the importers, the shared import) where the statements start, at 0 there as well, and the edit order put the removal ahead of the insertion, so applying them sliced the code from the removal's end back to 0 (`byte range starts at 57 but ends at 0`): the engine thread panicked, the module host dropped the load reply and every request of the route failed, and the build with it, until the import moved down a line or the option became an arrow function. An insertion where a replacement starts now goes ahead of it; the head takes the first line, as it does when the first statement stays.
