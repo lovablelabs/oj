@@ -721,7 +721,10 @@ mod tests {
         // A directive that ends in `;` keeps the one it has; a body's last
         // node, directive or not, is left alone.
         let o = t("'use strict';\nimport { a } from './a'\nfunction f() { 'use strict' }\nexport const n = a");
-        assert!(o.contains("'use strict';\n\nfunction f() { 'use strict' }\n"), "{o}");
+        assert!(
+            o.contains("'use strict';\n\nfunction f() { 'use strict' }\n"),
+            "{o}"
+        );
         assert!(!o.contains(";;"), "{o}");
     }
 

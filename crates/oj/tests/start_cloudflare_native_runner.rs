@@ -163,7 +163,10 @@ fn a_semicolon_less_js_module_renders_from_the_worker() {
             "<h1 className=\"fixture-heading\">about-page-marker</h1>\n      <p data-testid=\"semis\">{semiLess()}</p>",
             1,
         );
-    assert_ne!(edited, source, "the fixture's about.tsx changed shape; update this test");
+    assert_ne!(
+        edited, source,
+        "the fixture's about.tsx changed shape; update this test"
+    );
     std::fs::write(&about, edited).unwrap();
     let server = boot(&root);
 
