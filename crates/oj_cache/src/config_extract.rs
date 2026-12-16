@@ -80,14 +80,28 @@ const SHELL_SESSION_VARS: [&str; 26] = [
     "TERM_PROGRAM_VERSION",
 ];
 /// Families of the same kind, by prefix: an editor's per-window IPC handles,
-/// a coding agent's per-session ids and sockets, a terminal's session handles.
+/// a coding agent's per-session ids and sockets (`CLAUDE_CODE_SESSION_ID`),
+/// a terminal's session handles. The bare `CLAUDECODE` and `CLAUDE_CODE` are
+/// not under the prefix on purpose: tools detect an agent by them and change
+/// their behaviour, so they key the entry as any var does.
 const SHELL_SESSION_PREFIXES: [&str; 3] = ["VSCODE_", "CLAUDE_CODE_", "NEMO_SESSION"];
+/// The two whose value a config can mean to read: `process.env.PWD ?? process.cwd()`
+/// for a root or an output dir (the extractor pins `cwd`, not `PWD`), and the
+/// shell's last argv. Read by name they key the entry; a copied or listed env
+/// leaves them out with the rest.
+const SESSION_VARS_A_CONFIG_MAY_MEAN: [&str; 2] = ["PWD", "_"];
 
-/// Whether `k` is a session var the digest leaves out, read, probed, listed
-/// or enumerated: its value tells which shell or session launched oj, never
-/// what the config resolves to.
+/// Whether `k` is a session var a listed or copied env leaves out of the
+/// digest: its value tells which shell or session launched oj.
 fn session_var(k: &str) -> bool {
     SHELL_SESSION_VARS.contains(&k) || SHELL_SESSION_PREFIXES.iter().any(|p| k.starts_with(p))
+}
+
+/// Whether `k` is a session var a read by name (or a probe) leaves out too:
+/// the libraries a config loads read these on their own, and none of them
+/// tells the config anything about the app.
+fn session_var_read(k: &str) -> bool {
+    session_var(k) && !SESSION_VARS_A_CONFIG_MAY_MEAN.contains(&k)
 }
 
 impl EnvReads {
@@ -97,7 +111,11 @@ impl EnvReads {
         let mut hasher = blake3::Hasher::new();
         // Copying the env reads every var by name too, and a library the
         // config loads reads a session var by name on its own.
-        for name in self.names.iter().filter(|n| !session(n)) {
+        for name in self
+            .names
+            .iter()
+            .filter(|n| !(self.enumerated && session(n)) && !session_var_read(n))
+        {
             hasher.update(b"\0n");
             hasher.update(name.as_bytes());
             match env.var(name) {
@@ -110,7 +128,7 @@ impl EnvReads {
                 }
             }
         }
-        for name in self.probed.iter().filter(|n| !session(n)) {
+        for name in self.probed.iter().filter(|n| !session_var_read(n)) {
             hasher.update(b"\0p");
             hasher.update(name.as_bytes());
             hasher.update(&[env.var(name).is_some() as u8]);
@@ -659,42 +677,59 @@ mod tests {
     }
 
     // A library the config loads reads the shell's or the terminal's session
-    // vars by name (`OLDPWD`, `TERM`): they say which shell launched oj, not
-    // what the config resolves to, so another shell, pane, terminal or agent
-    // session hits the entry. A var the config read that is not session
-    // bookkeeping still keys it.
+    // vars by name (`TERM_PROGRAM` in ansi-escapes, `OLDPWD` on a large app):
+    // they say which shell launched oj, not what the config resolves to, so
+    // another shell, pane, terminal or agent session hits the entry. A var the
+    // config read that is not session bookkeeping still keys it, and so do
+    // the two a config can mean to read (`PWD`, `_`) and the bare agent
+    // detectors (`CLAUDECODE`), which are not under the agent prefix.
     #[test]
     fn a_session_var_the_config_read_does_not_key_the_entry() {
         let reads = EnvReads {
             names: vec![
                 "OLDPWD".into(),
                 "TERM".into(),
+                "TERM_PROGRAM".into(),
                 "CLAUDE_CODE_SESSION_ID".into(),
                 "NEMO_SESSION".into(),
+                "PWD".into(),
+                "CLAUDECODE".into(),
                 "OJ_TEST_EXTRACT_API_URL".into(),
             ],
-            probed: vec!["TMUX".into()],
+            probed: vec!["TMUX".into(), "PWD".into()],
             ..Default::default()
         };
+        let base = reads.digest(&env_with(&[]));
+        for name in [
+            "OLDPWD",
+            "TERM",
+            "TERM_PROGRAM",
+            "CLAUDE_CODE_SESSION_ID",
+            "NEMO_SESSION",
+            "TMUX",
+        ] {
+            assert_eq!(
+                base,
+                reads.digest(&env_with(&[(name, "another-session")])),
+                "{name}: a shell, terminal or agent session var changed"
+            );
+        }
+        for name in ["OJ_TEST_EXTRACT_API_URL", "PWD", "CLAUDECODE"] {
+            assert_ne!(
+                base,
+                reads.digest(&env_with(&[(name, "another-value")])),
+                "{name}: a var the config may mean to read"
+            );
+        }
         let (store, config) = stored_with("env-session-read", reads);
         let hit = |env: &oj_env::Env| store.lookup_in(env, &config, "serve", "development");
         assert!(hit(&env_with(&[])).is_some());
-        assert!(
-            hit(&env_with(&[
-                ("OLDPWD", "/elsewhere"),
-                ("TERM", "xterm-other"),
-                ("COLORTERM", "truecolor"),
-                ("CLAUDE_CODE_SESSION_ID", "b7e1"),
-                ("NEMO_SESSION", "nemo-9"),
-                ("TMUX", "/tmp/tmux-1/default,9,2"),
-            ]))
-            .is_some(),
-            "a shell, terminal or agent session var changed"
-        );
-        assert!(
-            hit(&env_with(&[("OJ_TEST_EXTRACT_API_URL", "https://b")])).is_none(),
-            "a var the config read that is not session bookkeeping"
-        );
+        assert!(hit(&env_with(&[
+            ("OLDPWD", "/elsewhere"),
+            ("TERM", "xterm-other")
+        ]))
+        .is_some());
+        assert!(hit(&env_with(&[("OJ_TEST_EXTRACT_API_URL", "https://b")])).is_none());
     }
 
     // Vite's loadEnv takes every var under `envPrefix` into `config.env`.
