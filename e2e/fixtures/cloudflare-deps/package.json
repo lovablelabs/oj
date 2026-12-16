@@ -2,9 +2,10 @@
   "name": "oj-cloudflare-deps",
   "private": true,
   "type": "module",
-  "description": "The Cloudflare plugin the Start tests run, installed beside an app copy (its parent's node_modules), with the start-app fixture's node_modules in the app itself.",
+  "description": "The Cloudflare plugin the Start tests run, installed beside an app copy (its parent's node_modules), with the start-app fixture's node_modules in the app itself. Its vite is the start-app fixture's version: the plugin's dev environment extends the DevEnvironment of the vite it resolves, and a plugin over one Vite release serving an app on another breaks as it does under Vite itself (8.4 moved safeModulePaths onto the environment).",
   "dependencies": {
     "@cloudflare/vite-plugin": "1.64.0",
+    "vite": "8.4.0",
     "wrangler": "4.151.3"
   }
 }

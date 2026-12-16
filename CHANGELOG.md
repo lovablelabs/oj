@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The module runner oj hands to workerd (0.5.17: it asks the dev server about a module it already holds only across a generation its HMR payloads advance) could keep serving an edited module's old code. A reply that landed after a payload had advanced the generation was stamped as current and never asked about again: the stamp now carries the generation the request went out in, so such a reply is behind it and asked about on the next import, and a module the server confirms as held is stamped too. An invalidation that sends the runner no payload (an edit whose modules a plugin's `hotUpdate` filters out of the update, a plugin's own `invalidateModule`) advanced nothing: the host now sends the runner an `oj:invalidated` payload whenever the server invalidates a module of the environment, which advances the generation like an update.
+
 ## [0.5.17] - 2026-12-16
 
 ### Changed
