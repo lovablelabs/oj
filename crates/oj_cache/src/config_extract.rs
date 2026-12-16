@@ -44,12 +44,14 @@ pub struct EnvReads {
     pub enumerated: bool,
 }
 
-/// Session bookkeeping a shell, a terminal multiplexer, an editor or a login
-/// rewrites from one prompt, pane or window to the next. A config that
-/// copies the whole env, or spawns a child that inherits it, takes these
-/// too, and keying on them would miss the cache on every launch from another
-/// directory, shell, pane or editor window.
-const SHELL_SESSION_VARS: [&str; 22] = [
+/// Session bookkeeping a shell, a terminal, a multiplexer, an editor, an agent
+/// or a login rewrites from one prompt, pane, window or session to the next.
+/// A config that copies the whole env, or spawns a child that inherits it,
+/// takes these too, and the libraries a config loads read some by name
+/// (`OLDPWD` and `TERM` among them, on a config that reads neither), so
+/// keying on them would miss the cache on every launch from another
+/// directory, shell, pane, editor window or agent session.
+const SHELL_SESSION_VARS: [&str; 26] = [
     "_",
     "OLDPWD",
     "PWD",
@@ -72,11 +74,18 @@ const SHELL_SESSION_VARS: [&str; 22] = [
     "XDG_SESSION_ID",
     "INVOCATION_ID",
     "JOURNAL_STREAM",
+    "TERM",
+    "COLORTERM",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
 ];
-/// Families of the same kind, by prefix (an editor's per-window IPC handles).
-const SHELL_SESSION_PREFIXES: [&str; 1] = ["VSCODE_"];
+/// Families of the same kind, by prefix: an editor's per-window IPC handles,
+/// a coding agent's per-session ids and sockets, a terminal's session handles.
+const SHELL_SESSION_PREFIXES: [&str; 3] = ["VSCODE_", "CLAUDE_CODE_", "NEMO_SESSION"];
 
-/// Whether `k` is a session var the digest leaves out of a listed env.
+/// Whether `k` is a session var the digest leaves out, read, probed, listed
+/// or enumerated: its value tells which shell or session launched oj, never
+/// what the config resolves to.
 fn session_var(k: &str) -> bool {
     SHELL_SESSION_VARS.contains(&k) || SHELL_SESSION_PREFIXES.iter().any(|p| k.starts_with(p))
 }
@@ -86,12 +95,9 @@ impl EnvReads {
     fn digest(&self, env: &oj_env::Env) -> String {
         let session = session_var;
         let mut hasher = blake3::Hasher::new();
-        // Copying the env reads every var by name too, its session ones included.
-        for name in self
-            .names
-            .iter()
-            .filter(|n| !(self.enumerated && session(n)))
-        {
+        // Copying the env reads every var by name too, and a library the
+        // config loads reads a session var by name on its own.
+        for name in self.names.iter().filter(|n| !session(n)) {
             hasher.update(b"\0n");
             hasher.update(name.as_bytes());
             match env.var(name) {
@@ -649,6 +655,45 @@ mod tests {
         assert!(
             hit(&env_with(&[("LOVABLE_OJ_TEST_UNREAD", "1")])).is_some(),
             "a var the config never read does not key the entry, whatever its prefix"
+        );
+    }
+
+    // A library the config loads reads the shell's or the terminal's session
+    // vars by name (`OLDPWD`, `TERM`): they say which shell launched oj, not
+    // what the config resolves to, so another shell, pane, terminal or agent
+    // session hits the entry. A var the config read that is not session
+    // bookkeeping still keys it.
+    #[test]
+    fn a_session_var_the_config_read_does_not_key_the_entry() {
+        let reads = EnvReads {
+            names: vec![
+                "OLDPWD".into(),
+                "TERM".into(),
+                "CLAUDE_CODE_SESSION_ID".into(),
+                "NEMO_SESSION".into(),
+                "OJ_TEST_EXTRACT_API_URL".into(),
+            ],
+            probed: vec!["TMUX".into()],
+            ..Default::default()
+        };
+        let (store, config) = stored_with("env-session-read", reads);
+        let hit = |env: &oj_env::Env| store.lookup_in(env, &config, "serve", "development");
+        assert!(hit(&env_with(&[])).is_some());
+        assert!(
+            hit(&env_with(&[
+                ("OLDPWD", "/elsewhere"),
+                ("TERM", "xterm-other"),
+                ("COLORTERM", "truecolor"),
+                ("CLAUDE_CODE_SESSION_ID", "b7e1"),
+                ("NEMO_SESSION", "nemo-9"),
+                ("TMUX", "/tmp/tmux-1/default,9,2"),
+            ]))
+            .is_some(),
+            "a shell, terminal or agent session var changed"
+        );
+        assert!(
+            hit(&env_with(&[("OJ_TEST_EXTRACT_API_URL", "https://b")])).is_none(),
+            "a var the config read that is not session bookkeeping"
         );
     }
 

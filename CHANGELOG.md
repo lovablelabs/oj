@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The cached config evaluation stays a hit from another shell, terminal pane, editor window or agent session. The entry is keyed on every env var the evaluation read, and the libraries a config loads read the shell's and the terminal's session bookkeeping by name (`OLDPWD`, `TERM`, an agent's per-session ids) on a config that reads none of them, so a `cd` before `oj dev`, another terminal or a new agent session evaluated the config on the engine again and ran the server dependency pre-seed child after it (about 7 s on a large TanStack Start app). Those names (the shell's `PWD`, `OLDPWD`, `SHLVL` and session ids, the multiplexer's, the SSH agent's, the editor's `VSCODE_*` handles, now also `TERM`, `COLORTERM`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `CLAUDE_CODE_*` and `NEMO_SESSION*`) were already left out of a config that copied the whole env; they are left out of a read by name too. Any other var the config read still keys the entry by value.
+
 ## [0.5.16] - 2026-12-15
 
 ### Fixed
