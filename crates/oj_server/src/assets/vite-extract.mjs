@@ -218,8 +218,49 @@ const observedEnvProbed = new Set();
 // The evaluation listed the env's names (`Object.keys(process.env)`): a name
 // coming or going is a change, a value is not until something reads it.
 let observedEnvListed = false;
-// The evaluation took every value (a child inherited the env).
+// The evaluation took every value (a child inherited the env). A copy of
+// the env (`{ ...process.env }`, `Object.entries`, `Object.assign`, a for-in
+// reading each key, Vite's own `loadEnv` called from the config, which
+// spreads it) is the same thing read another way: a listing by config code,
+// then a sweep that reads every name it listed (observedEnvCopied). Either
+// way the key is the whole env, less the session bookkeeping
+// (oj_env::session), so the shell's `PWD` and `_` leave the key. A sweep's
+// reads are not reads by name: V8 asks each key's descriptor and then its
+// value, in listing order, so the value read right after a key's in-order
+// descriptor is the walk's (sweptKeys), and `__envReads` keeps only what
+// code read by name, before, after or beside the copy (`process.env.PWD`
+// next to `loadEnv`), which the digest keys on whether the env was copied or
+// not. A walk that reads some keys and skips others (`for (k in env) if
+// (k.startsWith("APP_")) ...`) is no copy: its reads are reads by name, and
+// go out in `__envReads`. A walk whose reads all come after the listing
+// (`Object.keys(env).map((k) => env[k])`, `JSON.stringify(env)`) is reads by
+// name that add up to a copy: enumerated, with `PWD` and `_` keyed too (a
+// miss per directory, never a stale hit). A write inside a for-in body
+// breaks the walk's order and turns the rest into reads by name likewise.
+// A walk's reads belong to its listing: when the next listing starts, or at
+// the end, a listing that did not become a copy hands its reads over to
+// the reads by name, so a `for (k in env) if (k === "PWD")` before a
+// `loadEnv` still keys `PWD`. A read counts as the walk's only while the
+// walk has been a pure sweep so far (every key read right after its
+// descriptor): after `Object.keys`, or past the first key a filtering
+// for-in skipped, a read is by name, the one of the listing's last key too.
 let observedEnvEnumerated = false;
+// Config code listed the env and then, in a sweep or by name, read every
+// name it listed: a copy. Set once, kept: a later listing that sees a key
+// the toolchain wrote since does not unmake it. `listingCopied` is the same
+// for the current listing alone.
+let observedEnvCopied = false;
+let listingCopied = false;
+// The names the last listing by config code returned, and whether the last
+// listing (by anyone) was config code's: a toolchain sweep is not a copy.
+let listingByConfig = null;
+let listingIsConfigs = false;
+// The keys the current config-code listing's walk read so far, the key whose
+// in-order descriptor was just asked (its value read next is the walk's),
+// and whether the walk has read every key right after its descriptor so far.
+const sweptKeys = new Set();
+let sweepKey = null;
+let walkSweeping = true;
 // The keys the last listing returned: V8 asks the descriptor of each, in this
 // order, for its enumerable bit (Object.keys, for-in, a spread), which is the
 // listing's own step, not a read of the value; a descriptor asked out of that
@@ -278,10 +319,30 @@ function readByConfigCode() {
   });
 }
 
+/** A listing that did not become a copy hands its walk's reads to the reads by name. */
+function closeListing() {
+  if (!listingCopied) for (const k of sweptKeys) observedEnvReads.add(k);
+  sweptKeys.clear();
+  listingCopied = false;
+  walkSweeping = true;
+}
+
 function recordingEnv(env) {
+  // Whether the last listing by config code is read through by now.
+  const noteCopy = () => {
+    if (listingCopied || listingByConfig === null) return;
+    if (sweptKeys.size + observedEnvReads.size < listingByConfig.length) return;
+    if (listingByConfig.every((k) => sweptKeys.has(k) || observedEnvReads.has(k))) {
+      listingCopied = true;
+      observedEnvCopied = true;
+    }
+  };
   const note = (key) => {
     if (!capturing || typeof key !== "string" || observedEnvReads.has(key)) return;
-    if (readByConfigCode()) observedEnvReads.add(key);
+    if (readByConfigCode()) {
+      observedEnvReads.add(key);
+      noteCopy();
+    }
   };
   const probe = (key) => {
     if (!capturing || typeof key !== "string" || observedEnvReads.has(key) || observedEnvProbed.has(key)) return;
@@ -289,27 +350,49 @@ function recordingEnv(env) {
   };
   return new Proxy(env, {
     get(target, key, receiver) {
-      note(key);
+      if (sweepKey !== null && sweepKey === key && listingIsConfigs && walkSweeping) {
+        // The walk's own read of the key whose descriptor it just asked. (A
+        // toolchain walk's goes to `note`, which asks whose frame it is.)
+        if (capturing && typeof key === "string") {
+          sweptKeys.add(key);
+          noteCopy();
+        }
+      } else {
+        note(key);
+      }
+      sweepKey = null;
       return Reflect.get(target, key, receiver);
     },
     has(target, key) {
+      sweepKey = null;
       probe(key);
       return Reflect.has(target, key);
     },
     getOwnPropertyDescriptor(target, key) {
       if (listedKeys && listedKeys[listedAt] === key) {
         if (++listedAt === listedKeys.length) listedKeys = null;
+        // The key before went unread: the walk is no sweep.
+        if (sweepKey !== null) walkSweeping = false;
+        sweepKey = key;
       } else {
         listedKeys = null;
+        sweepKey = null;
         note(key);
       }
       return Reflect.getOwnPropertyDescriptor(target, key);
     },
     ownKeys(target) {
       const keys = Reflect.ownKeys(target);
+      closeListing();
       listedKeys = keys.length ? keys : null;
       listedAt = 0;
-      if (capturing && !observedEnvListed && readByConfigCode()) observedEnvListed = true;
+      sweepKey = null;
+      listingIsConfigs = capturing && readByConfigCode();
+      if (listingIsConfigs) {
+        observedEnvListed = true;
+        listingByConfig = keys.filter((k) => typeof k === "string");
+        noteCopy();
+      }
       return keys;
     },
   });
@@ -2416,6 +2499,13 @@ async function extractValues(input) {
   configBundles.clear();
   observedEnvListed = false;
   observedEnvEnumerated = false;
+  observedEnvCopied = false;
+  listingCopied = false;
+  listingByConfig = null;
+  listingIsConfigs = false;
+  sweptKeys.clear();
+  sweepKey = null;
+  walkSweeping = true;
   listedKeys = null;
   isolateProcessForExtraction();
   defaultNodeEnv = command === "build" ? "production" : "development";
@@ -2526,6 +2616,7 @@ async function extractValues(input) {
         typeof c.mode === "string" ? c.mode : mode,
         c.envDir === false || c.envFile === false ? false : typeof c.envDir === "string" ? c.envDir : null,
       );
+      closeListing();
       return {
         __ok: true,
         // Config imports plus the config-shaped files (.json/.jsonc/.toml,
@@ -2535,12 +2626,13 @@ async function extractValues(input) {
         // The recorder overflowed: __deps is incomplete, so the caller must
         // not cache this extraction under it (absent when the stamp is whole).
         ...(observedReadsTruncated ? { __depsTruncated: true } : {}),
-        // The env the evaluation read (see recordingEnv): the Rust cache stamps
-        // these values, so another value is a miss as Vite re-reads them.
+        // The env the evaluation read by name (see recordingEnv; a copy's
+        // sweep is __envEnumerated instead): the Rust cache stamps these
+        // values, so another value is a miss as Vite re-reads them.
         __envReads: [...observedEnvReads].sort(),
         __envProbed: [...observedEnvProbed].sort(),
         __envListed: observedEnvListed,
-        __envEnumerated: observedEnvEnumerated,
+        __envEnumerated: observedEnvEnumerated || observedEnvCopied,
         __envPrefixes: (Array.isArray(c.envPrefix) ? c.envPrefix : [c.envPrefix ?? "VITE_"]).filter(
           (p) => typeof p === "string",
         ),
