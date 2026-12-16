@@ -49,15 +49,12 @@ use oj_env::{session_var, session_var_read};
 impl EnvReads {
     /// The values of what the evaluation read, in `env`.
     fn digest(&self, env: &oj_env::Env) -> String {
-        let session = session_var;
         let mut hasher = blake3::Hasher::new();
-        // Copying the env reads every var by name too, and a library the
-        // config loads reads a session var by name on its own.
-        for name in self
-            .names
-            .iter()
-            .filter(|n| !(self.enumerated && session(n)) && !session_var_read(n))
-        {
+        // A library the config loads reads a session var by name on its own;
+        // an env a child inherited whole took every session var with it, the
+        // ones a config may mean to read included.
+        let dropped = |n: &str| session_var_read(n) || (self.enumerated && session_var(n));
+        for name in self.names.iter().filter(|n| !dropped(n)) {
             hasher.update(b"\0n");
             hasher.update(name.as_bytes());
             match env.var(name) {
@@ -82,7 +79,7 @@ impl EnvReads {
                     .iter()
                     .any(|p| !p.is_empty() && k.starts_with(p))
         };
-        for (k, v) in env.vars().filter(|(k, _)| !session(k)) {
+        for (k, v) in env.vars().filter(|(k, _)| !session_var(k)) {
             if valued(k) {
                 hasher.update(b"\0l");
                 hasher.update(k.as_bytes());
@@ -623,9 +620,11 @@ mod tests {
     // launched oj, not what the config resolves to, so on a config that never
     // copied the env another shell, pane, terminal or agent session hits the
     // entry. A var the config read that is not session bookkeeping still keys
-    // it, and so do the two a config can mean to read (`PWD`, `_`), the bare
-    // agent detectors (`CLAUDECODE`), which are not under the agent prefix,
-    // and `TERM_PROGRAM`, which Vite's own agent detection reads.
+    // it, and so do the ones a config can mean to read (`PWD`, `_`, an SSH
+    // login's `SSH_CONNECTION`), the bare agent detectors (`CLAUDECODE`),
+    // which are not under the agent prefix and which a config or plugin
+    // branches on by hand (Vite's own detection reads from a toolchain frame,
+    // never recorded), and `TERM_PROGRAM`, which that detection reads.
     #[test]
     fn a_session_var_the_config_read_does_not_key_the_entry() {
         let reads = EnvReads {
@@ -636,6 +635,7 @@ mod tests {
                 "CLAUDE_PID".into(),
                 "KITTY_WINDOW_ID".into(),
                 "PWD".into(),
+                "SSH_CONNECTION".into(),
                 "CLAUDECODE".into(),
                 "TERM_PROGRAM".into(),
                 "OJ_TEST_EXTRACT_API_URL".into(),
@@ -661,6 +661,7 @@ mod tests {
         for name in [
             "OJ_TEST_EXTRACT_API_URL",
             "PWD",
+            "SSH_CONNECTION",
             "CLAUDECODE",
             "TERM_PROGRAM",
         ] {
@@ -695,8 +696,10 @@ mod tests {
         assert!(hit(&env_with(&[("OJ_TEST_PRIVATE_KEY", "k")])).is_some());
     }
 
-    // A config that copied the whole env (`loadEnv(mode, dir, "")`) keys on
-    // every var but the shell's own session bookkeeping.
+    // A config whose child inherited the whole env (a `git` it spawned) keys
+    // on every var but the session bookkeeping. (A spread or
+    // `loadEnv(mode, dir, "")` reads each var by name instead: `names`, with
+    // the env listed.)
     #[test]
     fn an_enumerated_env_keys_every_var_but_the_shell_session() {
         let reads = EnvReads {
@@ -720,6 +723,8 @@ mod tests {
         // (another value: an agent may have set the var in this process).
         assert!(hit(&env_with(&[("CLAUDECODE", "another-agent")])).is_none());
         assert!(hit(&env_with(&[("TERM_PROGRAM", "kiro")])).is_none());
+        // An SSH login is session bookkeeping to a child, left out.
+        assert!(hit(&env_with(&[("SSH_CONNECTION", "10.0.0.2 4 10.0.0.1 22")])).is_some());
         // A pane, an agent socket, an editor window: the same launch elsewhere.
         assert!(hit(&env_with(&[
             ("TMUX_PANE", "%7"),
@@ -755,7 +760,7 @@ mod tests {
                 ("CLAUDE_CODE_CHILD_SESSION", "1")
             ]))
             .is_some(),
-            "a session var, a session-prefixed name appearing"
+            "a session var, a session-prefixed name"
         );
     }
 

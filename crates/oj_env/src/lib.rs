@@ -26,7 +26,7 @@ pub use dotenv::{
 pub use html::{html_env_map, replace_html_env};
 pub use knobs::{Knobs, AGENT_ENV_VARS};
 pub use runtime::parse_runtime_env_keys;
-pub use session::{session_var, session_var_read, SHELL_SESSION_PREFIXES, SHELL_SESSION_VARS};
+pub use session::{session_var, session_var_read};
 pub use snapshot::{get, init, Env};
 
 #[cfg(test)]

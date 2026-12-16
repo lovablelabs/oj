@@ -4,12 +4,11 @@
 
 /// Session bookkeeping a shell, a terminal, a multiplexer, an editor, a coding
 /// agent or a login rewrites from one prompt, pane, window or session to the
-/// next. A config that copies the whole env, or spawns a child that inherits
-/// it, takes these too, and the libraries a config loads read some by name
-/// (`TERM` for colour, `TERM_PROGRAM` for escape support), so keying a cached
-/// config evaluation on them would miss on every launch from another
-/// directory, shell, pane, editor window or agent session.
-pub const SHELL_SESSION_VARS: &[&str] = &[
+/// next. A config that spawns a child inheriting the env takes these too, and
+/// the libraries a config loads read some by name (`TERM` for colour), so
+/// keying a cached config evaluation on them would miss on every launch from
+/// another directory, shell, pane, editor window or agent session.
+const SESSION_VARS: &[&str] = &[
     // The shell's own.
     "_",
     "OLDPWD",
@@ -18,6 +17,7 @@ pub const SHELL_SESSION_VARS: &[&str] = &[
     "COLUMNS",
     "LINES",
     // The terminal's identity and per-tab or per-window handles.
+    // `TERM_PROGRAM` is not here: Vite's agent detection reads it (kiro).
     "TERM",
     "COLORTERM",
     "TERM_SESSION_ID",
@@ -32,6 +32,7 @@ pub const SHELL_SESSION_VARS: &[&str] = &[
     "TMUX",
     "TMUX_PANE",
     "STY",
+    "ZELLIJ",
     // A login's, an agent socket's, a service manager's.
     "SECURITYSESSIONID",
     "SSH_AUTH_SOCK",
@@ -54,28 +55,35 @@ pub const SHELL_SESSION_VARS: &[&str] = &[
 
 /// Families of the same kind, by prefix: an editor's per-window IPC handles,
 /// a terminal emulator's or multiplexer's per-window handles, a coding
-/// agent's per-session ids and sockets (`CLAUDE_CODE_SESSION_ID`).
-pub const SHELL_SESSION_PREFIXES: &[&str] = &[
+/// agent's per-session ids and sockets (`CLAUDE_CODE_SESSION_ID`). A prefix
+/// takes a family's settings with its handles (`VSCODE_CWD`,
+/// `KITTY_INSTALLATION_DIR`, `CLAUDE_CODE_USE_BEDROCK`): a config that reads
+/// one of those by name to shape its output is not keyed on it.
+const SESSION_PREFIXES: &[&str] = &[
     "VSCODE_",
     "KITTY_",
     "WEZTERM_",
     "ALACRITTY_",
     "KONSOLE_DBUS_",
     "GNOME_TERMINAL_",
-    "ZELLIJ",
+    "ZELLIJ_",
     "CLAUDE_CODE_",
 ];
 
-/// The two a config can mean to read: `process.env.PWD ?? process.cwd()` for
-/// a root or an output dir (the extractor pins `cwd`, not `PWD`), and the
-/// shell's last argv. Read by name they key the entry; a copied or listed
-/// env leaves them out with the rest.
-const SESSION_VARS_A_CONFIG_MAY_MEAN: &[&str] = &["PWD", "_"];
+/// The session vars a config can mean to read: `process.env.PWD ??
+/// process.cwd()` for a root or an output dir (the extractor pins `cwd`, not
+/// `PWD`), the shell's last argv, and whether the shell is an SSH login
+/// (`open: !process.env.SSH_CONNECTION`). Read by name or probed they key the
+/// entry; an env a child inherited whole leaves them out with the rest. A
+/// spread or `loadEnv(mode, dir, "")` reads every var by name, so a config
+/// that copies the env that way is keyed on these two too.
+const SESSION_VARS_A_CONFIG_MAY_MEAN: &[&str] =
+    &["PWD", "_", "SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"];
 
-/// Whether `k` is a session var a listed or copied env leaves out of a cached
-/// config evaluation's key.
+/// Whether `k` is a session var an env a child inherited whole, or a listing
+/// of the env's names, leaves out of a cached config evaluation's key.
 pub fn session_var(k: &str) -> bool {
-    SHELL_SESSION_VARS.contains(&k) || SHELL_SESSION_PREFIXES.iter().any(|p| k.starts_with(p))
+    SESSION_VARS.contains(&k) || SESSION_PREFIXES.iter().any(|p| k.starts_with(p))
 }
 
 /// Whether `k` is a session var a read by name (or a probe) leaves out too:
@@ -90,19 +98,22 @@ mod tests {
     use super::*;
     use crate::knobs::AGENT_ENV_VARS;
 
-    // A var tools detect an agent by changes the resolved config (Vite's
-    // `determineAgent` sets defaults from it), so none of them may be a
-    // session var, whatever the prefix list grows into.
+    // A var tools detect an agent by is identity, not bookkeeping: a config
+    // or plugin that branches on it means it, and oj's own agent default
+    // (the forwarded console) reads it live. None of them may be a session
+    // var, whatever the prefix list grows into: oj's list, std-env 4.3's as
+    // Vite 8 bundles it (`static_config::coding_agent`), and the vars that
+    // detection reads a substring of.
     #[test]
     fn no_agent_identity_var_is_a_session_var() {
         let identity = AGENT_ENV_VARS.iter().copied().chain([
-            "CLAUDECODE",
-            "CLAUDE_CODE",
-            "CODEX_THREAD_ID",
-            "CURSOR_AGENT",
-            "CURSOR_TRACE_ID",
-            "GEMINI_CLI",
-            "REPL_ID",
+            "CURSOR_EXTENSION_HOST_ROLE",
+            "OPENCODE",
+            "GOOSE_PROVIDER",
+            "JUNIE_DATA",
+            "JUNIE_SHIM_PATH",
+            "COPILOT_AGENT",
+            "COPILOT_CLI",
             "TERM_PROGRAM",
             "EDITOR",
             "PATH",
@@ -116,21 +127,31 @@ mod tests {
     }
 
     #[test]
-    fn a_read_of_pwd_counts_and_a_copy_of_it_does_not() {
-        for k in ["PWD", "_"] {
-            assert!(session_var(k) && !session_var_read(k));
+    fn a_read_of_a_var_a_config_may_mean_counts_and_an_inherited_copy_of_it_does_not() {
+        for k in ["PWD", "_", "SSH_CONNECTION"] {
+            assert!(session_var(k) && !session_var_read(k), "{k}");
         }
         for k in [
             "OLDPWD",
             "TERM",
+            "SSH_AUTH_SOCK",
             "CLAUDE_PID",
             "CLAUDE_CODE_SESSION_ID",
             "KITTY_WINDOW_ID",
             "VSCODE_IPC_HOOK_CLI",
+            "ZELLIJ",
+            "ZELLIJ_SESSION_NAME",
         ] {
             assert!(session_var(k) && session_var_read(k), "{k}");
         }
-        for k in ["HOME", "CI", "DEBUG", "VITE_API_URL", "NEMO_SESSION"] {
+        for k in [
+            "HOME",
+            "CI",
+            "DEBUG",
+            "VITE_API_URL",
+            "TERM_PROGRAM_VERSION",
+            "ZELLIJAPP",
+        ] {
             assert!(!session_var(k), "{k}");
         }
     }
