@@ -13,7 +13,8 @@
 //! `data-only` and one not rendered at all; an edit to a route and one to a
 //! component many routes share reach the next render; a second boot from
 //! another shell session (other `TERM`, other agent pid) reads its config
-//! from the cache; the server's memory stays in bounds. And the budgets:
+//! from the cache, though the config spawned a child and so copied the whole
+//! environment into its key; the server's memory stays in bounds. And the budgets:
 //! how long the boot, the renders, the edits and the warm boot take, held
 //! only by a release build (`cfg!(debug_assertions)` off), which is what CI
 //! runs on main and what nightly runs; a debug build prints the numbers and
@@ -23,7 +24,8 @@
 //! The second test is the same app on Cloudflare's Vite plugin, rendered by
 //! Vite's module runner in workerd: the render's modules are fetched one
 //! serial round trip at a time from the host's JavaScript thread, so this
-//! is where a per-module cost shows first.
+//! is where a per-module cost shows first; its warm boot skips the server
+//! dependency pre-seed as well.
 //!
 //! The fixture's `node_modules` must be installed (`npm ci --prefix
 //! e2e/fixtures/start-app`, and `e2e/fixtures/cloudflare-deps` for the
@@ -38,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use start_app::{app, cloudflare_app, Server, WAIT};
+use start_app::{app, cloudflare_app, cloudflare_config, worker_render, Server, WAIT};
 
 /// Leaf routes, `ROUTES_PER_SECTION` under each section layout.
 const ROUTES: usize = 600;
@@ -411,14 +413,32 @@ fn epoch_ms() -> u128 {
         .as_millis()
 }
 
-/// The stamp of the first `[oj-phase]` line whose label starts with
-/// `label`.
+/// The stamp of the `[oj-phase]` line labelled `label`.
 fn phase_at(output: &str, label: &str) -> Option<u128> {
     output.lines().find_map(|line| {
         let rest = line.strip_prefix("[oj-phase] ")?;
         let (ms, name) = rest.split_once(' ')?;
-        name.starts_with(label).then(|| ms.parse().ok()).flatten()
+        (name == label).then(|| ms.parse().ok()).flatten()
     })
+}
+
+/// [`phase_at`] on the server's output, waited for: the phase lines come
+/// on stderr and the banner the boot is waited on comes on stdout, read by
+/// two threads, so the line can land a moment after the banner. The test
+/// asks for the phase lines, so a missing one is a failure, not a fallback.
+fn phase(dev: &Server, label: &str) -> u128 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(ms) = phase_at(&dev.output(), label) {
+            return ms;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no `[oj-phase] <ms> {label}` line in the server's output\n{}",
+            dev.output()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// The measurements of one run, printed as `[scale] <name> <ms>` and
@@ -446,25 +466,34 @@ impl Measures {
     }
 }
 
-/// The server's resident memory, kilobytes.
-fn rss_kb(pid: u32) -> u64 {
+/// The server's resident memory, kilobytes: `/proc` where there is one,
+/// `ps` elsewhere. None when neither answers.
+fn rss_kb(pid: u32) -> Option<u64> {
+    if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        return status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:"))
+            .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok());
+    }
     let out = Command::new("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(0)
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
-/// Requests `path` until its body holds `needle`, the time that took.
-fn until_renders(dev: &Server, path: &str, needle: &str, wait: Duration) -> Option<u128> {
+/// Requests `path` until a 200 whose body `ok` accepts, the time that took.
+fn until_renders(
+    dev: &Server,
+    path: &str,
+    wait: Duration,
+    ok: impl Fn(&str) -> bool,
+) -> Option<u128> {
     let start = Instant::now();
     let deadline = start + wait;
     loop {
         let (status, body) = dev.request("GET", path, &[]);
-        if status == 200 && body.contains(needle) {
+        if status == 200 && ok(&body) {
             return Some(start.elapsed().as_millis());
         }
         if Instant::now() > deadline {
@@ -511,6 +540,8 @@ fn assert_renders(dev: &Server, m: &mut Measures, budget: u128) {
     m.take("route render (dynamic)", ms, budget);
     let ms = renders(dev, &route_path(13), "fn-13");
     m.take("route render (server fn loader)", ms, budget);
+    // The loader's value reaches the document in the dehydrated data; the
+    // component's markup does not.
     let ms = renders(dev, &route_path(12), "data-12");
     m.take("route render (data-only)", ms, budget);
     let (status, body) = dev.request("GET", &route_path(11), &[]);
@@ -528,41 +559,80 @@ fn assert_renders(dev: &Server, m: &mut Measures, budget: u128) {
     );
 }
 
+/// Route 7's marker once the test has edited the file.
+fn edited_marker() -> String {
+    "route-7-edited".to_string()
+}
+
+/// Edits route 7's marker in place.
+fn edit_route(root: &Path) {
+    let file = root.join(route_file(7));
+    let source = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, source.replace(&route_marker(7), &edited_marker())).unwrap();
+}
+
 /// Edits a leaf route, then a component three hundred routes share, and
 /// waits for each to reach the render.
 fn assert_edits(dev: &Server, root: &Path, m: &mut Measures) {
-    let i = 7;
-    let file = root.join(route_file(i));
-    let source = std::fs::read_to_string(&file).unwrap();
-    std::fs::write(
-        &file,
-        source.replace(&route_marker(i), &format!("route-{i}-edited")),
-    )
-    .unwrap();
-    let ms = until_renders(dev, &route_path(i), &format!("route-{i}-edited"), WAIT)
-        .unwrap_or_else(|| panic!("the route edit never rendered\n{}", dev.output()));
+    edit_route(root);
+    let ms = until_renders(dev, &route_path(7), WAIT, |body| {
+        body.contains(&edited_marker())
+    })
+    .unwrap_or_else(|| panic!("the route edit never rendered\n{}", dev.output()));
     m.take("edit to render (route)", ms, BUDGET_EDIT_MS);
 
     let file = root.join("src/scale/components/C0.tsx");
     let source = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, source.replace("title=\"c0\"", "title=\"c0-edited\"")).unwrap();
     // Route 0 imports C0.
-    let ms = until_renders(dev, &route_path(0), "c0-edited", WAIT)
+    let ms = until_renders(dev, &route_path(0), WAIT, |body| body.contains("c0-edited"))
         .unwrap_or_else(|| panic!("the component edit never rendered\n{}", dev.output()));
     m.take("edit to render (shared component)", ms, BUDGET_EDIT_MS);
 }
 
+/// The server process alone (workerd is a child of its own).
 fn assert_memory(dev: &Server) {
-    let kb = rss_kb(dev.pid());
+    let kb = rss_kb(dev.pid())
+        .expect("the server's resident memory could not be read (no /proc, no ps)");
     eprintln!("[scale] rss kb {kb}");
     assert!(
-        kb > 0 && kb < BUDGET_RSS_KB,
+        kb < BUDGET_RSS_KB,
         "the server holds {kb} kB after the renders and the edits (budget {BUDGET_RSS_KB})"
     );
 }
 
-/// A first boot in one shell session and a second in another: the second
-/// reads the config from the cache.
+/// A warm boot on the first boot's port (the cached config extraction is
+/// keyed by it), from another shell session: it reads the config from the
+/// cache. The extraction key holds every variable of the environment, since
+/// the config spawned a child without an environment of its own (what a
+/// config asking git for the commit does), less the shell session's; the
+/// terminal's name and a coding agent's pid differ between the two boots.
+fn warm_boot(
+    root: &Path,
+    port: u16,
+    env: &[(&str, &str)],
+    m: &mut Measures,
+    name: &'static str,
+) -> Server {
+    let started = epoch_ms();
+    let warm = Server::oj_dev_port(root, port, &[], env);
+    let serving = phase(&warm, "serving");
+    m.take(name, serving - started, BUDGET_WARM_SERVE_MS);
+    assert_eq!(
+        warm.port,
+        port,
+        "the warm boot moved to another port, so its extraction key is another\n{}",
+        warm.output()
+    );
+    let out = warm.output();
+    assert!(
+        out.contains("vite-extract cache hit"),
+        "the second boot, from another shell session, evaluated the config again:\n{out}"
+    );
+    warm
+}
+
+/// The first boot's shell session and the second's.
 const SESSION_A: &[(&str, &str)] = &[
     ("DEBUG", "oj:boot"),
     ("TERM", "xterm-256color"),
@@ -575,7 +645,7 @@ const SESSION_B: &[(&str, &str)] = &[
 ];
 
 #[test]
-fn a_web_sized_start_app_boots_renders_takes_edits_and_boots_warm() {
+fn a_product_sized_start_app_boots_renders_takes_edits_and_boots_warm() {
     let Some(app) = app("scale") else {
         return;
     };
@@ -586,19 +656,14 @@ fn a_web_sized_start_app_boots_renders_takes_edits_and_boots_warm() {
     let started = epoch_ms();
     let dev = Server::oj_dev_with(&root, SESSION_A);
     let port = dev.port;
-    let out = dev.output();
-    let serving = phase_at(&out, "serving").unwrap_or_else(epoch_ms);
+    let serving = phase(&dev, "serving");
     m.take(
         "cold boot to serving",
         serving - started,
         BUDGET_COLD_SERVE_MS,
     );
-    if let (Some(begin), Some(tree)) = (
-        phase_at(&out, "start_dev begin"),
-        phase_at(&out, "route tree ready"),
-    ) {
-        m.take("route tree generated", tree - begin, BUDGET_COLD_SERVE_MS);
-    }
+    let tree = phase(&dev, "route tree ready") - phase(&dev, "start_dev begin");
+    m.take("route tree generated", tree, BUDGET_COLD_SERVE_MS);
 
     let ms = renders(&dev, "/", &format!("scale-home {ROUTES}"));
     m.take("first render of /", ms, BUDGET_FIRST_RENDER_MS);
@@ -606,127 +671,73 @@ fn a_web_sized_start_app_boots_renders_takes_edits_and_boots_warm() {
     assert_renders(&dev, &mut m, BUDGET_ROUTE_RENDER_MS);
     assert_edits(&dev, &root, &mut m);
     assert_memory(&dev);
-    let first = dev.output();
     drop(dev);
 
-    let started = epoch_ms();
-    let warm = Server::oj_dev_port(&root, port, &[], SESSION_B);
-    let out = warm.output();
-    let serving = phase_at(&out, "serving").unwrap_or_else(epoch_ms);
-    m.take(
-        "warm boot to serving",
-        serving - started,
-        BUDGET_WARM_SERVE_MS,
-    );
-    assert!(
-        out.contains("vite-extract cache hit"),
-        "the second boot, from another shell session, evaluated the config again:\n{out}"
-    );
-    if first.contains("deps preseed done") {
-        assert!(
-            out.contains("deps preseed skipped (warm)"),
-            "the second boot pre-seeded the dependencies again:\n{out}"
-        );
-    }
+    let warm = warm_boot(&root, port, SESSION_B, &mut m, "warm boot to serving");
     let ms = renders(&warm, "/", &format!("scale-home {ROUTES}"));
     m.take("warm first render of /", ms, BUDGET_FIRST_RENDER_MS);
-    let ms = renders(&warm, &route_path(7), "route-7-edited");
+    let ms = renders(&warm, &route_path(7), &edited_marker());
     m.take("warm route render", ms, BUDGET_ROUTE_RENDER_MS);
     m.hold();
 }
 
-/// The app under Cloudflare's Vite plugin, as the Cloudflare native-runner
-/// test sets it up: the plugin in front of Start, a wrangler config, a cache
-/// directory outside the root.
-fn prepare_worker(root: &Path) {
-    std::fs::write(
-        root.join("wrangler.jsonc"),
-        r#"{"name":"oj-start-scale","main":"@tanstack/react-start/server-entry","compatibility_date":"2025-09-01","compatibility_flags":["nodejs_compat"]}"#,
-    )
-    .unwrap();
-    let config = std::fs::read_to_string(root.join("vite.config.ts")).unwrap();
-    let config = config
-        .replacen(
-            "import { defineConfig } from \"vite\";",
-            "import { defineConfig } from \"vite\";\nimport { cloudflare } from \"@cloudflare/vite-plugin\";",
-            1,
-        )
-        .replacen(
-            "    tanstackStart(",
-            "    cloudflare({ viteEnvironment: { name: \"ssr\" }, inspectorPort: false }),\n    tanstackStart(",
-            1,
-        )
-        .replacen(
-            "export default defineConfig({",
-            &format!(
-                "export default defineConfig({{\n  cacheDir: {},",
-                serde_json::json!(root.parent().unwrap().join("vite-cache").to_string_lossy())
-            ),
-            1,
-        );
+/// The document came from the worker: oj marks a document the plugin's
+/// middleware answered (dispatching to workerd) for the page's own HMR.
+const PAGE_MARK: &str = "data-oj-hmr=\"page\"";
+
+/// A render from workerd the test asserts on, the time it took: the first
+/// one after a boot waits out the ssr environment's dependency discovery
+/// (see [`worker_render`]).
+fn worker_renders(dev: &Server, path: &str, needle: &str) -> u128 {
+    let start = Instant::now();
+    let (status, body) = worker_render(dev, path, Duration::from_secs(120));
     assert!(
-        config.contains("cloudflare(") && config.contains("cacheDir:"),
-        "the fixture's vite.config.ts changed shape; update this test"
+        status == 200 && body.contains(needle),
+        "GET {path} from workerd: {status}, no {needle:?}\n{}\n{}",
+        body.chars().take(2000).collect::<String>(),
+        dev.output()
     );
-    std::fs::write(root.join("vite.config.ts"), config).unwrap();
+    assert!(
+        body.contains(PAGE_MARK),
+        "the document was not the worker's (oj's engine rendered it):\n{}",
+        dev.output()
+    );
+    start.elapsed().as_millis()
 }
 
-/// A first render from workerd: the ssr environment's optimizer discovers
-/// the render's dependencies on the first request and the page reloads
-/// (the request in flight answers 500); the reload's request is the one
-/// measured.
-fn first_worker_render(dev: &Server, path: &str, needle: &str) -> u128 {
-    let start = Instant::now();
-    let deadline = start + Duration::from_secs(120);
-    loop {
-        let (status, body) = dev.request("GET", path, &[]);
-        if status == 200 && body.contains(needle) {
-            assert!(
-                body.contains("data-oj-hmr=\"page\""),
-                "the document was not the worker's (oj's engine rendered it):\n{}",
-                dev.output()
-            );
-            return start.elapsed().as_millis();
-        }
-        assert!(
-            status == 500 && Instant::now() < deadline,
-            "GET {path} from workerd: {status}, no {needle:?}\n{}\n{}",
-            body.chars().take(2000).collect::<String>(),
-            dev.output()
-        );
-        std::thread::sleep(Duration::from_millis(500));
-    }
+const WORKER: &[(&str, &str)] = &[
+    ("WRANGLER_SEND_METRICS", "false"),
+    ("CI", "1"),
+    ("NO_COLOR", "1"),
+];
+
+fn worker_session(
+    session: &'static [(&'static str, &'static str)],
+) -> Vec<(&'static str, &'static str)> {
+    WORKER.iter().chain(session).copied().collect()
 }
 
 #[test]
-fn a_web_sized_start_app_renders_from_workerd_on_the_patched_runner() {
+fn a_product_sized_start_app_renders_from_workerd_on_the_patched_runner() {
     let Some(cf) = cloudflare_app("scale-worker") else {
         return;
     };
     let root = cf.app.0.clone();
     generate(&root);
-    prepare_worker(&root);
+    cloudflare_config(&root, "oj-start-scale");
     let mut m = Measures(Vec::new());
 
     let started = epoch_ms();
-    let dev = Server::oj_dev_with(
-        &root,
-        &[
-            ("WRANGLER_SEND_METRICS", "false"),
-            ("CI", "1"),
-            ("NO_COLOR", "1"),
-            ("DEBUG", "oj:boot"),
-        ],
-    );
-    let out = dev.output();
-    let serving = phase_at(&out, "serving").unwrap_or_else(epoch_ms);
+    let dev = Server::oj_dev_with(&root, &worker_session(SESSION_A));
+    let port = dev.port;
+    let serving = phase(&dev, "serving");
     m.take(
         "worker: cold boot to serving",
         serving - started,
         BUDGET_COLD_SERVE_MS,
     );
 
-    let ms = first_worker_render(&dev, "/", &format!("scale-home {ROUTES}"));
+    let ms = worker_renders(&dev, "/", &format!("scale-home {ROUTES}"));
     m.take(
         "worker: first render of /",
         ms,
@@ -752,43 +763,65 @@ fn a_web_sized_start_app_renders_from_workerd_on_the_patched_runner() {
         "a module failed the native rewrite:\n{log}"
     );
 
-    let ms = first_worker_render(&dev, &route_path(ROUTES - 5), &route_marker(ROUTES - 5));
+    let ms = worker_renders(&dev, &route_path(ROUTES - 5), &route_marker(ROUTES - 5));
     m.take(
         "worker: route render (deep)",
         ms,
         BUDGET_WORKER_ROUTE_RENDER_MS,
     );
-    let ms = first_worker_render(&dev, &route_path(13), "fn-13");
+    let ms = worker_renders(&dev, &route_path(13), "fn-13");
     m.take(
         "worker: route render (server fn loader)",
         ms,
         BUDGET_WORKER_ROUTE_RENDER_MS,
     );
-    let ms = first_worker_render(&dev, "/detail/book/42", "detail-book-42");
+    let ms = worker_renders(&dev, "/detail/book/42", "detail-book-42");
     m.take(
         "worker: route render (dynamic)",
         ms,
         BUDGET_WORKER_ROUTE_RENDER_MS,
     );
 
-    // An edit reaches the next worker render: the hot update's payload
-    // advances the runner's generation and the module is fetched again.
-    let i = 7;
-    let file = root.join(route_file(i));
-    let source = std::fs::read_to_string(&file).unwrap();
-    std::fs::write(
-        &file,
-        source.replace(&route_marker(i), &format!("route-{i}-edited")),
-    )
-    .unwrap();
-    let ms = until_renders(&dev, &route_path(i), &format!("route-{i}-edited"), WAIT)
-        .unwrap_or_else(|| {
-            panic!(
-                "the route edit never rendered from workerd\n{}",
-                dev.output()
-            )
-        });
+    // An edit reaches the next worker render, the worker's and not oj's
+    // engine's: the hot update's payload advances the runner's generation
+    // and the module is fetched again.
+    edit_route(&root);
+    let ms = until_renders(&dev, &route_path(7), WAIT, |body| {
+        body.contains(&edited_marker()) && body.contains(PAGE_MARK)
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "the route edit never rendered from workerd\n{}",
+            dev.output()
+        )
+    });
     m.take("worker: edit to render (route)", ms, BUDGET_EDIT_MS);
     assert_memory(&dev);
+    let first = dev.output();
+    assert!(
+        first.contains("deps preseed done"),
+        "the first boot ran no dependency pre-seed, which the warm boot is to skip:\n{first}"
+    );
+    drop(dev);
+
+    // The warm boot skips the server dependency pre-seed as well.
+    let warm = warm_boot(
+        &root,
+        port,
+        &worker_session(SESSION_B),
+        &mut m,
+        "worker: warm boot to serving",
+    );
+    assert!(
+        warm.output().contains("deps preseed skipped (warm)"),
+        "the second boot pre-seeded the dependencies again:\n{}",
+        warm.output()
+    );
+    let ms = worker_renders(&warm, "/", &format!("scale-home {ROUTES}"));
+    m.take(
+        "worker: warm first render of /",
+        ms,
+        BUDGET_WORKER_FIRST_RENDER_MS,
+    );
     m.hold();
 }
