@@ -58,3 +58,34 @@ jobs:
       # upstream that fixes -- or worsens -- one of them is noticed.
       - name: run the ignored tier, reporting rather than failing
         run: cargo test --workspace -- --ignored || echo "the ignored tier still aborts, as documented"
+
+  scale:
+    name: web-sized Start app, release budgets
+    runs-on: ubuntu-latest-m-public
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The release build main's unit job saves (ci.yml): restored, saved by no one here.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release
+          save-if: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: install the fixtures the scale tests run on
+        run: |
+          npm ci --prefix e2e/fixtures/start-app
+          npm ci --prefix e2e/fixtures/cloudflare-deps
+      # crates/oj/tests/start_scale.rs: a generated Start app of 600 routes,
+      # booted, rendered, edited and booted warm, plain and under
+      # @cloudflare/vite-plugin. Its `[scale] <name> <ms>` lines are the
+      # record (hence the success output); a release build holds them to the
+      # budgets in the file, which main's unit job holds as well on every
+      # push. Here they run on their own, so a day's numbers are one log.
+      - name: run the scale tests in release, printing their measurements
+        run: |
+          nextest="$(tools/fetch-nextest.sh)"
+          "$nextest" nextest run -p oj --test start_scale --release --no-fail-fast --success-output final
+        env:
+          OJ_REQUIRE_FIXTURES: "1"
