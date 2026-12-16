@@ -6,6 +6,10 @@ use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
+    AssignmentTargetPropertyIdentifier, BlockStatement, Program, SimpleAssignmentTarget,
+    StaticBlock, SwitchCase,
+};
+use oxc_ast::ast::{
     BindingPattern, Declaration, ExportAllDeclaration, ExportDefaultDeclaration,
     ExportDefaultDeclarationKind, ExportFromDeclaration, ExportNamedDeclaration, ExportSpecifier,
     Expression, ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, ImportMeta,
@@ -69,6 +73,7 @@ fn men_key(key: &PropertyKey) -> String {
 /// Rewrites references to import bindings (`(0, ns.name)`, shorthand
 /// properties expanded), `import.meta` and `import(`.
 struct RefCollector<'b> {
+    source: &'b str,
     scoping: &'b Scoping,
     imports: &'b HashMap<SymbolId, String>,
     edits: Vec<Edit>,
@@ -82,9 +87,94 @@ impl<'b> RefCollector<'b> {
         let sym = self.scoping.get_reference(rid).symbol_id()?;
         self.imports.get(&sym)
     }
+
+    /// Vite's `onStatements`: every statement of a body but the last ends in
+    /// `;` once rewritten, since a rewritten reference opens with `(` and
+    /// a bare `a()` on the next line of a semicolon-less module would read as
+    /// a call of the line before. Function, class and block statements and
+    /// imports (hoisted away) are left as they are, as Vite leaves them.
+    fn end_statements(&mut self, stmts: &[Statement]) {
+        for stmt in stmts.iter().take(stmts.len().saturating_sub(1)) {
+            if matches!(
+                stmt,
+                Statement::FunctionDeclaration(_)
+                    | Statement::ClassDeclaration(_)
+                    | Statement::BlockStatement(_)
+                    | Statement::ImportDeclaration(_)
+            ) {
+                continue;
+            }
+            let end = stmt.span().end;
+            if self.source.as_bytes().get(end as usize - 1) != Some(&b';') {
+                self.edits.push(Edit {
+                    start: end,
+                    end,
+                    text: ";".into(),
+                });
+            }
+        }
+    }
+
+    /// A write to an import binding (`a = 1`, `a++`, `[a] = x`): the member
+    /// as it is, never wrapped, since `(0, ns.a)` is no assignment target (a
+    /// syntax error for the whole module where the runtime would have thrown
+    /// at the line, as Vite's output does).
+    fn write_target(&mut self, id: &oxc_ast::ast::IdentifierReference<'_>) {
+        if let Some(repl) = self.repl_for_ref(id.reference_id.get()) {
+            self.edits.push(Edit {
+                start: id.span.start,
+                end: id.span.end,
+                text: repl.clone(),
+            });
+            self.handled.insert(id.span.start);
+        }
+    }
 }
 
 impl<'a> Visit<'a> for RefCollector<'_> {
+    fn visit_program(&mut self, it: &Program<'a>) {
+        self.end_statements(&it.body);
+        walk::walk_program(self, it);
+    }
+
+    fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
+        self.end_statements(&it.body);
+        walk::walk_block_statement(self, it);
+    }
+
+    fn visit_static_block(&mut self, it: &StaticBlock<'a>) {
+        self.end_statements(&it.body);
+        walk::walk_static_block(self, it);
+    }
+
+    fn visit_switch_case(&mut self, it: &SwitchCase<'a>) {
+        self.end_statements(&it.consequent);
+        walk::walk_switch_case(self, it);
+    }
+
+    fn visit_simple_assignment_target(&mut self, it: &SimpleAssignmentTarget<'a>) {
+        if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = it {
+            self.write_target(id);
+        }
+        walk::walk_simple_assignment_target(self, it);
+    }
+
+    fn visit_assignment_target_property_identifier(
+        &mut self,
+        it: &AssignmentTargetPropertyIdentifier<'a>,
+    ) {
+        // `({ a } = o)` with `a` imported: `{ a: ns.a }`, as Vite expands it.
+        if let Some(repl) = self.repl_for_ref(it.binding.reference_id.get()) {
+            self.edits.push(Edit {
+                start: it.binding.span.start,
+                end: it.binding.span.end,
+                text: format!("{}: {repl}", it.binding.name),
+            });
+            self.handled.insert(it.binding.span.start);
+        }
+        walk::walk_assignment_target_property_identifier(self, it);
+    }
+
     fn visit_expression(&mut self, expr: &Expression<'a>) {
         if let Expression::ImportMeta(m) = expr {
             self.visit_import_meta(m);
@@ -157,12 +247,25 @@ pub fn ssr_transform_checked(source: &str, path: &Path) -> Result<String, String
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
     let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.fatal_error {
-        return Err(parsed
-            .diagnostics
-            .first()
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "parse error".to_string()));
+    // Any diagnostic, not the fatal ones alone: a lexer error (an unterminated
+    // string) ends the parse with a program cut off at the error and no fatal
+    // flag, whose rewrite would leave the imports after it in place. Vite's
+    // parser rejects on any diagnostic too.
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+        return Err(match parsed.diagnostics.first() {
+            Some(d) => {
+                let at = d
+                    .labels
+                    .first()
+                    .map(|label| {
+                        let (line, col) = line_col(source, label.offset() as usize);
+                        format!(" ({line}:{col})")
+                    })
+                    .unwrap_or_default();
+                format!("{}{at}", d.message)
+            }
+            None => "parse error".to_string(),
+        });
     }
     let program = parsed.program;
     let scoping = SemanticBuilder::new()
@@ -177,11 +280,13 @@ pub fn ssr_transform_checked(source: &str, path: &Path) -> Result<String, String
     let Hoister {
         imports,
         mut edits,
-        hoisted,
+        hoisted_exports,
+        hoisted_imports,
         ..
     } = hoister;
 
     let mut collector = RefCollector {
+        source,
         scoping: &scoping,
         imports: &imports,
         edits: Vec::new(),
@@ -190,7 +295,22 @@ pub fn ssr_transform_checked(source: &str, path: &Path) -> Result<String, String
     collector.visit_program(&program);
     edits.extend(collector.edits);
 
+    // Vite's order: every export getter at the file's start, then the imports
+    // (each `export *` right after its own). A module in an import cycle
+    // evaluates while this one waits on its first import's `await`; the
+    // getters are already defined by then, so a hoisted function export of
+    // this module is reachable from the cycle, as in ESM.
+    let mut hoisted = hoisted_exports;
+    hoisted.extend(hoisted_imports);
     Ok(apply(source, edits, &hoisted))
+}
+
+/// 1-based line and column of byte `offset` in `source`.
+fn line_col(source: &str, offset: usize) -> (usize, usize) {
+    let head = &source[..offset.min(source.len())];
+    let line = head.matches('\n').count() + 1;
+    let col = head.rfind('\n').map(|i| offset - i).unwrap_or(offset + 1);
+    (line, col)
 }
 
 /// The top-level pass: hoisted import/export lines, the span edits that drop
@@ -200,7 +320,10 @@ struct Hoister<'s> {
     scoping: &'s Scoping,
     imports: HashMap<SymbolId, String>,
     edits: Vec<Edit>,
-    hoisted: Vec<String>,
+    /// The export getters, hoisted ahead of the imports (Vite's order).
+    hoisted_exports: Vec<String>,
+    /// The imports in source order, an `__vite_ssr_exportAll__` after its own.
+    hoisted_imports: Vec<String>,
     uid: usize,
 }
 
@@ -210,7 +333,8 @@ impl<'s> Hoister<'s> {
             scoping,
             imports: HashMap::new(),
             edits: Vec::new(),
-            hoisted: Vec::new(),
+            hoisted_exports: Vec::new(),
+            hoisted_imports: Vec::new(),
             uid: 0,
         }
     }
@@ -239,7 +363,7 @@ impl<'s> Hoister<'s> {
             let list: Vec<String> = names.iter().map(|n| json_str(n)).collect();
             format!(", {{\"importedNames\":[{}]}}", list.join(","))
         };
-        self.hoisted.push(format!(
+        self.hoisted_imports.push(format!(
             "const __vite_ssr_import_{uid}__ = await __vite_ssr_import__({}{meta});",
             json_str(src)
         ));
@@ -247,7 +371,7 @@ impl<'s> Hoister<'s> {
     }
 
     fn hoist_export(&mut self, name: &str, local_expr: &str) {
-        self.hoisted.push(export_name(name, local_expr));
+        self.hoisted_exports.push(export_name(name, local_expr));
     }
 
     fn statement(&mut self, stmt: &Statement) {
@@ -363,7 +487,9 @@ impl<'s> Hoister<'s> {
             let ns = format!("__vite_ssr_import_{uid}__");
             match &exp.exported {
                 Some(exported) => self.hoist_export(&men_name(exported), &ns),
-                None => self.hoisted.push(format!("__vite_ssr_exportAll__({ns});")),
+                None => self
+                    .hoisted_imports
+                    .push(format!("__vite_ssr_exportAll__({ns});")),
             }
         }
         self.remove(exp.span.start, exp.span.end);
@@ -484,11 +610,94 @@ fn apply(source: &str, mut edits: Vec<Edit>, hoisted: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::ssr_transform;
+    use super::{ssr_transform, ssr_transform_checked};
     use std::path::Path;
 
     fn t(src: &str) -> String {
         ssr_transform(src, Path::new("m.js"))
+    }
+
+    // Vite's order: the export getters ahead of the imports, so a module in an
+    // import cycle, evaluating while this one awaits its first import, finds
+    // this module's hoisted function export defined.
+    #[test]
+    fn export_getters_are_hoisted_ahead_of_the_imports() {
+        let o = t("import { b } from './b';\nexport function mine() { return b() }");
+        let getter = o.find("__vite_ssr_exportName__(\"mine\"").unwrap();
+        let import = o.find("const __vite_ssr_import_0__ =").unwrap();
+        assert!(getter < import, "{o}");
+        // An `export *` stays right after its own import.
+        let o = t(
+            "export const x = 1;\nexport * from './d';\nimport { y } from './y';\nconsole.log(y)",
+        );
+        let x = o.find("__vite_ssr_exportName__(\"x\"").unwrap();
+        let d = o.find("await __vite_ssr_import__(\"./d\")").unwrap();
+        let all = o
+            .find("__vite_ssr_exportAll__(__vite_ssr_import_0__);")
+            .unwrap();
+        let y = o.find("await __vite_ssr_import__(\"./y\"").unwrap();
+        assert!(x < d && d < all && all < y, "{o}");
+    }
+
+    // Vite's onStatements: a statement without a `;` gets one, since the next
+    // line may open with a rewritten `(0, ns.a)`.
+    #[test]
+    fn a_statement_without_a_semicolon_ends_in_one() {
+        let o = t("import { a } from './a'\nconst y = 1\na()\nfunction f() {}\nif (y) { a()\n a() }\nswitch (y) { case 1: a()\n a() }\nlet last = a");
+        assert!(
+            o.contains("const y = 1;\n(0, __vite_ssr_import_0__.a)();\nfunction f() {}\n"),
+            "{o}"
+        );
+        assert!(
+            o.contains("{ (0, __vite_ssr_import_0__.a)();\n (0, __vite_ssr_import_0__.a)() }"),
+            "a block's last statement is left alone: {o}"
+        );
+        assert!(
+            o.contains(
+                "case 1: (0, __vite_ssr_import_0__.a)();\n (0, __vite_ssr_import_0__.a)() }"
+            ),
+            "{o}"
+        );
+        assert!(
+            o.ends_with("let last = (0, __vite_ssr_import_0__.a)"),
+            "the program's last statement is left alone: {o}"
+        );
+        assert_eq!(o.matches('\n').count(), 8, "lines kept: {o}");
+    }
+
+    // A write to an import binding is the member as it is: `(0, ns.a)++`
+    // would be a syntax error for the whole module; Vite's form throws at
+    // the line when run.
+    #[test]
+    fn a_write_to_an_import_binding_is_not_wrapped() {
+        let o = t("import { a } from './a';\na++;\na = 2;\n({ a } = o);\n[a] = [1];\nfor (a of []) {}\nconsole.log(a)");
+        assert!(o.contains("__vite_ssr_import_0__.a++;"), "{o}");
+        assert!(o.contains("__vite_ssr_import_0__.a = 2;"), "{o}");
+        assert!(o.contains("({ a: __vite_ssr_import_0__.a } = o);"), "{o}");
+        assert!(o.contains("[__vite_ssr_import_0__.a] = [1];"), "{o}");
+        assert!(o.contains("for (__vite_ssr_import_0__.a of []) {}"), "{o}");
+        assert!(
+            o.contains("console.log((0, __vite_ssr_import_0__.a))"),
+            "a read stays wrapped: {o}"
+        );
+    }
+
+    // A lexer error ends oxc's parse with a program cut off at the error and no
+    // fatal flag: the checked rewrite reports it (with its place) instead of
+    // rewriting the part before it and leaving the imports after it in place.
+    #[test]
+    fn a_truncated_parse_is_reported() {
+        let src = "import { a } from './a';\nfoo();\n'unterminated\nimport { b } from './b';";
+        let err = ssr_transform_checked(src, Path::new("m.js")).unwrap_err();
+        assert!(err.contains("(3:1)"), "{err}");
+        assert_eq!(
+            ssr_transform(src, Path::new("m.js")),
+            src,
+            "the unchecked form returns the input"
+        );
+        assert!(
+            ssr_transform_checked("export default 1; export default 2", Path::new("m.js")).is_err()
+        );
     }
 
     fn tts(src: &str) -> String {

@@ -4001,18 +4001,25 @@ async function buildEnvironments(server) {
   // server consumers; without it the module runner walks its graph one serial
   // fetchModule at a time. Turn it on for server environments unless the user
   // chose a value (the environments read this resolved object live).
+  // Vite's module runner transform (ssrTransform) is oj's own rewrite, in
+  // Rust, for the server environments this host creates: Vite's
+  // loadAndTransform leaves the transformed module as it is, and the
+  // environment's transformRequest rewrites it (installNativeRunnerTransform).
+  // The rewrite exports through `__vite_ssr_exportName__`, which a module
+  // runner defines from the Vite release that exports `ssrExportNameKey`
+  // (the runner workerd evaluates with is the Cloudflare plugin's copy of a
+  // runner at least as new as the app's); an app on an older runner keeps
+  // Vite's transform, and so does an environment whose config turned the
+  // runner transform off.
+  const runnerModule = await loadAppModuleRunner();
+  const nativeRunnerTransform = runnerModule?.ssrExportNameKey === "__vite_ssr_exportName__";
   for (const [name, envOpts] of Object.entries(rc.environments || {})) {
     if (!envOpts) continue;
     const consumer = envOpts.consumer ?? (name === "client" ? "client" : "server");
     if (consumer === "client") continue;
     if (!envOpts.dev || typeof envOpts.dev !== "object") envOpts.dev = {};
     if (!userSetPreTransformRequests(name)) envOpts.dev.preTransformRequests = true;
-    // Vite's module runner transform (ssrTransform) is oj's own rewrite, in
-    // Rust, for the server environments this host creates: Vite's loadAndTransform
-    // leaves the transformed module as it is, and the environment's
-    // transformRequest rewrites it (installNativeRunnerTransform). A user
-    // who turned the runner transform off keeps it off.
-    if (envOpts.dev.moduleRunnerTransform !== false) {
+    if (nativeRunnerTransform && envOpts.dev.moduleRunnerTransform !== false) {
       envOpts.dev.moduleRunnerTransform = false;
       nativeRunnerEnvironments.add(name);
     }
@@ -4066,19 +4073,25 @@ const nativeRunnerRewrites = new WeakMap();
 function installNativeRunnerTransform(env) {
   if (!env || typeof env.transformRequest !== "function") return;
   const transformRequest = env.transformRequest.bind(env);
-  env.transformRequest = async (url, options) => {
-    const result = await transformRequest(url, options);
-    if (!result || typeof result.code !== "string" || result.ssr) return result;
+  const rewritten = (url, result) => {
     let rewrite = nativeRunnerRewrites.get(result);
     if (!rewrite) {
       rewrite = (async () => {
-        let code;
         try {
-          code = await ctxRpc("ssrRewrite", [result.code, url]);
+          result.code = await ctxRpc("ssrRewrite", [result.code]);
         } catch (e) {
-          throw new Error(`oj: the module runner transform of ${url} failed: ${(e && e.message) || e}`);
+          // Vite keeps no transform result for a module whose ssrTransform
+          // threw (it throws before the store), so the next request loads
+          // and transforms it again; this result was stored before the
+          // rewrite, so it goes now, with its pending rewrite.
+          nativeRunnerRewrites.delete(result);
+          const mod = await env.moduleGraph.getModuleByUrl(url).catch(() => null);
+          if (mod && mod.transformResult === result) mod.transformResult = null;
+          const err = new Error(`oj: the module runner transform of ${url} failed: ${(e && e.message) || e}`);
+          err.id = url;
+          err.plugin = "oj:module-runner-transform";
+          throw err;
         }
-        result.code = code;
         result.ssr = true;
         return result;
       })();
@@ -4086,6 +4099,37 @@ function installNativeRunnerTransform(env) {
     }
     return rewrite;
   };
+  env.transformRequest = async (url) => {
+    const result = await transformRequest(url);
+    return result && typeof result.code === "string" && !result.ssr ? rewritten(url, result) : result;
+  };
+  // Vite's warmupRequest runs the module-level transformRequest, not this
+  // instance's, so a warmed module (import-analysis pre-warms every static
+  // import, dev.warmup names files) would sit in the graph unrewritten and
+  // unmarked until the runner asked, and a soft invalidation meanwhile
+  // would read it as client code. The same errors are swallowed or logged
+  // as Vite's does, and the fs check is skipped as Vite's skips it: the
+  // instance method reads `_skipFsCheck` as it is called, before anything
+  // awaits.
+  if (typeof env.warmupRequest === "function") {
+    env.warmupRequest = async (url) => {
+      if (env.bundledDev) return;
+      const skipFsCheck = env._skipFsCheck;
+      env._skipFsCheck = true;
+      let pending;
+      try {
+        pending = env.transformRequest(url);
+      } finally {
+        env._skipFsCheck = skipFsCheck;
+      }
+      try {
+        await pending;
+      } catch (e) {
+        if (e?.code === "ERR_OUTDATED_OPTIMIZED_DEP" || e?.code === "ERR_CLOSED_SERVER") return;
+        env.logger?.error?.(`Pre-transform error: ${(e && e.message) || e}`, { error: e, timestamp: true });
+      }
+    };
+  }
   hostPhase(`runner transform: native rewrite (${env.name})`);
 }
 

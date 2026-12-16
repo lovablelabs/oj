@@ -836,8 +836,7 @@ pub(crate) fn ctx_rpc(
         // Vite's `ssrTransform`. The code is JavaScript by then (Vite's
         // pipeline compiled it), whatever the module's extension.
         "ssrRewrite" => oj_compiler::ssr::ssr_transform_checked(arg(0), Path::new("module.mjs"))
-            .map(serde_json::Value::String)
-            .map_err(|e| format!("{}: {e}", arg(1))),
+            .map(serde_json::Value::String),
         // With options (a Start build's composed plugin, plugin-host.mjs
         // `installStylexHost`): the plugin for them, and the module's rules
         // for the store the host keeps. Without: the dev server's plugin,

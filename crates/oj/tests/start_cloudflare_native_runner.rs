@@ -77,6 +77,10 @@ fn a_worker_render_runs_on_the_native_runner_transform() {
         !log.contains("the module runner transform of"),
         "a module failed the native rewrite:\n{log}"
     );
+    assert!(
+        !log.contains("Parse failure:"),
+        "Vite's own ssrTransform ran on a module:\n{log}"
+    );
 
     // A second route: modules the first render did not reach go through the
     // same rewrite, and the runner keeps evaluating.
