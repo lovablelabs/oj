@@ -631,6 +631,23 @@ pub async fn start_dev(
             && oj_server::plugins::start_routes_split_in_host(&root, &config).is_some();
         if routes_split_in_host {
             crate::start_bundle::route_tree::note_routes_split_in_host(&root, &config);
+        } else if let Some(host) = built.plugin_host.as_deref() {
+            // The route modules of the environments the host creates from
+            // the app's Vite (a Cloudflare app's `ssr` environment renders in
+            // workerd): the host's splitter plugins hand them to oj's
+            // splitter, over the tree and groupings the Start host splits
+            // its own with.
+            host.set_route_splitter(Arc::new(
+                crate::start_bundle::route_tree::RunnerRouteSplitter::new(
+                    crate::start_bundle::route_tree::RouteFiles::new(
+                        oj_config::start_route_tree(&config, &root),
+                    )
+                    .with_add_extensions(
+                        crate::start_bundle::route_tree::configured_add_extensions(&config),
+                    ),
+                    crate::start_bundle::route_tree::configured_groupings(&config),
+                ),
+            ));
         }
         let init_env = script_vars.to_vec();
         let public_dir = oj_config::public_dir(&config, &root);

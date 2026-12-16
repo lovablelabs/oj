@@ -4465,7 +4465,7 @@ async function environmentsConfig() {
   if (!base) return null;
   applyEdits(base, configResolvedEdits);
   configResolvedEdits = [];
-  const plugins = (base.plugins ?? []).map((p) => runnerStylex(standInFor.get(p) ?? p));
+  const plugins = (base.plugins ?? []).map((p) => runnerRouteSplit(runnerStylex(standInFor.get(p) ?? p)));
   const rc = { ...base, plugins, ...pluginHookUtils(plugins), environments: {} };
   // The host resolved silently; the environments log as the app's Vite would.
   const vite = await loadAppVite();
@@ -4483,6 +4483,42 @@ async function environmentsConfig() {
     rc.environments[name].plugins = await viteEnvironmentPlugins(name, rc);
   }
   return rc;
+}
+// TanStack's route code splitter (the three `tanstack-router:code-splitter:*`
+// plugins), which oj runs natively, for the environments the app's Vite runs
+// here: the package's plugins compile every environment's route modules
+// through Babel, three parses each, so a runner environment splits them
+// through oj's splitter instead (the `routeSplit` ctx RPC, one parse), behind
+// the plugins' own filters. Where the routes split on the host
+// (`routesSplitInHost`: a splitter option only Start's runs, a router-plugin
+// oj's does not follow) the package's plugins stay, and so they do for a
+// module the dev server has no splitter for (the RPC says so): the module
+// takes the plugin's own handler.
+let runnerRouteSplitNoted = false;
+function runnerRouteSplit(p) {
+  const name = p?.name;
+  if (!ojStartMode || routesSplitInHost || typeof name !== "string") return p;
+  if (!name.startsWith("tanstack-router:code-splitter:")) return p;
+  const transform = p.transform;
+  const handler = typeof transform === "function" ? transform : transform?.handler;
+  if (typeof handler !== "function") return p;
+  if (!runnerRouteSplitNoted) {
+    runnerRouteSplitNoted = true;
+    hostPhase("runner route splitter: native");
+  }
+  const filters = transform && typeof transform === "object" ? transform : {};
+  return {
+    ...p,
+    transform: {
+      ...filters,
+      async handler(code, id) {
+        const consumer = this?.environment?.config?.consumer === "client" ? "client" : "server";
+        const out = await ctxRpc("routeSplit", [id, code, consumer]);
+        if (out && out.unavailable) return handler.call(this, code, id);
+        return out && typeof out.code === "string" ? { code: out.code } : null;
+      },
+    },
+  };
 }
 // @stylexjs/unplugin, which oj compiles natively, for the environments the
 // app's Vite runs here: the real plugin transforms every environment's

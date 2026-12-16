@@ -209,6 +209,7 @@ pub struct HostPrewarm {
     post_rx: tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
     import_meta_env: Arc<std::sync::OnceLock<Arc<oj_compiler::ImportMetaEnv>>>,
     resolvers: ResolverSlot,
+    route_splitter: RouteSplitSlot,
     bundles: BundleGraphs,
     registry: Option<oj_js::EngineRegistry>,
     boot_preseed: BootPreseed,
@@ -316,6 +317,23 @@ pub(crate) struct EnvResolverSlot {
 
 pub(crate) type ResolverSlot = Arc<EnvResolverSlot>;
 
+/// Start's route code splitter for the environments the host creates from
+/// the app's Vite (plugin-host.mjs `runnerRouteSplit`): the three
+/// `tanstack-router:code-splitter:*` plugins' transforms, answered by oj's
+/// own splitter (`oj_compiler::route_split`) over the route tree the dev
+/// server knows, in place of the package's Babel compiles. The dev server
+/// sets it once it has the tree ([`PluginHost::set_route_splitter`]); unset,
+/// the host runs the package's plugins.
+pub trait RouteSplitter: Send + Sync {
+    /// The plugins' transforms over one module: Some(code) when they
+    /// change it, None when the module is not theirs (no route, no split or
+    /// shared query). `client` names a client-consumer environment, whose
+    /// compile adds the refresh pieces and deletes the server-only options.
+    fn split(&self, id: &str, code: &str, client: bool) -> Result<Option<String>, String>;
+}
+
+pub(crate) type RouteSplitSlot = Arc<std::sync::OnceLock<Arc<dyn RouteSplitter>>>;
+
 impl EnvResolverSlot {
     /// The resolver for environment `name` (consumer `server` or not), or None
     /// before the dev server sets the base.
@@ -410,6 +428,7 @@ fn new_host_engine(
     registry: Option<oj_js::EngineRegistry>,
     import_meta_env: Arc<std::sync::OnceLock<Arc<oj_compiler::ImportMetaEnv>>>,
     resolvers: ResolverSlot,
+    route_splitter: RouteSplitSlot,
     bundles: BundleGraphs,
     post_tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
     runtime: Option<tokio::runtime::Handle>,
@@ -434,6 +453,7 @@ fn new_host_engine(
                         resolvers: &resolvers,
                         root: &root,
                         env: import_meta_env.get(),
+                        route_splitter: route_splitter.get(),
                     };
                     ctx_rpc(method, args, &ctx)
                 })
@@ -480,6 +500,9 @@ pub(crate) struct BootContext {
     import_meta_env: Arc<std::sync::OnceLock<Arc<oj_compiler::ImportMetaEnv>>>,
     /// The dev server's resolvers for `this.resolve`; set once after spawn.
     resolvers: ResolverSlot,
+    /// The dev server's route splitter for the runner environments' route
+    /// modules ([`RouteSplitter`]); set once after spawn, by a Start boot.
+    route_splitter: RouteSplitSlot,
     /// The bundle each container's hooks run inside (see [`BundleGraph`]).
     bundles: BundleGraphs,
     /// The runtime the host was spawned on: a respawn's engine and tasks
@@ -703,6 +726,8 @@ pub(crate) struct CtxRpc<'a> {
     pub(crate) resolvers: &'a EnvResolverSlot,
     pub(crate) root: &'a Path,
     pub(crate) env: Option<&'a Arc<oj_compiler::ImportMetaEnv>>,
+    /// The dev server's route splitter, when a Start boot set one.
+    pub(crate) route_splitter: Option<&'a Arc<dyn RouteSplitter>>,
 }
 
 /// The host's reverse ctx-RPC (`this.resolve` fallbacks, `this.load` module
@@ -837,6 +862,21 @@ pub(crate) fn ctx_rpc(
         // pipeline compiled it), whatever the module's extension.
         "ssrRewrite" => oj_compiler::ssr::ssr_transform_checked(arg(0), Path::new("module.mjs"))
             .map(serde_json::Value::String),
+        // Start's route code splitter over a module of an environment the
+        // host created (plugin-host.mjs `runnerRouteSplit`): the module's
+        // id (with its query), its code and the environment's consumer.
+        // `{ code }` when the splitter changed the module, null when the
+        // module is not its, `{ unavailable: true }` when no splitter is
+        // set, which sends the host back to the package's own plugin.
+        "routeSplit" => match ctx.route_splitter {
+            None => Ok(serde_json::json!({ "unavailable": true })),
+            Some(splitter) => splitter
+                .split(arg(0), arg(1), arg(2) == "client")
+                .map(|out| match out {
+                    Some(code) => serde_json::json!({ "code": code }),
+                    None => serde_json::Value::Null,
+                }),
+        },
         // With options (a Start build's composed plugin, plugin-host.mjs
         // `installStylexHost`): the plugin for them, and the module's rules
         // for the store the host keeps. Without: the dev server's plugin,
@@ -1210,6 +1250,7 @@ impl PluginHost {
         let bundles = BundleGraphs::default();
         let boot_preseed = BootPreseed::default();
         let resolvers = ResolverSlot::default();
+        let route_splitter = RouteSplitSlot::default();
         let stand_ins = oj_js::StandIns::default();
         let engine = new_host_engine(
             root,
@@ -1217,6 +1258,7 @@ impl PluginHost {
             registry.clone(),
             Arc::clone(&import_meta_env),
             Arc::clone(&resolvers),
+            Arc::clone(&route_splitter),
             Arc::clone(&bundles),
             post_tx,
             tokio::runtime::Handle::try_current().ok(),
@@ -1237,6 +1279,7 @@ impl PluginHost {
             post_rx,
             import_meta_env,
             resolvers,
+            route_splitter,
             bundles,
             registry,
             boot_preseed,
@@ -1334,6 +1377,10 @@ impl PluginHost {
                 resolvers: prewarm
                     .as_ref()
                     .map(|p| Arc::clone(&p.resolvers))
+                    .unwrap_or_default(),
+                route_splitter: prewarm
+                    .as_ref()
+                    .map(|p| Arc::clone(&p.route_splitter))
                     .unwrap_or_default(),
                 bundles: prewarm
                     .as_ref()
@@ -2617,6 +2664,13 @@ impl PluginHost {
         let _ = self.core.boot.resolvers.base.set(resolvers);
     }
 
+    /// The route splitter for the environments this host creates from the
+    /// app's Vite ([`RouteSplitter`]): a Start boot whose routes oj splits
+    /// sets it, and every generation's engine answers `routeSplit` with it.
+    pub fn set_route_splitter(&self, splitter: Arc<dyn RouteSplitter>) {
+        let _ = self.core.boot.route_splitter.set(splitter);
+    }
+
     /// Environment `name`'s plugin-facing resolver (see [`EnvResolvers`]), or
     /// None when the dev server set none.
     pub fn environment_resolver(&self, name: &str, server: bool) -> Option<Arc<OjResolver>> {
@@ -2802,6 +2856,7 @@ impl HostCore {
             self.boot.registry.clone(),
             Arc::clone(&self.boot.import_meta_env),
             Arc::clone(&self.boot.resolvers),
+            Arc::clone(&self.boot.route_splitter),
             Arc::clone(&self.boot.bundles),
             post_tx,
             self.boot.runtime.clone(),

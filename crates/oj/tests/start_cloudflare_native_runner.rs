@@ -359,3 +359,126 @@ fn a_semicolon_less_js_module_renders_from_the_worker() {
         "a module failed the native rewrite:\n{log}"
     );
 }
+
+/// A file-routed app's routes split in oj's splitter for the worker: the
+/// host's three `tanstack-router:code-splitter:*` plugins stand aside for
+/// the environments the app's Vite runs there (plugin-host.mjs
+/// `runnerRouteSplit`), as they do on oj's own pipeline. The map route's
+/// component imports a browser-only library (it reads `window` as it
+/// loads) under `ssr: false`: split, the library stays out of the worker's
+/// module graph and every page renders; unsplit, the route tree's import of
+/// the route evaluates it and every page answers 500.
+#[test]
+fn a_file_routed_apps_routes_split_in_ojs_splitter_for_the_worker() {
+    let Some(cf) = cloudflare_app("native-split") else {
+        return;
+    };
+    let root = cf.app.0.clone();
+    prepare(&root);
+    let routes = root.join("src/routes");
+    std::fs::remove_dir_all(&routes).unwrap();
+    std::fs::create_dir_all(&routes).unwrap();
+    std::fs::write(
+        routes.join("__root.tsx"),
+        concat!(
+            "import { createRootRoute, HeadContent, Outlet, Scripts } from \"@tanstack/react-router\";\n",
+            "\n",
+            "export const Route = createRootRoute({\n",
+            "  head: () => ({ meta: [{ title: \"split routes\" }] }),\n",
+            "  component: RootComponent,\n",
+            "});\n",
+            "\n",
+            "function RootComponent() {\n",
+            "  return (\n",
+            "    <html lang=\"en\">\n",
+            "      <head>\n",
+            "        <HeadContent />\n",
+            "      </head>\n",
+            "      <body>\n",
+            "        <Outlet />\n",
+            "        <Scripts />\n",
+            "      </body>\n",
+            "    </html>\n",
+            "  );\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        routes.join("index.tsx"),
+        concat!(
+            "import { createFileRoute } from \"@tanstack/react-router\";\n",
+            "\n",
+            "export const Route = createFileRoute(\"/\")({\n",
+            "  component: Home,\n",
+            "});\n",
+            "\n",
+            "function Home() {\n",
+            "  return <h1 className=\"fixture-heading\">split-home-marker</h1>;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        routes.join("map.tsx"),
+        concat!(
+            "import { createFileRoute } from \"@tanstack/react-router\";\n",
+            "import { mapLabel } from \"../lib/browser-map\";\n",
+            "\n",
+            "export const Route = createFileRoute(\"/map\")({\n",
+            "  ssr: false,\n",
+            "  component: MapPage,\n",
+            "});\n",
+            "\n",
+            "function MapPage() {\n",
+            "  return <p id=\"map\">{mapLabel()}</p>;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib/browser-map.ts"),
+        "const agent = window.navigator.userAgent;\n\nexport const mapLabel = () => (agent ? \"browser-map-loaded\" : \"no agent\");\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/routeTree.ts"), "export {};\n").unwrap();
+    std::fs::write(
+        root.join("src/router.tsx"),
+        concat!(
+            "import { createRouter } from \"@tanstack/react-router\";\n",
+            "import { routeTree } from \"./routeTree.gen\";\n",
+            "\n",
+            "export function getRouter() {\n",
+            "  return createRouter({ routeTree });\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let server = boot(&root);
+
+    let (status, body) = first_render(&server, "/");
+    let log = server.output();
+    assert_eq!(status, 200, "the worker render failed:\n{body}\n{log}");
+    assert_worker_served(&body, &log);
+    assert!(body.contains("split-home-marker"), "{body}");
+    assert!(
+        log.contains("runner route splitter: native"),
+        "the host kept the package's splitter plugins for the runner environments:\n{log}"
+    );
+    assert!(
+        !log.contains("the module runner transform of"),
+        "a module failed the native rewrite:\n{log}"
+    );
+
+    // The map page: its route renders without its component on the server,
+    // and the browser-only library never loads there.
+    let (status, body) = server.request("GET", "/map", &[]);
+    let log = server.output();
+    assert_eq!(status, 200, "the map render failed:\n{body}\n{log}");
+    assert_worker_served(&body, &log);
+    assert!(!body.contains("browser-map-loaded"), "{body}");
+    assert!(
+        !log.contains("window is not defined"),
+        "the browser-only library loaded in the worker:\n{log}"
+    );
+}

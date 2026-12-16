@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The route modules of a server environment the plugin host creates for a runner-backed config (@cloudflare/vite-plugin's `ssr` environment, rendering in workerd) are split by oj's own route code splitter, the one its pipeline splits a Start app's routes with, in place of the package's three `tanstack-router:code-splitter:*` plugins, which parsed each route file three times through Babel on the first render. The plugins keep their filters and their environment, and a Start config that keeps the routes split on the host (`splitBehavior`, `compilerPlugins`, a router-plugin version oj's splitter does not follow) is served by them as before.
+
 ## [0.5.17] - 2026-12-16
 
 ### Changed
