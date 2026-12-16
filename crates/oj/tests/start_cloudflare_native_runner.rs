@@ -19,7 +19,35 @@ use std::time::{Duration, Instant};
 use start_app::{cloudflare_app, Server};
 
 /// The fixture as a Cloudflare app: the plugin rendering `/` from workerd.
+/// The fixture's own `/` route is a probe collection for oj's Node SSR
+/// runner (a CommonJS package, a remote-URL import the runner stubs, raw
+/// claims), none of which a worker can import; the route here is a plain one
+/// with the same heading marker, and the route tree keeps importing it by
+/// its export name.
 fn prepare(root: &Path) {
+    std::fs::write(
+        root.join("src/routes/index.tsx"),
+        concat!(
+            "import { createRoute } from \"@tanstack/react-router\";\n",
+            "\n",
+            "import { rootRoute } from \"./__root\";\n",
+            "\n",
+            "export const indexRoute = createRoute({\n",
+            "  getParentRoute: () => rootRoute,\n",
+            "  path: \"/\",\n",
+            "  component: Index,\n",
+            "});\n",
+            "\n",
+            "function Index() {\n",
+            "  return (\n",
+            "    <main>\n",
+            "      <h1 className=\"fixture-heading\">index-page-marker</h1>\n",
+            "    </main>\n",
+            "  );\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
     std::fs::write(
         root.join("wrangler.jsonc"),
         r#"{"name":"oj-start-fixture","main":"@tanstack/react-start/server-entry","compatibility_date":"2025-09-01","compatibility_flags":["nodejs_compat"]}"#,
@@ -34,14 +62,44 @@ fn prepare(root: &Path) {
         )
         .replacen(
             "    tanstackStart(",
-            "    cloudflare({ viteEnvironment: { name: \"ssr\" } }),\n    tanstackStart(",
+            // No inspector: its port is one per machine, and the tests run at once.
+            "    cloudflare({ viteEnvironment: { name: \"ssr\" }, inspectorPort: false }),\n    tanstackStart(",
+            1,
+        )
+        // Its own cacheDir, outside the root so the watcher does not see the
+        // optimizer write it: the default resolves through the node_modules
+        // symlink into the shared fixture, where the ssr environment's
+        // optimizer (Vite's, writing deps_ssr) collides across the tests
+        // running at once.
+        .replacen(
+            "export default defineConfig({",
+            &format!(
+                "export default defineConfig({{\n  cacheDir: {},",
+                serde_json::json!(root.parent().unwrap().join("vite-cache").to_string_lossy())
+            ),
             1,
         );
     assert!(
-        config.contains("cloudflare("),
+        config.contains("cloudflare(") && config.contains("cacheDir:"),
         "the fixture's vite.config.ts changed shape; update this test"
     );
     std::fs::write(root.join("vite.config.ts"), config).unwrap();
+}
+
+/// A first render from workerd, as a browser gets it: the ssr environment's
+/// optimizer discovers the render's dependencies on the first request, Vite
+/// logs "optimized dependencies changed. reloading", the request in flight
+/// fails with an outdated-dep error (the worker answers 500) and the page
+/// reloads. The reload's request is the one the tests look at.
+fn first_render(server: &Server, path: &str) -> (u16, String) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (status, body) = server.request("GET", path, &[]);
+        if status != 500 || Instant::now() > deadline {
+            return (status, body);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 fn boot(root: &Path) -> Server {
@@ -56,6 +114,22 @@ fn boot(root: &Path) -> Server {
     )
 }
 
+/// The document came from the worker: oj marks a document the plugin
+/// middleware answered (the Cloudflare plugin's, dispatching to workerd) for
+/// the page's own HMR, and a render oj's engine made instead carries no mark.
+/// A plugin whose `configureServer` threw is skipped in Start mode, and then
+/// no middleware answers: that line names the usual cause.
+fn assert_worker_served(body: &str, log: &str) {
+    assert!(
+        !log.contains("configureServer(vite-plugin-cloudflare:dev) skipped"),
+        "the Cloudflare plugin's configureServer was skipped, so nothing rendered from workerd:\n{log}"
+    );
+    assert!(
+        body.contains("data-oj-hmr=\"page\""),
+        "the document was not the worker's (oj's engine rendered it):\n{body}\n{log}"
+    );
+}
+
 #[test]
 fn a_worker_render_runs_on_the_native_runner_transform() {
     let Some(cf) = cloudflare_app("native-runner") else {
@@ -65,9 +139,10 @@ fn a_worker_render_runs_on_the_native_runner_transform() {
     prepare(&root);
     let server = boot(&root);
 
-    let (status, body) = server.request("GET", "/", &[]);
+    let (status, body) = first_render(&server, "/");
     let log = server.output();
-    assert_eq!(status, 200, "the worker render failed:\n{log}");
+    assert_eq!(status, 200, "the worker render failed:\n{body}\n{log}");
+    assert_worker_served(&body, &log);
     assert!(
         body.contains("fixture-heading"),
         "the worker rendered something else:\n{body}"
@@ -94,6 +169,7 @@ fn a_worker_render_runs_on_the_native_runner_transform() {
         "the second worker render failed:\n{}",
         server.output()
     );
+    assert_worker_served(&body, &server.output());
     assert!(body.contains("about-page-marker"), "{body}");
     assert!(
         log.contains("runner revalidation: off until a hot update"),
@@ -113,9 +189,105 @@ fn a_worker_render_runs_on_the_native_runner_transform() {
     assert!(
         settles(Duration::from_secs(30), || {
             let (status, body) = server.request("GET", "/about", &[]);
-            status == 200 && body.contains("about-page-edited")
+            status == 200
+                && body.contains("about-page-edited")
+                && body.contains("data-oj-hmr=\"page\"")
         }),
         "the edit never reached the worker render:\n{}",
+        server.output()
+    );
+}
+
+/// A plugin's own `invalidateModule` sends the runner no payload: the
+/// server dropped the module's transform result, so Vite's runner, asking on
+/// every import, picked the new module up on the next render. The runner oj
+/// hands over asks only across a generation, so the host advances it from
+/// the invalidation itself. (An edit a plugin's `hotUpdate` filters out of the
+/// update is the same path, but Start's import-protection hook puts the
+/// changed file back, so an edit is no quiet invalidation under Start.)
+#[test]
+fn a_plugins_own_invalidation_still_reaches_the_worker() {
+    let Some(cf) = cloudflare_app("native-runner-quiet") else {
+        return;
+    };
+    let root = cf.app.0.clone();
+    prepare(&root);
+    // `virtual:quiet` reads a counter; GET /__quiet bumps it and invalidates
+    // the module in the ssr environment, with no file event and no payload.
+    let plugin = concat!(
+        "    {\n",
+        "      name: \"oj-test-quiet\",\n",
+        "      resolveId(id) { if (id === \"virtual:quiet\") return \"\\0virtual:quiet\"; },\n",
+        "      load(id) { if (id === \"\\0virtual:quiet\") return \"export const quiet = 'quiet-v\" + (globalThis.__quietState ??= 1) + \"'\"; },\n",
+        "      configureServer(server) {\n",
+        "        server.middlewares.use(\"/__quiet\", (_req, res) => {\n",
+        "          globalThis.__quietState = (globalThis.__quietState ?? 1) + 1;\n",
+        "          const graph = server.environments.ssr.moduleGraph;\n",
+        "          const mod = graph.getModuleById(\"\\0virtual:quiet\");\n",
+        "          if (mod) graph.invalidateModule(mod);\n",
+        "          res.end(mod ? \"invalidated\" : \"no module\");\n",
+        "        });\n",
+        "      },\n",
+        "    },\n",
+        "    cloudflare(",
+    );
+    let config = std::fs::read_to_string(root.join("vite.config.ts")).unwrap();
+    let edited = config.replacen("    cloudflare(", plugin, 1);
+    assert_ne!(
+        edited, config,
+        "the prepared vite.config.ts changed shape; update this test"
+    );
+    std::fs::write(root.join("vite.config.ts"), edited).unwrap();
+    let about = root.join("src/routes/about.tsx");
+    let source = std::fs::read_to_string(&about).unwrap();
+    let edited = source
+        .replacen(
+            "import { rootRoute } from \"./__root\";",
+            "import { rootRoute } from \"./__root\";\nimport { quiet } from \"virtual:quiet\";",
+            1,
+        )
+        .replacen(
+            "<h1 className=\"fixture-heading\">about-page-marker</h1>",
+            "<h1 className=\"fixture-heading\">about-page-marker</h1>\n      <p data-testid=\"quiet\">{quiet}</p>",
+            1,
+        );
+    assert_ne!(
+        edited, source,
+        "the fixture's about.tsx changed shape; update this test"
+    );
+    std::fs::write(&about, edited).unwrap();
+    let server = boot(&root);
+
+    let (status, body) = first_render(&server, "/about");
+    assert_eq!(
+        status,
+        200,
+        "the worker render failed:\n{body}\n{}",
+        server.output()
+    );
+    assert_worker_served(&body, &server.output());
+    assert!(body.contains("quiet-v1"), "{body}");
+    assert!(
+        server
+            .output()
+            .contains("runner revalidation: off until a hot update"),
+        "the runner workerd runs was not the patched one:\n{}",
+        server.output()
+    );
+
+    let (status, body) = server.request("GET", "/__quiet", &[]);
+    assert_eq!(
+        (status, body.as_str()),
+        (200, "invalidated"),
+        "{}",
+        server.output()
+    );
+    let (status, body) = server.request("GET", "/about", &[]);
+    assert_eq!(status, 200, "{}", server.output());
+    assert_worker_served(&body, &server.output());
+    assert!(
+        body.contains("quiet-v2"),
+        "the invalidated module's new code did not reach the worker render:\n{body}\n{}",
         server.output()
     );
 }
@@ -170,9 +342,10 @@ fn a_semicolon_less_js_module_renders_from_the_worker() {
     std::fs::write(&about, edited).unwrap();
     let server = boot(&root);
 
-    let (status, body) = server.request("GET", "/about", &[]);
+    let (status, body) = first_render(&server, "/about");
     let log = server.output();
-    assert_eq!(status, 200, "the worker render failed:\n{log}");
+    assert_eq!(status, 200, "the worker render failed:\n{body}\n{log}");
+    assert_worker_served(&body, &log);
     assert!(
         log.contains("runner transform: native rewrite (ssr)"),
         "the ssr environment kept Vite's ssrTransform:\n{log}"

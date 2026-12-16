@@ -4017,6 +4017,7 @@ async function buildEnvironments(server) {
     if (!envOpts) continue;
     const consumer = envOpts.consumer ?? (name === "client" ? "client" : "server");
     if (consumer === "client") continue;
+    serverEnvironments.add(name);
     if (!envOpts.dev || typeof envOpts.dev !== "object") envOpts.dev = {};
     if (!userSetPreTransformRequests(name)) envOpts.dev.preTransformRequests = true;
     if (nativeRunnerTransform && !userSetModuleRunnerTransform(name)) {
@@ -4041,6 +4042,7 @@ async function buildEnvironments(server) {
         return;
       }
       environments[name] = ei;
+      if (serverEnvironments.has(name)) signalInvalidations(ei);
       if (nativeRunnerEnvironments.has(name)) installNativeRunnerTransform(ei);
       try {
         if (ei && typeof ei.init === "function") {
@@ -4065,26 +4067,35 @@ async function buildEnvironments(server) {
 // Miniflare's loopback per import edge, and on a large app's first render
 // those are most of the round trips (about 12,000 of 17,000 for 5,000
 // modules). Invalidation reaches the runner by push (an `update`,
-// `full-reload` or `prune` payload over its HMR channel), so a module
-// fetched since the last such payload is as the server has it: the patched
-// runner keeps a generation that those payloads advance, stamps each module
-// with the generation it was fetched in, and asks again only for a module
-// from an earlier one. A runner whose text moved from the three places this
-// edits is handed over as it is, revalidating as Vite's does.
+// `full-reload` or `prune` payload over its HMR channel, and the host's
+// `oj:invalidated` whenever the server invalidates a module of the
+// environment, signalInvalidations), so a module fetched since the last such
+// payload is as the server has it: the patched runner keeps a generation
+// that those payloads advance, stamps each module with the generation its
+// request went out in (a reply that lands after a payload advanced it is
+// behind, and asked again), a module the server confirms with `{ cache: true }`
+// included, and asks again only for a module from an earlier one. A runner
+// whose text moved from the four places this edits is handed over as it is,
+// revalidating as Vite's does.
 const RUNNER_PATCHES = [
   [
     '\t\tlet isCached = !!(typeof cachedModule == "object" && cachedModule.meta), fetchedModule = url.startsWith("data:") || this.isBuiltin?.(url) ? {',
     '\t\tif (typeof cachedModule == "object" && cachedModule.meta && cachedModule.__ojGeneration === this.__ojGeneration) return cachedModule;\n' +
+      "\t\tconst __ojGeneration = this.__ojGeneration;\n" +
       '\t\tlet isCached = !!(typeof cachedModule == "object" && cachedModule.meta), fetchedModule = url.startsWith("data:") || this.isBuiltin?.(url) ? {',
   ],
   [
+    "was mistakenly invalidated during fetch phase.`);\n\t\t\treturn cachedModule;",
+    "was mistakenly invalidated during fetch phase.`);\n\t\t\treturn cachedModule.__ojGeneration = __ojGeneration, cachedModule;",
+  ],
+  [
     "fetchedModule.url = moduleUrl, fetchedModule.id = moduleId, module.meta = fetchedModule, module;",
-    "fetchedModule.url = moduleUrl, fetchedModule.id = moduleId, module.__ojGeneration = this.__ojGeneration, module.meta = fetchedModule, module;",
+    "fetchedModule.url = moduleUrl, fetchedModule.id = moduleId, module.__ojGeneration = __ojGeneration, module.meta = fetchedModule, module;",
   ],
   [
     "\treturn createHMRHandler(async (payload) => {",
     "\treturn createHMRHandler(async (payload) => {\n" +
-      '\t\tif (payload.type === "update" || payload.type === "full-reload" || payload.type === "prune") runner.__ojGeneration = (runner.__ojGeneration ?? 0) + 1;',
+      '\t\tif (payload.type === "update" || payload.type === "full-reload" || payload.type === "prune" || (payload.type === "custom" && payload.event === "oj:invalidated")) runner.__ojGeneration = (runner.__ojGeneration ?? 0) + 1;',
   ],
 ];
 function patchModuleRunner(bytes) {
@@ -4103,6 +4114,35 @@ function patchModuleRunner(bytes) {
 }
 globalThis.__ojRunnerModule = patchModuleRunner;
 
+// Vite's runner asked the server about a held module on every import, so a
+// module the server invalidated with no payload behind it (an edit whose
+// modules a plugin's hotUpdate filtered out of the update, a plugin's own
+// invalidateModule) was fetched again on the next import; the patched runner
+// asks only across a generation. So every invalidation of a module of a
+// server environment sends its runner `oj:invalidated`, one payload per
+// tick however many modules, which advances the generation as an update
+// does. The environment's module graph is wrapped: Vite's onFileChange,
+// onFileDelete, invalidateAll and the update propagation all run through
+// invalidateModule.
+function signalInvalidations(env) {
+  const mg = env?.moduleGraph;
+  if (!mg || typeof mg.invalidateModule !== "function") return;
+  const invalidateModule = mg.invalidateModule.bind(mg);
+  let pending = false;
+  mg.invalidateModule = (...args) => {
+    if (!pending) {
+      pending = true;
+      queueMicrotask(() => {
+        pending = false;
+        hotSend(env, { type: "custom", event: "oj:invalidated" });
+      });
+    }
+    return invalidateModule(...args);
+  };
+}
+
+// The server environments the host creates, by name.
+const serverEnvironments = new Set();
 // The server environments whose module runner transform is oj's rewrite.
 const nativeRunnerEnvironments = new Set();
 // One rewrite per transform result: Vite's transformRequest dedups a module's

@@ -139,9 +139,11 @@ test("a source edit sends a targeted update to the accept boundary; dead ends st
         const byFile = new Map([[route.file, new Set([route])], [dead.file, new Set([dead])], [ignored.file, new Set([ignored])]]);
         const mkEnv = (name, graphed) => {
           const sends = [];
+          const invalidated = [];
           return {
             name,
             __sends: sends,
+            __invalidated: invalidated,
             __nodes: { entry, route, dead },
             __hotUpdateFiles: [],
             moduleGraph: {
@@ -150,7 +152,10 @@ test("a source edit sends a targeted update to the accept boundary; dead ends st
               onFileChange(f) { this.onFileChanges.push(f); },
               invalidateModule(mod, seen, ts, isHmr) { mod.invalidations.push({ ts, isHmr }); },
             },
-            hot: { send: (p) => sends.push(p), on() {}, handleInvoke() {} },
+            // The host's own \`oj:invalidated\` (one per tick that invalidated a
+            // module of the environment, for the runner's generation) is kept
+            // apart from the update payloads these tests count.
+            hot: { send: (p) => (p.type === "custom" && p.event === "oj:invalidated" ? invalidated : sends).push(p), on() {}, handleInvoke() {} },
             init() {},
           };
         };
@@ -193,6 +198,7 @@ test("a source edit sends a targeted update to the accept boundary; dead ends st
            res.setHeader("content-type", "application/json");
            res.end(JSON.stringify({
              workerSends: w.__sends,
+             workerInvalidated: w.__invalidated.length,
              clientSends: server.environments.client.__sends,
              onFileChanges: w.moduleGraph.onFileChanges,
              hotUpdateFiles: w.__hotUpdateFiles,
@@ -254,6 +260,7 @@ test("a source edit sends a targeted update to the accept boundary; dead ends st
     assert.ok(update.updates[0].timestamp > 0, "update carries the timestamp");
     assert.equal(seen.routeInvalidations.length, 1, "the changed module was invalidated");
     assert.equal(seen.routeInvalidations[0].isHmr, true, "invalidated as an HMR invalidation");
+    assert.equal(seen.workerInvalidated, 1, "the runner was told of the invalidation once, beside the update");
     assert.ok(seen.onFileChanges.includes(path.join(fx.root, "src/route.ts")), "moduleGraph.onFileChange ran");
     assert.ok(seen.hotUpdateFiles.includes(path.join(fx.root, "src/route.ts")), "plugin hotUpdate hooks ran");
     assert.deepEqual(seen.clientSends, [], "the client environment had no matching modules: nothing sent");
@@ -425,7 +432,9 @@ test("create retries failed resolutions, delete prunes, legacy hooks and hook er
               invalidateModule(mod, seen, ts, isHmr) { mod.invalidations.push({ ts, isHmr }); },
             },
             plugins: [{ name: "boom", hotUpdate(o) { if (o.file.endsWith("errfile.ts")) throw new Error("hook exploded"); } }],
-            hot: { send: (p) => env.__sends.push(p), on() {}, handleInvoke() {} },
+            // Update payloads only: the host's \`oj:invalidated\` (for the
+            // runner's generation) goes beside them.
+            hot: { send: (p) => { if (!(p.type === "custom" && p.event === "oj:invalidated")) env.__sends.push(p); }, on() {}, handleInvoke() {} },
             init() {},
           };
           return env;
@@ -583,7 +592,8 @@ test("invalidate dedup: content identity, atomic-save create, read errors", asyn
                       onFileChange(f) { env.__changes.push(f); },
                       invalidateModule() {},
                     },
-                    hot: { send: (p) => env.__sends.push(p), on() {}, handleInvoke() {} },
+                    // Update payloads only (the host's \`oj:invalidated\` goes beside them).
+                    hot: { send: (p) => { if (!(p.type === "custom" && p.event === "oj:invalidated")) env.__sends.push(p); }, on() {}, handleInvoke() {} },
                     init() {},
                   };
                   return env;
@@ -945,7 +955,8 @@ test("resync acks on enqueue and duplicates coalesce behind a slow invalidate qu
                       invalidateAll() { env.__sends.push({ type: "__invalidateAll" }); },
                       invalidateModule() {},
                     },
-                    hot: { send: (p) => env.__sends.push(p), on() {}, handleInvoke() {} },
+                    // Update payloads only (the host's \`oj:invalidated\` goes beside them).
+                    hot: { send: (p) => { if (!(p.type === "custom" && p.event === "oj:invalidated")) env.__sends.push(p); }, on() {}, handleInvoke() {} },
                     init() {},
                   };
                   return env;
