@@ -4073,9 +4073,9 @@ async function buildEnvironments(server) {
 // edits is handed over as it is, revalidating as Vite's does.
 const RUNNER_PATCHES = [
   [
-    "\t\tlet isCached = !!(typeof cachedModule == \"object\" && cachedModule.meta), fetchedModule = url.startsWith(\"data:\") || this.isBuiltin?.(url) ? {",
-    "\t\tif (typeof cachedModule == \"object\" && cachedModule.meta && cachedModule.__ojGeneration === this.__ojGeneration) return cachedModule;\n" +
-      "\t\tlet isCached = !!(typeof cachedModule == \"object\" && cachedModule.meta), fetchedModule = url.startsWith(\"data:\") || this.isBuiltin?.(url) ? {",
+    '\t\tlet isCached = !!(typeof cachedModule == "object" && cachedModule.meta), fetchedModule = url.startsWith("data:") || this.isBuiltin?.(url) ? {',
+    '\t\tif (typeof cachedModule == "object" && cachedModule.meta && cachedModule.__ojGeneration === this.__ojGeneration) return cachedModule;\n' +
+      '\t\tlet isCached = !!(typeof cachedModule == "object" && cachedModule.meta), fetchedModule = url.startsWith("data:") || this.isBuiltin?.(url) ? {',
   ],
   [
     "fetchedModule.url = moduleUrl, fetchedModule.id = moduleId, module.meta = fetchedModule, module;",
@@ -4084,7 +4084,7 @@ const RUNNER_PATCHES = [
   [
     "\treturn createHMRHandler(async (payload) => {",
     "\treturn createHMRHandler(async (payload) => {\n" +
-      "\t\tif (payload.type === \"update\" || payload.type === \"full-reload\" || payload.type === \"prune\") runner.__ojGeneration = (runner.__ojGeneration ?? 0) + 1;",
+      '\t\tif (payload.type === "update" || payload.type === "full-reload" || payload.type === "prune") runner.__ojGeneration = (runner.__ojGeneration ?? 0) + 1;',
   ],
 ];
 function patchModuleRunner(bytes) {
