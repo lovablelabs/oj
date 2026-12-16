@@ -44,65 +44,7 @@ pub struct EnvReads {
     pub enumerated: bool,
 }
 
-/// Session bookkeeping a shell, a terminal, a multiplexer, an editor, an agent
-/// or a login rewrites from one prompt, pane, window or session to the next.
-/// A config that copies the whole env, or spawns a child that inherits it,
-/// takes these too, and the libraries a config loads read some by name
-/// (`OLDPWD` and `TERM` among them, on a config that reads neither), so
-/// keying on them would miss the cache on every launch from another
-/// directory, shell, pane, editor window or agent session.
-const SHELL_SESSION_VARS: [&str; 26] = [
-    "_",
-    "OLDPWD",
-    "PWD",
-    "SHLVL",
-    "TERM_SESSION_ID",
-    "ITERM_SESSION_ID",
-    "WINDOWID",
-    "SECURITYSESSIONID",
-    "TMUX",
-    "TMUX_PANE",
-    "SSH_AUTH_SOCK",
-    "SSH_AGENT_PID",
-    "SSH_CLIENT",
-    "SSH_CONNECTION",
-    "SSH_TTY",
-    "GPG_TTY",
-    "XPC_SERVICE_NAME",
-    "XPC_FLAGS",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "XDG_SESSION_ID",
-    "INVOCATION_ID",
-    "JOURNAL_STREAM",
-    "TERM",
-    "COLORTERM",
-    "TERM_PROGRAM",
-    "TERM_PROGRAM_VERSION",
-];
-/// Families of the same kind, by prefix: an editor's per-window IPC handles,
-/// a coding agent's per-session ids and sockets (`CLAUDE_CODE_SESSION_ID`),
-/// a terminal's session handles. The bare `CLAUDECODE` and `CLAUDE_CODE` are
-/// not under the prefix on purpose: tools detect an agent by them and change
-/// their behaviour, so they key the entry as any var does.
-const SHELL_SESSION_PREFIXES: [&str; 3] = ["VSCODE_", "CLAUDE_CODE_", "NEMO_SESSION"];
-/// The two whose value a config can mean to read: `process.env.PWD ?? process.cwd()`
-/// for a root or an output dir (the extractor pins `cwd`, not `PWD`), and the
-/// shell's last argv. Read by name they key the entry; a copied or listed env
-/// leaves them out with the rest.
-const SESSION_VARS_A_CONFIG_MAY_MEAN: [&str; 2] = ["PWD", "_"];
-
-/// Whether `k` is a session var a listed or copied env leaves out of the
-/// digest: its value tells which shell or session launched oj.
-fn session_var(k: &str) -> bool {
-    SHELL_SESSION_VARS.contains(&k) || SHELL_SESSION_PREFIXES.iter().any(|p| k.starts_with(p))
-}
-
-/// Whether `k` is a session var a read by name (or a probe) leaves out too:
-/// the libraries a config loads read these on their own, and none of them
-/// tells the config anything about the app.
-fn session_var_read(k: &str) -> bool {
-    session_var(k) && !SESSION_VARS_A_CONFIG_MAY_MEAN.contains(&k)
-}
+use oj_env::{session_var, session_var_read};
 
 impl EnvReads {
     /// The values of what the evaluation read, in `env`.
@@ -677,23 +619,25 @@ mod tests {
     }
 
     // A library the config loads reads the shell's or the terminal's session
-    // vars by name (`TERM_PROGRAM` in ansi-escapes, `OLDPWD` on a large app):
-    // they say which shell launched oj, not what the config resolves to, so
-    // another shell, pane, terminal or agent session hits the entry. A var the
-    // config read that is not session bookkeeping still keys it, and so do
-    // the two a config can mean to read (`PWD`, `_`) and the bare agent
-    // detectors (`CLAUDECODE`), which are not under the agent prefix.
+    // vars by name (supports-color reads `TERM`): they say which shell
+    // launched oj, not what the config resolves to, so on a config that never
+    // copied the env another shell, pane, terminal or agent session hits the
+    // entry. A var the config read that is not session bookkeeping still keys
+    // it, and so do the two a config can mean to read (`PWD`, `_`), the bare
+    // agent detectors (`CLAUDECODE`), which are not under the agent prefix,
+    // and `TERM_PROGRAM`, which Vite's own agent detection reads.
     #[test]
     fn a_session_var_the_config_read_does_not_key_the_entry() {
         let reads = EnvReads {
             names: vec![
                 "OLDPWD".into(),
                 "TERM".into(),
-                "TERM_PROGRAM".into(),
                 "CLAUDE_CODE_SESSION_ID".into(),
-                "NEMO_SESSION".into(),
+                "CLAUDE_PID".into(),
+                "KITTY_WINDOW_ID".into(),
                 "PWD".into(),
                 "CLAUDECODE".into(),
+                "TERM_PROGRAM".into(),
                 "OJ_TEST_EXTRACT_API_URL".into(),
             ],
             probed: vec!["TMUX".into(), "PWD".into()],
@@ -703,9 +647,9 @@ mod tests {
         for name in [
             "OLDPWD",
             "TERM",
-            "TERM_PROGRAM",
             "CLAUDE_CODE_SESSION_ID",
-            "NEMO_SESSION",
+            "CLAUDE_PID",
+            "KITTY_WINDOW_ID",
             "TMUX",
         ] {
             assert_eq!(
@@ -714,7 +658,12 @@ mod tests {
                 "{name}: a shell, terminal or agent session var changed"
             );
         }
-        for name in ["OJ_TEST_EXTRACT_API_URL", "PWD", "CLAUDECODE"] {
+        for name in [
+            "OJ_TEST_EXTRACT_API_URL",
+            "PWD",
+            "CLAUDECODE",
+            "TERM_PROGRAM",
+        ] {
             assert_ne!(
                 base,
                 reads.digest(&env_with(&[(name, "another-value")])),
@@ -759,6 +708,18 @@ mod tests {
         assert!(hit(&env_with(&[])).is_some());
         assert!(hit(&env_with(&[("OJ_TEST_ANY", "1")])).is_none());
         assert!(hit(&env_with(&[("OLDPWD", "/elsewhere"), ("SHLVL", "9")])).is_some());
+        // Another terminal, another agent session: the same launch elsewhere.
+        assert!(hit(&env_with(&[
+            ("TERM", "dumb"),
+            ("COLORTERM", "truecolor"),
+            ("CLAUDE_CODE_SESSION_ID", "b7e1"),
+            ("CLAUDE_PID", "4242"),
+        ]))
+        .is_some());
+        // The agent detectors and the terminal program are identity, keyed
+        // (another value: an agent may have set the var in this process).
+        assert!(hit(&env_with(&[("CLAUDECODE", "another-agent")])).is_none());
+        assert!(hit(&env_with(&[("TERM_PROGRAM", "kiro")])).is_none());
         // A pane, an agent socket, an editor window: the same launch elsewhere.
         assert!(hit(&env_with(&[
             ("TMUX_PANE", "%7"),
@@ -789,8 +750,12 @@ mod tests {
             "a value nothing read changed"
         );
         assert!(
-            hit(&env_with(&[("TMUX_PANE", "%7")])).is_some(),
-            "a session var"
+            hit(&env_with(&[
+                ("TMUX_PANE", "%7"),
+                ("CLAUDE_CODE_CHILD_SESSION", "1")
+            ]))
+            .is_some(),
+            "a session var, a session-prefixed name appearing"
         );
     }
 
