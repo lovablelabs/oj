@@ -4001,12 +4001,28 @@ async function buildEnvironments(server) {
   // server consumers; without it the module runner walks its graph one serial
   // fetchModule at a time. Turn it on for server environments unless the user
   // chose a value (the environments read this resolved object live).
+  // Vite's module runner transform (ssrTransform) is oj's own rewrite, in
+  // Rust, for the server environments this host creates: Vite's
+  // loadAndTransform leaves the transformed module as it is, and the
+  // environment's transformRequest rewrites it (installNativeRunnerTransform).
+  // The rewrite exports through `__vite_ssr_exportName__`, which a module
+  // runner defines from the Vite release that exports `ssrExportNameKey`
+  // (the runner workerd evaluates with is the Cloudflare plugin's copy of a
+  // runner at least as new as the app's); an app on an older runner keeps
+  // Vite's transform, and so does an environment whose config set the
+  // runner transform itself, either way.
+  const runnerModule = await loadAppModuleRunner();
+  const nativeRunnerTransform = runnerModule?.ssrExportNameKey === "__vite_ssr_exportName__";
   for (const [name, envOpts] of Object.entries(rc.environments || {})) {
     if (!envOpts) continue;
     const consumer = envOpts.consumer ?? (name === "client" ? "client" : "server");
-    if (consumer === "client" || userSetPreTransformRequests(name)) continue;
-    if (envOpts.dev && typeof envOpts.dev === "object") envOpts.dev.preTransformRequests = true;
-    else envOpts.dev = { preTransformRequests: true };
+    if (consumer === "client") continue;
+    if (!envOpts.dev || typeof envOpts.dev !== "object") envOpts.dev = {};
+    if (!userSetPreTransformRequests(name)) envOpts.dev.preTransformRequests = true;
+    if (nativeRunnerTransform && !userSetModuleRunnerTransform(name)) {
+      envOpts.dev.moduleRunnerTransform = false;
+      nativeRunnerEnvironments.add(name);
+    }
   }
   const environments = {};
   // Vite's createServer creates and inits every environment in parallel.
@@ -4025,6 +4041,7 @@ async function buildEnvironments(server) {
         return;
       }
       environments[name] = ei;
+      if (nativeRunnerEnvironments.has(name)) installNativeRunnerTransform(ei);
       try {
         if (ei && typeof ei.init === "function") {
           await ei.init({ watcher: server.watcher });
@@ -4038,6 +4055,137 @@ async function buildEnvironments(server) {
   );
   deferBootRegistrations(environments);
   return environments;
+}
+
+// Vite's module runner, as @cloudflare/vite-plugin hands its bundled copy to
+// workerd (oj's loader routes the plugin's read of it through this hook,
+// oj_js source_patches): the runner asks the server about every module it
+// already holds each time another module imports it (`fetchModule` with
+// `cached: true`, answered `{ cache: true }`), one round trip through
+// Miniflare's loopback per import edge, and on a large app's first render
+// those are most of the round trips (about 12,000 of 17,000 for 5,000
+// modules). Invalidation reaches the runner by push (an `update`,
+// `full-reload` or `prune` payload over its HMR channel), so a module
+// fetched since the last such payload is as the server has it: the patched
+// runner keeps a generation that those payloads advance, stamps each module
+// with the generation it was fetched in, and asks again only for a module
+// from an earlier one. A runner whose text moved from the three places this
+// edits is handed over as it is, revalidating as Vite's does.
+const RUNNER_PATCHES = [
+  [
+    '\t\tlet isCached = !!(typeof cachedModule == "object" && cachedModule.meta), fetchedModule = url.startsWith("data:") || this.isBuiltin?.(url) ? {',
+    '\t\tif (typeof cachedModule == "object" && cachedModule.meta && cachedModule.__ojGeneration === this.__ojGeneration) return cachedModule;\n' +
+      '\t\tlet isCached = !!(typeof cachedModule == "object" && cachedModule.meta), fetchedModule = url.startsWith("data:") || this.isBuiltin?.(url) ? {',
+  ],
+  [
+    "fetchedModule.url = moduleUrl, fetchedModule.id = moduleId, module.meta = fetchedModule, module;",
+    "fetchedModule.url = moduleUrl, fetchedModule.id = moduleId, module.__ojGeneration = this.__ojGeneration, module.meta = fetchedModule, module;",
+  ],
+  [
+    "\treturn createHMRHandler(async (payload) => {",
+    "\treturn createHMRHandler(async (payload) => {\n" +
+      '\t\tif (payload.type === "update" || payload.type === "full-reload" || payload.type === "prune") runner.__ojGeneration = (runner.__ojGeneration ?? 0) + 1;',
+  ],
+];
+function patchModuleRunner(bytes) {
+  const text = typeof bytes === "string" ? bytes : Buffer.from(bytes).toString("utf8");
+  let out = text;
+  for (const [from, to] of RUNNER_PATCHES) {
+    const at = out.indexOf(from);
+    if (at < 0 || out.indexOf(from, at + from.length) >= 0) {
+      hostPhase("runner revalidation: as Vite's (the runner's text moved)");
+      return bytes;
+    }
+    out = out.slice(0, at) + to + out.slice(at + from.length);
+  }
+  hostPhase("runner revalidation: off until a hot update");
+  return out;
+}
+globalThis.__ojRunnerModule = patchModuleRunner;
+
+// The server environments whose module runner transform is oj's rewrite.
+const nativeRunnerEnvironments = new Set();
+// One rewrite per transform result: Vite's transformRequest dedups a module's
+// concurrent requests on one pending transform and hands every caller the one
+// result object (the module graph's `transformResult` too), so the rewrite
+// is keyed by that object, and marks it the way Vite's ssrTransform marks
+// its own (`ssr: true`), which the soft-invalidation path reads.
+const nativeRunnerRewrites = new WeakMap();
+// Vite's ssrTransform, as the server consumer's transformRequest ends: oj's
+// rewrite in Rust (oj_compiler::ssr, what its engine's renders run), through
+// the ctx RPC, on the module Vite's pipeline transformed. The rewrite keeps
+// every line where it was, so the pipeline's sourcemap stays the module's,
+// with no combine (Vite's ssrTransform generates a map and merges it).
+function installNativeRunnerTransform(env) {
+  if (!env || typeof env.transformRequest !== "function") {
+    // buildEnvironments turned Vite's transform off for this environment on
+    // its options object, the one `env.config.dev` reads: back on, since
+    // nothing here rewrites what this environment serves.
+    if (env?.config?.dev) env.config.dev.moduleRunnerTransform = true;
+    process.stderr.write(
+      `${OJ} plugin host: ${env?.name ?? "an environment"} has no transformRequest; Vite's module runner transform kept\n`,
+    );
+    return;
+  }
+  const transformRequest = env.transformRequest.bind(env);
+  const rewritten = (url, result) => {
+    let rewrite = nativeRunnerRewrites.get(result);
+    if (!rewrite) {
+      rewrite = (async () => {
+        try {
+          result.code = await ctxRpc("ssrRewrite", [result.code]);
+        } catch (e) {
+          // Vite keeps no transform result for a module whose ssrTransform
+          // threw (it throws before the store), so the next request loads
+          // and transforms it again; this result was stored before the
+          // rewrite, so it goes now, with its pending rewrite.
+          nativeRunnerRewrites.delete(result);
+          const mod = await env.moduleGraph.getModuleByUrl(url).catch(() => null);
+          if (mod && mod.transformResult === result) mod.transformResult = null;
+          const err = new Error(`oj: the module runner transform of ${url} failed: ${(e && e.message) || e}`);
+          err.id = url;
+          err.plugin = "oj:module-runner-transform";
+          throw err;
+        }
+        result.ssr = true;
+        return result;
+      })();
+      nativeRunnerRewrites.set(result, rewrite);
+    }
+    return rewrite;
+  };
+  env.transformRequest = async (url) => {
+    const result = await transformRequest(url);
+    return result && typeof result.code === "string" && !result.ssr ? rewritten(url, result) : result;
+  };
+  // Vite's warmupRequest runs the module-level transformRequest, not this
+  // instance's, so a warmed module (import-analysis pre-warms every static
+  // import, dev.warmup names files) would sit in the graph unrewritten and
+  // unmarked until the runner asked, and a soft invalidation meanwhile
+  // would read it as client code. The same errors are swallowed or logged
+  // as Vite's does, and the fs check is skipped as Vite's skips it: the
+  // instance method reads `_skipFsCheck` as it is called, before anything
+  // awaits.
+  if (typeof env.warmupRequest === "function") {
+    env.warmupRequest = async (url) => {
+      if (env.bundledDev) return;
+      const skipFsCheck = env._skipFsCheck;
+      env._skipFsCheck = true;
+      let pending;
+      try {
+        pending = env.transformRequest(url);
+      } finally {
+        env._skipFsCheck = skipFsCheck;
+      }
+      try {
+        await pending;
+      } catch (e) {
+        if (e?.code === "ERR_OUTDATED_OPTIMIZED_DEP" || e?.code === "ERR_CLOSED_SERVER") return;
+        env.logger?.error?.(`Pre-transform error: ${(e && e.message) || e}`, { error: e, timestamp: true });
+      }
+    };
+  }
+  hostPhase(`runner transform: native rewrite (${env.name})`);
 }
 
 // The deps a server environment's optimizer is handed while the server sets
@@ -4513,6 +4661,18 @@ function pluginHookUtils(plugins) {
 
 function hostPhase(label) {
   if (initial.bootPhases) process.stderr.write(`[oj-phase] ${Date.now()} ${label}\n`);
+}
+
+// Whether the user's config sets `dev.moduleRunnerTransform` for the
+// environment, or for every environment at the top level: a value set either
+// way is kept.
+function userSetModuleRunnerTransform(name) {
+  for (const cfg of [userViteConfig, initial.config]) {
+    if (!cfg) continue;
+    if (cfg.environments?.[name]?.dev?.moduleRunnerTransform !== undefined) return true;
+    if (cfg.dev?.moduleRunnerTransform !== undefined) return true;
+  }
+  return false;
 }
 
 function userSetPreTransformRequests(name) {
