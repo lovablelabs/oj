@@ -222,21 +222,32 @@ let observedEnvListed = false;
 // the env (`{ ...process.env }`, `Object.entries`, `Object.assign`, a for-in
 // reading each key, Vite's own `loadEnv` called from the config, which
 // spreads it) is the same thing read another way: a listing by config code,
-// then a sweep that reads every name it listed (envCopied). Either way the
-// key is the whole env, less the session bookkeeping (oj_env::session), so
-// the shell's `PWD` and `_` leave the key. A sweep's reads are not reads by
-// name: V8 asks each key's descriptor and then its value, in listing order,
-// so the value read right after a key's in-order descriptor is the copy's
-// (sweptKeys), and `__envReads` keeps only what code read by name, before,
-// after or beside the copy (`process.env.PWD` next to `loadEnv`), which the
-// digest keys on whether the env was copied or not.
+// then a sweep that reads every name it listed (observedEnvCopied). Either
+// way the key is the whole env, less the session bookkeeping
+// (oj_env::session), so the shell's `PWD` and `_` leave the key. A sweep's
+// reads are not reads by name: V8 asks each key's descriptor and then its
+// value, in listing order, so the value read right after a key's in-order
+// descriptor is the walk's (sweptKeys), and `__envReads` keeps only what
+// code read by name, before, after or beside the copy (`process.env.PWD`
+// next to `loadEnv`), which the digest keys on whether the env was copied or
+// not. A walk that reads some keys and skips others (`for (k in env) if
+// (k.startsWith("APP_")) ...`) is no copy: its reads are reads by name, and
+// go out in `__envReads`. A walk whose reads all come after the listing
+// (`Object.keys(env).map((k) => env[k])`, `JSON.stringify(env)`) is reads by
+// name that add up to a copy: enumerated, with `PWD` and `_` keyed too (a
+// miss per directory, never a stale hit). A write inside a for-in body
+// breaks the walk's order and turns the rest into reads by name likewise.
 let observedEnvEnumerated = false;
+// Config code listed the env and then, in a sweep or by name, read every
+// name it listed: a copy. Set once, kept: a later listing that sees a key
+// the toolchain wrote since does not unmake it.
+let observedEnvCopied = false;
 // The names the last listing by config code returned, and whether the last
 // listing (by anyone) was config code's: a toolchain sweep is not a copy.
 let listingByConfig = null;
 let listingIsConfigs = false;
-// The keys a config-code sweep read so far, and the key whose in-order
-// descriptor was just asked (its value read next is the sweep's).
+// The keys a config-code walk read so far, and the key whose in-order
+// descriptor was just asked (its value read next is the walk's).
 const sweptKeys = new Set();
 let sweepKey = null;
 // The keys the last listing returned: V8 asks the descriptor of each, in this
@@ -298,9 +309,18 @@ function readByConfigCode() {
 }
 
 function recordingEnv(env) {
+  // Whether the last listing by config code is read through by now.
+  const noteCopy = () => {
+    if (observedEnvCopied || listingByConfig === null) return;
+    if (sweptKeys.size + observedEnvReads.size < listingByConfig.length) return;
+    if (listingByConfig.every((k) => sweptKeys.has(k) || observedEnvReads.has(k))) observedEnvCopied = true;
+  };
   const note = (key) => {
     if (!capturing || typeof key !== "string" || observedEnvReads.has(key)) return;
-    if (readByConfigCode()) observedEnvReads.add(key);
+    if (readByConfigCode()) {
+      observedEnvReads.add(key);
+      noteCopy();
+    }
   };
   const probe = (key) => {
     if (!capturing || typeof key !== "string" || observedEnvReads.has(key) || observedEnvProbed.has(key)) return;
@@ -308,9 +328,13 @@ function recordingEnv(env) {
   };
   return new Proxy(env, {
     get(target, key, receiver) {
-      if (sweepKey !== null && sweepKey === key) {
-        // The copy's own read of the key whose descriptor it just asked.
-        if (capturing && listingIsConfigs && typeof key === "string") sweptKeys.add(key);
+      if (sweepKey !== null && sweepKey === key && listingIsConfigs) {
+        // The walk's own read of the key whose descriptor it just asked. (A
+        // toolchain walk's goes to `note`, which asks whose frame it is.)
+        if (capturing && typeof key === "string") {
+          sweptKeys.add(key);
+          noteCopy();
+        }
       } else {
         note(key);
       }
@@ -342,19 +366,16 @@ function recordingEnv(env) {
       if (listingIsConfigs) {
         observedEnvListed = true;
         listingByConfig = keys.filter((k) => typeof k === "string");
+        noteCopy();
       }
       return keys;
     },
   });
 }
 
-/**
- * Whether config code listed the env and then read every name it listed, in
- * a sweep or by name: a copy. (`Object.keys(env).map((k) => env[k])` reads
- * after the whole listing, by name: a copy too, keyed on each name's value.)
- */
-function envCopied() {
-  return listingByConfig !== null && listingByConfig.every((k) => sweptKeys.has(k) || observedEnvReads.has(k));
+/** The env read by name: a walk's reads too, unless the walks added up to a copy. */
+function envReadsByName() {
+  return observedEnvCopied ? [...observedEnvReads] : [...new Set([...observedEnvReads, ...sweptKeys])];
 }
 
 // Vite's defaultNodeEnv follows the COMMAND, never the mode (node.js
@@ -2458,6 +2479,7 @@ async function extractValues(input) {
   configBundles.clear();
   observedEnvListed = false;
   observedEnvEnumerated = false;
+  observedEnvCopied = false;
   listingByConfig = null;
   listingIsConfigs = false;
   sweptKeys.clear();
@@ -2584,10 +2606,10 @@ async function extractValues(input) {
         // The env the evaluation read by name (see recordingEnv; a copy's
         // sweep is __envEnumerated instead): the Rust cache stamps these
         // values, so another value is a miss as Vite re-reads them.
-        __envReads: [...observedEnvReads].sort(),
+        __envReads: envReadsByName().sort(),
         __envProbed: [...observedEnvProbed].sort(),
         __envListed: observedEnvListed,
-        __envEnumerated: observedEnvEnumerated || envCopied(),
+        __envEnumerated: observedEnvEnumerated || observedEnvCopied,
         __envPrefixes: (Array.isArray(c.envPrefix) ? c.envPrefix : [c.envPrefix ?? "VITE_"]).filter(
           (p) => typeof p === "string",
         ),

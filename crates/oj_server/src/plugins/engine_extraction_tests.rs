@@ -741,6 +741,30 @@ export default { define: { __PWD__: JSON.stringify(process.env.PWD ?? ""), __N__
     assert!(serves(root, config, &env_with(&[("_", "/usr/bin/bun")])));
 }
 
+// A walk that reads some keys and skips the rest is no copy: what it read
+// is read by name, keyed by value (V8 asks the key's descriptor right before
+// the read, as in a spread, which must not file it as a copy's own read).
+#[test]
+fn a_walk_that_reads_some_keys_keys_on_what_it_read() {
+    let _g = lock();
+    let dir = app(r#"const picked = {};
+for (const k in process.env) if (k === "PATH") picked[k] = process.env[k];
+export default { define: { __PATH__: JSON.stringify(picked.PATH ?? "") } };"#);
+    let root = dir.path();
+    extract_vite_values_with(root, None, "serve", "development", true).unwrap();
+    let json = cached_output(root, "vite.config.mjs");
+    assert_eq!(json["__envListed"], true);
+    assert_eq!(json["__envEnumerated"], false, "{json}");
+    assert_eq!(json["__envReads"], serde_json::json!(["PATH"]), "{json}");
+    let config = "vite.config.mjs";
+    assert!(serves(root, config, &env_with(&[])));
+    assert!(
+        !serves(root, config, &env_with(&[("PATH", "/elsewhere/bin")])),
+        "the value the walk read"
+    );
+    assert!(serves(root, config, &env_with(&[("OLDPWD", "/elsewhere")])));
+}
+
 // Vite's `loadEnv` spreads `process.env` whatever the prefix, then walks it
 // again for the prefixed keys, so a config that calls it reads every value:
 // a copy, like a spread of its own; what it reads by name beside the call
