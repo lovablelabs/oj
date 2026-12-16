@@ -829,6 +829,15 @@ pub(crate) fn ctx_rpc(
                 .collect();
             Ok(serde_json::json!({ "id": id, "code": code, "importedIds": imported_ids }))
         }
+        // The module runner transform of a server environment the host
+        // created (plugin-host.mjs `installNativeRunnerTransform`): the
+        // module's transformed code rewritten for Vite's module runner by
+        // oj's own rewrite, the one its engine's renders run, in place of
+        // Vite's `ssrTransform`. The code is JavaScript by then (Vite's
+        // pipeline compiled it), whatever the module's extension.
+        "ssrRewrite" => oj_compiler::ssr::ssr_transform_checked(arg(0), Path::new("module.mjs"))
+            .map(serde_json::Value::String)
+            .map_err(|e| format!("{}: {e}", arg(1))),
         // With options (a Start build's composed plugin, plugin-host.mjs
         // `installStylexHost`): the plugin for them, and the module's rules
         // for the store the host keeps. Without: the dev server's plugin,

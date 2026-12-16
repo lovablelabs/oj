@@ -4004,9 +4004,18 @@ async function buildEnvironments(server) {
   for (const [name, envOpts] of Object.entries(rc.environments || {})) {
     if (!envOpts) continue;
     const consumer = envOpts.consumer ?? (name === "client" ? "client" : "server");
-    if (consumer === "client" || userSetPreTransformRequests(name)) continue;
-    if (envOpts.dev && typeof envOpts.dev === "object") envOpts.dev.preTransformRequests = true;
-    else envOpts.dev = { preTransformRequests: true };
+    if (consumer === "client") continue;
+    if (!envOpts.dev || typeof envOpts.dev !== "object") envOpts.dev = {};
+    if (!userSetPreTransformRequests(name)) envOpts.dev.preTransformRequests = true;
+    // Vite's module runner transform (ssrTransform) is oj's own rewrite, in
+    // Rust, for the server environments this host creates: Vite's loadAndTransform
+    // leaves the transformed module as it is, and the environment's
+    // transformRequest rewrites it (installNativeRunnerTransform). A user
+    // who turned the runner transform off keeps it off.
+    if (envOpts.dev.moduleRunnerTransform !== false) {
+      envOpts.dev.moduleRunnerTransform = false;
+      nativeRunnerEnvironments.add(name);
+    }
   }
   const environments = {};
   // Vite's createServer creates and inits every environment in parallel.
@@ -4025,6 +4034,7 @@ async function buildEnvironments(server) {
         return;
       }
       environments[name] = ei;
+      if (nativeRunnerEnvironments.has(name)) installNativeRunnerTransform(ei);
       try {
         if (ei && typeof ei.init === "function") {
           await ei.init({ watcher: server.watcher });
@@ -4038,6 +4048,45 @@ async function buildEnvironments(server) {
   );
   deferBootRegistrations(environments);
   return environments;
+}
+
+// The server environments whose module runner transform is oj's rewrite.
+const nativeRunnerEnvironments = new Set();
+// One rewrite per transform result: Vite's transformRequest dedups a module's
+// concurrent requests on one pending transform and hands every caller the one
+// result object (the module graph's `transformResult` too), so the rewrite
+// is keyed by that object, and marks it the way Vite's ssrTransform marks
+// its own (`ssr: true`), which the soft-invalidation path reads.
+const nativeRunnerRewrites = new WeakMap();
+// Vite's ssrTransform, as the server consumer's transformRequest ends: oj's
+// rewrite in Rust (oj_compiler::ssr, what its engine's renders run), through
+// the ctx RPC, on the module Vite's pipeline transformed. The rewrite keeps
+// every line where it was, so the pipeline's sourcemap stays the module's,
+// with no combine (Vite's ssrTransform generates a map and merges it).
+function installNativeRunnerTransform(env) {
+  if (!env || typeof env.transformRequest !== "function") return;
+  const transformRequest = env.transformRequest.bind(env);
+  env.transformRequest = async (url, options) => {
+    const result = await transformRequest(url, options);
+    if (!result || typeof result.code !== "string" || result.ssr) return result;
+    let rewrite = nativeRunnerRewrites.get(result);
+    if (!rewrite) {
+      rewrite = (async () => {
+        let code;
+        try {
+          code = await ctxRpc("ssrRewrite", [result.code, url]);
+        } catch (e) {
+          throw new Error(`oj: the module runner transform of ${url} failed: ${(e && e.message) || e}`);
+        }
+        result.code = code;
+        result.ssr = true;
+        return result;
+      })();
+      nativeRunnerRewrites.set(result, rewrite);
+    }
+    return rewrite;
+  };
+  hostPhase(`runner transform: native rewrite (${env.name})`);
 }
 
 // The deps a server environment's optimizer is handed while the server sets

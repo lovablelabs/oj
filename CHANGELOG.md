@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A server environment the plugin host creates for a runner-backed config (@cloudflare/vite-plugin's `ssr` environment, rendering in workerd) has its modules rewritten for Vite's module runner by oj's own rewrite in Rust, in place of Vite's `ssrTransform` in JavaScript: the environment's `dev.moduleRunnerTransform` is off and the host rewrites each transform result as it leaves `transformRequest`. The rewrite keeps every line in place, so the pipeline's sourcemap is the module's as it is, where Vite generated a map for the rewrite and merged it into the pipeline's. On a large TanStack Start app on Cloudflare the rewrite and the merge were about 4 s of the host's single JavaScript thread in the first render of `/`, which that thread spends 80 percent of the render in. A config that turns the runner transform off for an environment keeps it off.
+
 ## [0.5.16] - 2026-12-15
 
 ### Fixed

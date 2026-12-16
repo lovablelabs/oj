@@ -146,11 +146,23 @@ impl<'a> Visit<'a> for RefCollector<'_> {
 /// getters, and import bindings, `import.meta` and `import()` are rewritten
 /// in place. Unparseable input is returned unchanged.
 pub fn ssr_transform(source: &str, path: &Path) -> String {
+    ssr_transform_checked(source, path).unwrap_or_else(|_| source.to_string())
+}
+
+/// [`ssr_transform`], with a parse failure reported (the parser's first
+/// message) instead of the input returned: a caller that feeds the output
+/// to a module runner wants to know, since the runner would fail on the
+/// `import` statements left in place.
+pub fn ssr_transform_checked(source: &str, path: &Path) -> Result<String, String> {
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
     let parsed = Parser::new(&allocator, source, source_type).parse();
     if parsed.fatal_error {
-        return source.to_string();
+        return Err(parsed
+            .diagnostics
+            .first()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "parse error".to_string()));
     }
     let program = parsed.program;
     let scoping = SemanticBuilder::new()
@@ -178,7 +190,7 @@ pub fn ssr_transform(source: &str, path: &Path) -> String {
     collector.visit_program(&program);
     edits.extend(collector.edits);
 
-    apply(source, edits, &hoisted)
+    Ok(apply(source, edits, &hoisted))
 }
 
 /// The top-level pass: hoisted import/export lines, the span edits that drop
