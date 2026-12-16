@@ -5,6 +5,12 @@ All notable changes to oj are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A page whose dev server went away no longer tries to reach it every second for as long as the tab stays open. The Start live-reload client opened a new socket 1 s after each close, and the SPA client (`/@oj/client.js`) retried its socket, or polled for the restarted server, every second, with no end and in hidden tabs too, so a tab left open on a server that stopped for good (a preview sandbox gone idle) sent a request a second for as long as it stayed open. Both clients now share one retry (`ojSocketRetry` in `socket-watchdog.js`): the first try still comes 1 s after the loss, so a restarted server is back on the page as fast as before, and each try that fails doubles the wait, to 30 s at most, with up to half of each wait taken off at random so the tabs of one server do not try in step. After 17 tries, about 5 minutes, the client gives up and says so in the console. A hidden tab does not try at all. A waiting try, or the try held by a client that gave up, runs at once when someone is back: the tab shown, focused, clicked or typed in, or restored from the back/forward cache, a frozen page resumed, the network back, or an editor that embeds the page posting `{ type: "oj:reconnect" }` from the parent window. A client that gave up spends one try on each such sign, except the page being shown again or resumed, which starts the count over (as Phoenix's socket resets its reconnect timer then), as a socket that opens does.
+
 ## [0.5.19] - 2026-12-17
 
 ### Added

@@ -19,6 +19,10 @@ function loadPage({
   forwardConsole = '{"enabled":false}',
   // The urls of the document's stylesheet links, in document order.
   sheets = [],
+  // Whether the dev server answers the page's poll for a restart.
+  answers = true,
+  // What the page's Math.random returns.
+  random = Math.random,
 } = {}) {
   const log = [];
   // The document's stylesheet links, in order, each with its load and error
@@ -85,10 +89,26 @@ function loadPage({
       addEventListener: (type, fn) => (docListeners[type] ??= []).push(fn),
     },
     addEventListener: (type, fn) => (listeners[type] ??= []).push(fn),
-    fetch: async () => (log.push(["poll"]), {}),
+    fetch: async () => {
+      log.push(["poll"]);
+      if (!answers) throw new TypeError("Failed to fetch");
+      return {};
+    },
     Date: { now: () => clock.now },
-    setTimeout: (fn) => (timers.push(fn), fn),
-    clearTimeout() {},
+    Math: Object.assign(Object.create(Math), { random }),
+    // A timer is a function that runs it, and knows its delay (`ms`): a
+    // handle of its own, as one function can be scheduled twice;
+    // clearTimeout takes it back out.
+    setTimeout: (fn, ms) => {
+      const timer = () => fn();
+      timer.ms = ms;
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout: (timer) => {
+      const i = timers.indexOf(timer);
+      if (i >= 0) timers.splice(i, 1);
+    },
     setInterval: (fn, ms) => intervals.push({ fn, ms }),
   };
   page.window = { addEventListener() {} };
@@ -123,7 +143,33 @@ function loadPage({
   const settle = () => new Promise((r) => setImmediate(r));
   const fire = (type) => (listeners[type] ?? []).forEach((fn) => fn({}));
   const fireDoc = (type) => (docListeners[type] ?? []).forEach((fn) => fn({}));
-  return { page, log, sockets, ws, timers, intervals, clock, said, advanceTo, settle, fire, fireDoc, links };
+  const hide = () => {
+    page.document.visibilityState = "hidden";
+    fireDoc("visibilitychange");
+  };
+  const show = () => {
+    page.document.visibilityState = "visible";
+    fireDoc("visibilitychange");
+  };
+  return {
+    page,
+    log,
+    sockets,
+    ws,
+    timers,
+    intervals,
+    clock,
+    said,
+    advanceTo,
+    settle,
+    fire,
+    fireDoc,
+    hide,
+    show,
+    // The dev server answers the page's poll from now on.
+    answer: () => (answers = true),
+    links,
+  };
 }
 
 const PING = '{"type":"ping"}';
@@ -193,7 +239,7 @@ test("a socket stuck connecting past the deadline is retried", async () => {
   assert.deepEqual(page.log, [["close", 0]], "never connected: nothing to reload onto");
   assert.equal(page.timers.length, 1);
   page.timers.shift()();
-  assert.equal(page.sockets.length, 2, "a new socket after the usual 1s retry");
+  assert.equal(page.sockets.length, 2, "a new socket after the first retry");
 });
 
 test("a socket that closes still reloads the page once the server answers", async () => {
@@ -202,6 +248,89 @@ test("a socket that closes still reloads the page once the server answers", asyn
   page.ws().emit("close");
   await page.settle();
   assert.deepEqual(page.log, [["poll"], ["reload"]]);
+});
+
+// Retries back off (socket-watchdog.js, ojSocketRetry): the Start client's
+// tests cover the schedule; these cover this client's two loops.
+
+test("a socket that never opened is retried after 1s, then twice as long after each failed try", () => {
+  const page = loadPage({ random: () => 1 });
+  const seen = [];
+  for (let i = 0; i < 7; i++) {
+    page.ws().emit("close");
+    seen.push(page.timers[0].ms);
+    page.timers.splice(0).forEach((fn) => fn());
+  }
+  assert.deepEqual(seen, [1000, 2000, 4000, 8000, 16000, 30000, 30000]);
+  assert.equal(page.sockets.length, 8);
+});
+
+test("a socket that never opened is not retried while the tab is hidden", () => {
+  const page = loadPage();
+  page.hide();
+  page.ws().emit("close");
+  assert.equal(page.timers.length, 0);
+  page.show();
+  assert.equal(page.sockets.length, 2, "shown: a new socket at once");
+});
+
+test("the poll for a restarted server backs off, and stops while the tab is hidden", async () => {
+  const page = loadPage({ answers: false, random: () => 1 });
+  page.ws().emit("open");
+  page.ws().emit("close");
+  await page.settle();
+  assert.deepEqual(page.log, [["poll"]], "the first poll goes out at once");
+  const seen = [];
+  for (let i = 0; i < 6; i++) {
+    seen.push(page.timers[0].ms);
+    page.timers.splice(0).forEach((fn) => fn());
+    await page.settle();
+  }
+  assert.deepEqual(seen, [1000, 2000, 4000, 8000, 16000, 30000]);
+  assert.equal(page.log.length, 7);
+  page.hide();
+  page.timers.splice(0).forEach((fn) => fn());
+  await page.settle();
+  assert.equal(page.log.length, 7, "hidden when it came due: no poll");
+  assert.equal(page.timers.length, 0);
+  page.answer();
+  page.show();
+  await page.settle();
+  assert.deepEqual(page.log.slice(7), [["poll"], ["reload"]], "shown: it polls at once, and reloads on the answer");
+});
+
+test("the poll for a restarted server gives up after 17 tries; focus polls once, and reloads on the answer", async () => {
+  const page = loadPage({ answers: false, random: () => 1 });
+  page.ws().emit("open");
+  page.ws().emit("close");
+  await page.settle();
+  for (let i = 0; i < 17; i++) {
+    page.timers.splice(0).forEach((fn) => fn());
+    await page.settle();
+  }
+  assert.equal(page.log.length, 18, "the first poll and 17 retries");
+  assert.equal(page.timers.length, 0, "then none");
+  page.fire("focus");
+  await page.settle();
+  assert.equal(page.log.length, 19, "focus: one poll");
+  assert.equal(page.timers.length, 0, "it failed: given up again");
+  page.answer();
+  page.fire("focus");
+  await page.settle();
+  assert.deepEqual(page.log.slice(19), [["poll"], ["reload"]]);
+});
+
+test("a socket that opens starts the waits over: the poll after its loss waits from 1s", async () => {
+  const page = loadPage({ answers: false, random: () => 1 });
+  for (let i = 0; i < 3; i++) {
+    page.ws().emit("close");
+    page.timers.splice(0).forEach((fn) => fn());
+  }
+  page.ws().emit("open");
+  page.ws().emit("close");
+  await page.settle();
+  assert.deepEqual(page.log, [["poll"]]);
+  assert.equal(page.timers[0].ms, 1000);
 });
 
 test("with no keepalive interval there is no watchdog", async () => {
@@ -399,7 +528,7 @@ test("a socket the server closed is left to its own recovery: the watchdog start
 
 test("a retry's socket stuck connecting is dropped too, and retried again", async () => {
   const page = loadPage({ ping: 1000 });
-  page.ws().emit("close"); // never opened: the 1s retry
+  page.ws().emit("close"); // never opened: the first retry
   page.timers.shift()();
   page.advanceTo(3500);
   await page.settle();

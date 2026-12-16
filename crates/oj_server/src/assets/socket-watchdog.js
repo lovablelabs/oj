@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Raphael Amorim
 
-// The dev socket watchdog oj's dev clients share: the SPA client
+// The dev socket watchdog and retry oj's dev clients share: the SPA client
 // (/@oj/client.js) and the Start live-reload client. Kept free of either
 // client's state: it asks for the page's current socket and hands a dead one
 // back to `recover`, which detaches it and does whatever that client does
@@ -103,4 +103,91 @@ function ojSocketWatchdog({ pingMs, socket, recover }) {
   // engine.io checks its ping timeout before a write (a throttled timer may
   // not have fired yet).
   return { heard, check };
+}
+
+// Retrying, shared the same way. A client that lost its socket asks `later`
+// to run its next try: 1s after the loss, so a page sees a restarted dev
+// server again within about a second, then twice as long after each try that
+// fails, to 30s at most. Up to half of each wait is taken off at random, so
+// the tabs of one server do not all try in step (Socket.IO's
+// reconnectionDelay, reconnectionDelayMax and randomizationFactor). After
+// `limit` tries the client gives up: 17 tries take about 5 minutes (3.3 to
+// 6.5 with the random part), and a server still gone by then (a preview
+// sandbox that stopped) is not coming back on its own. A hidden tab does not
+// try: its try waits until the tab is shown again.
+//
+// A waiting try, or the try held by a client that gave up, runs at once on a
+// sign that someone is back: the tab shown, focused, clicked or typed in, or
+// restored from the back/forward cache, a frozen page resumed (Chrome does
+// not reliably fire visibilitychange then), the network back, or an editor
+// that embeds the page saying so ({ type: "oj:reconnect" } from the parent
+// window). Each such sign costs a client that gave up a single try, except
+// the page being shown again (shown or resumed), which starts the count over,
+// as Phoenix's socket resets its reconnect timer then: the user is back, and
+// a server that restarts meanwhile gets the whole schedule. A socket that
+// opens starts it over too (`opened`). A worker has no document, so only the
+// network coming back. `cancel`:
+// a socket is opening by another way (live-reload.js's back/forward cache),
+// so a waiting try would be a second one.
+function ojSocketRetry(limit = 17) {
+  const hidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
+  let tries = 0;
+  let timer = null;
+  let pending = null;
+  let gaveUp = false;
+  const run = () => {
+    timer = null;
+    if (!pending || hidden()) return;
+    const attempt = pending;
+    pending = null;
+    attempt();
+  };
+  const tryNow = () => {
+    if (!pending || hidden()) return;
+    clearTimeout(timer);
+    run();
+  };
+  const shown = () => {
+    if (!pending || hidden()) return;
+    tries = 0;
+    gaveUp = false;
+    tryNow();
+  };
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", shown);
+    document.addEventListener("resume", shown);
+    addEventListener("focus", tryNow);
+    addEventListener("pointerdown", tryNow, { capture: true, passive: true });
+    addEventListener("keydown", tryNow, { capture: true, passive: true });
+    addEventListener("pageshow", tryNow);
+    // From any origin: all it can do is start one try.
+    addEventListener("message", (e) => {
+      if (e.source === parent && e.data?.type === "oj:reconnect") tryNow();
+    });
+  }
+  addEventListener("online", tryNow);
+  return {
+    later(attempt) {
+      clearTimeout(timer);
+      timer = null;
+      pending = attempt;
+      if (hidden()) return;
+      if (tries >= limit) {
+        if (!gaveUp) console.warn("[oj] the dev server did not answer; click or focus this page to try again");
+        gaveUp = true;
+        return;
+      }
+      const wait = Math.min(1000 * 2 ** tries++, 30000);
+      timer = setTimeout(run, wait / 2 + (Math.random() * wait) / 2);
+    },
+    cancel() {
+      clearTimeout(timer);
+      timer = null;
+      pending = null;
+    },
+    opened() {
+      tries = 0;
+      gaveUp = false;
+    },
+  };
 }

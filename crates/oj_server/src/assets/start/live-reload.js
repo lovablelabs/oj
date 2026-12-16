@@ -490,20 +490,23 @@
   const watchdog = ojSocketWatchdog({
     pingMs,
     socket: () => ws,
+    // A socket that never opened is a failed try, as a close is: the next
+    // one waits its turn.
     recover: (dead) => {
+      const opened = dead.readyState === 1;
       dead.onopen = dead.onmessage = dead.onclose = null;
-      connect();
+      opened ? connect() : retry.later(connect);
     },
   });
   const heard = watchdog.heard;
-  // The retry a close scheduled. Whatever opens a socket first cancels it,
-  // as Phoenix resets its reconnect timer: one scheduled before a page went
-  // into the back/forward cache fires on the way back, after pageshow
-  // already connected, and two sockets would carry every frame twice.
-  let retry = null;
+  // Retries after a close (socket-watchdog.js). Whatever opens a socket
+  // first cancels a waiting one, as Phoenix resets its reconnect timer: one
+  // scheduled before a page went into the back/forward cache fires on the
+  // way back, after pageshow already connected, and two sockets would carry
+  // every frame twice.
+  const retry = ojSocketRetry();
   const connect = () => {
-    clearTimeout(retry);
-    retry = null;
+    retry.cancel();
     const query = [];
     if (stamp != null) query.push("g=" + encodeURIComponent(stamp));
     if (hotHas != null) query.push("h=" + hotHas);
@@ -520,6 +523,7 @@
     heard();
     ws.onopen = () => {
       heard();
+      retry.opened();
       if (bus.runtime) send({ type: "oj:client", id: bus.runtime.clientId });
       while (outbox.length && send(outbox[0])) outbox.shift();
     };
@@ -530,7 +534,7 @@
       if (ev.data === PING) return;
       inbox = inbox.then(() => handle(ev.data)).catch((err) => console.error("[oj]", err));
     };
-    ws.onclose = () => (retry = setTimeout(connect, 1000));
+    ws.onclose = () => retry.later(connect);
   };
   // The back/forward cache, as Phoenix does: a page going in closes its
   // socket (an open one can keep it out, and would be dead on the way back

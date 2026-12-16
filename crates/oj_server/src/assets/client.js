@@ -324,7 +324,6 @@ function swapCss(update) {
 
 let socket = null;
 let hadConnection = false;
-
 // Liveness (socket-watchdog.js, served ahead of this file): the server pings
 // every open socket each `pingMs` with Vite's {"type":"ping"}, and a socket
 // silent past the deadline died without a close. Dropping it takes the path
@@ -339,6 +338,11 @@ const watchdog = ojSocketWatchdog({
     lost(dead);
   },
 });
+// The next try after the socket is lost (socket-watchdog.js): a new socket
+// before the first one opened, a poll for the restarted server after. Made
+// after the watchdog, so that on "online" the watchdog looks at the socket
+// before the retry opens a new one.
+const retry = ojSocketRetry();
 
 // The page's socket when it is open and still within its deadline, else
 // null. The deadline is checked first, as engine.io checks its ping timeout
@@ -703,6 +707,7 @@ function socketUrl() {
 }
 
 function connect() {
+  retry.cancel();
   holdsSocket = true;
   const ws = new WebSocket(socketUrl());
   socket = ws;
@@ -768,6 +773,7 @@ function connect() {
   ws.addEventListener("open", () => {
     if (!current()) return;
     watchdog.heard();
+    retry.opened();
     hadConnection = true;
     emit("vite:ws:connect", { webSocket: ws });
     for (const frame of forwardQueue.splice(0)) ws.send(frame);
@@ -793,8 +799,8 @@ async function lost(ws) {
     location.reload();
     return;
   }
-  console.log("[oj] dev server disconnected, retrying in 1s…");
-  setTimeout(connect, 1000);
+  console.log("[oj] dev server disconnected, retrying…");
+  retry.later(connect);
 }
 
 // On a TanStack Start document (Start dev's `/@vite/client`) Start's client
@@ -822,15 +828,16 @@ if (globalThis.__ojPageClient === "pending") {
 }
 
 // Vite's waitForSuccessfulPing: any HTTP answer from the socket's host means
-// the server is back (the ws route itself replies to a plain GET).
-async function waitForSuccessfulPing(ms = 1000) {
+// the server is back (the ws route itself replies to a plain GET). As Vite's
+// does, it waits while the tab is hidden (socket-watchdog.js).
+async function waitForSuccessfulPing() {
   const url = socketUrl().replace(/^ws/, "http").split("?")[0];
   for (;;) {
     try {
       await fetch(url, { mode: "no-cors", headers: { Accept: "text/x-vite-ping" } });
       return;
     } catch {
-      await new Promise((r) => setTimeout(r, ms));
+      await new Promise((r) => retry.later(r));
     }
   }
 }

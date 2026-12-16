@@ -27,6 +27,8 @@ function loadPage({
   fetch = async () => ({ ok: true }),
   // The urls of the document's stylesheet links, in document order.
   sheets = [],
+  // What the page's Math.random returns.
+  random = Math.random,
 } = {}) {
   const log = [];
   // The document's stylesheet links, in order: each its rel, href, load and
@@ -144,8 +146,16 @@ function loadPage({
     },
     addEventListener: (type, fn) => (listeners[type] ??= []).push(fn),
     Date: { now: () => clock.now },
-    // A timer is its function; clearTimeout takes it back out.
-    setTimeout: (fn) => (timers.push(fn), fn),
+    Math: Object.assign(Object.create(Math), { random }),
+    // A timer is a function that runs it, and knows its delay (`ms`): a
+    // handle of its own, as one function can be scheduled twice;
+    // clearTimeout takes it back out.
+    setTimeout: (fn, ms) => {
+      const timer = () => fn();
+      timer.ms = ms;
+      timers.push(timer);
+      return timer;
+    },
     clearTimeout: (fn) => {
       const i = timers.indexOf(fn);
       if (i >= 0) timers.splice(i, 1);
@@ -160,6 +170,7 @@ function loadPage({
     }),
   };
   page.window = { addEventListener() {}, scrollX: 0, scrollY: 0 };
+  page.parent = { name: "the editor's window" };
   page.globalThis = page;
   vm.createContext(page);
   // Served as oj serves it: the shared socket watchdog ahead of the client.
@@ -211,6 +222,7 @@ function loadPage({
     reconnect,
     url: sockets[0].url,
     sockets,
+    ws,
     timers,
     intervals,
     clock,
@@ -218,12 +230,26 @@ function loadPage({
     advanceTo,
     page,
     visible: () => emit(docListeners, "visibilitychange"),
+    // The tab is hidden, or shown again.
+    hide: () => {
+      page.document.visibilityState = "hidden";
+      emit(docListeners, "visibilitychange");
+    },
+    show: () => {
+      page.document.visibilityState = "visible";
+      emit(docListeners, "visibilitychange");
+    },
     resume: () => emit(docListeners, "resume"),
     pagehide: (persisted) => emit(listeners, "pagehide", { persisted }),
     pageshow: (persisted) => emit(listeners, "pageshow", { persisted }),
     said,
     warned,
     online: () => emit(listeners, "online"),
+    focus: () => emit(listeners, "focus"),
+    pointerdown: () => emit(listeners, "pointerdown"),
+    keydown: () => emit(listeners, "keydown"),
+    // A window message, from the parent window unless `source` says otherwise.
+    message: (data, source = page.parent) => emit(listeners, "message", { data, source }),
     // A promise rejection nothing in the page handled (a failed import()),
     // and the page's request to the server it leads to, settled.
     rejected: async (reason) => {
@@ -754,9 +780,13 @@ test("the replaced socket's late close starts no second reconnect", () => {
   assert.equal(sockets.length, 2);
 });
 
-test("a socket stuck connecting past the deadline is replaced too", () => {
-  const { sockets, advanceTo } = loadPage({ ping: 1000 });
+test("a socket stuck connecting past the deadline is replaced too, after the retry's wait", () => {
+  const { sockets, advanceTo, timers } = loadPage({ ping: 1000, random: () => 1 });
   advanceTo(3500);
+  assert.equal(sockets[0].closedWith[1], "oj: no word from the dev server in 3000ms");
+  assert.equal(sockets.length, 1, "it never opened: a failed try, so the next one waits");
+  assert.equal(timers[0].ms, 1000);
+  timers.splice(0).forEach((fn) => fn());
   assert.equal(sockets.length, 2);
 });
 
@@ -927,6 +957,218 @@ test("with no keepalive interval there is no watchdog", () => {
   tick();
   visible();
   assert.equal(sockets.length, 1);
+});
+
+// Reconnecting (socket-watchdog.js, ojSocketRetry): 1s after a close, then
+// twice as long after each failed try, to 30s at most; a random part takes
+// up to half of each wait off. After 17 tries the client gives up. A hidden
+// tab does not try; a sign that someone is back runs the waiting try at once.
+
+// The waits between the tries while the socket keeps closing unopened.
+const waits = ({ ws, timers }, tries) => {
+  const seen = [];
+  for (let i = 0; i < tries; i++) {
+    ws().onclose();
+    seen.push(timers[0].ms);
+    timers.splice(0).forEach((fn) => fn());
+  }
+  return seen;
+};
+
+test("a closed socket is retried after 1s, then each failed try waits twice as long, to 30s at most", () => {
+  const whole = waits(loadPage({ random: () => 1 }), 8);
+  assert.deepEqual(whole, [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+  const halved = waits(loadPage({ random: () => 0 }), 8);
+  assert.deepEqual(halved, [500, 1000, 2000, 4000, 8000, 15000, 15000, 15000], "the random part takes up to half");
+});
+
+const GAVE_UP = "[oj] the dev server did not answer; click or focus this page to try again";
+
+test("after 17 tries, about 5 minutes, the client gives up and says so once", () => {
+  const whole = loadPage({ random: () => 1 });
+  const halved = loadPage({ random: () => 0 });
+  assert.equal(
+    waits(whole, 17).reduce((a, b) => a + b),
+    391000,
+  );
+  assert.equal(
+    waits(halved, 17).reduce((a, b) => a + b),
+    195500,
+  );
+  assert.equal(whole.sockets.length, 18);
+  whole.ws().onclose();
+  assert.equal(whole.timers.length, 0, "no 18th try is scheduled");
+  assert.deepEqual(whole.warned, [GAVE_UP]);
+});
+
+// A page that gave up: 17 failed tries, the 18th socket closed.
+const gaveUp = (options) => {
+  const page = loadPage({ random: () => 1, ...options });
+  waits(page, 17);
+  page.ws().onclose();
+  return page;
+};
+
+for (const [sign, give] of [
+  ["the tab is shown", (page) => (page.hide(), page.show())],
+  ["a frozen page resumes", (page) => page.resume()],
+]) {
+  test(`a client that gave up tries at once when ${sign}, and from then on on the whole schedule`, () => {
+    const page = gaveUp();
+    give(page);
+    assert.equal(page.sockets.length, 19, "one try at once");
+    assert.deepEqual(waits(page, 3), [1000, 2000, 4000], "the count started over, as Phoenix's socket does");
+  });
+}
+
+for (const [sign, give] of [
+  ["the tab is focused", (page) => page.focus()],
+  ["the page is clicked", (page) => page.pointerdown()],
+  ["a key is pressed in the page", (page) => page.keydown()],
+  ["the page is restored from the back/forward cache", (page) => page.pageshow(true)],
+  ["the network comes back", (page) => page.online()],
+  ["the editor around it asks", (page) => page.message({ type: "oj:reconnect" })],
+]) {
+  test(`a client that gave up tries once when ${sign}`, () => {
+    const page = gaveUp();
+    give(page);
+    assert.equal(page.sockets.length, 19, "one try at once");
+    give(page);
+    assert.equal(page.sockets.length, 19, "a second sign while it connects adds none");
+    page.ws().onclose();
+    assert.equal(page.timers.length, 0, "it failed: given up again, no waits");
+    assert.deepEqual(page.warned, [GAVE_UP], "said once");
+  });
+}
+
+test("a client that gave up and connects again on a sign starts the count over", () => {
+  const page = gaveUp();
+  page.focus();
+  page.open();
+  assert.deepEqual(waits(page, 3), [1000, 2000, 4000]);
+});
+
+test("only the parent window's oj:reconnect of that shape starts a try", () => {
+  const page = gaveUp();
+  page.message({ type: "oj:reconnect" }, {});
+  page.message("oj:reconnect");
+  page.message({ type: "oj:connect" });
+  page.message(null);
+  assert.equal(page.sockets.length, 18);
+  page.message({ type: "oj:reconnect", from: "editor" });
+  assert.equal(page.sockets.length, 19);
+});
+
+test("a connected client ignores the signs", () => {
+  const page = loadPage();
+  page.open();
+  page.hide();
+  page.show();
+  page.focus();
+  page.pointerdown();
+  page.keydown();
+  page.pageshow(false);
+  page.resume();
+  page.message({ type: "oj:reconnect" });
+  page.online();
+  assert.equal(page.sockets.length, 1);
+});
+
+test("a client that gave up in a hidden tab spends nothing on focus or the network", () => {
+  const page = gaveUp();
+  page.hide();
+  page.focus();
+  page.online();
+  page.message({ type: "oj:reconnect" });
+  assert.equal(page.sockets.length, 18);
+  page.show();
+  assert.equal(page.sockets.length, 19, "shown: one try");
+});
+
+test("a client that gave up and is restored from the back/forward cache opens one socket", () => {
+  const page = gaveUp();
+  page.pagehide(true);
+  page.pageshow(true);
+  assert.equal(page.sockets.length, 19);
+});
+
+test("a sign runs a waiting try at once, and the waits go on from where they were", () => {
+  const page = loadPage({ random: () => 1 });
+  waits(page, 3);
+  page.ws().onclose();
+  assert.equal(page.timers[0].ms, 8000);
+  page.focus();
+  assert.equal(page.sockets.length, 5, "a new socket at once");
+  assert.equal(page.timers.length, 0, "and the waiting timer is gone");
+  assert.deepEqual(waits(page, 1), [16000], "the count did not start over");
+});
+
+test("a hidden tab does not retry; shown again, it connects at once", () => {
+  const page = loadPage({ random: () => 1, stamp: '"1f-3"' });
+  const { sockets, timers, hide, show } = page;
+  waits(page, 3);
+  hide();
+  page.ws().onclose();
+  assert.equal(timers.length, 0, "no retry is scheduled while hidden");
+  page.focus();
+  page.online();
+  assert.equal(sockets.length, 4, "no sign makes a hidden tab try");
+  show();
+  assert.equal(sockets.length, 5, "shown: a new socket at once");
+  assert.equal(sockets[4].url, "ws://localhost/@oj-start/hmr?g=1f-3");
+});
+
+test("a hidden tab spends none of its tries: a tab that gave up while hidden for long still gets them all once shown", () => {
+  const page = loadPage({ random: () => 1 });
+  page.hide();
+  for (let i = 0; i < 30; i++) page.ws().onclose();
+  page.show();
+  const seen = waits(page, 17);
+  assert.deepEqual(seen.slice(0, 6), [1000, 2000, 4000, 8000, 16000, 30000]);
+  assert.equal(seen.length, 17);
+  page.ws().onclose();
+  assert.equal(page.timers.length, 0, "then it gives up");
+});
+
+test("a retry that comes due while the tab is hidden waits until it is shown", () => {
+  const { ws, sockets, timers, hide, show } = loadPage();
+  ws().onclose();
+  hide();
+  timers.splice(0).forEach((fn) => fn());
+  assert.equal(sockets.length, 1, "hidden when it came due: no try");
+  hide();
+  assert.equal(sockets.length, 1);
+  show();
+  assert.equal(sockets.length, 2);
+  show();
+  assert.equal(sockets.length, 2, "once");
+});
+
+test("a retry parked in a hidden tab runs when a frozen page resumes, with no visibilitychange", () => {
+  const { ws, sockets, page, hide, resume } = loadPage();
+  hide();
+  ws().onclose();
+  page.document.visibilityState = "visible";
+  resume();
+  assert.equal(sockets.length, 2);
+});
+
+test("a socket that opens starts the waits over: a restarted server is back within a second", () => {
+  const page = loadPage({ random: () => 1 });
+  assert.deepEqual(waits(page, 4), [1000, 2000, 4000, 8000]);
+  page.open();
+  assert.deepEqual(waits(page, 2), [1000, 2000]);
+});
+
+test("a retry parked in a hidden tab gives way to the back/forward cache's own connect", () => {
+  const { ws, sockets, pagehide, pageshow, hide, show } = loadPage();
+  hide();
+  ws().onclose();
+  pagehide(true);
+  pageshow(true);
+  assert.equal(sockets.length, 2, "restored, it connects");
+  show();
+  assert.equal(sockets.length, 2, "and the parked retry is gone");
 });
 
 // Cases from Phoenix's socket tests (heartbeatTimeout, visibilitychange and
