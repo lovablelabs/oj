@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- On Linux, `oj typecheck` allocates through mimalloc in place of the system allocator. On twenty's `packages/twenty-front` the median wall time drops from 15.26 s to 13.53 s (-11%) and system time from 3.4 s to 1.3 s per run for 7% more peak memory; excalidraw's drops from 0.97 s to 0.92 s for 38% (about 300 MiB) more. Release build, 90-vCPU machine, five runs each, identical diagnostics; pinned to 8 cores (three runs), twenty-front still drops from 15.31 s to 13.76 s. Transparent huge pages were in madvise mode. Every other command, and every command on macOS, stays on the system allocator. Frees go back to the allocator that owns the pointer, so memory allocated before the switch is safe to free after it. Allocations aligned above 64 KiB stay on the system allocator, since mimalloc's page map can then claim system blocks.
+
 ## [0.5.18] - 2026-12-16
 
 ### Fixed

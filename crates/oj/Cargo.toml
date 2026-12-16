@@ -90,6 +90,11 @@ futures-util = "0.3"
 deno_napi = { package = "oj_deno_napi", version = "0.5.18", path = "../oj_deno_napi" }
 deno_core = { version = "0.412", features = ["v8"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Exact pins because RoutedAlloc relies on mi_is_in_heap_region semantics and the MAX_MIMALLOC_ALIGN cap. Re-check both when bumping.
+libmimalloc-sys = { version = "=0.1.49", features = ["extended"] }
+mimalloc = "=0.1.52"
+
 [dev-dependencies]
 tokio = { version = "1.53.1", features = ["full", "test-util"] }
 tokio-tungstenite = "0.29"

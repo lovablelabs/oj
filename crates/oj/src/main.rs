@@ -25,6 +25,165 @@ use std::path::PathBuf;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
+#[cfg(target_os = "linux")]
+mod alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    /// Routes `oj typecheck` on Linux to mimalloc and everything else to the system allocator.
+    ///
+    /// The long-running dev server keeps much more memory resident under mimalloc,
+    /// so only typecheck switches.
+    struct RoutedAlloc {
+        /// Set once, never cleared: until then no block can be mimalloc's.
+        mimalloc: AtomicBool,
+    }
+
+    const MAX_MIMALLOC_ALIGN: usize = 64 << 10;
+
+    impl RoutedAlloc {
+        const fn new() -> Self {
+            Self {
+                mimalloc: AtomicBool::new(false),
+            }
+        }
+
+        fn use_mimalloc(&self) {
+            self.mimalloc.store(true, Relaxed);
+        }
+
+        fn new_blocks_to_mimalloc(&self, layout: Layout) -> bool {
+            self.mimalloc.load(Relaxed) && layout.align() <= MAX_MIMALLOC_ALIGN
+        }
+
+        fn owned_by_mimalloc(&self, ptr: *mut u8) -> bool {
+            // Relaxed: the thread that frees a block synchronized with the one that allocated it.
+            // SAFETY: The lookup only reads mimalloc's page map.
+            self.mimalloc.load(Relaxed)
+                && unsafe { libmimalloc_sys::mi_is_in_heap_region(ptr.cast()) }
+        }
+    }
+
+    // SAFETY: With mimalloc layouts limited to MAX_MIMALLOC_ALIGN (v3.3.2's MI_PAGE_MAX_OVERALLOC_ALIGN),
+    // mi_is_in_heap_region is true exactly for blocks inside mimalloc's own pages and never for
+    // system blocks. Re-verify this when upgrading mimalloc.
+    unsafe impl GlobalAlloc for RoutedAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if self.new_blocks_to_mimalloc(layout) {
+                unsafe { mimalloc::MiMalloc.alloc(layout) }
+            } else {
+                unsafe { System.alloc(layout) }
+            }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            if self.new_blocks_to_mimalloc(layout) {
+                unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+            } else {
+                unsafe { System.alloc_zeroed(layout) }
+            }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if self.owned_by_mimalloc(ptr) {
+                unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
+            } else {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            if self.owned_by_mimalloc(ptr) {
+                unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) }
+            } else {
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: RoutedAlloc = RoutedAlloc::new();
+
+    pub(super) fn use_mimalloc() {
+        GLOBAL.use_mimalloc();
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn switched_router_sends_admitted_layouts_to_mimalloc_and_overaligned_ones_to_the_system() {
+            // The 64 KiB cap is from mimalloc v3.3.2; the `v2` feature or a bump changes it.
+            assert_eq!(unsafe { libmimalloc_sys::mi_version() }, 30302);
+            let routed = RoutedAlloc::new();
+            routed.use_mimalloc();
+
+            for (size, align, in_mimalloc) in [
+                (64, 8, true),
+                (64 << 20, 8, true),
+                (4096, 64 << 10, true),
+                (4096, 128 << 10, false),
+            ] {
+                let layout = Layout::from_size_align(size, align).unwrap();
+                unsafe {
+                    let ptr = routed.alloc(layout);
+                    assert!(!ptr.is_null(), "{layout:?}");
+                    assert!(ptr.addr().is_multiple_of(align), "{layout:?}");
+                    assert_eq!(
+                        libmimalloc_sys::mi_is_in_heap_region(ptr.cast()),
+                        in_mimalloc,
+                        "{layout:?}"
+                    );
+                    routed.dealloc(ptr, layout);
+                }
+            }
+        }
+
+        #[test]
+        fn blocks_allocated_before_the_switch_free_through_the_system_allocator() {
+            let routed = RoutedAlloc::new();
+            let layout = Layout::from_size_align(4096, 8).unwrap();
+            let larger = Layout::from_size_align(8192, layout.align()).unwrap();
+
+            unsafe {
+                let sys = routed.alloc(layout);
+                assert!(!sys.is_null());
+                assert!(!libmimalloc_sys::mi_is_in_heap_region(sys.cast()));
+
+                routed.use_mimalloc();
+                let dirty = routed.alloc(layout);
+                assert!(!dirty.is_null());
+                dirty.write_bytes(0xff, layout.size());
+                routed.dealloc(dirty, layout);
+
+                let mi = routed.alloc_zeroed(layout);
+                assert!(!mi.is_null());
+                assert!(routed.owned_by_mimalloc(mi));
+                assert!(std::slice::from_raw_parts(mi, layout.size())
+                    .iter()
+                    .all(|&byte| byte == 0));
+
+                let sys = routed.realloc(sys, layout, larger.size());
+                let mi = routed.realloc(mi, layout, larger.size());
+                assert!(!sys.is_null());
+                assert!(!mi.is_null());
+                assert!(!routed.owned_by_mimalloc(sys));
+                assert!(routed.owned_by_mimalloc(mi));
+
+                routed.dealloc(sys, larger);
+                routed.dealloc(mi, larger);
+            }
+        }
+    }
+}
+
+fn typecheck(args: Vec<String>) -> ! {
+    #[cfg(target_os = "linux")]
+    alloc::use_mimalloc();
+    std::process::exit(oj_typecheck::tsc(args).into())
+}
+
 #[derive(Parser)]
 #[command(
     name = "oj",
@@ -546,7 +705,7 @@ fn main() -> anyhow::Result<()> {
     let command = args.next();
     let rest = || -> Vec<String> { args.map(|arg| arg.to_string_lossy().into_owned()).collect() };
     match command.as_ref().and_then(|c| c.to_str()) {
-        Some("typecheck") => std::process::exit(oj_typecheck::tsc(rest()).into()),
+        Some("typecheck") => typecheck(rest()),
         Some("lint") => std::process::exit(lint::lint(rest())),
         Some("headless") => std::process::exit(lint::headless(rest()).into()),
         _ => {}
@@ -809,7 +968,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
             println!("{}", output.code);
             Ok(())
         }
-        Command::Typecheck { args } => std::process::exit(oj_typecheck::tsc(args).into()),
+        Command::Typecheck { args } => typecheck(args),
         Command::Lint { args } => std::process::exit(lint::lint(args)),
         Command::Headless { args } => std::process::exit(lint::headless(args).into()),
         Command::DevTypecheck {
