@@ -218,8 +218,16 @@ const observedEnvProbed = new Set();
 // The evaluation listed the env's names (`Object.keys(process.env)`): a name
 // coming or going is a change, a value is not until something reads it.
 let observedEnvListed = false;
-// The evaluation took every value (a child inherited the env).
+// The evaluation took every value (a child inherited the env). A copy of
+// the env (`{ ...process.env }`, `Object.entries`, Vite's own `loadEnv`
+// called from the config, which spreads it) is the same thing read another
+// way: a listing by config code, then a read of every name it listed
+// (envCopied). Either way the key is the whole env, less the session
+// bookkeeping (oj_env::session), so the shell's `PWD` and `_` leave the key
+// that a read by name of either would keep.
 let observedEnvEnumerated = false;
+// The names the last listing by config code returned.
+let listingByConfig = null;
 // The keys the last listing returned: V8 asks the descriptor of each, in this
 // order, for its enumerable bit (Object.keys, for-in, a spread), which is the
 // listing's own step, not a read of the value; a descriptor asked out of that
@@ -309,10 +317,18 @@ function recordingEnv(env) {
       const keys = Reflect.ownKeys(target);
       listedKeys = keys.length ? keys : null;
       listedAt = 0;
-      if (capturing && !observedEnvListed && readByConfigCode()) observedEnvListed = true;
+      if (capturing && readByConfigCode()) {
+        observedEnvListed = true;
+        listingByConfig = keys.filter((k) => typeof k === "string");
+      }
       return keys;
     },
   });
+}
+
+/** Whether config code listed the env and then read every name it listed: a copy. */
+function envCopied() {
+  return listingByConfig !== null && listingByConfig.every((k) => observedEnvReads.has(k));
 }
 
 // Vite's defaultNodeEnv follows the COMMAND, never the mode (node.js
@@ -2416,6 +2432,7 @@ async function extractValues(input) {
   configBundles.clear();
   observedEnvListed = false;
   observedEnvEnumerated = false;
+  listingByConfig = null;
   listedKeys = null;
   isolateProcessForExtraction();
   defaultNodeEnv = command === "build" ? "production" : "development";
@@ -2540,7 +2557,7 @@ async function extractValues(input) {
         __envReads: [...observedEnvReads].sort(),
         __envProbed: [...observedEnvProbed].sort(),
         __envListed: observedEnvListed,
-        __envEnumerated: observedEnvEnumerated,
+        __envEnumerated: observedEnvEnumerated || envCopied(),
         __envPrefixes: (Array.isArray(c.envPrefix) ? c.envPrefix : [c.envPrefix ?? "VITE_"]).filter(
           (p) => typeof p === "string",
         ),

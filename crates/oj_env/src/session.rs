@@ -74,9 +74,8 @@ const SESSION_PREFIXES: &[&str] = &[
 /// process.cwd()` for a root or an output dir (the extractor pins `cwd`, not
 /// `PWD`), the shell's last argv, and whether the shell is an SSH login
 /// (`open: !process.env.SSH_CONNECTION`). Read by name or probed they key the
-/// entry; an env a child inherited whole leaves them out with the rest. A
-/// spread or `loadEnv(mode, dir, "")` reads every var by name, so a config
-/// that copies the env that way is keyed on these two too.
+/// entry; a copy of the env (a child inherited it, a spread, `loadEnv`)
+/// leaves them out with the rest.
 const SESSION_VARS_A_CONFIG_MAY_MEAN: &[&str] =
     &["PWD", "_", "SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"];
 

@@ -51,8 +51,8 @@ impl EnvReads {
     fn digest(&self, env: &oj_env::Env) -> String {
         let mut hasher = blake3::Hasher::new();
         // A library the config loads reads a session var by name on its own;
-        // an env a child inherited whole took every session var with it, the
-        // ones a config may mean to read included.
+        // a copy of the env (a child inherited it, a spread) took every
+        // session var with it, the ones a config may mean to read included.
         let dropped = |n: &str| session_var_read(n) || (self.enumerated && session_var(n));
         for name in self.names.iter().filter(|n| !dropped(n)) {
             hasher.update(b"\0n");
@@ -696,10 +696,9 @@ mod tests {
         assert!(hit(&env_with(&[("OJ_TEST_PRIVATE_KEY", "k")])).is_some());
     }
 
-    // A config whose child inherited the whole env (a `git` it spawned) keys
-    // on every var but the session bookkeeping. (A spread or
-    // `loadEnv(mode, dir, "")` reads each var by name instead: `names`, with
-    // the env listed.)
+    // A config that copied the whole env (a child it spawned inherited it, a
+    // spread, `loadEnv(mode, dir, "")`) keys on every var but the session
+    // bookkeeping.
     #[test]
     fn an_enumerated_env_keys_every_var_but_the_shell_session() {
         let reads = EnvReads {
