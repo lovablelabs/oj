@@ -354,10 +354,7 @@ function recordingEnv(env) {
  * after the whole listing, by name: a copy too, keyed on each name's value.)
  */
 function envCopied() {
-  return (
-    listingByConfig !== null &&
-    listingByConfig.every((k) => sweptKeys.has(k) || observedEnvReads.has(k))
-  );
+  return listingByConfig !== null && listingByConfig.every((k) => sweptKeys.has(k) || observedEnvReads.has(k));
 }
 
 // Vite's defaultNodeEnv follows the COMMAND, never the mode (node.js
