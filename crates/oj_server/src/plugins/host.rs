@@ -868,15 +868,17 @@ pub(crate) fn ctx_rpc(
         // `{ code }` when the splitter changed the module, null when the
         // module is not its, `{ unavailable: true }` when no splitter is
         // set, which sends the host back to the package's own plugin.
-        "routeSplit" => match ctx.route_splitter {
-            None => Ok(serde_json::json!({ "unavailable": true })),
-            Some(splitter) => splitter
-                .split(arg(0), arg(1), arg(2) == "client")
-                .map(|out| match out {
-                    Some(code) => serde_json::json!({ "code": code }),
-                    None => serde_json::Value::Null,
-                }),
-        },
+        "routeSplit" => {
+            match ctx.route_splitter {
+                None => Ok(serde_json::json!({ "unavailable": true })),
+                Some(splitter) => splitter
+                    .split(arg(0), arg(1), arg(2) == "client")
+                    .map(|out| match out {
+                        Some(code) => serde_json::json!({ "code": code }),
+                        None => serde_json::Value::Null,
+                    }),
+            }
+        }
         // With options (a Start build's composed plugin, plugin-host.mjs
         // `installStylexHost`): the plugin for them, and the module's rules
         // for the store the host keeps. Without: the dev server's plugin,

@@ -639,9 +639,9 @@ pub async fn start_dev(
             // its own with.
             host.set_route_splitter(Arc::new(
                 crate::start_bundle::route_tree::RunnerRouteSplitter::new(
-                    crate::start_bundle::route_tree::RouteFiles::new(
-                        oj_config::start_route_tree(&config, &root),
-                    )
+                    crate::start_bundle::route_tree::RouteFiles::new(oj_config::start_route_tree(
+                        &config, &root,
+                    ))
                     .with_add_extensions(
                         crate::start_bundle::route_tree::configured_add_extensions(&config),
                     ),
