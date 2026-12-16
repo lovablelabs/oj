@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `oj dev` no longer re-runs the deps pre-seed child when the config is evaluated again but Vite's deps hash inputs are the same. A config evaluation that missed its cache (another environment, such as a dev server started with variables a cache warm-up did not have) marked the pre-seed stamp stale, so every such start spent the child's run, about 4.4 s on a large Start app, and found the deps already optimized. The extraction now reports the resolved plugin names, and the stamp records a digest of the fields Vite's deps `configHash` reads (mode, `resolve`, `assetsInclude`, `optimizeDeps`, the environments, `define` and the plugin names); a start whose evaluation gives the same digest and whose stamp is otherwise warm skips the child. An extraction with no plugin names (the Rust readers) gives no digest, and the child runs as before.
+
 ## [0.5.16] - 2026-12-15
 
 ### Fixed
