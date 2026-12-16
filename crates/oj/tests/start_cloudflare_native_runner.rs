@@ -482,3 +482,115 @@ fn a_file_routed_apps_routes_split_in_ojs_splitter_for_the_worker() {
         "the browser-only library loaded in the worker:\n{log}"
     );
 }
+
+/// Start's import protection for the worker's environment is oj's own
+/// port (plugin-host.mjs `runnerImportProtection`, the `importProtection`
+/// ctx RPC), in place of the package's two plugins: a route that imports a
+/// `*.client.*` file is served the mock under Start's default `"mock"`
+/// behavior, with the package's warning, and the file never evaluates in
+/// the worker.
+#[test]
+fn a_file_routed_apps_server_imports_are_checked_by_ojs_import_protection() {
+    let Some(cf) = cloudflare_app("native-import-check") else {
+        return;
+    };
+    let root = cf.app.0.clone();
+    prepare(&root);
+    let routes = root.join("src/routes");
+    std::fs::remove_dir_all(&routes).unwrap();
+    std::fs::create_dir_all(&routes).unwrap();
+    std::fs::write(
+        routes.join("__root.tsx"),
+        concat!(
+            "import { createRootRoute, HeadContent, Outlet, Scripts } from \"@tanstack/react-router\";\n",
+            "\n",
+            "export const Route = createRootRoute({\n",
+            "  head: () => ({ meta: [{ title: \"checked imports\" }] }),\n",
+            "  component: RootComponent,\n",
+            "});\n",
+            "\n",
+            "function RootComponent() {\n",
+            "  return (\n",
+            "    <html lang=\"en\">\n",
+            "      <head>\n",
+            "        <HeadContent />\n",
+            "      </head>\n",
+            "      <body>\n",
+            "        <Outlet />\n",
+            "        <Scripts />\n",
+            "      </body>\n",
+            "    </html>\n",
+            "  );\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        routes.join("index.tsx"),
+        concat!(
+            "import { createFileRoute } from \"@tanstack/react-router\";\n",
+            "import { secretLabel } from \"../lib/secret.client\";\n",
+            "\n",
+            "export const Route = createFileRoute(\"/\")({\n",
+            "  component: Home,\n",
+            "});\n",
+            "\n",
+            "function Home() {\n",
+            "  return (\n",
+            "    <button type=\"button\" onClick={() => alert(secretLabel())}>\n",
+            "      import-check-home\n",
+            "    </button>\n",
+            "  );\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib/secret.client.ts"),
+        concat!(
+            "console.log(\"secret-client-evaluated\");\n",
+            "\n",
+            "export const secretLabel = () => \"browser-only secret\";\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(root.join("src/routeTree.ts"), "export {};\n").unwrap();
+    std::fs::write(
+        root.join("src/router.tsx"),
+        concat!(
+            "import { createRouter } from \"@tanstack/react-router\";\n",
+            "import { routeTree } from \"./routeTree.gen\";\n",
+            "\n",
+            "export function getRouter() {\n",
+            "  return createRouter({ routeTree });\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let server = boot(&root);
+
+    let (status, body) = first_render(&server, "/");
+    let log = server.output();
+    assert_eq!(status, 200, "the worker render failed:\n{body}\n{log}");
+    assert_worker_served(&body, &log);
+    assert!(body.contains("import-check-home"), "{body}");
+    assert!(
+        log.contains("runner import protection: native"),
+        "the host kept the package's import protection plugins for the runner environments:\n{log}"
+    );
+    // The violation, as the package's plugin warns about it, and the mock in
+    // place of the file.
+    assert!(
+        log.contains("[import-protection] Import denied in server environment"),
+        "no violation was reported:\n{log}"
+    );
+    assert!(
+        log.contains("Denied by file pattern: **/*.client.*"),
+        "{log}"
+    );
+    assert!(log.contains("Importer: src/routes/index.tsx"), "{log}");
+    assert!(
+        !log.contains("secret-client-evaluated"),
+        "the denied file evaluated in the worker:\n{log}"
+    );
+}

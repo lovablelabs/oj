@@ -4465,7 +4465,10 @@ async function environmentsConfig() {
   if (!base) return null;
   applyEdits(base, configResolvedEdits);
   configResolvedEdits = [];
-  const plugins = (base.plugins ?? []).map((p) => runnerRouteSplit(runnerStylex(standInFor.get(p) ?? p)));
+  const importCheck = await runnerImportCheck();
+  const plugins = (base.plugins ?? []).map((p) =>
+    runnerImportProtection(runnerRouteSplit(runnerStylex(standInFor.get(p) ?? p)), importCheck),
+  );
   const rc = { ...base, plugins, ...pluginHookUtils(plugins), environments: {} };
   // The host resolved silently; the environments log as the app's Vite would.
   const vite = await loadAppVite();
@@ -4515,6 +4518,134 @@ function runnerRouteSplit(p) {
         const consumer = this?.environment?.config?.consumer === "client" ? "client" : "server";
         const out = await ctxRpc("routeSplit", [id, code, consumer]);
         if (out && out.unavailable) return handler.call(this, code, id);
+        return out && typeof out.code === "string" ? { code: out.code } : null;
+      },
+    },
+  };
+}
+// Start's import protection (its resolve plugin and its transform-cache
+// plugin), which oj checks natively, for the environments the app's Vite
+// runs here: the package's plugins resolve every import of a module twice
+// (the resolve hook's own `this.resolve`, then the transform-cache's, for
+// the graph its deferred violations walk) and keep every module's code. A
+// runner environment checks through the dev server's own instead (the
+// `importProtection` ctx RPC, oj_server's import_protection::hosted), one
+// call per import, behind the plugins' own filters and environments. The
+// dev server sets no check where the plugins stay (a build, options the
+// native check does not read): the status says so, and the plugins stay.
+const IMPORT_PROTECTION_VIRTUAL = "tanstack-start-import-protection:";
+const IMPORT_MARKERS = new Set(
+  ["react", "solid", "vue"].flatMap((fw) => [
+    "@tanstack/" + fw + "-start/server-only",
+    "@tanstack/" + fw + "-start/client-only",
+  ]),
+);
+let runnerImportCheckNoted = false;
+async function runnerImportCheck() {
+  if (!ojStartMode) return null;
+  const status = await ctxRpc("importProtection", ["status"]);
+  if (!status || status.unavailable) return null;
+  return { scopeDir: typeof status.scopeDir === "string" ? status.scopeDir : null, lookups: new Map() };
+}
+function runnerImportProtection(p, check) {
+  if (!check || typeof p?.name !== "string") return p;
+  if (p.name === IMPORT_PROTECTION) return runnerImportResolve(p, check);
+  if (p.name === IMPORT_PROTECTION + "-transform-cache") return runnerImportSelfDenial(p);
+  return p;
+}
+// The environment's side of the boundary, as Start's envTypeMap has it.
+const importSide = (ctx) => (ctx?.environment?.config?.consumer === "client" ? "client" : "server");
+const stripQueryAndHash = (id) => id.split(/[?#]/, 1)[0];
+const insideDir = (file, dir) => file.length > dir.length + 1 && file.startsWith(dir + "/");
+const hasQueryFlag = (id, flag) => {
+  const q = id.indexOf("?");
+  return q !== -1 && new URLSearchParams(id.slice(q + 1)).has(flag);
+};
+// Start's resolveId, resolving the import itself where the check needs the
+// resolution (as the plugin does), and its load of the mocks and markers.
+function runnerImportResolve(p, check) {
+  const resolveFilter = p.resolveId && typeof p.resolveId === "object" ? p.resolveId.filter : undefined;
+  const loadFilter = p.load && typeof p.load === "object" ? p.load.filter : undefined;
+  if (!runnerImportCheckNoted) {
+    runnerImportCheckNoted = true;
+    hostPhase("runner import protection: native");
+  }
+  return {
+    ...p,
+    configureServer: undefined,
+    buildStart: undefined,
+    generateBundle: undefined,
+    closeBundle: undefined,
+    resolveId: {
+      ...(resolveFilter ? { filter: resolveFilter } : {}),
+      async handler(source, importer, options) {
+        const side = importSide(this);
+        const importerFile = importer ? stripQueryAndHash(importer) : "";
+        // Start's shouldCheckImporter, when the scope is the source directory
+        // alone: an importer outside it has only a marker import checked.
+        if (
+          importer &&
+          check.scopeDir &&
+          !insideDir(importerFile, check.scopeDir) &&
+          !IMPORT_MARKERS.has(source) &&
+          !source.includes(IMPORT_PROTECTION_VIRTUAL)
+        ) {
+          return undefined;
+        }
+        // A resolve ahead of the Start compiler: the dependency scan's, and
+        // a server-function lookup's (the module Start reads with the lookup
+        // query, and what that module imports).
+        const envName = this?.environment?.name ?? "";
+        let lookups = check.lookups.get(envName);
+        if (!lookups) check.lookups.set(envName, (lookups = new Set()));
+        const directLookup = !!importer && hasQueryFlag(importer, "server-fn-module-lookup");
+        if (directLookup) lookups.add(importerFile);
+        const lookup = directLookup || (!!importer && lookups.has(importerFile));
+        const pre = lookup || !!options?.scan ? "1" : "";
+        const before = await ctxRpc("importProtection", ["resolve", side, importer ?? "", source, pre]);
+        if (!before || before.unavailable) return undefined;
+        if (typeof before.error === "string") return this.error(before.error);
+        if (typeof before.id === "string") return before.id;
+        if (!before.check) return undefined;
+        const resolveOptions = { custom: options?.custom, isEntry: options?.isEntry, skipSelf: true };
+        if (options && "attributes" in options) resolveOptions.attributes = options.attributes;
+        const resolved = await this.resolve(source, importer, resolveOptions);
+        const file = resolved && !resolved.external ? resolved.id : "";
+        if (lookup && file) lookups.add(stripQueryAndHash(file));
+        const after = await ctxRpc("importProtection", ["after", side, importer, source, file, pre]);
+        if (after && typeof after.error === "string") return this.error(after.error);
+        if (after && typeof after.id === "string") return after.id;
+        return resolved ?? undefined;
+      },
+    },
+    load: {
+      ...(loadFilter ? { filter: loadFilter } : {}),
+      async handler(id) {
+        const out = await ctxRpc("importProtection", ["load", id]);
+        return out && typeof out.code === "string" ? out.code : null;
+      },
+    },
+    async hotUpdate(ctx) {
+      if (typeof ctx?.file === "string") await ctxRpc("importProtection", ["changed", ctx.file]);
+    },
+  };
+}
+// Start's self-denial transform: a module the rules deny the environment,
+// or one its own marker import restricts to the other side, is its mock.
+// The module's code goes over only when it names a marker or the check asks
+// for it.
+function runnerImportSelfDenial(p) {
+  const transform = p.transform;
+  const filters = transform && typeof transform === "object" ? transform : {};
+  return {
+    ...p,
+    transform: {
+      ...filters,
+      async handler(code, id) {
+        const side = importSide(this);
+        const marked = code.includes("-start/server-only") || code.includes("-start/client-only");
+        let out = await ctxRpc("importProtection", ["transform", side, id, marked ? code : ""]);
+        if (out && out.needCode) out = await ctxRpc("importProtection", ["transform", side, id, code]);
         return out && typeof out.code === "string" ? { code: out.code } : null;
       },
     },
