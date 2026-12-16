@@ -26,8 +26,9 @@ pub struct CachedExtract {
 /// input like any file the config imported.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EnvReads {
-    /// Every var the config or a plugin read (`process.env.X`, `"X" in
-    /// process.env`), present then or not.
+    /// Every var the config or a plugin read by name (`process.env.X`),
+    /// present then or not. A copy's sweep (a spread) is `enumerated`, not
+    /// a read of each; a walk that stopped short of a copy is.
     pub names: Vec<String>,
     /// The resolved `envPrefix`: Vite's loadEnv takes every process var that
     /// starts with one into `config.env`.
@@ -44,57 +45,24 @@ pub struct EnvReads {
     pub enumerated: bool,
 }
 
-/// Session bookkeeping a shell, a terminal multiplexer, an editor or a login
-/// rewrites from one prompt, pane or window to the next. A config that
-/// copies the whole env, or spawns a child that inherits it, takes these
-/// too, and keying on them would miss the cache on every launch from another
-/// directory, shell, pane or editor window.
-const SHELL_SESSION_VARS: [&str; 22] = [
-    "_",
-    "OLDPWD",
-    "PWD",
-    "SHLVL",
-    "TERM_SESSION_ID",
-    "ITERM_SESSION_ID",
-    "WINDOWID",
-    "SECURITYSESSIONID",
-    "TMUX",
-    "TMUX_PANE",
-    "SSH_AUTH_SOCK",
-    "SSH_AGENT_PID",
-    "SSH_CLIENT",
-    "SSH_CONNECTION",
-    "SSH_TTY",
-    "GPG_TTY",
-    "XPC_SERVICE_NAME",
-    "XPC_FLAGS",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "XDG_SESSION_ID",
-    "INVOCATION_ID",
-    "JOURNAL_STREAM",
-];
-/// Families of the same kind, by prefix (an editor's per-window IPC handles).
-const SHELL_SESSION_PREFIXES: [&str; 1] = ["VSCODE_"];
-
-/// Whether `k` is a session var the digest leaves out of a listed env.
-fn session_var(k: &str) -> bool {
-    SHELL_SESSION_VARS.contains(&k) || SHELL_SESSION_PREFIXES.iter().any(|p| k.starts_with(p))
-}
+use oj_env::{session_var, session_var_read, session_var_tested};
 
 impl EnvReads {
     /// The values of what the evaluation read, in `env`.
     fn digest(&self, env: &oj_env::Env) -> String {
-        let session = session_var;
         let mut hasher = blake3::Hasher::new();
-        // Copying the env reads every var by name too, its session ones included.
-        for name in self
-            .names
-            .iter()
-            .filter(|n| !(self.enumerated && session(n)))
-        {
+        // A library the config loads reads a session var by name on its own.
+        // A copy of the env (a child inherited it, a spread) is `enumerated`,
+        // not a read by name of each var: `names` holds what code read by
+        // name, so `PWD` beside a copy keys the entry as it does alone.
+        for name in self.names.iter().filter(|n| !session_var_read(n)) {
             hasher.update(b"\0n");
             hasher.update(name.as_bytes());
             match env.var(name) {
+                // An SSH login's vars are tested, not used: present or not.
+                Some(_) if session_var_tested(name) => {
+                    hasher.update(&[1]);
+                }
                 Some(v) => {
                     hasher.update(&[1]);
                     hasher.update(v.as_bytes());
@@ -102,9 +70,9 @@ impl EnvReads {
                 None => {
                     hasher.update(&[0]);
                 }
-            }
+            };
         }
-        for name in self.probed.iter().filter(|n| !session(n)) {
+        for name in self.probed.iter().filter(|n| !session_var_read(n)) {
             hasher.update(b"\0p");
             hasher.update(name.as_bytes());
             hasher.update(&[env.var(name).is_some() as u8]);
@@ -116,7 +84,7 @@ impl EnvReads {
                     .iter()
                     .any(|p| !p.is_empty() && k.starts_with(p))
         };
-        for (k, v) in env.vars().filter(|(k, _)| !session(k)) {
+        for (k, v) in env.vars().filter(|(k, _)| !session_var(k)) {
             if valued(k) {
                 hasher.update(b"\0l");
                 hasher.update(k.as_bytes());
@@ -652,6 +620,114 @@ mod tests {
         );
     }
 
+    // A library the config loads reads the shell's or the terminal's session
+    // vars by name (supports-color reads `TERM`): they say which shell
+    // launched oj, not what the config resolves to, so on a config that never
+    // copied the env another shell, pane, terminal or agent session hits the
+    // entry. A var the config read that is not session bookkeeping still keys
+    // it, and so do the ones a config can mean to read (`PWD`, `_`; an SSH
+    // login's `SSH_CONNECTION` by presence), the bare agent detectors (`CLAUDECODE`),
+    // which are not under the agent prefix and which a config or plugin
+    // branches on by hand (Vite's own detection reads from a toolchain frame,
+    // never recorded), and `TERM_PROGRAM`, which that detection reads.
+    #[test]
+    fn a_session_var_the_config_read_does_not_key_the_entry() {
+        let reads = EnvReads {
+            names: vec![
+                "OLDPWD".into(),
+                "TERM".into(),
+                "CLAUDE_CODE_SESSION_ID".into(),
+                "CLAUDE_PID".into(),
+                "KITTY_WINDOW_ID".into(),
+                "PWD".into(),
+                "SSH_CONNECTION".into(),
+                "CLAUDECODE".into(),
+                "TERM_PROGRAM".into(),
+                "OJ_TEST_EXTRACT_API_URL".into(),
+            ],
+            probed: vec!["TMUX".into(), "PWD".into()],
+            ..Default::default()
+        };
+        let base = reads.digest(&env_with(&[]));
+        for name in [
+            "OLDPWD",
+            "TERM",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_PID",
+            "KITTY_WINDOW_ID",
+            "TMUX",
+        ] {
+            assert_eq!(
+                base,
+                reads.digest(&env_with(&[(name, "another-session")])),
+                "{name}: a shell, terminal or agent session var changed"
+            );
+        }
+        for name in [
+            "OJ_TEST_EXTRACT_API_URL",
+            "PWD",
+            "CLAUDECODE",
+            "TERM_PROGRAM",
+        ] {
+            assert_ne!(
+                base,
+                reads.digest(&env_with(&[(name, "another-value")])),
+                "{name}: a var the config may mean to read"
+            );
+        }
+        let (store, config) = stored_with("env-session-read", reads);
+        let hit = |env: &oj_env::Env| store.lookup_in(env, &config, "serve", "development");
+        assert!(hit(&env_with(&[])).is_some());
+        assert!(hit(&env_with(&[
+            ("OLDPWD", "/elsewhere"),
+            ("TERM", "xterm-other")
+        ]))
+        .is_some());
+        assert!(hit(&env_with(&[("OJ_TEST_EXTRACT_API_URL", "https://b")])).is_none());
+    }
+
+    // A read by name beside a copy of the env (`process.env.PWD` next to a
+    // spread or `loadEnv`) keys the entry as it does alone; a library's
+    // `TERM` does not, and the copy's own sweep is not a read by name.
+    #[test]
+    fn a_var_read_by_name_beside_a_copied_env_keys_the_entry() {
+        let reads = EnvReads {
+            names: vec!["PWD".into(), "TERM".into()],
+            enumerated: true,
+            ..Default::default()
+        };
+        let (store, config) = stored_with("env-copy-read", reads);
+        let hit = |env: &oj_env::Env| store.lookup_in(env, &config, "serve", "development");
+        assert!(hit(&env_with(&[])).is_some());
+        assert!(hit(&env_with(&[("PWD", "/elsewhere")])).is_none());
+        assert!(hit(&env_with(&[("TERM", "dumb"), ("_", "/usr/bin/bun")])).is_some());
+    }
+
+    // An SSH login's vars are tested (`open: !process.env.SSH_CONNECTION`),
+    // and a library reads them at module scope (`is-in-ssh`): a read by name
+    // keys the entry on their presence, as a probe does, not on a value that
+    // changes with every login.
+    #[test]
+    fn an_ssh_login_s_var_read_by_name_keys_on_its_presence() {
+        let reads = EnvReads {
+            names: vec!["SSH_CONNECTION".into()],
+            ..Default::default()
+        };
+        let login = |v: &str| reads.digest(&env_with(&[("SSH_CONNECTION", v)]));
+        assert_eq!(
+            login("10.0.0.2 4 10.0.0.1 22"),
+            login("10.0.0.9 5 10.0.0.1 22"),
+            "another login"
+        );
+        // The process may itself be an SSH login: then its absence is not on hand.
+        if std::env::var_os("SSH_CONNECTION").is_none() {
+            assert_ne!(
+                reads.digest(&env_with(&[])),
+                login("10.0.0.2 4 10.0.0.1 22")
+            );
+        }
+    }
+
     // Vite's loadEnv takes every var under `envPrefix` into `config.env`.
     #[test]
     fn a_var_under_the_resolved_env_prefix_keys_the_entry() {
@@ -666,8 +742,9 @@ mod tests {
         assert!(hit(&env_with(&[("OJ_TEST_PRIVATE_KEY", "k")])).is_some());
     }
 
-    // A config that copied the whole env (`loadEnv(mode, dir, "")`) keys on
-    // every var but the shell's own session bookkeeping.
+    // A config that copied the whole env (a child it spawned inherited it, a
+    // spread, `loadEnv(mode, dir, "")`) keys on every var but the session
+    // bookkeeping.
     #[test]
     fn an_enumerated_env_keys_every_var_but_the_shell_session() {
         let reads = EnvReads {
@@ -679,6 +756,20 @@ mod tests {
         assert!(hit(&env_with(&[])).is_some());
         assert!(hit(&env_with(&[("OJ_TEST_ANY", "1")])).is_none());
         assert!(hit(&env_with(&[("OLDPWD", "/elsewhere"), ("SHLVL", "9")])).is_some());
+        // Another terminal, another agent session: the same launch elsewhere.
+        assert!(hit(&env_with(&[
+            ("TERM", "dumb"),
+            ("COLORTERM", "truecolor"),
+            ("CLAUDE_CODE_SESSION_ID", "b7e1"),
+            ("CLAUDE_PID", "4242"),
+        ]))
+        .is_some());
+        // The agent detectors and the terminal program are identity, keyed
+        // (another value: an agent may have set the var in this process).
+        assert!(hit(&env_with(&[("CLAUDECODE", "another-agent")])).is_none());
+        assert!(hit(&env_with(&[("TERM_PROGRAM", "kiro")])).is_none());
+        // An SSH login is session bookkeeping to a child, left out.
+        assert!(hit(&env_with(&[("SSH_CONNECTION", "10.0.0.2 4 10.0.0.1 22")])).is_some());
         // A pane, an agent socket, an editor window: the same launch elsewhere.
         assert!(hit(&env_with(&[
             ("TMUX_PANE", "%7"),
@@ -709,8 +800,12 @@ mod tests {
             "a value nothing read changed"
         );
         assert!(
-            hit(&env_with(&[("TMUX_PANE", "%7")])).is_some(),
-            "a session var"
+            hit(&env_with(&[
+                ("TMUX_PANE", "%7"),
+                ("CLAUDE_CODE_CHILD_SESSION", "1")
+            ]))
+            .is_some(),
+            "a session var, a session-prefixed name"
         );
     }
 

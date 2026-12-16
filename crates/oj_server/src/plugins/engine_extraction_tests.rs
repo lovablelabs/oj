@@ -696,15 +696,13 @@ export default { define: { __API__: JSON.stringify(all.OJ_EXTRACT_TEST_API_URL ?
     let root = dir.path();
     extract_vite_values_with(root, None, "serve", "development", true).unwrap();
     let json = cached_output(root, "vite.config.mjs");
-    // A spread lists the names, then reads every value.
+    // A spread lists the names, then sweeps every value: a copy, keyed as a
+    // child's inherited env is, so the shell's `PWD` and `_` (which a read
+    // by name keeps) leave the key with the rest of the session bookkeeping.
+    // The sweep's reads are the copy's, not reads by name.
     assert_eq!(json["__envListed"], true);
-    assert_eq!(json["__envEnumerated"], false);
-    assert!(
-        json["__envReads"]
-            .as_array()
-            .is_some_and(|names| names.iter().any(|n| n == "PATH")),
-        "{json}"
-    );
+    assert_eq!(json["__envEnumerated"], true, "{json}");
+    assert_eq!(json["__envReads"], serde_json::json!([]), "{json}");
     let config = "vite.config.mjs";
     assert!(serves(root, config, &env_with(&[])));
     assert!(!serves(
@@ -718,6 +716,172 @@ export default { define: { __API__: JSON.stringify(all.OJ_EXTRACT_TEST_API_URL ?
         &env_with(&[("PATH", "/elsewhere/bin")])
     ));
     assert!(serves(root, config, &env_with(&[("OLDPWD", "/elsewhere")])));
+    assert!(
+        serves(
+            root,
+            config,
+            &env_with(&[("PWD", "/elsewhere"), ("_", "/usr/bin/bun")])
+        ),
+        "another directory, another launcher"
+    );
+
+    // A read by name beside the copy keys the entry, as it does alone.
+    let dir = app(r#"const all = { ...process.env };
+export default { define: { __PWD__: JSON.stringify(process.env.PWD ?? ""), __N__: String(Object.keys(all).length) } };"#);
+    let root = dir.path();
+    extract_vite_values_with(root, None, "serve", "development", true).unwrap();
+    let json = cached_output(root, "vite.config.mjs");
+    assert_eq!(json["__envEnumerated"], true, "{json}");
+    assert_eq!(json["__envReads"], serde_json::json!(["PWD"]), "{json}");
+    assert!(serves(root, config, &env_with(&[])));
+    assert!(
+        !serves(root, config, &env_with(&[("PWD", "/elsewhere")])),
+        "the directory the config read"
+    );
+    assert!(serves(root, config, &env_with(&[("_", "/usr/bin/bun")])));
+}
+
+// A walk that reads some keys and skips the rest is no copy: what it read
+// is read by name, keyed by value (V8 asks the key's descriptor right before
+// the read, as in a spread, which must not file it as a copy's own read).
+#[test]
+fn a_walk_that_reads_some_keys_keys_on_what_it_read() {
+    let _g = lock();
+    let dir = app(r#"const picked = {};
+for (const k in process.env) if (k === "PATH") picked[k] = process.env[k];
+export default { define: { __PATH__: JSON.stringify(picked.PATH ?? "") } };"#);
+    let root = dir.path();
+    extract_vite_values_with(root, None, "serve", "development", true).unwrap();
+    let json = cached_output(root, "vite.config.mjs");
+    assert_eq!(json["__envListed"], true);
+    assert_eq!(json["__envEnumerated"], false, "{json}");
+    assert_eq!(json["__envReads"], serde_json::json!(["PATH"]), "{json}");
+    let config = "vite.config.mjs";
+    assert!(serves(root, config, &env_with(&[])));
+    assert!(
+        !serves(root, config, &env_with(&[("PATH", "/elsewhere/bin")])),
+        "the value the walk read"
+    );
+    assert!(serves(root, config, &env_with(&[("OLDPWD", "/elsewhere")])));
+}
+
+// A walk's read of a var a config may mean stays a read by name beside a
+// copy: before the copy (the listing closes without becoming one and hands
+// its reads over), after it (past the first skipped key a walk is no
+// sweep), and right after a listing with no reads at all (`Object.keys`,
+// then `process.env._`: the last key's descriptor was the listing's).
+#[test]
+fn a_walk_s_read_of_a_var_the_config_may_mean_keys_the_entry_beside_a_copy() {
+    let _g = lock();
+    let config = "vite.config.mjs";
+    let before = app(r#"let root = "";
+for (const k in process.env) if (k === "PWD") root = process.env[k];
+const all = { ...process.env };
+export default { define: { __R__: JSON.stringify(root), __N__: String(Object.keys(all).length) } };"#);
+    let after = app(r#"const all = { ...process.env };
+let root = "";
+for (const k in process.env) if (k === "PWD") root = process.env[k];
+export default { define: { __R__: JSON.stringify(root), __N__: String(Object.keys(all).length) } };"#);
+    for (dir, what) in [(&before, "before the copy"), (&after, "after the copy")] {
+        let root = dir.path();
+        extract_vite_values_with(root, None, "serve", "development", true).unwrap();
+        let json = cached_output(root, config);
+        assert_eq!(json["__envEnumerated"], true, "{what}: {json}");
+        assert_eq!(
+            json["__envReads"],
+            serde_json::json!(["PWD"]),
+            "{what}: {json}"
+        );
+        assert!(serves(root, config, &env_with(&[])), "{what}");
+        assert!(
+            !serves(root, config, &env_with(&[("PWD", "/elsewhere")])),
+            "{what}: the directory the walk read"
+        );
+        assert!(
+            serves(root, config, &env_with(&[("_", "/usr/bin/bun")])),
+            "{what}"
+        );
+    }
+
+    let listed = app(r#"const n = Object.keys(process.env).length;
+const launcher = process.env._ ?? "";
+export default { define: { __L__: JSON.stringify(launcher), __N__: String(n) } };"#);
+    let root = listed.path();
+    extract_vite_values_with(root, None, "serve", "development", true).unwrap();
+    let json = cached_output(root, config);
+    assert_eq!(json["__envEnumerated"], false, "{json}");
+    assert_eq!(json["__envReads"], serde_json::json!(["_"]), "{json}");
+    assert!(
+        !serves(root, config, &env_with(&[("_", "/usr/bin/bun")])),
+        "the launcher the config read"
+    );
+}
+
+// Vite's `loadEnv` spreads `process.env` whatever the prefix, then walks it
+// again for the prefixed keys, so a config that calls it reads every value:
+// a copy, like a spread of its own; what it reads by name beside the call
+// still keys the entry. The fixture's `vite` is a stand-in with Vite 8.4's
+// loop (the real package is not installed here).
+#[test]
+fn a_config_that_calls_load_env_copies_the_env() {
+    let _g = lock();
+    let dir = app(r#"import { loadEnv } from "vite";
+export default ({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), "");
+  const remote = !!process.env.SSH_CONNECTION;
+  return { server: { open: !remote }, define: { __API__: JSON.stringify(env.OJ_EXTRACT_TEST_API_URL ?? "") } };
+};"#);
+    let vite = dir.path().join("node_modules/vite");
+    std::fs::create_dir_all(&vite).unwrap();
+    std::fs::write(
+        vite.join("package.json"),
+        r#"{"name":"vite","version":"8.4.0","type":"module","exports":{".":"./index.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        vite.join("index.js"),
+        r#"export const version = "8.4.0";
+export function loadEnv(mode, envDir, prefixes = "VITE_") {
+  prefixes = Array.isArray(prefixes) ? prefixes : [prefixes];
+  const env = {};
+  const processEnv = { ...process.env };
+  for (const key in process.env) if (prefixes.some((p) => key.startsWith(p))) env[key] = process.env[key];
+  return env;
+}
+"#,
+    )
+    .unwrap();
+    let root = dir.path();
+    extract_vite_values_with(root, None, "serve", "development", true).unwrap();
+    let json = cached_output(root, "vite.config.mjs");
+    assert_eq!(json["__envEnumerated"], true, "{json}");
+    assert_eq!(
+        json["__envReads"],
+        serde_json::json!(["SSH_CONNECTION"]),
+        "{json}"
+    );
+    let config = "vite.config.mjs";
+    assert!(serves(root, config, &env_with(&[])));
+    assert!(!serves(
+        root,
+        config,
+        &env_with(&[("OJ_EXTRACT_TEST_API_URL", "https://b")])
+    ));
+    // Keyed on presence: a login appearing misses, another login's value hits.
+    assert_eq!(
+        serves(
+            root,
+            config,
+            &env_with(&[("SSH_CONNECTION", "10.0.0.2 4 10.0.0.1 22")])
+        ),
+        std::env::var_os("SSH_CONNECTION").is_some(),
+        "the login the config tested"
+    );
+    assert!(serves(
+        root,
+        config,
+        &env_with(&[("PWD", "/elsewhere"), ("_", "/usr/bin/bun")])
+    ));
 }
 
 // TanStack Devtools' source-tags plugin as native-plugins.mjs knows it, with
