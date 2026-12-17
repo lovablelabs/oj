@@ -423,14 +423,6 @@ pub fn inject_call_text(callee: &str, rule: &crate::rules::StylexRule) -> String
     out
 }
 
-/// parity: `typeof v === 'number' ? numericLiteral(v) : stringLiteral(String(v))`.
-pub fn print_const_val(value: &serde_json::Value) -> String {
-    match const_val_number(value) {
-        Some(n) => js_number_to_string(n),
-        None => js_string_literal(&const_val_string(value)),
-    }
-}
-
 pub fn const_val_number(value: &serde_json::Value) -> Option<f64> {
     match value {
         serde_json::Value::Number(n) => n.as_f64(),

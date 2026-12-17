@@ -205,12 +205,6 @@ impl SsrBridge {
     pub async fn plugin_host(&self) -> Option<std::sync::Arc<PluginHost>> {
         ssr_plugin_host(&self.state).await
     }
-
-    /// Whether the SSR pipeline may serve this module path (root, allow-list,
-    /// node_modules), the same rule `load_module` enforces.
-    pub fn module_allowed(&self, path: &Path) -> bool {
-        ssr_module_allowed(&self.state, path)
-    }
 }
 
 /// Start host resolution: a served module (fs path or virtual id), a resolved

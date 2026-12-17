@@ -275,13 +275,6 @@ impl JsObjectMap {
             .chain(self.named_entries.iter().map(|(k, v)| (k.as_str(), v)))
     }
 
-    pub fn into_entries(self) -> impl Iterator<Item = (String, EvalValue)> {
-        self.index_entries
-            .into_iter()
-            .map(|(_, k, v)| (k, v))
-            .chain(self.named_entries)
-    }
-
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.entries().map(|(k, _)| k)
     }
