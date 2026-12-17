@@ -5822,7 +5822,7 @@ async fn forward_document(
     // place of Vite's public and transform middlewares: the public file is
     // what Vite would serve there, and anything else goes back to the
     // host's stack, past that place, with oj's unclaimed mark.
-    if headers.contains_key("x-oj-plugin-host-origin") {
+    if oj_server::from_plugin_host(headers) {
         if let Some(hit) = public {
             return public_response(state, &hit, &Method::GET, headers).await;
         }
@@ -5849,6 +5849,8 @@ async fn forward_document(
         // The host's stand-in for Vite's public middleware ends the walk
         // on this, so a post-hook middleware never sees a public file's url.
         let mut asked = headers.clone();
+        // Never a client's own copy.
+        asked.remove("x-oj-public-hit");
         if public.is_some() {
             asked.insert("x-oj-public-hit", header::HeaderValue::from_static("1"));
         }
@@ -5957,6 +5959,17 @@ async fn read_body_capped(body: axum::body::Body, cap: usize) -> Result<Option<V
 }
 
 async fn forward_with_body(state: &Arc<StartState>, req: Request) -> Response {
+    // The plugin host asked, for a request that began inside it, at the
+    // place of Vite's public and transform middlewares: nothing of oj's own
+    // answers there, so the host's stack goes on, past that place, with
+    // oj's unclaimed mark, and is not entered a second time.
+    if oj_server::from_plugin_host(req.headers()) {
+        let mut missing = (StatusCode::NOT_FOUND, "oj: not found").into_response();
+        missing
+            .headers_mut()
+            .insert("x-oj-unclaimed", header::HeaderValue::from_static("1"));
+        return missing;
+    }
     // The middleware may pipe an unclaimed request on to the runner
     // (x-oj-forward-to), so start refreshing it — without blocking this
     // request, which the worker middleware typically serves itself.

@@ -337,6 +337,19 @@ async fn serve_fallback(
     uri: &Uri,
     rel: &str,
 ) -> Response {
+    // The plugin host asked on behalf of a request that began inside it,
+    // at the place of Vite's static and transform middlewares: nothing of
+    // oj's own matched, and Vite serves its index page (and its 404) only
+    // after the plugins' post-hook middlewares, so the host's stack goes on
+    // past that place.
+    if from_plugin_host(headers) {
+        let mut missing =
+            (StatusCode::NOT_FOUND, format!("oj: no such file: /{rel}")).into_response();
+        missing
+            .headers_mut()
+            .insert("x-oj-unclaimed", HeaderValue::from_static("1"));
+        return missing;
+    }
     // Vite's indexHtml middleware serves no page to a module request.
     let page = !fetches_script(headers);
     if page && state.app_type != "custom" && accepts_html_fallback(headers) {
@@ -356,16 +369,7 @@ async fn serve_fallback(
     if page && state.app_type == "spa" && is_spa_navigation(rel, headers) {
         return serve_index_html(state, &original_url(uri)).await;
     }
-    let mut missing = (StatusCode::NOT_FOUND, format!("oj: no such file: /{rel}")).into_response();
-    // The plugin host asked on behalf of a request that began inside it,
-    // at the place of Vite's static and transform middlewares: nothing of
-    // oj's own matched, so the host's stack goes on past that place.
-    if headers.contains_key("x-oj-plugin-host-origin") {
-        missing
-            .headers_mut()
-            .insert("x-oj-unclaimed", HeaderValue::from_static("1"));
-    }
-    missing
+    (StatusCode::NOT_FOUND, format!("oj: no such file: /{rel}")).into_response()
 }
 
 /// Dispatches a located file by query and extension.

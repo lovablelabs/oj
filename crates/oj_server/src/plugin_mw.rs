@@ -21,7 +21,7 @@ pub(crate) async fn forward_to_plugin_middleware(
     // A request the plugin host itself handed to oj, having walked its
     // stack for it already: oj's own routing answers or misses, and the
     // stack is not offered it a second time.
-    if headers.contains_key("x-oj-plugin-host-origin") {
+    if from_plugin_host(headers) {
         return Forwarded::FellThrough { rewritten: None };
     }
     let pq = uri
@@ -217,7 +217,10 @@ const ENCRYPTED: &str = "x-oj-encrypted";
 
 /// The headers only oj's loopback hop may set.
 pub fn is_loopback_private(name: &str) -> bool {
-    matches!(name, "x-oj-host" | REMOTE_ADDRESS | ENCRYPTED)
+    matches!(
+        name,
+        "x-oj-host" | REMOTE_ADDRESS | ENCRYPTED | "x-oj-plugin-host-origin"
+    )
 }
 
 /// `proxy_to_loopback` with the request body streamed through as it arrives
@@ -254,6 +257,16 @@ pub enum Forwarded {
     /// fallback, the index page) serve that url, so it comes back here for
     /// oj's own routing to serve. An unchanged url is `None`.
     FellThrough { rewritten: Option<Uri> },
+}
+
+/// Whether the plugin host handed oj this request itself, at the place of
+/// Vite's own middlewares in its stack: its mark carries the value announced
+/// to it with the listener, which no client of the dev server knows.
+pub fn from_plugin_host(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-oj-plugin-host-origin")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == crate::plugins::plugin_host_origin_token())
 }
 
 /// The url a fall-through left in `req.url` when a middleware changed it:
