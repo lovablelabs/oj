@@ -5,7 +5,24 @@ All notable changes to oj are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.19] - 2026-12-17
+
+### Added
+
+- `server.hmrGateMaxHoldMs` in oj.config.json: how long the editor gate holds a change with no flush before it lets go, 240000 by default, which was the fixed value.
+
+### Changed
+
+- `fru` / `oj stylex`: the compile cache is stored in a binary format (schema 3). An existing cache directory misses once and is rewritten.
+- `fru serve`: a request line that is not valid UTF-8 gets a `malformed request line` error reply; the daemon used to exit.
+- StyleX dev: recording a module's rules and polling `/virtual:stylex.css` no longer contend on the stylesheet assembly lock, and concurrent tab refetches share one rebuild off the async runtime workers.
+- StyleX: assembling the stylesheet no longer scales with rules × `defineConsts` constants, and a module that is added or removed is spliced into the dev sheet instead of rebuilding it. The sheet is byte for byte the same. On a 20,000-rule project with 300 constants, adding or removing a module goes from 41 ms to 1.0 ms, an edit from 1.6 ms to 1.0 ms, a full assembly from 29 ms to 12 ms, and an edit in an app whose sheet cannot be assembled incrementally from 67 ms to 14 ms.
+- StyleX: the walk that finds a rule's `--name:` keys for constant substitution looks a candidate up only when some constant's name has its length, so a long run of identifier bytes before a `:` no longer costs a hash of the rest of the run at each `--` in it.
+
+### Fixed
+
+- The editor's "Applying changes…" pill no longer stays up when its `/__ws` socket skipped a batch's done frame, or when the rebundle that opened the batch hung or died. The `lovable:update-progress` narration is kept as state, the newest batch's latest frame. A socket whose receiver lagged behind the broadcast hears the state once the frames it kept are through, where the edges alone gave a client that missed the done frame no way to learn the batch had ended. When the editor gate lets a hold go on its own, after `server.hmrGateMaxHoldMs` with no flush, the open batch ends as done, since what held it will not say so. The worker's done for a run that a later edit superseded does not displace that edit's open frame.
+- StyleX dev: a `.ts`/`.tsx` module that no plugin transforms and that imports no CommonJS value is compiled from one parse, so its dev JSX `lineNumber`/`columnNumber` point at the file's own lines, and its source map is built from them directly.
 
 ### Changed
 

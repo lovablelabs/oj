@@ -410,6 +410,9 @@ struct ServerState {
     /// answers with re-exports of its own pre-bundles. See `vite_dep_id`.
     vite_deps_prefix: String,
     reload_tx: broadcast::Sender<String>,
+    /// The editor's update narration as state, for a socket that lagged
+    /// behind the broadcast and for the gate's cap. The start path writes it.
+    update_progress: Arc<UpdateProgress>,
     graph: Mutex<ModuleGraph>,
     resolver: Arc<OjResolver>,
     /// `resolver` with the `require` condition in place of `import`, for the
@@ -525,8 +528,8 @@ struct ServerState {
     /// compile on a module served by its source path is oj's
     /// (`start_client_compile`).
     start_native_compile: bool,
-    /// The last processed dev stylesheet and what it was built from.
-    stylex_css: Mutex<Option<(stylex::SheetStamp, String)>>,
+    /// The processed dev stylesheet (see [`stylex::DevSheet`]).
+    stylex_css: Arc<stylex::DevSheet>,
     /// The `import.meta.env` / `define` replacements every dev compile applies.
     import_meta_env: Arc<oj_compiler::ImportMetaEnv>,
     /// The keys `import_meta_env` redirects to `/@oj/env.js`, with their
@@ -909,6 +912,9 @@ pub struct BuiltApp {
     /// Sender for the `/__ws` broadcast: the channel the editor reads
     /// HMR + narration frames from. The start path pushes narration here.
     pub reload_tx: broadcast::Sender<String>,
+    /// The editor's update narration as state, which the start path writes
+    /// through and a `/__ws` socket hears after a lag: [`UpdateProgress`].
+    pub update_progress: Arc<UpdateProgress>,
     /// The client plugin host, for the shutdown hooks (buildEnd, closeBundle).
     pub plugin_host: Option<Arc<PluginHost>>,
     /// `server.open`: launch the browser once bound.
@@ -1574,7 +1580,7 @@ fn hmr_gate_of(server_cfg: &oj_config::ServerConfig) -> Option<Arc<HmrGate>> {
     );
     Some(Arc::new(HmrGate {
         full_reload,
-        max_hold: Duration::from_millis(240_000),
+        max_hold: Duration::from_millis(server_cfg.hmr_gate_max_hold_ms.unwrap_or(240_000)),
         inner: Mutex::new(GateInner::default()),
         held_reload: std::sync::atomic::AtomicBool::new(false),
     }))
@@ -2685,6 +2691,7 @@ impl DevServer {
 
         let started = Instant::now();
         let (reload_tx, _) = broadcast::channel::<String>(64);
+        let update_progress = Arc::new(UpdateProgress::default());
         let (crawl_tx, crawl_rx) = tokio::sync::watch::channel(false);
         let (watch_tx, watch_rx) = std::sync::mpsc::channel::<WatchMsg>();
         let (watch_ready_tx, watch_ready) = tokio::sync::watch::channel(false);
@@ -2744,6 +2751,7 @@ impl DevServer {
                 &oj_config::cache_dir(&config, &root),
             ),
             reload_tx: reload_tx.clone(),
+            update_progress: Arc::clone(&update_progress),
             graph: Mutex::new(ModuleGraph::new()),
             require_resolver: Arc::new(client_resolver.require_variant()),
             resolver: client_resolver,
@@ -2833,7 +2841,7 @@ impl DevServer {
             jsx,
             stylex,
             start_native_compile: is_start && (plugin_host.is_none() || start_plugin_stand_in),
-            stylex_css: Mutex::new(None),
+            stylex_css: Arc::default(),
             import_meta_env,
             runtime_env,
             host_policy: HostPolicy::from_config(&server_cfg, self.host.as_deref()),
@@ -3017,6 +3025,7 @@ impl DevServer {
             root,
             started,
             reload_tx,
+            update_progress,
             plugin_host,
             open,
             https: server_cfg.https.clone(),
