@@ -147,3 +147,8 @@ fn posix_join_and_normalize_follow_node() {
     assert_eq!(posix_normalize("a//b/"), "a/b/");
     assert_eq!(posix_normalize("./"), "./");
 }
+
+#[test]
+fn decode_uri_does_not_panic_when_an_escape_ends_inside_a_multibyte_char() {
+    assert_eq!(decode_uri("/x%aé.png"), "/x%aé.png");
+}
