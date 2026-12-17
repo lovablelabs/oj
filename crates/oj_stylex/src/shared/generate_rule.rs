@@ -367,8 +367,7 @@ fn convert_style_to_class_name_uncached(
     ))
 }
 
-// Builds the rule with its text assembled in the caller's scratch buffer: each
-// side costs one allocation, its `Arc<str>`.
+// Assembles the rule text in the caller's scratch buffer, reused across rules.
 #[allow(clippy::too_many_arguments)]
 fn css_rule_in(
     text: &mut String,
