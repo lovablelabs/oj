@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use tsrs_core::tspath;
 use tsrs_vfs::{FS, bundled, osvfs};
 
-use crate::tsc::System;
+use crate::build::uptodatestatus::BuildStatus;
+use crate::tsc::{ExitStatus, System};
 
 pub struct OsSys {
     writer: Mutex<std::io::BufWriter<std::io::Stdout>>,
@@ -15,6 +16,7 @@ pub struct OsSys {
     default_library_path: String,
     cwd: String,
     start: Instant,
+    build_status_summary: Option<Mutex<Option<BuildStatus>>>,
 }
 
 impl System for OsSys {
@@ -54,6 +56,10 @@ impl System for OsSys {
         std::env::var(name).ok()
     }
 
+    fn build_status_summary(&self) -> Option<&Mutex<Option<BuildStatus>>> {
+        self.build_status_summary.as_ref()
+    }
+
     // sys.go:68
     fn spawn(
         &self,
@@ -84,19 +90,24 @@ fn exit_on_broken_pipe(result: &std::io::Result<()>) {
 }
 
 pub fn new_system() -> OsSys {
+    new_system_with_build_status(false).unwrap_or_else(|status| std::process::exit(status as i32))
+}
+
+pub fn new_system_with_build_status(collect_build_status: bool) -> Result<OsSys, ExitStatus> {
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(err) => {
             eprintln!("Error getting current directory: {err}");
-            std::process::exit(crate::tsc::ExitStatus::InvalidProjectOutputsSkipped as i32);
+            return Err(ExitStatus::InvalidProjectOutputsSkipped);
         }
     };
 
-    OsSys {
+    Ok(OsSys {
         cwd: tspath::normalize_path(&cwd.to_string_lossy()),
         fs: Arc::new(bundled::wrap_fs(osvfs::fs())),
         default_library_path: bundled::default_lib_path(),
         writer: Mutex::new(std::io::BufWriter::new(std::io::stdout())),
         start: Instant::now(),
-    }
+        build_status_summary: collect_build_status.then(|| Mutex::new(None)),
+    })
 }

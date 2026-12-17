@@ -462,6 +462,8 @@ pub struct Snapshot {
 
     // Program order, also recoverable from build info's fileNames/fileInfos, for history-dependent diagnostics.
     pub(crate) file_order: Vec<Path>,
+    // The old snapshot seeds the comparison and the new snapshot holds its result.
+    pub(crate) inputs_changed: Cell<Option<bool>>,
     // true if build info emit is pending
     pub build_info_emit_pending: Cell<bool>,
     pub(crate) has_errors_from_old_state: Cell<Tristate>,

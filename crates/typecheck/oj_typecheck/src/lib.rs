@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tsrs_api::{Handler, Response, Session, SessionOptions};
+use tsrs_execute::build::uptodatestatus::BuildStatus;
 use tsrs_execute::{execute, sys, tsc};
 use tsrs_vfs::{FS, bundled, osvfs};
 
@@ -41,19 +42,55 @@ pub fn lint_headless(args: Vec<String>) -> u8 {
 /// Runs tsrs's `tsc` over the real file system with `args` as tsc's
 /// command line, printing what tsc prints, and returns tsc's exit status.
 pub fn tsc(args: Vec<String>) -> u8 {
-    let status = std::thread::Builder::new()
+    tsc_with_stats(args, false).0
+}
+
+#[derive(serde::Serialize)]
+pub struct TscStats {
+    lazy_members: bool,
+    replay_build_errors: bool,
+    #[serde(serialize_with = "serialize_build_status")]
+    build_status: BuildStatus,
+}
+
+fn serialize_build_status<S: serde::Serializer>(
+    status: &BuildStatus,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.serialize_str(match status {
+        BuildStatus::UpToDate => "up_to_date",
+        BuildStatus::StoredErrorsOnly => "stored_errors_only",
+        BuildStatus::InputChanged => "input_changed",
+        BuildStatus::Unknown => "unknown",
+    })
+}
+
+pub fn tsc_with_stats(args: Vec<String>, collect_stats: bool) -> (u8, Option<TscStats>) {
+    let (status, build_status) = std::thread::Builder::new()
         .name("tsc".to_string())
         .stack_size(TSC_STACK)
         .spawn(move || {
-            let sys: &'static sys::OsSys = Box::leak(Box::new(sys::new_system()));
+            let sys = match sys::new_system_with_build_status(collect_stats) {
+                Ok(sys) => sys,
+                Err(status) => return (status, BuildStatus::Unknown),
+            };
+            let sys: &'static sys::OsSys = Box::leak(Box::new(sys));
             let result = execute::command_line(sys, args);
             tsc::System::flush(sys);
-            result.status
+            let build_status = tsc::System::build_status_summary(sys)
+                .and_then(|summary| *summary.lock().unwrap())
+                .unwrap_or_default();
+            (result.status, build_status)
         })
         .expect("spawn the tsc thread")
         .join()
-        .unwrap_or(tsc::ExitStatus::NotImplemented);
-    status as u8
+        .unwrap_or((tsc::ExitStatus::NotImplemented, BuildStatus::Unknown));
+    let stats = collect_stats.then(|| TscStats {
+        lazy_members: tsrs_core::lazymembers::enabled(),
+        replay_build_errors: false,
+        build_status,
+    });
+    (status as u8, stats)
 }
 
 /// Extensions whose changes can affect a program: sources, declarations and

@@ -2,6 +2,16 @@
 
 use std::time::SystemTime;
 
+// Ordered by precedence when combining project statuses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BuildStatus {
+    UpToDate,
+    StoredErrorsOnly,
+    InputChanged,
+    #[default]
+    Unknown,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UpToDateStatusType {
     // Errors:

@@ -754,19 +754,25 @@ pub(crate) fn process_rss_mb() -> Option<u64> {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
-        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        let max_rss = unsafe { usage.assume_init() }.ru_maxrss.max(0) as u64;
-        // macOS reports bytes; the BSDs report kilobytes.
-        if cfg!(target_os = "macos") {
-            return Some(max_rss / (1024 * 1024));
-        }
-        return Some(max_rss / 1024);
+        return peak_rss_kib().map(|kib| kib / 1024);
     }
     #[allow(unreachable_code)]
     None
+}
+
+/// Peak resident set size of the current process in KiB.
+#[cfg(unix)]
+pub fn peak_rss_kib() -> Option<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: usage points to writable storage for a rusage.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: getrusage succeeded and initialized usage.
+    let max_rss = unsafe { usage.assume_init() }.ru_maxrss.max(0) as u64;
+    // macOS reports bytes. Linux and the BSDs report KiB.
+    let units_per_kib = if cfg!(target_os = "macos") { 1024 } else { 1 };
+    Some(max_rss / units_per_kib)
 }
 
 /// One async reverse RPC from the host, for work that calls back into it.

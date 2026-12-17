@@ -382,9 +382,18 @@ impl BuildTask {
         // before downstream tasks are released.
         let region = orchestrator.enter_api_region();
         if self.pending.load(Ordering::SeqCst) {
-            self.set_status(self.get_up_to_date_status(orchestrator, path));
+            let status = self.get_up_to_date_status(orchestrator, path);
+            let kind = status.kind;
+            let summary = orchestrator
+                .opts
+                .sys
+                .build_status_summary()
+                .filter(|_| self.is_initial_cycle.load(Ordering::SeqCst));
+            let track_input_changes =
+                summary.is_some() && kind == UpToDateStatusType::OutOfDateBuildInfoWithErrors;
+            self.set_status(status);
             self.report_up_to_date_status(orchestrator);
-            if self.handle_status_that_doesnt_require_build(orchestrator) {
+            let inputs_changed = if self.handle_status_that_doesnt_require_build(orchestrator) {
                 if let Some(resolved) = self.resolved_opt() {
                     for diagnostic in resolved.get_config_file_parsing_diagnostics() {
                         self.report_diagnostic(diagnostic);
@@ -393,9 +402,14 @@ impl BuildTask {
                 if !self.errors.lock().unwrap().is_empty() {
                     self.set_exit_status(ExitStatus::DiagnosticsPresentOutputsSkipped);
                 }
+                None
             } else {
-                self.compile_and_emit(orchestrator, path);
+                let inputs_changed = self.compile_and_emit(orchestrator, path, track_input_changes);
                 self.update_downstream(orchestrator, path);
+                inputs_changed
+            };
+            if let Some(summary) = summary {
+                Orchestrator::record_build_status(summary, kind, inputs_changed);
             }
         } else if !self.errors.lock().unwrap().is_empty() {
             self.report_up_to_date_status(orchestrator);
@@ -714,7 +728,12 @@ impl BuildTask {
     }
 
     // buildtask.go:225
-    fn compile_and_emit(&'static self, orchestrator: &'static Orchestrator, path: &Path) {
+    fn compile_and_emit(
+        &'static self,
+        orchestrator: &'static Orchestrator,
+        path: &Path,
+        track_input_changes: bool,
+    ) -> Option<bool> {
         self.errors.lock().unwrap().clear();
         let build_options = &orchestrator.opts.command.build_options;
         if build_options.verbose.is_true() {
@@ -739,7 +758,7 @@ impl BuildTask {
             self.report_diagnostic(tsrs_compiler::content_mapper_project_diagnostic(&err));
             self.set_status(UpToDateStatus::new(UpToDateStatusType::BuildErrors));
             self.set_exit_status(ExitStatus::DiagnosticsPresentOutputsSkipped);
-            return;
+            return None;
         }
         let builder = Arc::clone(&self.result.lock().unwrap().as_ref().unwrap().builder);
         let trace_builder = Arc::clone(&builder);
@@ -808,6 +827,16 @@ impl BuildTask {
         // The harness reads the old snapshot's diagnostics, which the new one shares (`copy_diagnostics`).
         let snapshot_diagnostics =
             (watch && orchestrator.opts.testing.is_none()).then(|| Region::new_scratch(64 << 10));
+        if track_input_changes
+            && let Some(old_program) = old_program
+            && let Some((build_info_path, build_info)) = self.build_info_snapshot()
+        {
+            old_program.snapshot.track_input_changes(
+                &build_info,
+                &build_info_path,
+                self.resolved(),
+            );
+        }
         let incremental_program = {
             // The diagnostics the snapshot recomputes for the new program (`repopulate_diagnostics_of_file`).
             let _route = snapshot_diagnostics.as_ref().map(Region::route_diagnostics);
@@ -819,6 +848,8 @@ impl BuildTask {
                 orchestrator.opts.testing.is_some(),
             )
         };
+        let inputs_changed =
+            if track_input_changes { incremental_program.snapshot.inputs_changed() } else { None };
         if let Some(region) = &snapshot_diagnostics {
             let _scope = region.enter();
             incremental_program.copy_diagnostics();
@@ -919,6 +950,7 @@ impl BuildTask {
                 StatusData::String(oldest_output_file_name),
             ));
         }
+        inputs_changed
     }
 
     // buildtask.go:296

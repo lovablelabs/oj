@@ -12,6 +12,8 @@ use tsrs_contentmapper as contentmapper;
 use tsrs_core::{CompilerOptions, Locale, P};
 use tsrs_vfs::FS;
 
+use crate::build::uptodatestatus::BuildStatus;
+
 pub trait System: Sync {
     fn fs(&self) -> Arc<dyn FS>;
     fn default_library_path(&self) -> &str;
@@ -20,6 +22,10 @@ pub trait System: Sync {
     fn flush(&self);
     fn write_output_is_tty(&self) -> bool;
     fn get_environment_variable(&self, name: &str) -> Option<String>;
+    fn build_status_summary(&self) -> Option<&Mutex<Option<BuildStatus>>> {
+        None
+    }
+
     // compile.go:31: starts a content mapper process (the production system's is
     // `tsrs_contentmapper::spawn_process`, Go's cmd/tsc/sys.go spawnProcess). A `None` stderr is Go's io.Discard.
     fn spawn(

@@ -8,7 +8,7 @@
 mod start_app;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use start_app::Server;
 
@@ -469,16 +469,133 @@ fn a_start_app_dev_server_answers_typecheck() {
 /// `oj typecheck` with tsc's command line `args`, in `dir`: exit code and
 /// stdout.
 fn oj_typecheck(dir: &Path, args: &[&str]) -> (i32, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_oj"))
-        .arg("typecheck")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap();
+    let out = oj_typecheck_output(dir, args, None);
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
     )
+}
+
+fn oj_typecheck_output(dir: &Path, args: &[&str], stats_path: Option<&str>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oj"));
+    command.arg("typecheck").args(args).current_dir(dir);
+    if let Some(path) = stats_path {
+        command.env("OJ_TYPECHECK_STATS", path);
+    } else {
+        command.env_remove("OJ_TYPECHECK_STATS");
+    }
+    command.output().unwrap()
+}
+
+const BUILD_ARGS: &[&str] = &["-b", "--noEmit", "--incremental", "--pretty", "false"];
+const STATS_FILE: &str = "stats.json";
+
+fn build_app(name: &str) -> App {
+    let app = App::new(name);
+    app.write(
+        "tsconfig.json",
+        r#"{"files":[],"references":[{"path":"./other"},{"path":"./src"}]}"#,
+    );
+    for project in ["other", "src"] {
+        app.write(
+            &format!("{project}/tsconfig.json"),
+            r#"{"compilerOptions":{"composite":true,"strict":true,"lib":["ES5"],"types":[]},"files":["main.ts"]}"#,
+        );
+    }
+    app.write("other/main.ts", "export const n: number = 1;\n");
+    app
+}
+
+fn build_stats(app: &App) -> serde_json::Value {
+    json(&std::fs::read_to_string(app.0.join(STATS_FILE)).unwrap())
+}
+
+#[test]
+fn typecheck_stats_marks_an_unchanged_build_up_to_date() {
+    let app = build_app("stats-unchanged");
+    app.write("src/main.ts", "export const n: number = 1;\n");
+    for _ in 0..2 {
+        let out = oj_typecheck_output(&app.0, BUILD_ARGS, Some(STATS_FILE));
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+    }
+    assert_eq!(build_stats(&app)["build_status"], "up_to_date");
+}
+
+#[test]
+fn typecheck_stats_marks_stored_errors_and_preserves_diagnostics() {
+    let app = build_app("stats-errors");
+    let first = oj_typecheck_output(&app.0, BUILD_ARGS, Some(STATS_FILE));
+    let second = oj_typecheck_output(&app.0, BUILD_ARGS, Some(STATS_FILE));
+    assert_eq!(first.status.code(), Some(1));
+    assert_eq!(first.stdout.as_slice(), MAIN_ERROR.as_bytes());
+    assert_eq!(second.status, first.status);
+    assert_eq!(second.stdout, first.stdout);
+    assert_eq!(second.stderr, first.stderr);
+    assert_eq!(build_stats(&app)["build_status"], "stored_errors_only");
+}
+
+#[test]
+fn typecheck_stats_marks_an_edited_input_as_changed() {
+    let app = build_app("stats-edit");
+    app.write("src/main.ts", "export const n: number = 1;\n");
+    let first = oj_typecheck_output(&app.0, BUILD_ARGS, None);
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    app.write("src/main.ts", "export const n: number = 2;\n");
+    let modified = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(app.0.join("src/main.ts"))
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    let second = oj_typecheck_output(&app.0, BUILD_ARGS, Some(STATS_FILE));
+    assert_eq!(second.status.code(), Some(0), "{second:?}");
+    assert_eq!(build_stats(&app)["build_status"], "input_changed");
+}
+
+#[test]
+fn typecheck_stats_marks_an_edited_input_with_stored_errors_as_changed() {
+    let run_edited_build = |name, stats_path: Option<&str>| {
+        let app = build_app(name);
+        let first = oj_typecheck_output(&app.0, BUILD_ARGS, None);
+        assert_eq!(first.status.code(), Some(1), "{first:?}");
+        if stats_path.is_some() {
+            let unchanged = oj_typecheck_output(&app.0, BUILD_ARGS, stats_path);
+            assert_eq!(unchanged.status.code(), Some(1), "{unchanged:?}");
+            assert_eq!(build_stats(&app)["build_status"], "stored_errors_only");
+        }
+        let source = app.0.join("src/main.ts");
+        let modified = source.metadata().unwrap().modified().unwrap();
+        app.write("src/main.ts", "\nexport const n: number = 'one';\n");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let edited = oj_typecheck_output(&app.0, BUILD_ARGS, stats_path);
+        if stats_path.is_some() {
+            assert_eq!(build_stats(&app)["build_status"], "input_changed");
+        }
+        edited
+    };
+
+    let without_stats = run_edited_build("stats-edit-errors-control", None);
+    let with_stats = run_edited_build("stats-edit-errors", Some(STATS_FILE));
+    assert_eq!(without_stats.status.code(), Some(1), "{without_stats:?}");
+    assert_eq!(with_stats.status.code(), without_stats.status.code());
+    assert_eq!(with_stats.stdout, without_stats.stdout);
+}
+
+#[test]
+fn typecheck_stats_is_opt_in_and_ignores_write_failures() {
+    let app = build_app("stats-write-failure");
+    let unset = oj_typecheck_output(&app.0, BUILD_ARGS, None);
+    assert!(!app.0.join(STATS_FILE).exists());
+    let invalid = oj_typecheck_output(&app.0, BUILD_ARGS, Some("missing/stats.json"));
+    assert_eq!(invalid.status, unset.status);
+    assert_eq!(invalid.stdout, unset.stdout);
+    assert_eq!(invalid.stderr, unset.stderr);
 }
 
 #[test]

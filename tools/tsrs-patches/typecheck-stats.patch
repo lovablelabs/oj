@@ -1,0 +1,383 @@
+diff --git a/crates/typecheck/oj_tsrs_execute/src/build/buildtask.rs b/crates/typecheck/oj_tsrs_execute/src/build/buildtask.rs
+index 1601e747..09100b22 100644
+--- a/crates/typecheck/oj_tsrs_execute/src/build/buildtask.rs
++++ b/crates/typecheck/oj_tsrs_execute/src/build/buildtask.rs
+@@ -382,9 +382,18 @@ impl BuildTask {
+         // before downstream tasks are released.
+         let region = orchestrator.enter_api_region();
+         if self.pending.load(Ordering::SeqCst) {
+-            self.set_status(self.get_up_to_date_status(orchestrator, path));
++            let status = self.get_up_to_date_status(orchestrator, path);
++            let kind = status.kind;
++            let summary = orchestrator
++                .opts
++                .sys
++                .build_status_summary()
++                .filter(|_| self.is_initial_cycle.load(Ordering::SeqCst));
++            let track_input_changes =
++                summary.is_some() && kind == UpToDateStatusType::OutOfDateBuildInfoWithErrors;
++            self.set_status(status);
+             self.report_up_to_date_status(orchestrator);
+-            if self.handle_status_that_doesnt_require_build(orchestrator) {
++            let inputs_changed = if self.handle_status_that_doesnt_require_build(orchestrator) {
+                 if let Some(resolved) = self.resolved_opt() {
+                     for diagnostic in resolved.get_config_file_parsing_diagnostics() {
+                         self.report_diagnostic(diagnostic);
+@@ -393,9 +402,14 @@ impl BuildTask {
+                 if !self.errors.lock().unwrap().is_empty() {
+                     self.set_exit_status(ExitStatus::DiagnosticsPresentOutputsSkipped);
+                 }
++                None
+             } else {
+-                self.compile_and_emit(orchestrator, path);
++                let inputs_changed = self.compile_and_emit(orchestrator, path, track_input_changes);
+                 self.update_downstream(orchestrator, path);
++                inputs_changed
++            };
++            if let Some(summary) = summary {
++                Orchestrator::record_build_status(summary, kind, inputs_changed);
+             }
+         } else if !self.errors.lock().unwrap().is_empty() {
+             self.report_up_to_date_status(orchestrator);
+@@ -714,7 +728,12 @@ impl BuildTask {
+     }
+
+     // buildtask.go:225
+-    fn compile_and_emit(&'static self, orchestrator: &'static Orchestrator, path: &Path) {
++    fn compile_and_emit(
++        &'static self,
++        orchestrator: &'static Orchestrator,
++        path: &Path,
++        track_input_changes: bool,
++    ) -> Option<bool> {
+         self.errors.lock().unwrap().clear();
+         let build_options = &orchestrator.opts.command.build_options;
+         if build_options.verbose.is_true() {
+@@ -739,7 +758,7 @@ impl BuildTask {
+             self.report_diagnostic(tsrs_compiler::content_mapper_project_diagnostic(&err));
+             self.set_status(UpToDateStatus::new(UpToDateStatusType::BuildErrors));
+             self.set_exit_status(ExitStatus::DiagnosticsPresentOutputsSkipped);
+-            return;
++            return None;
+         }
+         let builder = Arc::clone(&self.result.lock().unwrap().as_ref().unwrap().builder);
+         let trace_builder = Arc::clone(&builder);
+@@ -808,6 +827,16 @@ impl BuildTask {
+         // The harness reads the old snapshot's diagnostics, which the new one shares (`copy_diagnostics`).
+         let snapshot_diagnostics =
+             (watch && orchestrator.opts.testing.is_none()).then(|| Region::new_scratch(64 << 10));
++        if track_input_changes
++            && let Some(old_program) = old_program
++            && let Some((build_info_path, build_info)) = self.build_info_snapshot()
++        {
++            old_program.snapshot.track_input_changes(
++                &build_info,
++                &build_info_path,
++                self.resolved(),
++            );
++        }
+         let incremental_program = {
+             // The diagnostics the snapshot recomputes for the new program (`repopulate_diagnostics_of_file`).
+             let _route = snapshot_diagnostics.as_ref().map(Region::route_diagnostics);
+@@ -819,6 +848,8 @@ impl BuildTask {
+                 orchestrator.opts.testing.is_some(),
+             )
+         };
++        let inputs_changed =
++            if track_input_changes { incremental_program.snapshot.inputs_changed() } else { None };
+         if let Some(region) = &snapshot_diagnostics {
+             let _scope = region.enter();
+             incremental_program.copy_diagnostics();
+@@ -919,6 +950,7 @@ impl BuildTask {
+                 StatusData::String(oldest_output_file_name),
+             ));
+         }
++        inputs_changed
+     }
+
+     // buildtask.go:296
+diff --git a/crates/typecheck/oj_tsrs_execute/src/build/orchestrator.rs b/crates/typecheck/oj_tsrs_execute/src/build/orchestrator.rs
+index ec991da8..68f3cf36 100644
+--- a/crates/typecheck/oj_tsrs_execute/src/build/orchestrator.rs
++++ b/crates/typecheck/oj_tsrs_execute/src/build/orchestrator.rs
+@@ -23,6 +23,7 @@ use tsrs_tsoptions::ParsedBuildCommandLine;
+ use super::buildtask::{BuildTask, TaskResult};
+ use super::host::HostImpl;
+ use super::parsecache::ParseCache;
++use super::uptodatestatus::{BuildStatus, UpToDateStatusType};
+ use crate::tsc::{
+     self, CommandLineResult, CommandLineTesting, DiagnosticReporter, DiagnosticsReporter,
+     ExitStatus, Statistics, System, Writer, create_builder_status_reporter,
+@@ -139,6 +140,37 @@ pub struct Orchestrator {
+ }
+
+ impl Orchestrator {
++    pub(crate) fn record_build_status(
++        summary: &Mutex<Option<BuildStatus>>,
++        status: UpToDateStatusType,
++        inputs_changed: Option<bool>,
++    ) {
++        use UpToDateStatusType as S;
++        let status = match status {
++            S::UpToDate
++            | S::UpToDateWithUpstreamTypes
++            | S::UpToDateWithInputFileText
++            | S::Solution => BuildStatus::UpToDate,
++            S::ConfigFileNotFound | S::BuildErrors => BuildStatus::Unknown,
++            S::OutOfDateBuildInfoWithErrors => match inputs_changed {
++                Some(false) => BuildStatus::StoredErrorsOnly,
++                Some(true) => BuildStatus::InputChanged,
++                None => BuildStatus::Unknown,
++            },
++            S::InputFileMissing
++            | S::OutputMissing
++            | S::InputFileNewer
++            | S::OutOfDateBuildInfoWithPendingEmit
++            | S::OutOfDateOptions
++            | S::OutOfDateRoots
++            | S::TsVersionOutputOfDate
++            | S::ForceBuild
++            | S::UpstreamErrors => BuildStatus::InputChanged,
++        };
++        let mut summary = summary.lock().unwrap();
++        *summary = Some(summary.map_or(status, |previous| previous.max(status)));
++    }
++
+     pub(crate) fn host(&self) -> &'static HostImpl {
+         self.host.get().unwrap()
+     }
+diff --git a/crates/typecheck/oj_tsrs_execute/src/build/uptodatestatus.rs b/crates/typecheck/oj_tsrs_execute/src/build/uptodatestatus.rs
+index 6d9d4877..b6b5b740 100644
+--- a/crates/typecheck/oj_tsrs_execute/src/build/uptodatestatus.rs
++++ b/crates/typecheck/oj_tsrs_execute/src/build/uptodatestatus.rs
+@@ -2,6 +2,16 @@
+
+ use std::time::SystemTime;
+
++// Ordered by precedence when combining project statuses.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
++pub enum BuildStatus {
++    UpToDate,
++    StoredErrorsOnly,
++    InputChanged,
++    #[default]
++    Unknown,
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+ pub enum UpToDateStatusType {
+     // Errors:
+diff --git a/crates/typecheck/oj_tsrs_execute/src/sys.rs b/crates/typecheck/oj_tsrs_execute/src/sys.rs
+index b7b1cd1f..1f959b25 100644
+--- a/crates/typecheck/oj_tsrs_execute/src/sys.rs
++++ b/crates/typecheck/oj_tsrs_execute/src/sys.rs
+@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
+ use tsrs_core::tspath;
+ use tsrs_vfs::{FS, bundled, osvfs};
+
+-use crate::tsc::System;
++use crate::build::uptodatestatus::BuildStatus;
++use crate::tsc::{ExitStatus, System};
+
+ pub struct OsSys {
+     writer: Mutex<std::io::BufWriter<std::io::Stdout>>,
+@@ -15,6 +16,7 @@ pub struct OsSys {
+     default_library_path: String,
+     cwd: String,
+     start: Instant,
++    build_status_summary: Option<Mutex<Option<BuildStatus>>>,
+ }
+
+ impl System for OsSys {
+@@ -54,6 +56,10 @@ impl System for OsSys {
+         std::env::var(name).ok()
+     }
+
++    fn build_status_summary(&self) -> Option<&Mutex<Option<BuildStatus>>> {
++        self.build_status_summary.as_ref()
++    }
++
+     // sys.go:68
+     fn spawn(
+         &self,
+@@ -84,19 +90,24 @@ fn exit_on_broken_pipe(result: &std::io::Result<()>) {
+ }
+
+ pub fn new_system() -> OsSys {
++    new_system_with_build_status(false).unwrap_or_else(|status| std::process::exit(status as i32))
++}
++
++pub fn new_system_with_build_status(collect_build_status: bool) -> Result<OsSys, ExitStatus> {
+     let cwd = match std::env::current_dir() {
+         Ok(cwd) => cwd,
+         Err(err) => {
+             eprintln!("Error getting current directory: {err}");
+-            std::process::exit(crate::tsc::ExitStatus::InvalidProjectOutputsSkipped as i32);
++            return Err(ExitStatus::InvalidProjectOutputsSkipped);
+         }
+     };
+
+-    OsSys {
++    Ok(OsSys {
+         cwd: tspath::normalize_path(&cwd.to_string_lossy()),
+         fs: Arc::new(bundled::wrap_fs(osvfs::fs())),
+         default_library_path: bundled::default_lib_path(),
+         writer: Mutex::new(std::io::BufWriter::new(std::io::stdout())),
+         start: Instant::now(),
+-    }
++        build_status_summary: collect_build_status.then(|| Mutex::new(None)),
++    })
+ }
+diff --git a/crates/typecheck/oj_tsrs_execute/src/tsc/compile.rs b/crates/typecheck/oj_tsrs_execute/src/tsc/compile.rs
+index 71765c0d..ce92da38 100644
+--- a/crates/typecheck/oj_tsrs_execute/src/tsc/compile.rs
++++ b/crates/typecheck/oj_tsrs_execute/src/tsc/compile.rs
+@@ -12,6 +12,8 @@ use tsrs_contentmapper as contentmapper;
+ use tsrs_core::{CompilerOptions, Locale, P};
+ use tsrs_vfs::FS;
+
++use crate::build::uptodatestatus::BuildStatus;
++
+ pub trait System: Sync {
+     fn fs(&self) -> Arc<dyn FS>;
+     fn default_library_path(&self) -> &str;
+@@ -20,6 +22,10 @@ pub trait System: Sync {
+     fn flush(&self);
+     fn write_output_is_tty(&self) -> bool;
+     fn get_environment_variable(&self, name: &str) -> Option<String>;
++    fn build_status_summary(&self) -> Option<&Mutex<Option<BuildStatus>>> {
++        None
++    }
++
+     // compile.go:31: starts a content mapper process (the production system's is
+     // `tsrs_contentmapper::spawn_process`, Go's cmd/tsc/sys.go spawnProcess). A `None` stderr is Go's io.Discard.
+     fn spawn(
+diff --git a/crates/typecheck/oj_tsrs_incremental/src/programtosnapshot.rs b/crates/typecheck/oj_tsrs_incremental/src/programtosnapshot.rs
+index 787f2d9e..9355aab1 100644
+--- a/crates/typecheck/oj_tsrs_incremental/src/programtosnapshot.rs
++++ b/crates/typecheck/oj_tsrs_incremental/src/programtosnapshot.rs
+@@ -1,13 +1,18 @@
+ // Port of execute/incremental/programtosnapshot.go.
+
++use std::borrow::Cow;
+ use std::sync::Arc;
++
++use rustc_hash::{FxHashMap, FxHashSet};
+ use tsrs_ast::{self as ast, Diagnostic, DiagnosticExt, Node, SourceFile, Symbol};
+ use tsrs_checker::Program as _;
+ use tsrs_compiler::{Checker, Context, Program as CompilerProgram};
+-use tsrs_core::P;
+ use tsrs_core::collections::{Set, SyncMap};
+ use tsrs_core::tspath::{self, Path};
++use tsrs_core::{CompilerOptions, P};
++use tsrs_tsoptions::{COMMAND_LINE_COMPILER_OPTIONS_MAP, ParsedCommandLine};
+
++use crate::buildinfo::BuildInfo;
+ use crate::program::Program;
+ use crate::referencemap::RefSet;
+ use crate::snapshot::{
+@@ -55,6 +60,77 @@ pub fn program_to_snapshot(
+     snapshot
+ }
+
++impl Snapshot {
++    pub fn track_input_changes(
++        &self,
++        build_info: &BuildInfo,
++        build_info_path: &Path,
++        config: P<ParsedCommandLine>,
++    ) {
++        let options_changed =
++            build_info_options_changed(&self.options(), &config.compiler_options().unwrap());
++        self.inputs_changed
++            .set(Some(options_changed || self.roots_changed(build_info, build_info_path, config)));
++    }
++
++    pub fn inputs_changed(&self) -> Option<bool> {
++        self.inputs_changed.get()
++    }
++
++    fn roots_changed(
++        &self,
++        build_info: &BuildInfo,
++        build_info_path: &Path,
++        config: P<ParsedCommandLine>,
++    ) -> bool {
++        let case_sensitive = config.use_case_sensitive_file_names();
++        let current_directory = config.get_current_directory();
++        let mut roots: FxHashSet<_> = config
++            .file_names()
++            .iter()
++            .map(|name| tspath::to_path_cow(name, current_directory, case_sensitive))
++            .collect();
++        let redirects: FxHashMap<_, _> =
++            build_info.resolved_root.iter().map(|root| (root.resolved, root.root)).collect();
++        let build_info_directory = build_info_path.get_directory_path();
++        for root in &build_info.root {
++            for id in root.start..=root.end.max(root.start) {
++                let id = redirects.get(&id).copied().unwrap_or(id);
++                let Some(index) = id.checked_sub(1).map(|id| id as usize) else {
++                    return true;
++                };
++                let path = if let Some(path) = self.file_order.get(index) {
++                    Cow::Borrowed(path.as_str())
++                } else {
++                    let Some(name) = build_info.file_names.get(index) else {
++                        return true;
++                    };
++                    tspath::to_path_cow(name, build_info_directory.as_str(), case_sensitive)
++                };
++                if !roots.remove::<str>(&path) {
++                    return true;
++                }
++            }
++        }
++        !roots.is_empty()
++    }
++}
++
++fn build_info_options_changed(old: &CompilerOptions, new: &CompilerOptions) -> bool {
++    macro_rules! compare_fields {
++        ($($field:ident: $name:literal,)*) => {
++            $(if old.$field != new.$field
++                && COMMAND_LINE_COMPILER_OPTIONS_MAP.get($name)
++                    .is_some_and(|option| option.affects_build_info)
++            {
++                return true;
++            })*
++        };
++    }
++    tsrs_tsoptions::for_each_compiler_options_field!(compare_fields);
++    false
++}
++
+ // What computeProgramFileChanges' per-file function stores into the snapshot besides the file info and references.
+ struct FileChange {
+     add_to_change_set: bool,
+@@ -385,6 +461,13 @@ impl ToProgramSnapshot {
+                         .collect()
+                 })
+             };
++        if let Some(config_changed) = old.and_then(|old| old.inputs_changed.take()) {
++            self.snapshot.inputs_changed.set(Some(
++                config_changed
++                    || self.has_deleted_files
++                    || results.iter().any(|(_, _, change)| change.add_to_change_set),
++            ));
++        }
+
+         // Hash the actual virtual slots, not the deduplicated reference sets: an export alias can change edge
+         // multiplicities without changing any source. The same lazily initialized table serves diagnostic reporting.
+diff --git a/crates/typecheck/oj_tsrs_incremental/src/snapshot.rs b/crates/typecheck/oj_tsrs_incremental/src/snapshot.rs
+index ec0fb362..8228226b 100644
+--- a/crates/typecheck/oj_tsrs_incremental/src/snapshot.rs
++++ b/crates/typecheck/oj_tsrs_incremental/src/snapshot.rs
+@@ -462,6 +462,8 @@ pub struct Snapshot {
+
+     // Program order, also recoverable from build info's fileNames/fileInfos, for history-dependent diagnostics.
+     pub(crate) file_order: Vec<Path>,
++    // The old snapshot seeds the comparison and the new snapshot holds its result.
++    pub(crate) inputs_changed: Cell<Option<bool>>,
+     // true if build info emit is pending
+     pub build_info_emit_pending: Cell<bool>,
+     pub(crate) has_errors_from_old_state: Cell<Tristate>,
