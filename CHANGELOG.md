@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.19] - 2026-12-17
+
 ### Changed
 
 - `fru` / `oj stylex`: the compile cache is stored in a binary format (schema 3). An existing cache directory misses once and is rewritten.
