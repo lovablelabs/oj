@@ -11,12 +11,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `server.hmrGateMaxHoldMs` in oj.config.json: how long the editor gate holds a change with no flush before it lets go, 240000 by default, which was the fixed value.
 
-### Fixed
-
-- A TanStack Start app under `@cloudflare/vite-plugin` serves a file under `public/` to the browser, and to the worker fetching its own origin, instead of handing the url to the worker: the plugin's catch-all is a middleware of its post hook, which Vite runs after its public one.
-- The worker's `request.url` names the browser's origin, as under Vite, not the loopback of oj's middleware server: the plugin builds the request from the wire headers, which the restored Host now reaches.
-- A request a plugin hands `server.middlewares` itself, with a request of its own making (the Cloudflare plugin's `ASSETS` binding, its workerd-to-node bridge), is served by oj where Vite's own middlewares would serve it, and goes on down the stack when oj has nothing of its own for it.
-
 ### Changed
 
 - `fru` / `oj stylex`: the compile cache is stored in a binary format (schema 3). An existing cache directory misses once and is rewritten.
@@ -33,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The editor's "Applying changes…" pill no longer stays up when its `/__ws` socket skipped a batch's done frame, or when the rebundle that opened the batch hung or died. The `lovable:update-progress` narration is kept as state, the newest batch's latest frame. A socket whose receiver lagged behind the broadcast hears the state once the frames it kept are through, where the edges alone gave a client that missed the done frame no way to learn the batch had ended. When the editor gate lets a hold go on its own, after `server.hmrGateMaxHoldMs` with no flush, the open batch ends as done, since what held it will not say so. The worker's done for a run that a later edit superseded does not displace that edit's open frame.
 - StyleX dev: a `.ts`/`.tsx` module that no plugin transforms and that imports no CommonJS value is compiled from one parse, so its dev JSX `lineNumber`/`columnNumber` point at the file's own lines, and its source map is built from them directly.
+- A TanStack Start app under `@cloudflare/vite-plugin` serves a file under `public/` to the browser, and to the worker fetching its own origin, instead of handing the url to the worker: the plugin's catch-all is a middleware of its post hook, which Vite runs after its public one.
+- The worker's `request.url` names the browser's origin, as under Vite, not the loopback of oj's middleware server: the plugin builds the request from the wire headers, which the restored Host now reaches.
+- A request a plugin hands `server.middlewares` itself, with a request of its own making (the Cloudflare plugin's `ASSETS` binding, its workerd-to-node bridge), is served by oj where Vite's own middlewares would serve it, and goes on down the stack when oj has nothing of its own for it.
 
 ## [0.5.18] - 2026-12-16
 
