@@ -4078,7 +4078,7 @@ async function buildEnvironments(server) {
 // included, and asks again only for a module from an earlier one. A runner
 // whose text moved from the four places this edits is handed over as it is,
 // revalidating as Vite's does.
-const RUNNER_PATCHES = [
+const RUNNER_REVALIDATION_PATCHES = [
   [
     '\t\tlet isCached = !!(typeof cachedModule == "object" && cachedModule.meta), fetchedModule = url.startsWith("data:") || this.isBuiltin?.(url) ? {',
     '\t\tif (typeof cachedModule == "object" && cachedModule.meta && cachedModule.__ojGeneration === this.__ojGeneration) return cachedModule;\n' +
@@ -4093,17 +4093,25 @@ const RUNNER_PATCHES = [
     "fetchedModule.url = moduleUrl, fetchedModule.id = moduleId, module.meta = fetchedModule, module;",
     "fetchedModule.url = moduleUrl, fetchedModule.id = moduleId, module.__ojGeneration = __ojGeneration, module.meta = fetchedModule, module;",
   ],
-  // The runner evaluates a module's imports one at a time, each an awaited
-  // fetchModule round trip (`await __vite_ssr_import__(...)` in source
-  // order), so a graph of thousands of modules is thousands of serial round
-  // trips, with the dev server idle between them. Once a module's code is in
-  // hand, this starts the fetch of every static import it names before the
-  // module runs (cachedModule: the fetch alone, no evaluation; the runner
-  // dedups a fetch in flight and, patched above, skips one for a module it
-  // holds), so the round trips overlap each other and the evaluation. The
-  // specifiers are read off the transformed code, where the import rewrite
-  // left them as string literals; a literal that is not an import (a string
-  // that happens to hold the call) costs one failed fetch, swallowed.
+  [
+    "\treturn createHMRHandler(async (payload) => {",
+    "\treturn createHMRHandler(async (payload) => {\n" +
+      '\t\tif (payload.type === "update" || payload.type === "full-reload" || payload.type === "prune" || (payload.type === "custom" && payload.event === "oj:invalidated")) runner.__ojGeneration = (runner.__ojGeneration ?? 0) + 1;',
+  ],
+];
+// The runner evaluates a module's imports one at a time, each an awaited
+// fetchModule round trip (`await __vite_ssr_import__(...)` in source
+// order), so a graph of thousands of modules is thousands of serial round
+// trips, with the dev server idle between them. Once a module's code is in
+// hand, this starts the fetch of every static import it names before the
+// module runs (cachedModule: the fetch alone, no evaluation; the runner
+// dedups a fetch in flight and, patched above, skips one for a module it
+// holds), so the round trips overlap each other and the evaluation. The
+// specifiers are read off the transformed code, where the import rewrite
+// left them as string literals; a literal that is not an import (a string
+// that happens to hold the call) costs one failed fetch, swallowed. Its own
+// group: a runner whose text moved here alone keeps the revalidation patches.
+const RUNNER_PREFETCH_PATCHES = [
   [
     "\t\tlet { code, file } = fetchResult;\n",
     "\t\tlet { code, file } = fetchResult;\n" +
@@ -4115,26 +4123,36 @@ const RUNNER_PATCHES = [
       "\t\t\t}\n" +
       "\t\t}\n",
   ],
-  [
-    "\treturn createHMRHandler(async (payload) => {",
-    "\treturn createHMRHandler(async (payload) => {\n" +
-      '\t\tif (payload.type === "update" || payload.type === "full-reload" || payload.type === "prune" || (payload.type === "custom" && payload.event === "oj:invalidated")) runner.__ojGeneration = (runner.__ojGeneration ?? 0) + 1;',
-  ],
 ];
+// Each pair's anchor must occur once; a group with an anchor missing or
+// doubled is left out whole, and the text is as the groups before it left it.
+function applyRunnerPatches(text, patches) {
+  let out = text;
+  for (const [from, to] of patches) {
+    const at = out.indexOf(from);
+    if (at < 0 || out.indexOf(from, at + from.length) >= 0) return null;
+    out = out.slice(0, at) + to + out.slice(at + from.length);
+  }
+  return out;
+}
 function patchModuleRunner(bytes) {
   const text = typeof bytes === "string" ? bytes : Buffer.from(bytes).toString("utf8");
   let out = text;
-  for (const [from, to] of RUNNER_PATCHES) {
-    const at = out.indexOf(from);
-    if (at < 0 || out.indexOf(from, at + from.length) >= 0) {
-      hostPhase("runner revalidation: as Vite's (the runner's text moved)");
-      return bytes;
-    }
-    out = out.slice(0, at) + to + out.slice(at + from.length);
+  const revalidated = applyRunnerPatches(out, RUNNER_REVALIDATION_PATCHES);
+  if (revalidated === null) {
+    hostPhase("runner revalidation: as Vite's (the runner's text moved)");
+  } else {
+    out = revalidated;
+    hostPhase("runner revalidation: off until a hot update");
   }
-  hostPhase("runner revalidation: off until a hot update");
-  hostPhase("runner static imports: prefetched");
-  return out;
+  const prefetched = applyRunnerPatches(out, RUNNER_PREFETCH_PATCHES);
+  if (prefetched === null) {
+    hostPhase("runner static imports: as Vite's (the runner's text moved)");
+  } else {
+    out = prefetched;
+    hostPhase("runner static imports: prefetched");
+  }
+  return out === text ? bytes : out;
 }
 globalThis.__ojRunnerModule = patchModuleRunner;
 
@@ -4267,10 +4285,17 @@ function installNativeRunnerTransform(env) {
 // Vite's transformRequest dedups by url. Two at a time measured best on that
 // app (one, four and sixteen within 0.3 s of it; unbounded 0.5 s slower; a
 // pause of the warmups while the runner has a request out, slower still).
+// A warmup of an optimized dep takes no slot: its load waits for the
+// optimizer's run when the dep was just discovered (Vite's `processing`),
+// and two of those at the head of the queue would hold every other warmup
+// until the run ended; a dep already optimized is a file read.
 const WARMUP_CONCURRENCY = 2;
 function installWarmupScheduler(env) {
   if (!env || typeof env.warmupRequest !== "function") return;
-  const warmup = env.warmupRequest.bind(env);
+  const original = env.warmupRequest.bind(env);
+  // A custom environment's warmupRequest may throw synchronously or return
+  // no promise (Vite's own never rejects): either still frees the slot.
+  const warmup = (url) => Promise.resolve().then(() => original(url));
   const queue = [];
   const queued = new Set();
   let running = 0;
@@ -4289,6 +4314,7 @@ function installWarmupScheduler(env) {
     }
   };
   env.warmupRequest = (url) => {
+    if (env.depsOptimizer?.isOptimizedDepUrl?.(url)) return warmup(url).catch(() => {});
     if (queued.has(url)) return Promise.resolve();
     queued.add(url);
     return new Promise((resolve) => {
