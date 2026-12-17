@@ -97,6 +97,7 @@ mod plugin_watch_change;
 mod plugin_watch_file_hmr;
 mod plugin_ws;
 mod plugin_ws_execute;
+mod pnpm_global_store;
 mod postcss_config_discovery;
 mod postcss_from_vite;
 #[cfg(unix)]
