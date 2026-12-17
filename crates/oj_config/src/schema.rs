@@ -353,6 +353,9 @@ pub struct ServerConfig {
     pub cors: Option<CorsConfig>,
     pub hmr: Option<HmrConfig>,
     pub hmr_gate: Option<bool>,
+    /// How long the editor gate holds a change with no flush before it lets
+    /// go, in ms (240000 by default).
+    pub hmr_gate_max_hold_ms: Option<u64>,
     pub allowed_hosts: Option<AllowedHosts>,
     pub headers: Option<BTreeMap<String, String>>,
     pub proxy: Option<ProxyMap>,

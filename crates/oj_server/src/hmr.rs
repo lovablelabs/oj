@@ -221,6 +221,10 @@ pub(crate) fn hmr_socket(
         let deadline = ping.map(silent_deadline);
         let mut heard = tokio::time::Instant::now();
         let mut ticks = ping_ticks(ping);
+        // The receiver lagged: the frames it skipped may hold a batch's done.
+        // The state is sent once the retained frames, all older than it, are
+        // through, so it is not followed by an open frame it supersedes.
+        let mut lagged = false;
         loop {
             tokio::select! {
                 () = ping_due(&mut ticks) => {
@@ -249,8 +253,16 @@ pub(crate) fn hmr_socket(
                         if !send_within(&mut socket, Message::Text(text.into()), deadline).await {
                             break;
                         }
+                        if lagged && rx.is_empty() {
+                            lagged = false;
+                            if let Some(frame) = state.update_progress.latest() {
+                                if !send_within(&mut socket, Message::Text(frame.into()), deadline).await {
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => lagged = true,
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 incoming = socket.recv() => {
@@ -884,6 +896,10 @@ impl HmrGate {
                     };
                     if expired {
                         gate.flush(&state).await;
+                        // What held the gate did not finish: its batch ends here.
+                        if let Some(frame) = state.update_progress.hold_let_go() {
+                            let _ = state.reload_tx.send(frame);
+                        }
                     }
                 }
             });

@@ -90,6 +90,8 @@ struct StartState {
     // update narration frames from (the start path's own /@oj-start/hmr socket
     // only drives the app iframe's live reload).
     ws_tx: broadcast::Sender<String>,
+    /// The narration as state, which a /__ws socket hears after a lag.
+    update_progress: Arc<oj_server::UpdateProgress>,
     /// A page's `import.meta.hot.send` (event, JSON data), to the plugins'
     /// `server.ws.on(event)` listeners.
     to_plugins: ToPlugins,
@@ -842,6 +844,7 @@ pub async fn start_dev(
         build_error: std::sync::RwLock::new(boot_error.clone()),
         error_tx: broadcast::channel(16).0,
         ws_tx: built.reload_tx.clone(),
+        update_progress: Arc::clone(&built.update_progress),
         client_events: built.client_events.clone(),
         to_plugins: {
             let host = built.plugin_host.clone();
@@ -2094,9 +2097,11 @@ fn spawn_start_watcher(
             // it rebuilds; the rebundle worker sends the done-frame so the pill
             // clears.
             batch += 1;
-            let _ = state.ws_tx.send(oj_server::update_progress_frame(
-                batch, "watch", 0, 0, None, false,
-            ));
+            let _ = state.ws_tx.send(
+                state
+                    .update_progress
+                    .frame(batch, "watch", 0, 0, None, false),
+            );
             // A file created or deleted under a module's `import.meta.glob`
             // re-expands that module: an edit of it as far as every server
             // graph is concerned, though its file was not written.
@@ -2233,7 +2238,7 @@ async fn rebundle_worker(
                 release_gate_flush(&state);
             }
             if run.announced {
-                let _ = state.ws_tx.send(oj_server::update_progress_frame(
+                let _ = state.ws_tx.send(state.update_progress.frame(
                     run.batch,
                     "watch",
                     0,
@@ -2254,9 +2259,11 @@ async fn rebundle_worker(
             if let Some(gate) = state.gate.as_ref() {
                 gate.hold_reload(std::slice::from_ref(&routes.tree));
             }
-            let _ = state.ws_tx.send(oj_server::update_progress_frame(
-                run.batch, "watch", 0, 0, None, false,
-            ));
+            let _ = state.ws_tx.send(
+                state
+                    .update_progress
+                    .frame(run.batch, "watch", 0, 0, None, false),
+            );
         }
         // The server graphs' changed files: the batch's, and the glob
         // importers its created and deleted files re-expand.
@@ -2621,7 +2628,7 @@ async fn rebundle_worker(
             }
         }
         let modules = client_module_count(&cache);
-        let _ = state.ws_tx.send(oj_server::update_progress_frame(
+        let _ = state.ws_tx.send(state.update_progress.frame(
             run.batch,
             "watch",
             0,

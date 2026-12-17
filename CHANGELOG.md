@@ -5,12 +5,25 @@ All notable changes to oj are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.19] - 2026-12-17
+
+### Added
+
+- `server.hmrGateMaxHoldMs` in oj.config.json: how long the editor gate holds a change with no flush before it lets go, 240000 by default, which was the fixed value.
 
 ### Changed
 
+- `fru` / `oj stylex`: the compile cache is stored in a binary format (schema 3). An existing cache directory misses once and is rewritten.
+- `fru serve`: a request line that is not valid UTF-8 gets a `malformed request line` error reply; the daemon used to exit.
+- StyleX dev: recording a module's rules and polling `/virtual:stylex.css` no longer contend on the stylesheet assembly lock, and concurrent tab refetches share one rebuild off the async runtime workers.
 - StyleX: assembling the stylesheet no longer scales with rules × `defineConsts` constants, and a module that is added or removed is spliced into the dev sheet instead of rebuilding it. The sheet is byte for byte the same. On a 20,000-rule project with 300 constants, adding or removing a module goes from 41 ms to 1.0 ms, an edit from 1.6 ms to 1.0 ms, a full assembly from 29 ms to 12 ms, and an edit in an app whose sheet cannot be assembled incrementally from 67 ms to 14 ms.
+- StyleX: the walk that finds a rule's `--name:` keys for constant substitution looks a candidate up only when some constant's name has its length, so a long run of identifier bytes before a `:` no longer costs a hash of the rest of the run at each `--` in it.
 - A server environment the plugin host creates for a runner-backed config (@cloudflare/vite-plugin's `ssr` environment, rendering in workerd) renders its first page with the module runner's round trips and the host's transforms overlapping, where they ran as one phase after the other: the host transformed the whole module graph (Vite's import-analysis warming every static import of each module it transformed, thousands of transforms interleaving on the host's one thread, the runner's own requests crawling behind them), then the runner walked the graph one awaited `fetchModule` round trip per import, in source order, over modules already transformed. The runner oj hands over (patched by its exact text, as in 0.5.17) now starts the fetch of every static import a module's code names once the code arrives, before the module runs, so the round trips overlap each other and the evaluation, and the generation stamp keeps a prefetched module from being asked about twice; and the environment's warmups run through a short queue, two at a time and a url once, so the runner's own requests are answered between them. Neither changes what a module evaluates to or the order it evaluates in. On a large TanStack Start app on Cloudflare (about 5,000 server modules) the first render of `/` on a warm boot goes from 10.3 s to 8.5 s.
+
+### Fixed
+
+- The editor's "Applying changes…" pill no longer stays up when its `/__ws` socket skipped a batch's done frame, or when the rebundle that opened the batch hung or died. The `lovable:update-progress` narration is kept as state, the newest batch's latest frame. A socket whose receiver lagged behind the broadcast hears the state once the frames it kept are through, where the edges alone gave a client that missed the done frame no way to learn the batch had ended. When the editor gate lets a hold go on its own, after `server.hmrGateMaxHoldMs` with no flush, the open batch ends as done, since what held it will not say so. The worker's done for a run that a later edit superseded does not displace that edit's open frame.
+- StyleX dev: a `.ts`/`.tsx` module that no plugin transforms and that imports no CommonJS value is compiled from one parse, so its dev JSX `lineNumber`/`columnNumber` point at the file's own lines, and its source map is built from them directly.
 
 ## [0.5.18] - 2026-12-16
 
