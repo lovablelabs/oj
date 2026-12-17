@@ -534,6 +534,46 @@ fn default_root() -> PathBuf {
     PathBuf::from(".")
 }
 
+fn typecheck(args: Vec<String>) -> ! {
+    let path = std::env::var_os("OJ_TYPECHECK_STATS").filter(|path| !path.is_empty());
+    let (code, stats) = oj_typecheck::tsc_with_stats(args, path.is_some());
+    if let Some((path, stats)) = path.zip(stats) {
+        let _ = write_typecheck_stats(PathBuf::from(path), stats);
+    }
+    std::process::exit(code.into())
+}
+
+fn write_typecheck_stats(path: PathBuf, stats: oj_typecheck::TscStats) -> anyhow::Result<()> {
+    #[derive(serde::Serialize)]
+    struct Record {
+        version: u8,
+        oj_version: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        peak_rss_kib: Option<u64>,
+        #[serde(flatten)]
+        stats: oj_typecheck::TscStats,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let peak_rss_kib = oj_server::plugins::peak_rss_kib();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let peak_rss_kib = None;
+    let record = Record {
+        version: 1,
+        oj_version: env!("CARGO_PKG_VERSION"),
+        peak_rss_kib,
+        stats,
+    };
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut temp, &record)?;
+    temp.persist(path)?;
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     raise_fd_limit();
     // `oj typecheck` takes tsc's command line, which clap cannot parse: every
@@ -546,7 +586,7 @@ fn main() -> anyhow::Result<()> {
     let command = args.next();
     let rest = || -> Vec<String> { args.map(|arg| arg.to_string_lossy().into_owned()).collect() };
     match command.as_ref().and_then(|c| c.to_str()) {
-        Some("typecheck") => std::process::exit(oj_typecheck::tsc(rest()).into()),
+        Some("typecheck") => typecheck(rest()),
         Some("lint") => std::process::exit(lint::lint(rest())),
         Some("headless") => std::process::exit(lint::headless(rest()).into()),
         _ => {}
@@ -809,7 +849,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
             println!("{}", output.code);
             Ok(())
         }
-        Command::Typecheck { args } => std::process::exit(oj_typecheck::tsc(args).into()),
+        Command::Typecheck { args } => typecheck(args),
         Command::Lint { args } => std::process::exit(lint::lint(args)),
         Command::Headless { args } => std::process::exit(lint::headless(args).into()),
         Command::DevTypecheck {

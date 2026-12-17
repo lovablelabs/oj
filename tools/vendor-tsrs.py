@@ -50,6 +50,11 @@ Patches applied while copying:
   `relative-testing-lib-path.patch` makes tsrs_vfs's `testing_lib_path` the
   relative `libs`, so no rlib carries the absolute source path (see
   tools/check-baked-source-paths.sh).
+  `typecheck-stats.patch` collects the initial build's project statuses
+  for opt-in CLI statistics. It touches tsrs_execute's
+  `src/build/buildtask.rs`, `src/build/orchestrator.rs`,
+  `src/build/uptodatestatus.rs`, `src/sys.rs`, and `src/tsc/compile.rs`,
+  and tsrs_incremental's `src/programtosnapshot.rs` and `src/snapshot.rs`.
 
   The patches touch no file in common. A patch that no longer applies stops
   the update; rebase it on the new sources.

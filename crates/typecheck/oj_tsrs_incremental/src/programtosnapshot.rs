@@ -1,13 +1,18 @@
 // Port of execute/incremental/programtosnapshot.go.
 
+use std::borrow::Cow;
 use std::sync::Arc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_ast::{self as ast, Diagnostic, DiagnosticExt, Node, SourceFile, Symbol};
 use tsrs_checker::Program as _;
 use tsrs_compiler::{Checker, Context, Program as CompilerProgram};
-use tsrs_core::P;
 use tsrs_core::collections::{Set, SyncMap};
 use tsrs_core::tspath::{self, Path};
+use tsrs_core::{CompilerOptions, P};
+use tsrs_tsoptions::{COMMAND_LINE_COMPILER_OPTIONS_MAP, ParsedCommandLine};
 
+use crate::buildinfo::BuildInfo;
 use crate::program::Program;
 use crate::referencemap::RefSet;
 use crate::snapshot::{
@@ -53,6 +58,77 @@ pub fn program_to_snapshot(
         to.handle_pending_check();
     }
     snapshot
+}
+
+impl Snapshot {
+    pub fn track_input_changes(
+        &self,
+        build_info: &BuildInfo,
+        build_info_path: &Path,
+        config: P<ParsedCommandLine>,
+    ) {
+        let options_changed =
+            build_info_options_changed(&self.options(), &config.compiler_options().unwrap());
+        self.inputs_changed
+            .set(Some(options_changed || self.roots_changed(build_info, build_info_path, config)));
+    }
+
+    pub fn inputs_changed(&self) -> Option<bool> {
+        self.inputs_changed.get()
+    }
+
+    fn roots_changed(
+        &self,
+        build_info: &BuildInfo,
+        build_info_path: &Path,
+        config: P<ParsedCommandLine>,
+    ) -> bool {
+        let case_sensitive = config.use_case_sensitive_file_names();
+        let current_directory = config.get_current_directory();
+        let mut roots: FxHashSet<_> = config
+            .file_names()
+            .iter()
+            .map(|name| tspath::to_path_cow(name, current_directory, case_sensitive))
+            .collect();
+        let redirects: FxHashMap<_, _> =
+            build_info.resolved_root.iter().map(|root| (root.resolved, root.root)).collect();
+        let build_info_directory = build_info_path.get_directory_path();
+        for root in &build_info.root {
+            for id in root.start..=root.end.max(root.start) {
+                let id = redirects.get(&id).copied().unwrap_or(id);
+                let Some(index) = id.checked_sub(1).map(|id| id as usize) else {
+                    return true;
+                };
+                let path = if let Some(path) = self.file_order.get(index) {
+                    Cow::Borrowed(path.as_str())
+                } else {
+                    let Some(name) = build_info.file_names.get(index) else {
+                        return true;
+                    };
+                    tspath::to_path_cow(name, build_info_directory.as_str(), case_sensitive)
+                };
+                if !roots.remove::<str>(&path) {
+                    return true;
+                }
+            }
+        }
+        !roots.is_empty()
+    }
+}
+
+fn build_info_options_changed(old: &CompilerOptions, new: &CompilerOptions) -> bool {
+    macro_rules! compare_fields {
+        ($($field:ident: $name:literal,)*) => {
+            $(if old.$field != new.$field
+                && COMMAND_LINE_COMPILER_OPTIONS_MAP.get($name)
+                    .is_some_and(|option| option.affects_build_info)
+            {
+                return true;
+            })*
+        };
+    }
+    tsrs_tsoptions::for_each_compiler_options_field!(compare_fields);
+    false
 }
 
 // What computeProgramFileChanges' per-file function stores into the snapshot besides the file info and references.
@@ -385,6 +461,13 @@ impl ToProgramSnapshot {
                         .collect()
                 })
             };
+        if let Some(config_changed) = old.and_then(|old| old.inputs_changed.take()) {
+            self.snapshot.inputs_changed.set(Some(
+                config_changed
+                    || self.has_deleted_files
+                    || results.iter().any(|(_, _, change)| change.add_to_change_set),
+            ));
+        }
 
         // Hash the actual virtual slots, not the deduplicated reference sets: an export alias can change edge
         // multiplicities without changing any source. The same lazily initialized table serves diagnostic reporting.

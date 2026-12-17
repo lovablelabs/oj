@@ -7308,6 +7308,7 @@ name = "oj_typecheck"
 version = "0.5.19"
 dependencies = [
  "oj_tsrs_api",
+ "oj_tsrs_core",
  "oj_tsrs_execute",
  "oj_tsrs_lint",
  "oj_tsrs_vfs",

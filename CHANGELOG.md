@@ -5,6 +5,12 @@ All notable changes to oj are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `OJ_TYPECHECK_STATS` sets the destination for an atomic `oj typecheck` JSON record with schema version, oj version, peak RSS in KiB where available, effective lazy-members mode, build-error replay flag, and build status.
+
 ## [0.5.19] - 2026-12-17
 
 ### Added

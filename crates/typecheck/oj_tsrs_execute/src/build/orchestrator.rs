@@ -23,6 +23,7 @@ use tsrs_tsoptions::ParsedBuildCommandLine;
 use super::buildtask::{BuildTask, TaskResult};
 use super::host::HostImpl;
 use super::parsecache::ParseCache;
+use super::uptodatestatus::{BuildStatus, UpToDateStatusType};
 use crate::tsc::{
     self, CommandLineResult, CommandLineTesting, DiagnosticReporter, DiagnosticsReporter,
     ExitStatus, Statistics, System, Writer, create_builder_status_reporter,
@@ -139,6 +140,37 @@ pub struct Orchestrator {
 }
 
 impl Orchestrator {
+    pub(crate) fn record_build_status(
+        summary: &Mutex<Option<BuildStatus>>,
+        status: UpToDateStatusType,
+        inputs_changed: Option<bool>,
+    ) {
+        use UpToDateStatusType as S;
+        let status = match status {
+            S::UpToDate
+            | S::UpToDateWithUpstreamTypes
+            | S::UpToDateWithInputFileText
+            | S::Solution => BuildStatus::UpToDate,
+            S::ConfigFileNotFound | S::BuildErrors => BuildStatus::Unknown,
+            S::OutOfDateBuildInfoWithErrors => match inputs_changed {
+                Some(false) => BuildStatus::StoredErrorsOnly,
+                Some(true) => BuildStatus::InputChanged,
+                None => BuildStatus::Unknown,
+            },
+            S::InputFileMissing
+            | S::OutputMissing
+            | S::InputFileNewer
+            | S::OutOfDateBuildInfoWithPendingEmit
+            | S::OutOfDateOptions
+            | S::OutOfDateRoots
+            | S::TsVersionOutputOfDate
+            | S::ForceBuild
+            | S::UpstreamErrors => BuildStatus::InputChanged,
+        };
+        let mut summary = summary.lock().unwrap();
+        *summary = Some(summary.map_or(status, |previous| previous.max(status)));
+    }
+
     pub(crate) fn host(&self) -> &'static HostImpl {
         self.host.get().unwrap()
     }
