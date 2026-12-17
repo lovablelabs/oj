@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `fru serve`: a request line that is not valid UTF-8 gets a `malformed request line` error reply; the daemon used to exit.
 - StyleX dev: recording a module's rules and polling `/virtual:stylex.css` no longer contend on the stylesheet assembly lock, and concurrent tab refetches share one rebuild off the async runtime workers.
 - StyleX: assembling the stylesheet no longer scales with rules × `defineConsts` constants, and a module that is added or removed is spliced into the dev sheet instead of rebuilding it. The sheet is byte for byte the same. On a 20,000-rule project with 300 constants, adding or removing a module goes from 41 ms to 1.0 ms, an edit from 1.6 ms to 1.0 ms, a full assembly from 29 ms to 12 ms, and an edit in an app whose sheet cannot be assembled incrementally from 67 ms to 14 ms.
+- StyleX: the walk that finds a rule's `--name:` keys for constant substitution looks a candidate up only when some constant's name has its length, so a long run of identifier bytes before a `:` no longer costs a hash of the rest of the run at each `--` in it.
 
 ### Fixed
 
