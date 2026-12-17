@@ -3841,9 +3841,12 @@ let devServer = null;
 let ojDevListenerBound = false;
 let ojDevListenerPort = null;
 let ojDevListenerAddress = null;
+// The mark for a request this host hands oj's listener itself, oj's own value.
+let ojPluginHostOriginToken = null;
 let ojConfigureServerDone = false;
-async function ojAnnounceDevListener(port, address) {
+async function ojAnnounceDevListener(port, address, token) {
   ojDevListenerBound = true;
+  if (typeof token === "string" && token) ojPluginHostOriginToken = token;
   if (Number.isFinite(port) && port > 0) ojDevListenerPort = port;
   if (typeof address === "string" && address) ojDevListenerAddress = address;
   const httpServer = devServer && devServer.httpServer;
@@ -6411,20 +6414,24 @@ async function setupConfigureServer() {
       }
       const upstream = req.headers["x-oj-forward-to"];
       if (typeof upstream === "string" && /^\d+$/.test(upstream)) return forwardUpstream(req, res, Number(upstream));
-      res.setHeader("x-oj-fallthrough", "1");
-      // A middleware (or a proxy `bypass` returning a string) rewrote req.url
-      // and fell through (nothing in the stack served it): report the url it
-      // left so the Rust side serves that one via its own routing instead of
-      // this 404. In the browser's form: Vite's baseMiddleware (below the
-      // user's middlewares) stripped the base for the ones after it, and the
-      // Rust side strips it again itself.
-      try {
-        res.setHeader("x-oj-rewritten-url", req.ojStrippedBase ? ojJoinBase(req.ojStrippedBase, req.url) : req.url);
-      } catch {}
-      res.statusCode = 404;
-      res.end();
+      fallThrough(req, res);
     };
     next();
+  }
+  // Nothing in the stack served the request oj handed over: the mark, and
+  // the url as the stack left it. A middleware (or a proxy `bypass`
+  // returning a string) may have rewritten req.url before passing it on:
+  // the Rust side serves that one via its own routing instead of this 404.
+  // In the browser's form: Vite's baseMiddleware (below the user's
+  // middlewares) stripped the base for the ones after it, and the Rust side
+  // strips it again itself.
+  function fallThrough(req, res) {
+    res.setHeader("x-oj-fallthrough", "1");
+    try {
+      res.setHeader("x-oj-rewritten-url", req.ojStrippedBase ? ojJoinBase(req.ojStrippedBase, req.url) : req.url);
+    } catch {}
+    res.statusCode = 404;
+    res.end();
   }
   // A request oj streams through the chain (a body it cannot replay): when no
   // middleware claims it, pipe it on to the SSR runner the header names, both
@@ -6449,6 +6456,54 @@ async function setupConfigureServer() {
       res.end(`oj: ssr runner unreachable: ${e.message}`);
     });
     req.pipe(up);
+  }
+  // The request on to oj's own listener, with the url as the stack left it
+  // (a base a middleware stripped put back, as the fall-through report does);
+  // oj's reply comes back as written, unless oj had nothing of its own for
+  // the url (its unclaimed mark): then the stack goes on, as Vite's does past
+  // its static and transform middlewares.
+  function forwardToOj(req, res, next) {
+    const port = ojDevListenerPort;
+    const wildcard =
+      ojDevListenerAddress === null ||
+      OJ_WILDCARD_HOSTS.has(ojDevListenerAddress) ||
+      ojDevListenerAddress === "0.0.0.0";
+    const host = wildcard ? "127.0.0.1" : ojDevListenerAddress;
+    const headers = { ...req.headers, "x-oj-plugin-host-origin": ojPluginHostOriginToken };
+    // The hop's own headers, and the connection's.
+    for (const name of ["x-oj-host", "connection", "keep-alive", "upgrade", "transfer-encoding", "content-length"]) {
+      delete headers[name];
+    }
+    headers.host = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+    // Origin-form: a bridge may hand the stack an absolute-form url.
+    let path = req.url;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path)) {
+      const slash = path.indexOf("/", path.indexOf("//") + 2);
+      path = slash === -1 ? "/" : path.slice(slash);
+    }
+    try {
+      if (req.ojStrippedBase) path = ojJoinBase(req.ojStrippedBase, path);
+    } catch {}
+    // The listener's own scheme: under `server.https` oj's port speaks TLS,
+    // with a certificate this hop need not know.
+    const serverCfg = (main.resolvedConfig ?? initial.config ?? {}).server ?? {};
+    const client = serverCfg.https ? https : http;
+    const options = { host, port, method: req.method, path, headers };
+    if (serverCfg.https) options.rejectUnauthorized = false;
+    const up = client.request(options, (r) => {
+      if (r.headers["x-oj-unclaimed"]) {
+        r.resume();
+        return next();
+      }
+      res.writeHead(r.statusCode, r.headers);
+      r.pipe(res);
+    });
+    up.on("error", (e) => {
+      // Nothing of oj's reached: the stack goes on, as it did before.
+      if (!res.headersSent) return next();
+      res.end(`oj: dev server unreachable: ${e.message}`);
+    });
+    up.end();
   }
   // @cloudflare/vite-plugin uses `server.middlewares` both as a callable
   // connect app (its workerd->node bridge) and via `.use()`, so provide both.
@@ -6681,12 +6736,37 @@ async function setupConfigureServer() {
   // where it does under Vite, after the base strip. Without them the
   // plugin's `splice(-1, 0, item)` put it before the strip, where a copied
   // file asked for under a non-root base was looked up with the base on.
-  // The requests themselves oj serves natively; these only pass. An app
-  // whose plugins registered nothing and return no post hook keeps an
-  // empty stack, so no middleware server starts for it.
+  // The requests oj handed over it serves natively, so for those these only
+  // pass. A request that began inside this host (a plugin calling
+  // `server.middlewares(req, res)` itself with a request of its own making,
+  // as @cloudflare/vite-plugin does with the worker's outbound fetch of its
+  // own origin) counts on what Vite serves here, `public/` and the modules:
+  // oj serves it, and when oj has nothing of its own for the url the stack
+  // goes on, as Vite's would. An app whose plugins registered nothing and
+  // return no post hook keeps an empty stack, so no middleware server
+  // starts for it.
   if (ownsServer && (stack.length > 0 || post.length > 0)) {
-    middlewares.use(function viteServePublicMiddleware(_req, _res, next) {
-      next();
+    middlewares.use(function viteServePublicMiddleware(req, res, next) {
+      if (req.ojFromRust) {
+        // oj holds the `public/` file this names: Vite serves it here,
+        // ahead of the post-hook middlewares below, so the walk ends with
+        // the fall-through mark and oj serves it. Only while the url still
+        // names that file: a middleware above may have rewritten it away,
+        // and Vite's public middleware passes a url that is no file of its
+        // own on to the post-hook middlewares.
+        if (req.ojPublicHit) {
+          const asked = req.ojStrippedBase ? ojJoinBase(req.ojStrippedBase, req.url) : req.url;
+          if (asked === req.originalUrl) return fallThrough(req, res);
+        }
+        return next();
+      }
+      // A bodyless GET alone: an upgrade, a body or another method is the
+      // stack's (oj answers a HEAD with no unclaimed mark).
+      const bodied = Number(req.headers["content-length"]) > 0 || req.headers["transfer-encoding"];
+      if (!ojDevListenerPort || !ojPluginHostOriginToken || req.method !== "GET" || req.headers.upgrade || bodied) {
+        return next();
+      }
+      forwardToOj(req, res, next);
     });
     middlewares.use(function viteTransformMiddleware(_req, _res, next) {
       next();
@@ -6796,12 +6876,39 @@ async function ensureConfigureServerMiddleware() {
 
   const srv = http.createServer((req, res) => {
     // The browser's Host travels as x-oj-host (hyper owns the loopback Host):
-    // middlewares read req.headers.host as they do under Vite.
+    // middlewares read req.headers.host as they do under Vite. The wire
+    // headers too: @cloudflare/vite-plugin builds the worker's request from
+    // `req.rawHeaders`, so its `request.url` names the browser's origin, not
+    // this loopback's, and the worker's fetch of its own origin reaches oj.
     if (typeof req.headers["x-oj-host"] === "string") {
       req.headers.host = req.headers["x-oj-host"].split(",")[0].trim() || req.headers.host;
       delete req.headers["x-oj-host"];
+      const raw = req.rawHeaders;
+      for (let i = 0; i + 1 < raw.length; i += 2) {
+        if (raw[i].toLowerCase() === "host") raw[i + 1] = req.headers.host;
+      }
     }
     restoreClientSocket(req);
+    // oj holds the `public/` file the url names (see viteServePublicMiddleware).
+    req.ojPublicHit = req.headers["x-oj-public-hit"] === "1";
+    delete req.headers["x-oj-public-hit"];
+    // The hop's own headers, off the wire form as off `req.headers`
+    // (`x-oj-forward-to` stays on `req.headers` for the fall-through).
+    // Node builds `headersDistinct` lazily over the parse-time count of
+    // `rawHeaders`, so it is built, and edited, before the array shortens.
+    try {
+      const distinct = req.headersDistinct;
+      if (distinct) {
+        for (const name of ["x-oj-host", "x-oj-remote-address", "x-oj-encrypted", "x-oj-public-hit"])
+          delete distinct[name];
+        if (req.headers.host) distinct.host = [req.headers.host];
+      }
+    } catch {}
+    for (let i = req.rawHeaders.length - 2; i >= 0; i -= 2) {
+      if (/^x-oj-(host|remote-address|encrypted|public-hit|forward-to)$/i.test(req.rawHeaders[i])) {
+        req.rawHeaders.splice(i, 2);
+      }
+    }
     if (req.method === "POST" && req.url === "/__oj_invalidate") {
       let body = "";
       req.on("data", (c) => (body += c));
@@ -6857,6 +6964,8 @@ async function ensureConfigureServerMiddleware() {
       });
       return;
     }
+    // oj handed this request over: a fall-through goes back to oj as a mark.
+    req.ojFromRust = true;
     middlewares(req, res);
   });
   // The Rust listener relays unclaimed browser upgrades here as real upgrade
@@ -8993,7 +9102,7 @@ async function run(hook, args, c) {
   if (hook === "serverListening") {
     // oj's dev listener is bound (args = [port, interface address]): fire the
     // stub httpServer's "listening" — Vite's listen()-time signal.
-    await ojAnnounceDevListener(Number(args[0]), args[1]);
+    await ojAnnounceDevListener(Number(args[0]), args[1], args[2]);
     return null;
   }
   if (hook === "rpcReply") {

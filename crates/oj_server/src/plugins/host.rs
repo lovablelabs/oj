@@ -186,6 +186,27 @@ pub(crate) static DEV_LISTENER: Mutex<Option<(u16, String)>> = Mutex::new(None);
 /// before the listener existed (the normal boot order).
 pub(crate) static LIVE_HOSTS: Mutex<Vec<std::sync::Weak<HostCore>>> = Mutex::new(Vec::new());
 
+/// The mark a plugin host puts on a request it hands oj's listener itself
+/// (`x-oj-plugin-host-origin`): a value of this process's own, announced to
+/// the host with the listener, so a client of the dev server cannot put it
+/// on a request of its own and skip the plugins' middlewares.
+pub fn plugin_host_origin_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        if getrandom::fill(&mut bytes).is_err() {
+            let seed = format!(
+                "{}:{:?}:{:p}",
+                std::process::id(),
+                std::time::SystemTime::now(),
+                &bytes
+            );
+            bytes.copy_from_slice(&blake3::hash(seed.as_bytes()).as_bytes()[..16]);
+        }
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
+
 /// Dev listener bound: remember for hosts yet to boot, tell every live one.
 /// The stub `httpServer` emits "listening" only on this signal (Vite parity: the socket really accepts).
 pub fn dev_listener_bound(port: u16, interface: &str) {
@@ -197,6 +218,15 @@ pub fn dev_listener_bound(port: u16, interface: &str) {
         }
         None => false,
     });
+}
+
+impl PluginHost {
+    /// [`dev_listener_bound`] for this host alone: a test serving one app's
+    /// router on a port of its own tells that app's host, and no other in the
+    /// process (the dev server's bind tells every host, there being one).
+    pub fn announce_dev_listener(&self, port: u16, interface: &str) {
+        self.core.announce_dev_listener(port, interface);
+    }
 }
 
 /// An engine started ahead of its host (see [`PluginHost::prewarm`]).
@@ -3324,7 +3354,7 @@ impl HostCore {
 
     /// Fire-and-forget `serverListening` delivery (see [`dev_listener_bound`]):
     /// a failure only means this host's plugins never see "listening".
-    fn announce_dev_listener(self: &std::sync::Arc<Self>, port: u16, interface: &str) {
+    pub(crate) fn announce_dev_listener(self: &std::sync::Arc<Self>, port: u16, interface: &str) {
         let host = std::sync::Arc::clone(self);
         let interface = interface.to_string();
         tokio::spawn(async move {
@@ -3332,7 +3362,7 @@ impl HostCore {
                 .call(
                     MAIN_CONTAINER,
                     "serverListening",
-                    &[&port.to_string(), &interface],
+                    &[&port.to_string(), &interface, plugin_host_origin_token()],
                 )
                 .await;
         });

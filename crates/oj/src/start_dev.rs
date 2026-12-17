@@ -5829,9 +5829,12 @@ fn path_and_query(req: &Request) -> String {
 }
 
 /// `public`: the `publicDir` file the url names, when there is one. It is
-/// served instead of the document unless the plugin middleware answers the
-/// url or rewrites it (Vite runs a plugin's configureServer middlewares
-/// before its public one), and it does not wait for the client output.
+/// served instead of the document unless a plugin's configureServer
+/// middleware answers the url or rewrites it (Vite runs those before its
+/// public one); a middleware a plugin registers from its post hook (the
+/// Cloudflare plugin's catch-all into the worker) comes after Vite's public
+/// one, so the host's stand-in for it ends the walk when oj says it holds
+/// the file. It does not wait for the client output.
 async fn forward_document(
     state: &Arc<StartState>,
     raw: String,
@@ -5839,6 +5842,21 @@ async fn forward_document(
     mut public: Option<PublicHit>,
 ) -> Response {
     let hot_has = hot_has_now(state);
+    // The plugin host asked, for a request that began inside it, at the
+    // place of Vite's public and transform middlewares: the public file is
+    // what Vite would serve there, and anything else goes back to the
+    // host's stack, past that place, with oj's unclaimed mark.
+    if oj_server::from_plugin_host(headers) {
+        if let Some(hit) = public {
+            return public_response(state, &hit, &Method::GET, headers).await;
+        }
+        let mut missing =
+            (StatusCode::NOT_FOUND, format!("oj: no such file: {raw}")).into_response();
+        missing
+            .headers_mut()
+            .insert("x-oj-unclaimed", header::HeaderValue::from_static("1"));
+        return missing;
+    }
     // A document loads the client output: never one from before a hot update.
     if public.is_none() {
         state.client_output_fresh().await;
@@ -5852,7 +5870,12 @@ async fn forward_document(
     let mut raw = raw;
     if let Some(port) = state.plugin_serve.mw_port() {
         let stamp = document_stamp(state, hot_has);
-        match oj_server::forward_get_to_plugin_mw(port, &raw, headers).await {
+        // The host's stand-in for Vite's public middleware ends the walk
+        // on the mark, so a post-hook middleware never sees a public file's
+        // url (a middleware above it may still rewrite the url away).
+        match oj_server::forward_get_to_plugin_mw_marked(port, &raw, headers, public.is_some())
+            .await
+        {
             oj_server::Forwarded::Answered(resp) => {
                 if public.is_some() {
                     state.client_output_fresh().await;
@@ -5957,6 +5980,17 @@ async fn read_body_capped(body: axum::body::Body, cap: usize) -> Result<Option<V
 }
 
 async fn forward_with_body(state: &Arc<StartState>, req: Request) -> Response {
+    // The plugin host asked, for a request that began inside it, at the
+    // place of Vite's public and transform middlewares: nothing of oj's own
+    // answers there, so the host's stack goes on, past that place, with
+    // oj's unclaimed mark, and is not entered a second time.
+    if oj_server::from_plugin_host(req.headers()) {
+        let mut missing = (StatusCode::NOT_FOUND, "oj: not found").into_response();
+        missing
+            .headers_mut()
+            .insert("x-oj-unclaimed", header::HeaderValue::from_static("1"));
+        return missing;
+    }
     // The middleware may pipe an unclaimed request on to the runner
     // (x-oj-forward-to), so start refreshing it — without blocking this
     // request, which the worker middleware typically serves itself.

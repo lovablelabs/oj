@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `server.hmrGateMaxHoldMs` in oj.config.json: how long the editor gate holds a change with no flush before it lets go, 240000 by default, which was the fixed value.
 
+### Fixed
+
+- A TanStack Start app under `@cloudflare/vite-plugin` serves a file under `public/` to the browser, and to the worker fetching its own origin, instead of handing the url to the worker: the plugin's catch-all is a middleware of its post hook, which Vite runs after its public one.
+- The worker's `request.url` names the browser's origin, as under Vite, not the loopback of oj's middleware server: the plugin builds the request from the wire headers, which the restored Host now reaches.
+- A request a plugin hands `server.middlewares` itself, with a request of its own making (the Cloudflare plugin's `ASSETS` binding, its workerd-to-node bridge), is served by oj where Vite's own middlewares would serve it, and goes on down the stack when oj has nothing of its own for it.
+
 ### Changed
 
 - `fru` / `oj stylex`: the compile cache is stored in a binary format (schema 3). An existing cache directory misses once and is rewritten.
