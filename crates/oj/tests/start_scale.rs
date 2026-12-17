@@ -571,8 +571,9 @@ fn edit_route(root: &Path) {
     std::fs::write(&file, source.replace(&route_marker(7), &edited_marker())).unwrap();
 }
 
-/// Edits a leaf route, then a component three hundred routes share, and
-/// waits for each to reach the render.
+/// Edits a leaf route, then the `Card` every component renders (so every
+/// route imports, through its components), and waits for each to reach the
+/// render.
 fn assert_edits(dev: &Server, root: &Path, m: &mut Measures) {
     edit_route(root);
     let ms = until_renders(dev, &route_path(7), WAIT, |body| {
@@ -581,13 +582,25 @@ fn assert_edits(dev: &Server, root: &Path, m: &mut Measures) {
     .unwrap_or_else(|| panic!("the route edit never rendered\n{}", dev.output()));
     m.take("edit to render (route)", ms, BUDGET_EDIT_MS);
 
-    let file = root.join("src/scale/components/C0.tsx");
+    let file = root.join("src/scale/ui.tsx");
     let source = std::fs::read_to_string(&file).unwrap();
-    std::fs::write(&file, source.replace("title=\"c0\"", "title=\"c0-edited\"")).unwrap();
-    // Route 0 imports C0.
-    let ms = until_renders(dev, &route_path(0), WAIT, |body| body.contains("c0-edited"))
-        .unwrap_or_else(|| panic!("the component edit never rendered\n{}", dev.output()));
-    m.take("edit to render (shared component)", ms, BUDGET_EDIT_MS);
+    std::fs::write(
+        &file,
+        source.replace(
+            r#"clsx("card", title)"#,
+            r#"clsx("card", "card-edited", title)"#,
+        ),
+    )
+    .unwrap();
+    let ms = until_renders(dev, &route_path(0), WAIT, |body| {
+        body.contains("card-edited")
+    })
+    .unwrap_or_else(|| panic!("the Card edit never rendered\n{}", dev.output()));
+    m.take(
+        "edit to render (module under every route)",
+        ms,
+        BUDGET_EDIT_MS,
+    );
 }
 
 /// The server process alone (workerd is a child of its own).
