@@ -261,3 +261,25 @@ pub(crate) fn memory_put(
 ) {
     state.memory.lock().unwrap().put(url, key, module);
 }
+
+/// Caches a module compiled against the dep map of `deps_generation`, unless
+/// a dep commit has since moved every optimized URL: the module names the old
+/// URLs, and the commit has already cleared the cache. Returns whether it was
+/// cached.
+pub(crate) fn memory_put_unless_moved(
+    state: &ServerState,
+    url: &str,
+    key: &oj_cache::ModuleKey,
+    module: &Arc<CachedModule>,
+    deps_generation: u64,
+) -> bool {
+    let mut memory = state.memory.lock().unwrap();
+    let current = state
+        .deps_generation
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == deps_generation;
+    if current {
+        memory.put(url, key, module);
+    }
+    current
+}
