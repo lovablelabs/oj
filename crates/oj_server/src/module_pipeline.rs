@@ -136,6 +136,10 @@ pub(crate) async fn ensure_module_as(
 
     let is_server = is_server_module(file) && !is_dep;
     let imports_stamp = imports_stamp_known(state, url);
+    // Read before the compile reads the dep map.
+    let deps_generation = state
+        .deps_generation
+        .load(std::sync::atomic::Ordering::SeqCst);
     // The source is hashed once: the re-key after the compile (below) derives
     // its key from the same hash.
     let source_hash = oj_cache::source_hash(source.as_bytes());
@@ -455,13 +459,14 @@ pub(crate) async fn ensure_module_as(
     } else {
         key
     };
-    store_module(state, url, &key, &module);
+    let cached = memory_put_unless_moved(state, url, &key, &module, deps_generation);
+    register_in_graph(state, url, &module);
     state
         .resolve_failed
         .lock()
         .unwrap()
         .remove(url.split('?').next().unwrap_or(url));
-    Ok((key, module))
+    Ok((if cached { key } else { [0; 32] }, module))
 }
 
 /// How a file's extension compiles: JSON and stylesheets as themselves,

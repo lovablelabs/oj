@@ -425,6 +425,9 @@ struct ServerState {
     ssr_aliases: Vec<(String, String)>,
     memory: Mutex<MemoryCache>,
     mtime_keys: Mutex<HashMap<String, (std::time::SystemTime, u64, oj_cache::ModuleKey)>>,
+    /// Counts the module-cache clears an optimizer commit triggers;
+    /// bumped under the `memory` lock ([`memory_put_unless_moved`]).
+    deps_generation: std::sync::atomic::AtomicU64,
     /// Files' content hashes and the baselines consumers compare them to.
     content: Arc<ContentIndex>,
     /// The Vite-protocol socket's keepalive interval in ms (0: none), from
@@ -2760,6 +2763,7 @@ impl DevServer {
             ssr_aliases: oj_config::resolve_alias(&config, "ssr"),
             memory: Mutex::new(MemoryCache::new(memory_cache_budget())),
             mtime_keys: Mutex::new(HashMap::new()),
+            deps_generation: std::sync::atomic::AtomicU64::new(0),
             content: Arc::default(),
             hmr_ping_ms: Arc::new(std::sync::atomic::AtomicU64::new(hmr::ping_millis(
                 hmr_ping(oj_env::get().knobs.hmr_ping_ms),
@@ -2968,7 +2972,15 @@ impl DevServer {
             state.optimized.set_on_commit(Box::new(move |newly| {
                 let Some(state) = weak.upgrade() else { return };
                 state.mtime_keys.lock().unwrap().clear();
-                state.memory.lock().unwrap().clear();
+                // The optimizer publishes the new map before this runs, so a
+                // compile that reads the bumped generation never reads an older map.
+                {
+                    let mut memory = state.memory.lock().unwrap();
+                    state
+                        .deps_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    memory.clear();
+                }
                 if newly.is_empty() {
                     println!("oj: optimized dependencies changed; reloading");
                 } else {
