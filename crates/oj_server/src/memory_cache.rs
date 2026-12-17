@@ -263,9 +263,8 @@ pub(crate) fn memory_put(
 }
 
 /// Caches a module compiled against the dep map of `deps_generation`, unless
-/// a dep commit has since moved every optimized URL: the module names the old
-/// URLs, and the commit has already cleared the cache. Returns whether it was
-/// cached.
+/// an optimizer commit has cleared the cache since: the module may name the
+/// optimized URLs from before that commit. Returns whether it was cached.
 pub(crate) fn memory_put_unless_moved(
     state: &ServerState,
     url: &str,

@@ -425,8 +425,8 @@ struct ServerState {
     ssr_aliases: Vec<(String, String)>,
     memory: Mutex<MemoryCache>,
     mtime_keys: Mutex<HashMap<String, (std::time::SystemTime, u64, oj_cache::ModuleKey)>>,
-    /// Counts the dep commits that moved every optimized URL; bumped under the
-    /// `memory` lock ([`memory_put_unless_moved`]).
+    /// Counts the module-cache clears an optimizer commit triggers;
+    /// bumped under the `memory` lock ([`memory_put_unless_moved`]).
     deps_generation: std::sync::atomic::AtomicU64,
     /// Files' content hashes and the baselines consumers compare them to.
     content: Arc<ContentIndex>,
