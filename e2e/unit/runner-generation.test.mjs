@@ -41,7 +41,11 @@ async function patchedRunner() {
   if (runnerModule) return runnerModule;
   const { patch, phases } = patcher();
   const out = patch(readFileSync(RUNNER, "utf8"));
-  assert.deepEqual(phases, ["runner revalidation: off until a hot update"], "every patch applied");
+  assert.deepEqual(
+    phases,
+    ["runner revalidation: off until a hot update", "runner static imports: prefetched"],
+    "every patch applied",
+  );
   const file = join(mkdtempSync(join(tmpdir(), "oj-runner-generation-")), "module-runner.mjs");
   writeFileSync(file, out);
   runnerModule = await import(pathToFileURL(file).href);
@@ -138,6 +142,38 @@ test("a module the server confirms as held is stamped, and not asked about again
   assert.equal((await runner.import("/a.js")).value, "v1", "asked once after the payload, confirmed held");
   assert.equal((await runner.import("/a.js")).value, "v1");
   assert.deepEqual(server.fetches, ["/a.js", "/a.js"], "the confirmation stamped the module");
+  await runner.close();
+});
+
+test("a fetched module's static imports are fetched before it runs", { skip }, async () => {
+  const { runner, server } = await makeRunner();
+  // /a.js as the rewrite leaves it: two imports, awaited in order.
+  server.code.set(
+    "/a.js",
+    'const __vite_ssr_import_0__ = await __vite_ssr_import__("/b.js", { importedNames: ["value"] });\n' +
+      'const __vite_ssr_import_1__ = await __vite_ssr_import__("/c.js", { importedNames: ["value"] });\n' +
+      "__vite_ssr_exports__.value = __vite_ssr_import_0__.value + __vite_ssr_import_1__.value;",
+  );
+  server.code.set("/b.js", value("b"));
+  server.code.set("/c.js", value("c"));
+  server.delay.set("/b.js", null);
+  const first = runner.import("/a.js");
+  first.catch(() => {});
+  for (let i = 0; typeof server.delay.get("/b.js") !== "function"; i++) {
+    assert.ok(i < 1000, "the fetch of /b.js went out");
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  // /b.js is held back; Vite's runner would not ask for /c.js until /b.js
+  // had run. The patched one asked for both as soon as /a.js arrived.
+  for (let i = 0; !server.fetches.includes("/c.js"); i++) {
+    assert.ok(i < 1000, "/c.js fetched while /b.js is still out");
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  assert.deepEqual(server.fetches, ["/a.js", "/b.js", "/c.js"]);
+  server.delay.get("/b.js")();
+  server.delay.delete("/b.js");
+  assert.equal((await first).value, "bc");
+  assert.deepEqual(server.fetches, ["/a.js", "/b.js", "/c.js"], "the evaluation's own imports joined the prefetches");
   await runner.close();
 });
 

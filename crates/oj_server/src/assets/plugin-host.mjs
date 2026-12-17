@@ -4044,6 +4044,7 @@ async function buildEnvironments(server) {
       environments[name] = ei;
       if (serverEnvironments.has(name)) signalInvalidations(ei);
       if (nativeRunnerEnvironments.has(name)) installNativeRunnerTransform(ei);
+      if (serverEnvironments.has(name)) installWarmupScheduler(ei);
       try {
         if (ei && typeof ei.init === "function") {
           await ei.init({ watcher: server.watcher });
@@ -4092,6 +4093,28 @@ const RUNNER_PATCHES = [
     "fetchedModule.url = moduleUrl, fetchedModule.id = moduleId, module.meta = fetchedModule, module;",
     "fetchedModule.url = moduleUrl, fetchedModule.id = moduleId, module.__ojGeneration = __ojGeneration, module.meta = fetchedModule, module;",
   ],
+  // The runner evaluates a module's imports one at a time, each an awaited
+  // fetchModule round trip (`await __vite_ssr_import__(...)` in source
+  // order), so a graph of thousands of modules is thousands of serial round
+  // trips, with the dev server idle between them. Once a module's code is in
+  // hand, this starts the fetch of every static import it names before the
+  // module runs (cachedModule: the fetch alone, no evaluation; the runner
+  // dedups a fetch in flight and, patched above, skips one for a module it
+  // holds), so the round trips overlap each other and the evaluation. The
+  // specifiers are read off the transformed code, where the import rewrite
+  // left them as string literals; a literal that is not an import (a string
+  // that happens to hold the call) costs one failed fetch, swallowed.
+  [
+    "\t\tlet { code, file } = fetchResult;\n",
+    "\t\tlet { code, file } = fetchResult;\n" +
+      '\t\tif (typeof code === "string") {\n' +
+      '\t\t\tconst __ojImporter = ("file" in fetchResult && fetchResult.file) || moduleId;\n' +
+      '\t\t\tfor (const __ojM of code.matchAll(/__vite_ssr_import__\\(\\s*"((?:[^"\\\\]|\\\\.)*)"/g)) {\n' +
+      "\t\t\t\tconst __ojDep = __ojM[1];\n" +
+      '\t\t\t\tif (__ojDep[0] === "/" || __ojDep[0] === ".") this.cachedModule(__ojDep, __ojImporter).catch(() => {});\n' +
+      "\t\t\t}\n" +
+      "\t\t}\n",
+  ],
   [
     "\treturn createHMRHandler(async (payload) => {",
     "\treturn createHMRHandler(async (payload) => {\n" +
@@ -4110,6 +4133,7 @@ function patchModuleRunner(bytes) {
     out = out.slice(0, at) + to + out.slice(at + from.length);
   }
   hostPhase("runner revalidation: off until a hot update");
+  hostPhase("runner static imports: prefetched");
   return out;
 }
 globalThis.__ojRunnerModule = patchModuleRunner;
@@ -4226,6 +4250,53 @@ function installNativeRunnerTransform(env) {
     };
   }
   hostPhase(`runner transform: native rewrite (${env.name})`);
+}
+
+// Vite's import-analysis warms every static import of each module it
+// transforms (dev.preTransformRequests, which buildEnvironments turns on for
+// the server environments): each warmup is a whole transformRequest, started
+// at once, so on a large graph the first render has thousands of transforms
+// interleaving on this one thread, and none of them finishes early: the
+// runner's own fetchModule requests, each several turns of the event loop,
+// crawl until the flood drains. On an app with ~5,000 server modules the
+// host transformed the whole graph for 4.6 s while the runner sat idle, then
+// the runner evaluated it while the host sat idle. A short queue keeps the
+// warmups coming, deduplicated by url, and lets the runner's requests through
+// between them: a request of the runner's own (fetchModule -> transformRequest)
+// never queues, and one for a module whose warmup is in flight joins it, as
+// Vite's transformRequest dedups by url. Two at a time measured best on that
+// app (one, four and sixteen within 0.3 s of it; unbounded 0.5 s slower; a
+// pause of the warmups while the runner has a request out, slower still).
+const WARMUP_CONCURRENCY = 2;
+function installWarmupScheduler(env) {
+  if (!env || typeof env.warmupRequest !== "function") return;
+  const warmup = env.warmupRequest.bind(env);
+  const queue = [];
+  const queued = new Set();
+  let running = 0;
+  const pump = () => {
+    while (running < WARMUP_CONCURRENCY && queue.length) {
+      const { url, resolve } = queue.shift();
+      running++;
+      warmup(url)
+        .catch(() => {})
+        .then(() => {
+          queued.delete(url);
+          running--;
+          resolve();
+          pump();
+        });
+    }
+  };
+  env.warmupRequest = (url) => {
+    if (queued.has(url)) return Promise.resolve();
+    queued.add(url);
+    return new Promise((resolve) => {
+      queue.push({ url, resolve });
+      pump();
+    });
+  };
+  hostPhase(`warmups: ${WARMUP_CONCURRENCY} at a time (${env.name})`);
 }
 
 // The deps a server environment's optimizer is handed while the server sets

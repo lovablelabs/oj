@@ -140,10 +140,12 @@ test("a source edit sends a targeted update to the accept boundary; dead ends st
         const mkEnv = (name, graphed) => {
           const sends = [];
           const invalidated = [];
+          const warm = { calls: [], inflight: 0, max: 0 };
           return {
             name,
             __sends: sends,
             __invalidated: invalidated,
+            __warm: warm,
             __nodes: { entry, route, dead },
             __hotUpdateFiles: [],
             moduleGraph: {
@@ -155,6 +157,14 @@ test("a source edit sends a targeted update to the accept boundary; dead ends st
             // The host's own \`oj:invalidated\` (one per tick that invalidated a
             // module of the environment, for the runner's generation) is kept
             // apart from the update payloads these tests count.
+            // A warmup that takes a moment, as a transform does: the host's
+            // queue must hold the rest back.
+            warmupRequest(url) {
+              warm.calls.push(url);
+              warm.inflight++;
+              warm.max = Math.max(warm.max, warm.inflight);
+              return new Promise((r) => setTimeout(() => { warm.inflight--; r(); }, 5));
+            },
             hot: { send: (p) => (p.type === "custom" && p.event === "oj:invalidated" ? invalidated : sends).push(p), on() {}, handleInvoke() {} },
             init() {},
           };
@@ -193,6 +203,13 @@ test("a source edit sends a targeted update to the accept boundary; dead ends st
        name: "vite-plugin-cloudflare:dev",
        config: () => ({ environments: { worker: { dev: { createEnvironment: () => ({}) } } } }),
        configureServer(server) {
+         server.middlewares.use("/__warmup", (req, res) => {
+           const w = server.environments.worker;
+           Promise.all(["/a", "/b", "/a", "/c", "/d", "/e"].map((u) => w.warmupRequest(u))).then(() => {
+             res.setHeader("content-type", "application/json");
+             res.end(JSON.stringify(w.__warm));
+           });
+         });
          server.middlewares.use("/__probe", (req, res) => {
            const w = server.environments.worker;
            res.setHeader("content-type", "application/json");
@@ -286,6 +303,13 @@ test("a source edit sends a targeted update to the accept boundary; dead ends st
     // for the client.
     assert.equal(seen.preTransform.worker, true, "server env gets dev.preTransformRequests");
     assert.equal(seen.preTransform.client, null, "client env is not touched");
+
+    // The server environment's warmups run through the host's queue: two at a
+    // time, a url once however often it is asked, every one of them run.
+    const warm = await (await fetch(`http://127.0.0.1:${port}/__warmup`)).json();
+    assert.deepEqual(warm.calls, ["/a", "/b", "/c", "/d", "/e"], "each url warmed once, in order");
+    assert.equal(warm.max, 2, "two warmups in flight at most");
+    assert.equal(warm.inflight, 0);
   } finally {
     host.close();
     fx.cleanup();
