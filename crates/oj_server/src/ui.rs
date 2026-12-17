@@ -107,8 +107,8 @@ pub fn boot_progress_frame(
 /// The editor's `lovable:update-progress` narration as state: the newest
 /// batch's latest frame. A socket hears it as it connects and after a lag,
 /// so the editor's view converges on the server's whatever frames it missed;
-/// told the edges alone, a client that missed a done frame kept its
-/// "Applying changes" pill up until a reload.
+/// told the edges alone, a client whose socket skipped a done frame kept its
+/// "Applying changes" pill up until that socket reconnected.
 #[derive(Default)]
 pub struct UpdateProgress {
     latest: std::sync::Mutex<Option<(u64, String)>>,

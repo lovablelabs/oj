@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The editor's "Applying changes…" pill no longer stays up until a reload when its socket missed a batch's done frame. The `lovable:update-progress` narration is kept as state, the newest batch's latest frame: a socket hears it as it connects, and again after its receiver lagged behind the `/__ws` broadcast and skipped frames, where the edges alone gave a client that missed the done frame no way to learn the batch had ended. The worker's done for a run that a later edit superseded does not displace that edit's open frame.
+- The editor's "Applying changes…" pill no longer stays up when its `/__ws` socket skipped a batch's done frame. The `lovable:update-progress` narration is kept as state, the newest batch's latest frame. A socket whose receiver lagged behind the broadcast hears the state once the frames it kept are through, where the edges alone gave a client that missed the done frame no way to learn the batch had ended; a socket that connects mid-batch hears it too, and shows the pill for a batch it did not see open. The worker's done for a run that a later edit superseded does not displace that edit's open frame.
 
 ## [0.5.18] - 2026-12-16
 
