@@ -230,9 +230,103 @@ pub(crate) fn note_routes_split_in_host(root: &Path, config: &oj_config::OjConfi
     }
 }
 
+/// oj's route code splitter for the environments the plugin host creates
+/// from the app's Vite (`oj_server::plugins::RouteSplitter`, plugin-host.mjs
+/// `runnerRouteSplit`): the compiles the Start host runs on its own route
+/// modules (`start_host.rs`), over the same generated tree and configured
+/// groupings, for the modules a worker environment's module runner loads
+/// through the host.
+pub(crate) struct RunnerRouteSplitter {
+    route_files: RouteFiles,
+    groupings: Option<Groupings>,
+}
+
+impl RunnerRouteSplitter {
+    pub(crate) fn new(route_files: RouteFiles, groupings: Option<Groupings>) -> Self {
+        Self {
+            route_files,
+            groupings,
+        }
+    }
+}
+
+impl oj_server::plugins::RouteSplitter for RunnerRouteSplitter {
+    fn split(&self, id: &str, code: &str, client: bool) -> Result<Option<String>, String> {
+        use oj_compiler::route_split::{split_module, Module, Side};
+        let (file, query) = match id.split_once('?') {
+            Some((file, query)) => (file, Some(query)),
+            None => (id, None),
+        };
+        // The tree is read only for a module that can be a route (one
+        // naming a route factory): the split needs both.
+        let is_route = query.is_none()
+            && oj_compiler::route_options::names_a_route_factory(code)
+            && self.route_files.contains(Path::new(file));
+        let module = Module {
+            side: if client { Side::Client } else { Side::Server },
+            dev: true,
+            is_route,
+            groupings: self.groupings.as_ref(),
+        };
+        split_module(code, id, module).map_err(|e| format!("{id}: {e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The runner splitter answers as the Start host's compile does: a route
+    // the tree imports has its component moved out for the server, a split
+    // id compiles into the component's module, and a module the tree does
+    // not import is left alone.
+    #[test]
+    fn the_runner_splitter_splits_the_routes_the_tree_imports() {
+        use oj_server::plugins::RouteSplitter;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("routes")).unwrap();
+        let tree = src.join("routeTree.gen.ts");
+        std::fs::write(
+            &tree,
+            "import { Route as rootRouteImport } from './routes/__root'\nimport { Route as IndexRouteImport } from './routes/index'\n",
+        )
+        .unwrap();
+        let route = src.join("routes/index.tsx");
+        let code = concat!(
+            "import { createFileRoute } from \"@tanstack/react-router\";\n",
+            "export const Route = createFileRoute(\"/\")({\n",
+            "  component: Home,\n",
+            "});\n",
+            "function Home() {\n",
+            "  return <p>home</p>;\n",
+            "}\n",
+        );
+        let splitter = RunnerRouteSplitter::new(RouteFiles::new(tree), None);
+        let id = route.to_string_lossy().into_owned();
+        let server = splitter.split(&id, code, false).unwrap().unwrap();
+        assert!(
+            server.contains("lazyRouteComponent($$splitComponentImporter, 'component')"),
+            "{server}"
+        );
+        assert!(
+            server.contains(&format!("import('{id}?tsr-split=component')")),
+            "{server}"
+        );
+        assert!(!server.contains("function Home"), "{server}");
+        let split = splitter
+            .split(&format!("{id}?tsr-split=component"), code, false)
+            .unwrap()
+            .unwrap();
+        assert!(split.contains("function Home"), "{split}");
+        assert!(split.contains("export { Home as component }"), "{split}");
+        // A client environment's compile adds the refresh pieces.
+        let client = splitter.split(&id, code, true).unwrap().unwrap();
+        assert!(client.contains("import.meta.hot"), "{client}");
+        // Not a route the tree imports: nothing to split.
+        let other = src.join("routes/other.tsx").to_string_lossy().into_owned();
+        assert_eq!(splitter.split(&other, code, false).unwrap(), None);
+    }
 
     // `codeSplittingOptions.defaultBehavior`, recorded with the generator's
     // options, is the splitter's groupings; a config without one, or one

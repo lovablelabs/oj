@@ -149,6 +149,28 @@ pub fn handler_id(rel: &str, handler: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Whose ids a rewrite registers and calls the module's server functions
+/// under: the two sides of a call must agree on them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FnIds {
+    /// [`handler_id`]: a build's, and the ids oj's own dev server resolves.
+    Build,
+    /// [`vite_dev_handler_id`]: the ids Start's own plugins give the same
+    /// functions in Vite dev, for a module whose calls Start's dev resolver
+    /// answers (a server environment the app's Vite runs).
+    ViteDev,
+}
+
+impl FnIds {
+    /// The id of the function whose handler sibling is `handler`.
+    pub fn of(self, rel: &str, handler: &str) -> String {
+        match self {
+            FnIds::Build => handler_id(rel, handler),
+            FnIds::ViteDev => vite_dev_handler_id(rel, handler),
+        }
+    }
+}
+
 /// The compiler's `incrementFunctionNameVersion`: a `_<n>` suffix counts up,
 /// any other name takes `_1`.
 fn increment_name_version(name: &str) -> String {
@@ -170,9 +192,18 @@ fn increment_name_version(name: &str) -> String {
 /// file by file, outside oj's bundles, is compiled by Start's plugin and calls
 /// under this id.
 pub fn vite_dev_server_fn_id(rel: &str, name: &str) -> String {
+    vite_dev_handler_id(rel, &format!("{name}_createServerFn_handler"))
+}
+
+/// [`vite_dev_server_fn_id`] for a function whose handler sibling is
+/// `handler` ([`ServerFn::handler`]): the `export` of the id is the
+/// sibling's name, the `file` the provider module's dev specifier, which
+/// Start's `createViteDevServerFnModuleSpecifierEncoder` writes
+/// root-relative.
+pub fn vite_dev_handler_id(rel: &str, handler: &str) -> String {
     use base64::Engine;
     let file = serde_json::Value::String(format!("/{rel}?tss-serverfn-split"));
-    let export = serde_json::Value::String(format!("{name}_createServerFn_handler"));
+    let export = serde_json::Value::String(handler.to_string());
     base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(format!("{{\"file\":{file},\"export\":{export}}}").as_bytes())
 }
@@ -1248,6 +1279,9 @@ pub fn rewrite_server(code: &str, rel: &str, modules: &dyn Modules) -> Option<St
 /// A client rewrite that could not be applied: a server function whose
 /// handler call has no argument to replace would ship its handler to the
 /// browser, so this is fatal.
+/// The compiler's `providerHmrAcceptTemplate`, as Babel prints it.
+const PROVIDER_HOT_ACCEPT: &str = "if (import.meta.hot) {\n  import.meta.hot.accept(() => {});\n}\nif (import.meta.webpackHot) {\n  import.meta.webpackHot.accept(() => {});\n}\n";
+
 /// Start's provider module (`<file>?tss-serverfn-split`, what the resolver
 /// imports): [`rewrite_server`]'s handler siblings, with the module's own
 /// exports made local as the compiler's safeRemoveExports makes them (an
@@ -1262,6 +1296,20 @@ pub fn rewrite_server_provider(
     code: &str,
     rel: &str,
     modules: &dyn Modules,
+) -> Result<Option<String>, ClientRewriteError> {
+    rewrite_server_provider_with(code, rel, modules, FnIds::Build, false)
+}
+
+/// [`rewrite_server_provider`] under `ids`, and for `dev` with the hot
+/// accept the compiler appends in dev mode (`providerHmrAcceptTemplate`):
+/// a provider module accepts its own update, so an edit to a server
+/// function's module reloads nothing above it.
+pub fn rewrite_server_provider_with(
+    code: &str,
+    rel: &str,
+    modules: &dyn Modules,
+    ids: FnIds,
+    dev: bool,
 ) -> Result<Option<String>, ClientRewriteError> {
     use oxc_ast::ast::{Declaration, ExportDefaultDeclarationKind};
     let allocator = Allocator::default();
@@ -1285,7 +1333,7 @@ pub fn rewrite_server_provider(
         ..
     } in &fns
     {
-        let id = handler_id(rel, handler);
+        let id = ids.of(rel, handler);
         let meta = format!("{{ id: {id:?}, name: {name:?}, filename: {rel:?} }}");
         let handler = handler.clone();
         edits.push((
@@ -1366,7 +1414,11 @@ pub fn rewrite_server_provider(
     edits.push((
         code.len(),
         code.len(),
-        format!("\nexport {{ {} }};\n", handlers.join(", ")),
+        format!(
+            "\nexport {{ {} }};\n{}",
+            handlers.join(", "),
+            if dev { PROVIDER_HOT_ACCEPT } else { "" }
+        ),
     ));
     // Front to back; at one position, an insertion before a deletion, so the
     // sibling lands before the declaration the `export` left.
@@ -1436,7 +1488,7 @@ pub fn rewrite_client(
     rel: &str,
     modules: &dyn Modules,
 ) -> Result<Option<String>, ClientRewriteError> {
-    rewrite_callers(code, rel, modules, Caller::Client)
+    rewrite_callers(code, rel, modules, Caller::Client, FnIds::Build)
 }
 
 /// Start's build-time server module that is not the provider (its compiler's
@@ -1453,7 +1505,17 @@ pub fn rewrite_ssr_caller(
     rel: &str,
     modules: &dyn Modules,
 ) -> Result<Option<String>, ClientRewriteError> {
-    rewrite_callers(code, rel, modules, Caller::Ssr)
+    rewrite_ssr_caller_with(code, rel, modules, FnIds::Build)
+}
+
+/// [`rewrite_ssr_caller`] under `ids`.
+pub fn rewrite_ssr_caller_with(
+    code: &str,
+    rel: &str,
+    modules: &dyn Modules,
+    ids: FnIds,
+) -> Result<Option<String>, ClientRewriteError> {
+    rewrite_callers(code, rel, modules, Caller::Ssr, ids)
 }
 
 #[derive(Clone, Copy)]
@@ -1484,6 +1546,14 @@ impl Caller {
             Caller::Ssr => "@tanstack/react-start/ssr-rpc",
         }
     }
+
+    /// The side a parse failure's message names.
+    fn side(self) -> &'static str {
+        match self {
+            Caller::Client => "the client",
+            Caller::Ssr => "the server's callers",
+        }
+    }
 }
 
 fn rewrite_callers(
@@ -1491,6 +1561,7 @@ fn rewrite_callers(
     rel: &str,
     modules: &dyn Modules,
     caller: Caller,
+    ids: FnIds,
 ) -> Result<Option<String>, ClientRewriteError> {
     if !may_declare(code) {
         return Ok(None);
@@ -1502,7 +1573,8 @@ fn rewrite_callers(
             return Ok(None);
         }
         return Err(ClientRewriteError(format!(
-            "oj: could not parse {rel} to rewrite its server functions for the client"
+            "oj: could not parse {rel} to rewrite its server functions for {}",
+            caller.side()
         )));
     }
     let fns = find_in(&parsed.program, code, rel, modules, caller.env())?;
@@ -1522,7 +1594,7 @@ fn rewrite_callers(
         edits.push((
             arg_start,
             arg_end,
-            format!("{}({:?})", caller.stub(), handler_id(rel, &f.handler)),
+            format!("{}({:?})", caller.stub(), ids.of(rel, &f.handler)),
         ));
         if matches!(caller, Caller::Client) {
             for &(start, end) in &f.stripped_links {

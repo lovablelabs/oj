@@ -82,10 +82,6 @@ pub struct PluginHost {
 /// A plugin host's engine and its lifecycle (boot, pushes, revive), shared by
 /// every container on it.
 pub(crate) struct HostCore {
-    /// Start's import protection, where oj checks imports itself: the host
-    /// was told to leave Start's own plugins out (`ojNativeImportProtection`).
-    import_protection:
-        std::sync::OnceLock<std::sync::Arc<crate::import_protection::ImportProtection>>,
     /// Engine hosting plugin-host.mjs; an Option so `declare_gone`/`shutdown` can
     /// take + abandon it. A thread wedged in NATIVE code leaks with its isolate.
     engine: Mutex<Option<std::sync::Arc<oj_js::JsEngine>>>,
@@ -209,6 +205,9 @@ pub struct HostPrewarm {
     post_rx: tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
     import_meta_env: Arc<std::sync::OnceLock<Arc<oj_compiler::ImportMetaEnv>>>,
     resolvers: ResolverSlot,
+    route_splitter: RouteSplitSlot,
+    import_protection: ImportProtectionSlot,
+    start_compile: StartCompileSlot,
     bundles: BundleGraphs,
     registry: Option<oj_js::EngineRegistry>,
     boot_preseed: BootPreseed,
@@ -316,6 +315,45 @@ pub(crate) struct EnvResolverSlot {
 
 pub(crate) type ResolverSlot = Arc<EnvResolverSlot>;
 
+/// Start's route code splitter for the environments the host creates from
+/// the app's Vite (plugin-host.mjs `runnerRouteSplit`): the three
+/// `tanstack-router:code-splitter:*` plugins' transforms, answered by oj's
+/// own splitter (`oj_compiler::route_split`) over the route tree the dev
+/// server knows, in place of the package's Babel compiles. The dev server
+/// sets it once it has the tree ([`PluginHost::set_route_splitter`]); unset,
+/// the host runs the package's plugins.
+pub trait RouteSplitter: Send + Sync {
+    /// The plugins' transforms over one module: Some(code) when they
+    /// change it, None when the module is not theirs (no route, no split or
+    /// shared query). `client` names a client-consumer environment, whose
+    /// compile adds the refresh pieces and deletes the server-only options.
+    fn split(&self, id: &str, code: &str, client: bool) -> Result<Option<String>, String>;
+}
+
+pub(crate) type RouteSplitSlot = Arc<std::sync::OnceLock<Arc<dyn RouteSplitter>>>;
+
+/// Start's import protection the dev server does itself, as a host holds it.
+pub(crate) struct ImportCheck {
+    pub(crate) ip: Arc<crate::import_protection::ImportProtection>,
+    /// It checks the environments the host creates from the app's Vite
+    /// (plugin-host.mjs `runnerImportProtection`, the `importProtection`
+    /// ctx RPC), Start's plugins staying in the host's own lists. False
+    /// where the host was told to leave Start's plugins out everywhere
+    /// (`ojNativeImportProtection`): nothing in the host checks then.
+    pub(crate) runner_environments: bool,
+}
+
+/// The dev server's import check, set once after spawn and shared by every
+/// engine generation.
+pub(crate) type ImportProtectionSlot = Arc<std::sync::OnceLock<ImportCheck>>;
+
+/// Whether the server environments the host creates from the app's Vite
+/// compile Start's functions through the dev server's own passes
+/// (plugin-host.mjs `runnerStartCompile`, [`super::start_compile`]); set
+/// ahead of the init that builds them, for a Start boot whose documents a
+/// worker runtime renders.
+pub(crate) type StartCompileSlot = Arc<std::sync::OnceLock<()>>;
+
 impl EnvResolverSlot {
     /// The resolver for environment `name` (consumer `server` or not), or None
     /// before the dev server sets the base.
@@ -410,6 +448,9 @@ fn new_host_engine(
     registry: Option<oj_js::EngineRegistry>,
     import_meta_env: Arc<std::sync::OnceLock<Arc<oj_compiler::ImportMetaEnv>>>,
     resolvers: ResolverSlot,
+    route_splitter: RouteSplitSlot,
+    import_protection: ImportProtectionSlot,
+    start_compile: StartCompileSlot,
     bundles: BundleGraphs,
     post_tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
     runtime: Option<tokio::runtime::Handle>,
@@ -434,6 +475,9 @@ fn new_host_engine(
                         resolvers: &resolvers,
                         root: &root,
                         env: import_meta_env.get(),
+                        route_splitter: route_splitter.get(),
+                        import_protection: import_protection.get(),
+                        start_compile: start_compile.get().is_some(),
                     };
                     ctx_rpc(method, args, &ctx)
                 })
@@ -480,6 +524,13 @@ pub(crate) struct BootContext {
     import_meta_env: Arc<std::sync::OnceLock<Arc<oj_compiler::ImportMetaEnv>>>,
     /// The dev server's resolvers for `this.resolve`; set once after spawn.
     resolvers: ResolverSlot,
+    /// The dev server's route splitter for the runner environments' route
+    /// modules ([`RouteSplitter`]); set once after spawn, by a Start boot.
+    route_splitter: RouteSplitSlot,
+    /// Start's import protection where the dev server checks the imports
+    /// itself ([`ImportCheck`]); set once after spawn.
+    import_protection: ImportProtectionSlot,
+    start_compile: StartCompileSlot,
     /// The bundle each container's hooks run inside (see [`BundleGraph`]).
     bundles: BundleGraphs,
     /// The runtime the host was spawned on: a respawn's engine and tasks
@@ -703,6 +754,13 @@ pub(crate) struct CtxRpc<'a> {
     pub(crate) resolvers: &'a EnvResolverSlot,
     pub(crate) root: &'a Path,
     pub(crate) env: Option<&'a Arc<oj_compiler::ImportMetaEnv>>,
+    /// The dev server's route splitter, when a Start boot set one.
+    pub(crate) route_splitter: Option<&'a Arc<dyn RouteSplitter>>,
+    /// Start's import protection, when the dev server set one.
+    pub(crate) import_protection: Option<&'a ImportCheck>,
+    /// Whether the host's server environments compile Start's functions
+    /// through the dev server ([`super::start_compile`]).
+    pub(crate) start_compile: bool,
 }
 
 /// The host's reverse ctx-RPC (`this.resolve` fallbacks, `this.load` module
@@ -837,6 +895,46 @@ pub(crate) fn ctx_rpc(
         // pipeline compiled it), whatever the module's extension.
         "ssrRewrite" => oj_compiler::ssr::ssr_transform_checked(arg(0), Path::new("module.mjs"))
             .map(serde_json::Value::String),
+        // Start's route code splitter over a module of an environment the
+        // host created (plugin-host.mjs `runnerRouteSplit`): the module's
+        // id (with its query), its code and the environment's consumer.
+        // `{ code }` when the splitter changed the module, null when the
+        // module is not its, `{ unavailable: true }` when no splitter is
+        // set, which sends the host back to the package's own plugin.
+        "routeSplit" => {
+            match ctx.route_splitter {
+                None => Ok(serde_json::json!({ "unavailable": true })),
+                Some(splitter) => splitter
+                    .split(arg(0), arg(1), arg(2) == "client")
+                    .map(|out| match out {
+                        Some(code) => serde_json::json!({ "code": code }),
+                        None => serde_json::Value::Null,
+                    }),
+            }
+        }
+        // Start's import protection for an environment the host created
+        // (plugin-host.mjs `runnerImportProtection`): the operations of
+        // `import_protection::hosted`. `{ unavailable: true }` when the dev
+        // server set no check for those environments, which leaves Start's
+        // own plugins in.
+        "importProtection" => match ctx.import_protection {
+            Some(check) if check.runner_environments => {
+                crate::import_protection::hosted::rpc(&check.ip, args)
+            }
+            _ => Ok(serde_json::json!({ "unavailable": true })),
+        },
+        // Start's compiler over a server environment the host created, and
+        // the dev ids its resolver asks about (plugin-host.mjs
+        // `runnerStartCompile`): the operations of `start_compile`.
+        // `{ unavailable: true }` when the dev server set no compile for
+        // those environments, which leaves Start's own transform in.
+        "startCompile" => {
+            if ctx.start_compile {
+                super::start_compile::rpc(root, args)
+            } else {
+                Ok(serde_json::json!({ "unavailable": true }))
+            }
+        }
         // With options (a Start build's composed plugin, plugin-host.mjs
         // `installStylexHost`): the plugin for them, and the module's rules
         // for the store the host keeps. Without: the dev server's plugin,
@@ -1138,6 +1236,8 @@ impl PluginHost {
             &[],
             None,
             false,
+            None,
+            false,
         )
         .await
     }
@@ -1158,7 +1258,11 @@ impl PluginHost {
     /// swaps the package's instances in it for the stand-in's hookless shape
     /// (plugin-host.mjs `standInForStartPackage`, told by the payload's
     /// `ojStartPluginStandIn`): one resolve of the config per start, and
-    /// the same list on every boot.
+    /// the same list on every boot. With `runner_import_protection`, the
+    /// environments the host creates from the app's Vite (a worker
+    /// runtime's `ssr`) check their imports through it, over the
+    /// `importProtection` ctx RPC, in place of Start's plugins in their
+    /// lists ([`ImportCheck`]); it is set ahead of the init that builds them.
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_dev(
         root: &Path,
@@ -1169,6 +1273,8 @@ impl PluginHost {
         environments: &[(&str, bool)],
         boot_preseed: Option<tokio::sync::watch::Receiver<bool>>,
         start_plugin_stand_in: bool,
+        runner_import_protection: Option<Arc<crate::import_protection::ImportProtection>>,
+        runner_start_compile: bool,
     ) -> anyhow::Result<std::sync::Arc<PluginHost>> {
         let registry = prewarm
             .as_ref()
@@ -1184,6 +1290,8 @@ impl PluginHost {
             environments,
             boot_preseed,
             start_plugin_stand_in,
+            runner_import_protection,
+            runner_start_compile,
         )
         .await
     }
@@ -1210,6 +1318,9 @@ impl PluginHost {
         let bundles = BundleGraphs::default();
         let boot_preseed = BootPreseed::default();
         let resolvers = ResolverSlot::default();
+        let route_splitter = RouteSplitSlot::default();
+        let import_protection = ImportProtectionSlot::default();
+        let start_compile = StartCompileSlot::default();
         let stand_ins = oj_js::StandIns::default();
         let engine = new_host_engine(
             root,
@@ -1217,6 +1328,9 @@ impl PluginHost {
             registry.clone(),
             Arc::clone(&import_meta_env),
             Arc::clone(&resolvers),
+            Arc::clone(&route_splitter),
+            Arc::clone(&import_protection),
+            Arc::clone(&start_compile),
             Arc::clone(&bundles),
             post_tx,
             tokio::runtime::Handle::try_current().ok(),
@@ -1237,6 +1351,9 @@ impl PluginHost {
             post_rx,
             import_meta_env,
             resolvers,
+            route_splitter,
+            import_protection,
+            start_compile,
             bundles,
             registry,
             boot_preseed,
@@ -1261,6 +1378,8 @@ impl PluginHost {
             &[],
             None,
             false,
+            None,
+            false,
         )
         .await
     }
@@ -1276,6 +1395,8 @@ impl PluginHost {
         environments: &[(&str, bool)],
         boot_preseed: Option<tokio::sync::watch::Receiver<bool>>,
         start_plugin_stand_in: bool,
+        runner_import_protection: Option<Arc<crate::import_protection::ImportProtection>>,
+        runner_start_compile: bool,
     ) -> anyhow::Result<std::sync::Arc<PluginHost>> {
         // A prewarmed engine's switches are its own; the host sets them before
         // its first generation boots (the engine imported nothing but vite, or
@@ -1302,7 +1423,6 @@ impl PluginHost {
             "cacheRoot": oj_cache::cache_root(root),
         });
         let core = std::sync::Arc::new(HostCore {
-            import_protection: std::sync::OnceLock::new(),
             engine: Mutex::new(None),
             host_module: script.to_string_lossy().into_owned(),
             ws_out: std::sync::OnceLock::new(),
@@ -1335,6 +1455,18 @@ impl PluginHost {
                     .as_ref()
                     .map(|p| Arc::clone(&p.resolvers))
                     .unwrap_or_default(),
+                route_splitter: prewarm
+                    .as_ref()
+                    .map(|p| Arc::clone(&p.route_splitter))
+                    .unwrap_or_default(),
+                import_protection: prewarm
+                    .as_ref()
+                    .map(|p| Arc::clone(&p.import_protection))
+                    .unwrap_or_default(),
+                start_compile: prewarm
+                    .as_ref()
+                    .map(|p| Arc::clone(&p.start_compile))
+                    .unwrap_or_default(),
                 bundles: prewarm
                     .as_ref()
                     .map(|p| Arc::clone(&p.bundles))
@@ -1366,6 +1498,18 @@ impl PluginHost {
             None,
         ));
         let _ = core.main.set(std::sync::Arc::downgrade(&host));
+        // Set ahead of the engine's init, which builds the environments the
+        // host creates from the app's Vite and asks whether they check
+        // through the dev server (plugin-host.mjs `runnerImportCheck`).
+        if let Some(ip) = runner_import_protection {
+            let _ = core.boot.import_protection.set(ImportCheck {
+                ip,
+                runner_environments: true,
+            });
+        }
+        if runner_start_compile {
+            let _ = core.boot.start_compile.set(());
+        }
         let declared = environments
             .iter()
             .map(|(name, leave_out)| {
@@ -1845,8 +1989,23 @@ impl PluginHost {
     /// Hands changed files to Start's import protection, which forgets what
     /// it learned about them (see `importProtectionChanged` in the host).
     pub async fn import_protection_changed(&self, files: &[String]) -> Result<(), String> {
-        if self.import_protection().is_some() {
-            return Ok(());
+        match self.core.boot.import_protection.get() {
+            // The plugins were left out: nothing in the host learned of the files.
+            Some(check) if !check.runner_environments => return Ok(()),
+            // The environments the host created check through the dev
+            // server's own, which forgets the files on both sides; the
+            // plugins in the host's own lists are told as before.
+            Some(check) => {
+                for file in files {
+                    check
+                        .ip
+                        .changed(crate::import_protection::Side::Client, file);
+                    check
+                        .ip
+                        .changed(crate::import_protection::Side::Server, file);
+                }
+            }
+            None => {}
         }
         let json = serde_json::to_string(files).map_err(|e| e.to_string())?;
         self.call_unit("importProtectionChanged", &[&json]).await
@@ -2371,13 +2530,26 @@ impl PluginHost {
         Ok(worker)
     }
 
-    /// Start's import protection, when oj checks imports itself in place of
-    /// the plugins this host left out. Every container of the host shares
-    /// it, as Start's plugin shares its state across environments.
+    /// Start's import protection, when oj checks imports in place of the
+    /// plugins this host left out (`ojNativeImportProtection`): what the
+    /// client bundle and the server render check with. Every container of
+    /// the host shares it, as Start's plugin shares its state across
+    /// environments. None where the check is for the environments the host
+    /// creates from the app's Vite alone ([`ImportCheck`]): Start's plugins
+    /// stay in the host's own lists and check the client bundle themselves,
+    /// so a bundle that took this one too would check every import twice;
+    /// the `importProtection` ctx RPC and
+    /// [`import_protection_changed`](Self::import_protection_changed) read
+    /// the slot directly.
     pub fn import_protection(
         &self,
     ) -> Option<std::sync::Arc<crate::import_protection::ImportProtection>> {
-        self.core.import_protection.get().cloned()
+        self.core
+            .boot
+            .import_protection
+            .get()
+            .filter(|check| !check.runner_environments)
+            .map(|check| std::sync::Arc::clone(&check.ip))
     }
 
     /// Sets [`import_protection`](Self::import_protection), for a host
@@ -2386,7 +2558,10 @@ impl PluginHost {
         &self,
         import_protection: std::sync::Arc<crate::import_protection::ImportProtection>,
     ) {
-        let _ = self.core.import_protection.set(import_protection);
+        let _ = self.core.boot.import_protection.set(ImportCheck {
+            ip: import_protection,
+            runner_environments: false,
+        });
     }
 
     /// Another Vite environment on this host's plugin instances (Vite's
@@ -2624,6 +2799,13 @@ impl PluginHost {
         let _ = self.core.boot.resolvers.base.set(resolvers);
     }
 
+    /// The route splitter for the environments this host creates from the
+    /// app's Vite ([`RouteSplitter`]): a Start boot whose routes oj splits
+    /// sets it, and every generation's engine answers `routeSplit` with it.
+    pub fn set_route_splitter(&self, splitter: Arc<dyn RouteSplitter>) {
+        let _ = self.core.boot.route_splitter.set(splitter);
+    }
+
     /// Environment `name`'s plugin-facing resolver (see [`EnvResolvers`]), or
     /// None when the dev server set none.
     pub fn environment_resolver(&self, name: &str, server: bool) -> Option<Arc<OjResolver>> {
@@ -2809,6 +2991,9 @@ impl HostCore {
             self.boot.registry.clone(),
             Arc::clone(&self.boot.import_meta_env),
             Arc::clone(&self.boot.resolvers),
+            Arc::clone(&self.boot.route_splitter),
+            Arc::clone(&self.boot.import_protection),
+            Arc::clone(&self.boot.start_compile),
             Arc::clone(&self.boot.bundles),
             post_tx,
             self.boot.runtime.clone(),
