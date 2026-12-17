@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 // The module runner @cloudflare/vite-plugin hands to workerd, as the plugin
-// host patches it (plugin-host.mjs RUNNER_PATCHES): the runner asks the dev
+// host patches it (plugin-host.mjs RUNNER_REVALIDATION_PATCHES and
+// RUNNER_PREFETCH_PATCHES): the runner asks the dev
 // server about a held module only across a generation its HMR payloads
 // advance. The patch is applied to the fixture's copy of the runner and the
 // runner driven in Node over a fake transport. Skips when the cloudflare-deps
@@ -22,13 +23,13 @@ const RUNNER = fileURLToPath(
 );
 const skip = existsSync(RUNNER) ? false : "npm ci --prefix e2e/fixtures/cloudflare-deps";
 
-// plugin-host.mjs's RUNNER_PATCHES and patchModuleRunner, lifted out of the
-// module, which runs as the host when imported.
+// plugin-host.mjs's runner patch groups and patchModuleRunner, lifted out of
+// the module, which runs as the host when imported.
 function patcher() {
   const host = readFileSync(HOST, "utf8");
-  const start = host.indexOf("const RUNNER_PATCHES = [");
+  const start = host.indexOf("const RUNNER_REVALIDATION_PATCHES = [");
   const end = host.indexOf("globalThis.__ojRunnerModule = patchModuleRunner;");
-  assert.ok(start > 0 && end > start, "RUNNER_PATCHES and patchModuleRunner sit in plugin-host.mjs");
+  assert.ok(start > 0 && end > start, "the runner patch groups and patchModuleRunner sit in plugin-host.mjs");
   const phases = [];
   const patch = new Function("hostPhase", `${host.slice(start, end)}\nreturn patchModuleRunner;`)((label) =>
     phases.push(label),
@@ -41,7 +42,11 @@ async function patchedRunner() {
   if (runnerModule) return runnerModule;
   const { patch, phases } = patcher();
   const out = patch(readFileSync(RUNNER, "utf8"));
-  assert.deepEqual(phases, ["runner revalidation: off until a hot update"], "every patch applied");
+  assert.deepEqual(
+    phases,
+    ["runner revalidation: off until a hot update", "runner static imports: prefetched"],
+    "every patch applied",
+  );
   const file = join(mkdtempSync(join(tmpdir(), "oj-runner-generation-")), "module-runner.mjs");
   writeFileSync(file, out);
   runnerModule = await import(pathToFileURL(file).href);
@@ -141,9 +146,76 @@ test("a module the server confirms as held is stamped, and not asked about again
   await runner.close();
 });
 
+test("a fetched module's static imports are fetched before it runs", { skip }, async () => {
+  const { runner, server } = await makeRunner();
+  // /a.js as the rewrite leaves it: two imports, awaited in order.
+  server.code.set(
+    "/a.js",
+    'const __vite_ssr_import_0__ = await __vite_ssr_import__("/b.js", { importedNames: ["value"] });\n' +
+      'const __vite_ssr_import_1__ = await __vite_ssr_import__("/c.js", { importedNames: ["value"] });\n' +
+      "__vite_ssr_exports__.value = __vite_ssr_import_0__.value + __vite_ssr_import_1__.value;",
+  );
+  server.code.set("/b.js", value("b"));
+  server.code.set("/c.js", value("c"));
+  server.delay.set("/b.js", null);
+  const first = runner.import("/a.js");
+  first.catch(() => {});
+  for (let i = 0; typeof server.delay.get("/b.js") !== "function"; i++) {
+    assert.ok(i < 1000, "the fetch of /b.js went out");
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  // /b.js is held back; Vite's runner would not ask for /c.js until /b.js
+  // had run. The patched one asked for both as soon as /a.js arrived.
+  for (let i = 0; !server.fetches.includes("/c.js"); i++) {
+    assert.ok(i < 1000, "/c.js fetched while /b.js is still out");
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  assert.deepEqual(server.fetches, ["/a.js", "/b.js", "/c.js"]);
+  server.delay.get("/b.js")();
+  server.delay.delete("/b.js");
+  assert.equal((await first).value, "bc");
+  assert.deepEqual(server.fetches, ["/a.js", "/b.js", "/c.js"], "the evaluation's own imports joined the prefetches");
+  await runner.close();
+});
+
 test("a runner whose text moved is handed over as it is", async () => {
   const { patch, phases } = patcher();
   const text = "function other() {}\n";
   assert.equal(patch(text), text);
-  assert.deepEqual(phases, ["runner revalidation: as Vite's (the runner's text moved)"]);
+  assert.deepEqual(phases, [
+    "runner revalidation: as Vite's (the runner's text moved)",
+    "runner static imports: as Vite's (the runner's text moved)",
+  ]);
+});
+
+// The two groups apply on their own: a runner whose text moved from one
+// group's anchors keeps the other group's patches.
+test("a runner without the prefetch anchor keeps the revalidation patches", { skip }, async () => {
+  const { patch, phases } = patcher();
+  const runner = readFileSync(RUNNER, "utf8");
+  const anchor = "\t\tlet { code, file } = fetchResult;\n";
+  assert.ok(runner.includes(anchor));
+  const out = patch(runner.replace(anchor, "\t\tconst { code, file } = fetchResult;\n"));
+  assert.deepEqual(phases, [
+    "runner revalidation: off until a hot update",
+    "runner static imports: as Vite's (the runner's text moved)",
+  ]);
+  assert.ok(out.includes("__ojGeneration"), "the revalidation patches applied");
+  assert.ok(!out.includes("__ojDep"), "no prefetch");
+});
+
+test("a runner without a revalidation anchor still prefetches", { skip }, async () => {
+  const { patch, phases } = patcher();
+  const runner = readFileSync(RUNNER, "utf8");
+  const anchor = "was mistakenly invalidated during fetch phase.`);\n\t\t\treturn cachedModule;";
+  assert.ok(runner.includes(anchor));
+  const out = patch(
+    runner.replace(anchor, "was mistakenly invalidated during fetch phase.`);\n\t\t\treturn cachedModule"),
+  );
+  assert.deepEqual(phases, [
+    "runner revalidation: as Vite's (the runner's text moved)",
+    "runner static imports: prefetched",
+  ]);
+  assert.ok(!out.includes("__ojGeneration"), "no revalidation patch");
+  assert.ok(out.includes("__ojDep"), "the prefetch applied");
 });

@@ -124,6 +124,10 @@ fn a_worker_render_runs_on_the_native_runner_transform() {
         log.contains("runner revalidation: off until a hot update"),
         "the runner workerd runs was not the patched one:\n{log}"
     );
+    assert!(
+        log.contains("runner static imports: prefetched"),
+        "the runner's static-import prefetch did not apply:\n{log}"
+    );
 
     // With the runner no longer asking the server about modules it holds, an
     // edit still reaches the next render: the hot update's payload advances
