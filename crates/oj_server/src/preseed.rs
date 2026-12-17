@@ -132,6 +132,21 @@ pub(crate) fn stamp_is_warm(root: &Path) -> bool {
     })
 }
 
+fn stamp_deps_config_matches(root: &Path) -> bool {
+    let Some(current) = crate::plugins::deps_config_digest() else {
+        return false;
+    };
+    std::fs::read_to_string(stamp_path(root))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("depsConfig")
+                .and_then(|d| d.as_str())
+                .map(|d| d == current)
+        })
+        .unwrap_or(false)
+}
+
 pub(crate) fn write_stamp(root: &Path, seeded: &[SeededEnv]) {
     let mut envs = Vec::new();
     for s in seeded {
@@ -150,6 +165,7 @@ pub(crate) fn write_stamp(root: &Path, seeded: &[SeededEnv]) {
         "key": stamp_key(),
         "lockstamp": lockfile_stamp(root),
         "envs": envs,
+        "depsConfig": crate::plugins::deps_config_digest(),
     });
     let dir = oj_cache::cache_root(root);
     let _ = std::fs::create_dir_all(&dir);
@@ -273,6 +289,12 @@ pub(crate) async fn preseed_server_deps(root: &Path, mode: &str) {
     // seen): Vite's configHash may have moved, which the stamp cannot see.
     if !crate::plugins::extraction_ran_fresh() && stamp_is_warm(root) {
         crate::boot_phase("deps preseed skipped (warm)");
+        return;
+    }
+    // A fresh extraction that reports the same configHash inputs the stamp was
+    // seeded under leaves Vite's configHash where it was.
+    if stamp_is_warm(root) && stamp_deps_config_matches(root) {
+        crate::boot_phase("deps preseed skipped (warm, deps config unchanged)");
         return;
     }
     crate::boot_phase("deps preseed begin");

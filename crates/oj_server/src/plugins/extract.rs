@@ -945,6 +945,7 @@ fn run_extraction(
             } else {
                 print_extraction_stderr(&hit.stderr);
                 let _ = CONFIG_DEPS.set(hit.deps);
+                record_deps_config_digest(&json);
                 crate::boot_phase("vite-extract cache hit");
                 return Ok((json, false));
             }
@@ -1058,6 +1059,7 @@ fn run_extraction(
         );
     }
     EXTRACTION_RAN_FRESH.store(true, std::sync::atomic::Ordering::Relaxed);
+    record_deps_config_digest(&json);
     crate::boot_phase("vite-extract cache miss (engine ran)");
     let mut output = json.clone();
     if let Some(obj) = output.as_object_mut() {
@@ -1190,6 +1192,53 @@ pub(crate) static EXTRACTION_RAN_FRESH: std::sync::atomic::AtomicBool =
 
 pub(crate) fn extraction_ran_fresh() -> bool {
     EXTRACTION_RAN_FRESH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The config fields Vite's deps `configHash` reads (vite getConfigHash), as
+/// the last extraction in this process reported them.
+static DEPS_CONFIG_DIGEST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+const DEPS_CONFIG_FIELDS: &[&str] = &[
+    "mode",
+    "resolve",
+    "rawResolve",
+    "assetsInclude",
+    "optimizeDeps",
+    "environments",
+    "ssr",
+    "alias",
+    "dedupe",
+    "clientDedupe",
+    "ssrDedupe",
+    "define",
+    "__pluginNames",
+];
+
+fn record_deps_config_digest(json: &serde_json::Value) {
+    // An output without the plugin names (an older extractor, a static read)
+    // cannot vouch for the configHash: no digest, so the stamp never matches.
+    let digest = json.get("__pluginNames").filter(|v| v.is_array()).map(|_| {
+        let fields: serde_json::Map<String, serde_json::Value> = DEPS_CONFIG_FIELDS
+            .iter()
+            .map(|k| {
+                (
+                    k.to_string(),
+                    json.get(*k).cloned().unwrap_or(serde_json::Value::Null),
+                )
+            })
+            .collect();
+        blake3::hash(serde_json::Value::Object(fields).to_string().as_bytes())
+            .to_hex()
+            .to_string()
+    });
+    *DEPS_CONFIG_DIGEST.lock().unwrap_or_else(|e| e.into_inner()) = digest;
+}
+
+pub(crate) fn deps_config_digest() -> Option<String> {
+    DEPS_CONFIG_DIGEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Whether the extractor's read recorder overflowed (`__depsTruncated`): the

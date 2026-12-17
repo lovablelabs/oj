@@ -2716,6 +2716,8 @@ async function extractValues(input) {
         html: typeof c.html?.cspNonce === "string" ? { cspNonce: c.html.cspNonce } : null,
         assetsInclude: extractAssetsInclude(raw?.assetsInclude),
         activePlugins: await activePluginCount(raw),
+        // The resolved plugin names, as Vite's deps configHash lists them.
+        __pluginNames: Array.isArray(c.plugins) ? c.plugins.map((p) => (p && p.name) || null) : null,
         resolveError: resolveFailure ? String((resolveFailure && resolveFailure.message) || resolveFailure) : null,
         stylex: await stylexPlugin(raw),
         editorHmrGate: await hasEditorHmrGate(raw),
