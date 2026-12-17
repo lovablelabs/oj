@@ -5,9 +5,11 @@ All notable changes to oj are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
 ## [0.5.19] - 2026-12-17
+
+### Added
+
+- `server.hmrGateMaxHoldMs` in oj.config.json: how long the editor gate holds a change with no flush before it lets go, 240000 by default, which was the fixed value.
 
 ### Changed
 
@@ -18,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The editor's "Applying changes…" pill no longer stays up when its `/__ws` socket skipped a batch's done frame, or when the rebundle that opened the batch hung or died. The `lovable:update-progress` narration is kept as state, the newest batch's latest frame. A socket whose receiver lagged behind the broadcast hears the state once the frames it kept are through, where the edges alone gave a client that missed the done frame no way to learn the batch had ended. When the editor gate lets a hold go on its own, after `server.hmrGateMaxHoldMs` with no flush, the open batch ends as done, since what held it will not say so. The worker's done for a run that a later edit superseded does not displace that edit's open frame.
 - StyleX dev: a `.ts`/`.tsx` module that no plugin transforms and that imports no CommonJS value is compiled from one parse, so its dev JSX `lineNumber`/`columnNumber` point at the file's own lines, and its source map is built from them directly.
 
 ## [0.5.18] - 2026-12-16
