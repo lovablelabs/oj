@@ -1222,11 +1222,16 @@ fn is_var_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-// Every `--name:` in `text` whose name is one or more identifier bytes, i.e.
-// every place a regular constant's key-rewrite needle can match. The visitor
-// ends the walk by breaking.
+// Every `--name:` in `text` whose name is one or more identifier bytes and
+// has one of `lengths`, i.e. every place a regular constant's key-rewrite
+// needle can match: a run of identifier bytes holds a candidate at each `--`
+// in it, and only the few whose length is a constant's are worth a lookup
+// (the run before a `:` is otherwise hashed once per `--` it holds, which a
+// long stretch of dashes makes quadratic). The visitor ends the walk by
+// breaking.
 fn for_each_custom_property_key<'a>(
     text: &'a str,
+    lengths: &FxHashSet<usize>,
     mut visit: impl FnMut(&'a str) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
     let bytes = text.as_bytes();
@@ -1236,7 +1241,7 @@ fn for_each_custom_property_key<'a>(
             run -= 1;
         }
         for at in run..colon.saturating_sub(2) {
-            if bytes[at] == b'-' && bytes[at + 1] == b'-' {
+            if bytes[at] == b'-' && bytes[at + 1] == b'-' && lengths.contains(&(colon - at - 2)) {
                 visit(&text[at + 2..colon])?;
             }
         }
@@ -1311,6 +1316,9 @@ struct ConstTable {
     // Any `by_name` constant rewrites declaration keys / is an at-rule.
     rewrites_keys: bool,
     has_at_rules: bool,
+    // The name lengths of the `by_name` constants that rewrite keys: a
+    // `--…:` key of another length names none of them.
+    key_lengths: FxHashSet<usize>,
 }
 
 fn prepare_consts(consts: &[ConstDecl]) -> ConstTable {
@@ -1337,7 +1345,10 @@ fn prepare_consts(consts: &[ConstDecl]) -> ConstTable {
         };
         if !name.is_empty() && name.bytes().all(is_var_ident_byte) {
             table.by_name.insert(name.clone(), i as u32);
-            table.rewrites_keys |= key_rewrite.is_some();
+            if key_rewrite.is_some() {
+                table.rewrites_keys = true;
+                table.key_lengths.insert(name.len());
+            }
             table.has_at_rules |= at_rule_shares.is_some();
         } else {
             table.irregular.push(i as u32);
@@ -1381,7 +1392,7 @@ impl ConstTable {
             scan_from = end;
         }
         if self.rewrites_keys {
-            let found_from = for_each_custom_property_key(text, |name| {
+            let found_from = for_each_custom_property_key(text, &self.key_lengths, |name| {
                 if let Some(i) = self.lookup(name)
                     && i >= from
                     && i < best
@@ -1426,7 +1437,7 @@ impl ConstTable {
             scan_from = end;
         }
         if self.rewrites_keys {
-            let _ = for_each_custom_property_key(text, |name| {
+            let _ = for_each_custom_property_key(text, &self.key_lengths, |name| {
                 if let Some(i) = self.lookup(name)
                     && i >= from
                     && self.consts[i as usize].key_rewrite.is_some()
