@@ -1439,6 +1439,8 @@ async fn spawn_plugin_host(
     is_start: bool,
     start_plugin_stand_in: bool,
     boot_preseed: Option<tokio::sync::watch::Receiver<bool>>,
+    runner_import_protection: Option<Arc<import_protection::ImportProtection>>,
+    runner_start_compile: bool,
 ) -> anyhow::Result<Option<Arc<PluginHost>>> {
     let label = &file.label;
     if start_plugin_stand_in {
@@ -1457,6 +1459,8 @@ async fn spawn_plugin_host(
         &[("ssr", is_start)],
         boot_preseed,
         start_plugin_stand_in,
+        runner_import_protection,
+        runner_start_compile,
     )
     .await;
     // A config whose plugins cannot load fails the boot, as it fails Vite's
@@ -2320,6 +2324,12 @@ impl DevServer {
         let import_protection = is_start
             .then(|| import_protection::ImportProtection::for_dev(&root, &config))
             .flatten();
+        // A server whose documents a worker runtime renders keeps Start's
+        // plugins in the host's own lists; the environments the host creates
+        // from the app's Vite check through oj's own, over the host's RPC.
+        let runner_import_protection = (is_start && import_protection.is_none())
+            .then(|| import_protection::ImportProtection::for_runner_environments(&root, &config))
+            .flatten();
         // Every plugin the config declares is one oj does natively (its
         // React plugin, say; a Start app's whole list, once oj checks its
         // imports itself): no host, and the prewarmed engine goes.
@@ -2381,6 +2391,12 @@ impl DevServer {
             && import_protection.is_some()
             && start_plugin_core.is_some_and(oj_js::StandIns::covers_start_plugin_core)
             && plugins::start_routes_split_in_host(&root, &config).is_none();
+        // The server environments the host creates from the app's Vite
+        // compile Start's functions through oj's passes, over the host's
+        // RPC, for a plugin core whose compiler the passes follow.
+        let runner_start_compile = is_start
+            && oj_config::ssr_runner_backed(&config)
+            && start_plugin_core.is_some_and(oj_js::StandIns::covers_start_plugin_core);
 
         let payload = plugin_host_payload(
             &root,
@@ -2423,6 +2439,8 @@ impl DevServer {
                     is_start,
                     start_plugin_stand_in,
                     boot_preseed,
+                    runner_import_protection,
+                    runner_start_compile,
                 )
                 .await?
             }

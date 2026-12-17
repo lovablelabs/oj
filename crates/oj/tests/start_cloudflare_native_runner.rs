@@ -308,3 +308,465 @@ fn a_semicolon_less_js_module_renders_from_the_worker() {
         "a module failed the native rewrite:\n{log}"
     );
 }
+
+/// A file-routed app's routes split in oj's splitter for the worker: the
+/// host's three `tanstack-router:code-splitter:*` plugins stand aside for
+/// the environments the app's Vite runs there (plugin-host.mjs
+/// `runnerRouteSplit`), as they do on oj's own pipeline. The map route's
+/// component imports a browser-only library (it reads `window` as it
+/// loads) under `ssr: false`: split, the library stays out of the worker's
+/// module graph and every page renders; unsplit, the route tree's import of
+/// the route evaluates it and every page answers 500.
+#[test]
+fn a_file_routed_apps_routes_split_in_ojs_splitter_for_the_worker() {
+    let Some(cf) = cloudflare_app("native-split") else {
+        return;
+    };
+    let root = cf.app.0.clone();
+    prepare(&root);
+    let routes = root.join("src/routes");
+    std::fs::remove_dir_all(&routes).unwrap();
+    std::fs::create_dir_all(&routes).unwrap();
+    std::fs::write(
+        routes.join("__root.tsx"),
+        concat!(
+            "import { createRootRoute, HeadContent, Outlet, Scripts } from \"@tanstack/react-router\";\n",
+            "\n",
+            "export const Route = createRootRoute({\n",
+            "  head: () => ({ meta: [{ title: \"split routes\" }] }),\n",
+            "  component: RootComponent,\n",
+            "});\n",
+            "\n",
+            "function RootComponent() {\n",
+            "  return (\n",
+            "    <html lang=\"en\">\n",
+            "      <head>\n",
+            "        <HeadContent />\n",
+            "      </head>\n",
+            "      <body>\n",
+            "        <Outlet />\n",
+            "        <Scripts />\n",
+            "      </body>\n",
+            "    </html>\n",
+            "  );\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        routes.join("index.tsx"),
+        concat!(
+            "import { createFileRoute } from \"@tanstack/react-router\";\n",
+            "\n",
+            "export const Route = createFileRoute(\"/\")({\n",
+            "  component: Home,\n",
+            "});\n",
+            "\n",
+            "function Home() {\n",
+            "  return <h1 className=\"fixture-heading\">split-home-marker</h1>;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        routes.join("map.tsx"),
+        concat!(
+            "import { createFileRoute } from \"@tanstack/react-router\";\n",
+            "import { mapLabel } from \"../lib/browser-map\";\n",
+            "\n",
+            "export const Route = createFileRoute(\"/map\")({\n",
+            "  ssr: false,\n",
+            "  component: MapPage,\n",
+            "});\n",
+            "\n",
+            "function MapPage() {\n",
+            "  return <p id=\"map\">{mapLabel()}</p>;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib/browser-map.ts"),
+        "const agent = window.navigator.userAgent;\n\nexport const mapLabel = () => (agent ? \"browser-map-loaded\" : \"no agent\");\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/routeTree.ts"), "export {};\n").unwrap();
+    std::fs::write(
+        root.join("src/router.tsx"),
+        concat!(
+            "import { createRouter } from \"@tanstack/react-router\";\n",
+            "import { routeTree } from \"./routeTree.gen\";\n",
+            "\n",
+            "export function getRouter() {\n",
+            "  return createRouter({ routeTree });\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let server = boot(&root);
+
+    let (status, body) = worker_render(&server, "/", Duration::from_secs(60));
+    let log = server.output();
+    assert_eq!(status, 200, "the worker render failed:\n{body}\n{log}");
+    assert_worker_served(&body, &log);
+    assert!(body.contains("split-home-marker"), "{body}");
+    assert!(
+        log.contains("runner route splitter: native"),
+        "the host kept the package's splitter plugins for the runner environments:\n{log}"
+    );
+    assert!(
+        !log.contains("the module runner transform of"),
+        "a module failed the native rewrite:\n{log}"
+    );
+
+    // The map page: its route renders without its component on the server,
+    // and the browser-only library never loads there.
+    let (status, body) = server.request("GET", "/map", &[]);
+    let log = server.output();
+    assert_eq!(status, 200, "the map render failed:\n{body}\n{log}");
+    assert_worker_served(&body, &log);
+    assert!(!body.contains("browser-map-loaded"), "{body}");
+    assert!(
+        !log.contains("window is not defined"),
+        "the browser-only library loaded in the worker:\n{log}"
+    );
+}
+
+/// Start's import protection for the worker's environment is oj's own
+/// port (plugin-host.mjs `runnerImportProtection`, the `importProtection`
+/// ctx RPC), in place of the package's two plugins: a route that imports a
+/// `*.client.*` file is served the mock under Start's default `"mock"`
+/// behavior, with the package's warning, and the file never evaluates in
+/// the worker.
+#[test]
+fn a_file_routed_apps_server_imports_are_checked_by_ojs_import_protection() {
+    let Some(cf) = cloudflare_app("native-import-check") else {
+        return;
+    };
+    let root = cf.app.0.clone();
+    prepare(&root);
+    let routes = root.join("src/routes");
+    std::fs::remove_dir_all(&routes).unwrap();
+    std::fs::create_dir_all(&routes).unwrap();
+    std::fs::write(
+        routes.join("__root.tsx"),
+        concat!(
+            "import { createRootRoute, HeadContent, Outlet, Scripts } from \"@tanstack/react-router\";\n",
+            "\n",
+            "export const Route = createRootRoute({\n",
+            "  head: () => ({ meta: [{ title: \"checked imports\" }] }),\n",
+            "  component: RootComponent,\n",
+            "});\n",
+            "\n",
+            "function RootComponent() {\n",
+            "  return (\n",
+            "    <html lang=\"en\">\n",
+            "      <head>\n",
+            "        <HeadContent />\n",
+            "      </head>\n",
+            "      <body>\n",
+            "        <Outlet />\n",
+            "        <Scripts />\n",
+            "      </body>\n",
+            "    </html>\n",
+            "  );\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        routes.join("index.tsx"),
+        concat!(
+            "import { createFileRoute } from \"@tanstack/react-router\";\n",
+            "import { secretLabel } from \"../lib/secret.client\";\n",
+            "\n",
+            "export const Route = createFileRoute(\"/\")({\n",
+            "  component: Home,\n",
+            "});\n",
+            "\n",
+            "function Home() {\n",
+            "  return (\n",
+            "    <button type=\"button\" onClick={() => alert(secretLabel())}>\n",
+            "      import-check-home\n",
+            "    </button>\n",
+            "  );\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib/secret.client.ts"),
+        concat!(
+            "console.log(\"secret-client-evaluated\");\n",
+            "\n",
+            "export const secretLabel = () => \"browser-only secret\";\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(root.join("src/routeTree.ts"), "export {};\n").unwrap();
+    std::fs::write(
+        root.join("src/router.tsx"),
+        concat!(
+            "import { createRouter } from \"@tanstack/react-router\";\n",
+            "import { routeTree } from \"./routeTree.gen\";\n",
+            "\n",
+            "export function getRouter() {\n",
+            "  return createRouter({ routeTree });\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let server = boot(&root);
+
+    let (status, body) = worker_render(&server, "/", Duration::from_secs(60));
+    let log = server.output();
+    assert_eq!(status, 200, "the worker render failed:\n{body}\n{log}");
+    assert_worker_served(&body, &log);
+    assert!(body.contains("import-check-home"), "{body}");
+    assert!(
+        log.contains("runner import protection: native"),
+        "the host kept the package's import protection plugins for the runner environments:\n{log}"
+    );
+    // The violation, as the package's plugin warns about it, and the mock in
+    // place of the file.
+    assert!(
+        log.contains("[import-protection] Import denied in server environment"),
+        "no violation was reported:\n{log}"
+    );
+    assert!(
+        log.contains("Denied by file pattern: **/*.client.*"),
+        "{log}"
+    );
+    assert!(log.contains("Importer: src/routes/index.tsx"), "{log}");
+    assert!(
+        !log.contains("secret-client-evaluated"),
+        "the denied file evaluated in the worker:\n{log}"
+    );
+}
+
+/// A server function call as a browser makes it (a same-origin fetch, with
+/// the `Sec-Fetch-Site` a browser sends and Start's CSRF middleware reads
+/// ahead of the `Origin`, which the worker compares with the URL it sees
+/// behind the proxy), retried while the ssr environment's optimizer reloads
+/// over a dependency the call's provider module discovered (see
+/// [`worker_render`]).
+fn first_call(server: &Server, id: &str) -> (u16, String) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (status, body) = server.request(
+            "POST",
+            &format!("/_serverFn/{id}"),
+            &[
+                ("Origin", server.url("")),
+                ("Sec-Fetch-Site", "same-origin".into()),
+                ("x-tsr-serverFn", "true".into()),
+            ],
+        );
+        if status != 500 || Instant::now() > deadline {
+            return (status, body);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// The worker's modules compile Start's functions through oj's passes in
+/// place of the package's compiler: a route's loader calls a server function
+/// (the ssr caller stub, through Start's dev resolver, into the provider
+/// module), reads an isomorphic and a server-only function on the server's
+/// side, and renders a `<ClientOnly>` whose children never evaluate in the
+/// worker; a call by Start's dev id, as the browser makes it, is validated
+/// by oj's answer and runs. The provider module imports a `*.client.*` file
+/// for a handler: Start's compiler reads the module ahead of its transform
+/// (the lookup query), whose imports are not checked, and the provider's own
+/// transform resolves the import for real, so import protection reports it
+/// and the file never evaluates in the worker.
+#[test]
+fn a_file_routed_apps_start_functions_compile_through_ojs_passes() {
+    let Some(cf) = cloudflare_app("native-start-compile") else {
+        return;
+    };
+    let root = cf.app.0.clone();
+    prepare(&root);
+    let routes = root.join("src/routes");
+    std::fs::remove_dir_all(&routes).unwrap();
+    std::fs::create_dir_all(&routes).unwrap();
+    std::fs::write(
+        routes.join("__root.tsx"),
+        concat!(
+            "import { createRootRoute, HeadContent, Outlet, Scripts } from \"@tanstack/react-router\";\n",
+            "\n",
+            "export const Route = createRootRoute({\n",
+            "  head: () => ({ meta: [{ title: \"compiled functions\" }] }),\n",
+            "  component: RootComponent,\n",
+            "});\n",
+            "\n",
+            "function RootComponent() {\n",
+            "  return (\n",
+            "    <html lang=\"en\">\n",
+            "      <head>\n",
+            "        <HeadContent />\n",
+            "      </head>\n",
+            "      <body>\n",
+            "        <Outlet />\n",
+            "        <Scripts />\n",
+            "      </body>\n",
+            "    </html>\n",
+            "  );\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        routes.join("index.tsx"),
+        concat!(
+            "import { ClientOnly, createFileRoute } from \"@tanstack/react-router\";\n",
+            "import { getCount } from \"../lib/count.functions\";\n",
+            "import { Heavy } from \"../lib/heavy\";\n",
+            "import { serverSecret, whichSide } from \"../lib/sides\";\n",
+            "\n",
+            "export const Route = createFileRoute(\"/\")({\n",
+            "  loader: async () => ({ count: await getCount(), side: whichSide(), secret: serverSecret() }),\n",
+            "  component: Home,\n",
+            "});\n",
+            "\n",
+            "function Home() {\n",
+            "  const { count, side, secret } = Route.useLoaderData();\n",
+            "  return (\n",
+            "    <main>\n",
+            "      <p id=\"count\">{count}</p>\n",
+            "      <p id=\"side\">{side}</p>\n",
+            "      <p id=\"secret\">{secret}</p>\n",
+            "      <ClientOnly fallback={<p>fallback-shown</p>}>\n",
+            "        <Heavy />\n",
+            "      </ClientOnly>\n",
+            "    </main>\n",
+            "  );\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib/count.functions.ts"),
+        concat!(
+            "import { createServerFn } from \"@tanstack/react-start\";\n",
+            "\n",
+            "import { browserLabel } from \"./label.client\";\n",
+            "import { stamp } from \"./stamp\";\n",
+            "\n",
+            "let calls = 0;\n",
+            "\n",
+            "export const getCount = createServerFn({ method: \"GET\" }).handler(async () => {\n",
+            "  calls += 1;\n",
+            "  return `count-${calls}-${stamp()}`;\n",
+            "});\n",
+            "\n",
+            "export const echo = createServerFn({ method: \"POST\" }).handler(async () => {\n",
+            "  if (calls < 0) browserLabel();\n",
+            "  return \"echo-called\";\n",
+            "});\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib/stamp.ts"),
+        "export const stamp = () => \"stamped\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib/label.client.ts"),
+        concat!(
+            "console.log(\"label-client-evaluated\");\n",
+            "\n",
+            "export const browserLabel = () => \"browser label\";\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib/sides.ts"),
+        concat!(
+            "import { createIsomorphicFn, createServerOnlyFn } from \"@tanstack/react-start\";\n",
+            "\n",
+            "export const whichSide = createIsomorphicFn()\n",
+            "  .server(() => \"side-server\")\n",
+            "  .client(() => \"side-client\");\n",
+            "\n",
+            "export const serverSecret = createServerOnlyFn(() => \"secret-from-server\");\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib/heavy.tsx"),
+        concat!(
+            "console.log(\"heavy-evaluated\");\n",
+            "\n",
+            "export const Heavy = () => <b>heavy</b>;\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(root.join("src/routeTree.ts"), "export {};\n").unwrap();
+    std::fs::write(
+        root.join("src/router.tsx"),
+        concat!(
+            "import { createRouter } from \"@tanstack/react-router\";\n",
+            "import { routeTree } from \"./routeTree.gen\";\n",
+            "\n",
+            "export function getRouter() {\n",
+            "  return createRouter({ routeTree });\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let server = boot(&root);
+
+    let (status, body) = worker_render(&server, "/", Duration::from_secs(60));
+    let log = server.output();
+    assert_eq!(status, 200, "the worker render failed:\n{body}\n{log}");
+    assert_worker_served(&body, &log);
+    assert!(
+        log.contains("runner start compiler: native"),
+        "the host kept the package's compiler for the runner environments:\n{log}"
+    );
+    // The count is whatever the loader reached: the optimizer's reload
+    // render ([`worker_render`]) may have called the function before.
+    assert!(
+        body.contains("<p id=\"count\">count-") && body.contains("-stamped</p>"),
+        "the loader's call:\n{body}\n{log}"
+    );
+    assert!(
+        body.contains("side-server") && !body.contains("side-client"),
+        "the isomorphic function's side:\n{body}"
+    );
+    assert!(body.contains("secret-from-server"), "{body}");
+    assert!(body.contains("fallback-shown"), "{body}");
+    assert!(
+        !log.contains("heavy-evaluated"),
+        "the <ClientOnly> children evaluated in the worker:\n{log}"
+    );
+    // The call a browser makes, under the id Start's own compiler gives the
+    // function: the dev resolver validates it and imports the provider.
+    let id = oj_compiler::server_fns::vite_dev_server_fn_id("src/lib/count.functions.ts", "echo");
+    let (status, body) = first_call(&server, &id);
+    assert!(
+        status == 200 && body.contains("echo-called"),
+        "the server function answered {status} {body:?}\n{}",
+        server.output()
+    );
+    assert!(
+        !server.output().contains("Invalid server function ID"),
+        "{}",
+        server.output()
+    );
+    // The provider's import of the browser-only file: reported from the
+    // provider's own transform (the lookup copy's imports are not checked),
+    // and the mock in its place.
+    let log = server.output();
+    assert!(
+        log.contains("[import-protection] Import denied in server environment")
+            && log.contains("Importer: src/lib/count.functions.ts"),
+        "the provider's denied import went unreported:\n{log}"
+    );
+    assert!(
+        !log.contains("label-client-evaluated"),
+        "the denied file evaluated in the worker:\n{log}"
+    );
+}

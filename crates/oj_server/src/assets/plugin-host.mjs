@@ -4465,7 +4465,14 @@ async function environmentsConfig() {
   if (!base) return null;
   applyEdits(base, configResolvedEdits);
   configResolvedEdits = [];
-  const plugins = (base.plugins ?? []).map((p) => runnerStylex(standInFor.get(p) ?? p));
+  const importCheck = await runnerImportCheck();
+  const reactStart = (base.plugins ?? []).some((p) => p?.name === "tanstack-react-start:config");
+  const plugins = (base.plugins ?? []).map((p) =>
+    runnerStartCompile(
+      runnerImportProtection(runnerRouteSplit(runnerStylex(standInFor.get(p) ?? p)), importCheck),
+      reactStart,
+    ),
+  );
   const rc = { ...base, plugins, ...pluginHookUtils(plugins), environments: {} };
   // The host resolved silently; the environments log as the app's Vite would.
   const vite = await loadAppVite();
@@ -4483,6 +4490,263 @@ async function environmentsConfig() {
     rc.environments[name].plugins = await viteEnvironmentPlugins(name, rc);
   }
   return rc;
+}
+// TanStack's route code splitter (the three `tanstack-router:code-splitter:*`
+// plugins), which oj runs natively, for the environments the app's Vite runs
+// here: the package's plugins compile every environment's route modules
+// through Babel, three parses each, so a runner environment splits them
+// through oj's splitter instead (the `routeSplit` ctx RPC, one parse), behind
+// the plugins' own filters. Where the routes split on the host
+// (`routesSplitInHost`: a splitter option only Start's runs, a router-plugin
+// oj's does not follow) the package's plugins stay, and so they do for a
+// module the dev server has no splitter for (the RPC says so): the module
+// takes the plugin's own handler. The dev server answers over the engine's
+// synchronous bridge (`ojEngineRpc`); a host without one (a node sidecar)
+// keeps the package's plugins, as the stand-ins below do.
+let runnerRouteSplitNoted = false;
+function runnerRouteSplit(p) {
+  const name = p?.name;
+  if (!ojStartMode || !ojEngineRpc || routesSplitInHost || typeof name !== "string") return p;
+  if (!name.startsWith("tanstack-router:code-splitter:")) return p;
+  const transform = p.transform;
+  const handler = typeof transform === "function" ? transform : transform?.handler;
+  if (typeof handler !== "function") return p;
+  if (!runnerRouteSplitNoted) {
+    runnerRouteSplitNoted = true;
+    hostPhase("runner route splitter: native");
+  }
+  const filters = transform && typeof transform === "object" ? transform : {};
+  return {
+    ...p,
+    transform: {
+      ...filters,
+      async handler(code, id) {
+        const consumer = this?.environment?.config?.consumer === "client" ? "client" : "server";
+        const out = await ctxRpc("routeSplit", [id, code, consumer]);
+        if (out && out.unavailable) return handler.call(this, code, id);
+        return out && typeof out.code === "string" ? { code: out.code } : null;
+      },
+    },
+  };
+}
+// Start's compiler (`tanstack-start-core::server-fn:<env>`) over a server
+// environment the app's Vite runs here, and the `validate-server-fn-id`
+// load its dev resolver asks about a function before importing it. The
+// package compiles each module through Babel, resolving the imports a chain
+// roots in through the environment's own `transformRequest`; a runner
+// environment's modules compile through the dev server's passes instead
+// (the `startCompile` ctx RPC, oj_server's plugins::start_compile: the
+// environment-only functions, the server functions as the compiler's ssr
+// caller or `?tss-serverfn-split` provider under Start's dev ids,
+// `<ClientOnly>`), one parse each, behind the plugin's own filters. The
+// package's handler keeps a client environment's modules, a module with a
+// `<Hydrate>` boundary (the hydrate compiler plugin works on the AST the
+// compiler holds) and one the passes do not read (the RPC says so); the
+// whole plugin stays where the compiler runs the app's own
+// `compilerTransforms` or `compilerPlugins` (its code filter then names
+// patterns beyond Start's own), for a framework other than React (the
+// passes write the React package's imports) and where the dev server set no
+// compile (the RPC says so). The ids the dev resolver validates are the dev
+// ids the passes write, so a function it asks about is found in its file.
+const START_COMPILER = "tanstack-start-core::server-fn:";
+const START_VALIDATE = "tanstack-start-core:validate-server-fn-id";
+// start-plugin-core's KindDetectionPatterns and its hydrate compiler
+// plugin's `detect`: a code filter of these alone is the built-in
+// compiler's.
+const START_COMPILER_PATTERNS = new Set([
+  String.raw`\bcreateServerFn\b|\.\s*handler\s*\(`,
+  "createMiddleware",
+  "createIsomorphicFn",
+  "createServerOnlyFn",
+  "createClientOnlyFn",
+  String.raw`<ClientOnly|import\s*\{[^}]*\bClientOnly\b`,
+  String.raw`\bHydrate\b`,
+]);
+let runnerStartCompileNoted = false;
+function runnerStartCompile(p, reactStart) {
+  const name = p?.name;
+  if (!ojStartMode || !ojEngineRpc || !reactStart || typeof name !== "string") return p;
+  if (name === START_VALIDATE) return runnerServerFnValidate(p);
+  if (!name.startsWith(START_COMPILER)) return p;
+  const transform = p.transform;
+  const handler = typeof transform === "function" ? transform : transform?.handler;
+  if (typeof handler !== "function") return p;
+  const filters = transform && typeof transform === "object" ? transform : {};
+  const patterns = filters.filter?.code?.include;
+  const builtIn =
+    Array.isArray(patterns) && patterns.every((re) => re instanceof RegExp && START_COMPILER_PATTERNS.has(re.source));
+  if (!builtIn) return p;
+  return {
+    ...p,
+    transform: {
+      ...filters,
+      async handler(code, id) {
+        if (this?.environment?.config?.consumer === "client") return handler.call(this, code, id);
+        if (/\bHydrate\b/.test(code) && code.includes("@tanstack/react-start")) {
+          return handler.call(this, code, id);
+        }
+        const out = await ctxRpc("startCompile", ["transform", id, code]);
+        if (out && (out.unavailable || out.fallback)) return handler.call(this, code, id);
+        if (out && typeof out.error === "string") this.error(out.error);
+        if (!runnerStartCompileNoted) {
+          runnerStartCompileNoted = true;
+          hostPhase("runner start compiler: native");
+        }
+        return out && typeof out.code === "string" ? { code: out.code } : null;
+      },
+    },
+  };
+}
+// The dev resolver's check of an id (`virtual:tanstack-start-validate-server-fn-id?id=<fnId>`):
+// the dev server's answer first, the package's (its registry, then a lookup
+// through the compiler) for an id it does not know.
+function runnerServerFnValidate(p) {
+  const load = p.load;
+  const handler = typeof load === "function" ? load : load?.handler;
+  if (typeof handler !== "function") return p;
+  const filters = load && typeof load === "object" ? load : {};
+  return {
+    ...p,
+    load: {
+      ...filters,
+      async handler(id) {
+        const q = id.indexOf("?");
+        const fnId = q === -1 ? null : new URLSearchParams(id.slice(q + 1)).get("id");
+        if (fnId) {
+          const out = await ctxRpc("startCompile", ["validate", fnId]);
+          if (out && out.ok === true) return "export {}";
+        }
+        return handler.call(this, id);
+      },
+    },
+  };
+}
+// Start's import protection (its resolve plugin and its transform-cache
+// plugin), which oj checks natively, for the environments the app's Vite
+// runs here: the package's plugins resolve every import of a module twice
+// (the resolve hook's own `this.resolve`, then the transform-cache's, for
+// the graph its deferred violations walk) and keep every module's code. A
+// runner environment checks through the dev server's own instead (the
+// `importProtection` ctx RPC, oj_server's import_protection::hosted), one
+// call per import, behind the plugins' own filters and environments. The
+// dev server sets no check where the plugins stay (a build, options the
+// native check does not read): the status says so, and the plugins stay.
+const IMPORT_PROTECTION_VIRTUAL = "tanstack-start-import-protection:";
+const IMPORT_MARKERS = new Set(
+  ["react", "solid", "vue"].flatMap((fw) => [
+    "@tanstack/" + fw + "-start/server-only",
+    "@tanstack/" + fw + "-start/client-only",
+  ]),
+);
+let runnerImportCheckNoted = false;
+async function runnerImportCheck() {
+  if (!ojStartMode || !ojEngineRpc) return null;
+  const status = await ctxRpc("importProtection", ["status"]);
+  if (!status || status.unavailable) return null;
+  return { scopeDir: typeof status.scopeDir === "string" ? status.scopeDir : null };
+}
+function runnerImportProtection(p, check) {
+  if (!check || typeof p?.name !== "string") return p;
+  if (p.name === IMPORT_PROTECTION) return runnerImportResolve(p, check);
+  if (p.name === IMPORT_PROTECTION + "-transform-cache") return runnerImportSelfDenial(p);
+  return p;
+}
+// The environment's side of the boundary, as Start's envTypeMap has it.
+const importSide = (ctx) => (ctx?.environment?.config?.consumer === "client" ? "client" : "server");
+const stripQueryAndHash = (id) => id.split(/[?#]/, 1)[0];
+const insideDir = (file, dir) => file.length > dir.length + 1 && file.startsWith(dir + "/");
+const hasQueryFlag = (id, flag) => {
+  const q = id.indexOf("?");
+  return q !== -1 && new URLSearchParams(id.slice(q + 1)).has(flag);
+};
+// Start's resolveId, resolving the import itself where the check needs the
+// resolution (as the plugin does), and its load of the mocks and markers.
+function runnerImportResolve(p, check) {
+  const resolveFilter = p.resolveId && typeof p.resolveId === "object" ? p.resolveId.filter : undefined;
+  const loadFilter = p.load && typeof p.load === "object" ? p.load.filter : undefined;
+  if (!runnerImportCheckNoted) {
+    runnerImportCheckNoted = true;
+    hostPhase("runner import protection: native");
+  }
+  return {
+    ...p,
+    configureServer: undefined,
+    buildStart: undefined,
+    generateBundle: undefined,
+    closeBundle: undefined,
+    resolveId: {
+      ...(resolveFilter ? { filter: resolveFilter } : {}),
+      async handler(source, importer, options) {
+        const side = importSide(this);
+        const importerFile = importer ? stripQueryAndHash(importer) : "";
+        // Start's shouldCheckImporter, when the scope is the source directory
+        // alone: an importer outside it has only a marker import checked.
+        if (
+          importer &&
+          check.scopeDir &&
+          !insideDir(importerFile, check.scopeDir) &&
+          !IMPORT_MARKERS.has(source) &&
+          !source.includes(IMPORT_PROTECTION_VIRTUAL)
+        ) {
+          return undefined;
+        }
+        // A resolve ahead of the Start compiler: the dependency scan's, and
+        // the imports of the module Start reads with the lookup query (its
+        // compiler ingests that copy and never runs it). The same file's own
+        // transform, and its provider's (`?tss-serverfn-split`), resolve
+        // their imports as real ones: Vite transforms each id once, so that
+        // resolve is the only check a kept import gets. (Start's plugin
+        // marks the file for good and confirms the deferred violations from
+        // the transform-cache graph it keeps; oj keeps no such graph.)
+        const directLookup = !!importer && hasQueryFlag(importer, "server-fn-module-lookup");
+        const pre = directLookup || !!options?.scan ? "1" : "";
+        const before = await ctxRpc("importProtection", ["resolve", side, importer ?? "", source, pre]);
+        if (!before || before.unavailable) return undefined;
+        if (typeof before.error === "string") return this.error(before.error);
+        if (typeof before.id === "string") return before.id;
+        if (!before.check) return undefined;
+        const resolveOptions = { custom: options?.custom, isEntry: options?.isEntry, skipSelf: true };
+        if (options && "attributes" in options) resolveOptions.attributes = options.attributes;
+        const resolved = await this.resolve(source, importer, resolveOptions);
+        const file = resolved && !resolved.external ? resolved.id : "";
+        const after = await ctxRpc("importProtection", ["after", side, importer, source, file, pre]);
+        if (after && typeof after.error === "string") return this.error(after.error);
+        if (after && typeof after.id === "string") return after.id;
+        return resolved ?? undefined;
+      },
+    },
+    load: {
+      ...(loadFilter ? { filter: loadFilter } : {}),
+      async handler(id) {
+        const out = await ctxRpc("importProtection", ["load", id]);
+        return out && typeof out.code === "string" ? out.code : null;
+      },
+    },
+    async hotUpdate(ctx) {
+      if (typeof ctx?.file === "string") await ctxRpc("importProtection", ["changed", ctx.file]);
+    },
+  };
+}
+// Start's self-denial transform: a module the rules deny the environment,
+// or one its own marker import restricts to the other side, is its mock.
+// The module's code goes over only when it names a marker or the check asks
+// for it.
+function runnerImportSelfDenial(p) {
+  const transform = p.transform;
+  const filters = transform && typeof transform === "object" ? transform : {};
+  return {
+    ...p,
+    transform: {
+      ...filters,
+      async handler(code, id) {
+        const side = importSide(this);
+        const marked = code.includes("-start/server-only") || code.includes("-start/client-only");
+        let out = await ctxRpc("importProtection", ["transform", side, id, marked ? code : ""]);
+        if (out && out.needCode) out = await ctxRpc("importProtection", ["transform", side, id, code]);
+        return out && typeof out.code === "string" ? { code: out.code } : null;
+      },
+    },
+  };
 }
 // @stylexjs/unplugin, which oj compiles natively, for the environments the
 // app's Vite runs here: the real plugin transforms every environment's

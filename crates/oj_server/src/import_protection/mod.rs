@@ -24,6 +24,7 @@
 //! compiled modules they load, so a violation they see is one Start would
 //! confirm, and it is reported where it is seen.
 
+pub(crate) mod hosted;
 mod mock;
 mod report;
 
@@ -406,17 +407,48 @@ impl ImportProtection {
         Self::from_options(root, options?).map(Arc::new)
     }
 
-    /// [`native`](Self::native) for a dev server over `config`. A server
-    /// whose documents a custom dev environment renders (a worker runtime)
-    /// keeps Start's plugin: nothing of oj's resolves that environment's
-    /// imports.
+    /// [`native`](Self::native) for a dev server over `config`, whose own
+    /// bundle and render check through it. A server whose documents a
+    /// custom dev environment renders (a worker runtime) is
+    /// [`for_runner_environments`](Self::for_runner_environments)'s.
     pub fn for_dev(root: &Path, config: &oj_config::OjConfig) -> Option<Arc<ImportProtection>> {
         if oj_config::ssr_runner_backed(config) {
             return None;
         }
+        Self::configured(root, config)
+    }
+
+    /// [`native`](Self::native) for a dev server whose documents a custom
+    /// dev environment renders (a worker runtime): the environments the
+    /// plugin host creates from the app's Vite check through this, over the
+    /// host's `importProtection` RPC ([`hosted`]), in place of Start's
+    /// plugins in their lists. None for a server [`for_dev`](Self::for_dev)
+    /// covers, and where the plugins would stay anyway.
+    pub fn for_runner_environments(
+        root: &Path,
+        config: &oj_config::OjConfig,
+    ) -> Option<Arc<ImportProtection>> {
+        if !oj_config::ssr_runner_backed(config) {
+            return None;
+        }
+        Self::configured(root, config)
+    }
+
+    fn configured(root: &Path, config: &oj_config::OjConfig) -> Option<Arc<ImportProtection>> {
         let mut ip = Self::from_options(root, config.vite_start_import_protection.as_ref()?)?;
         ip.aliases = oj_config::resolve_alias(config, "client");
         Some(Arc::new(ip))
+    }
+
+    /// The directory [`in_scope`](Self::in_scope) comes down to when the
+    /// options add no `include`, `exclude` or `ignoreImporters`: Start's
+    /// `srcDirectory`. None when they do, or for an empty one.
+    pub fn scope_dir(&self) -> Option<&str> {
+        (self.include.is_empty()
+            && self.exclude.is_empty()
+            && self.ignore_importers.is_empty()
+            && !self.src_dir.is_empty())
+        .then_some(self.src_dir.as_str())
     }
 
     fn from_options(root: &Path, o: &Value) -> Option<ImportProtection> {
