@@ -211,11 +211,6 @@ pub(crate) fn hmr_socket(
             let boot = boot_progress_frame(0, state.preload_snapshot.len(), Some(0));
             let _ = socket.send(Message::Text(boot.into())).await;
         }
-        // The newest update batch as it stands: a socket that connects
-        // mid-batch shows the pill, one that missed the done frame clears it.
-        if let Some(frame) = state.update_progress.latest() {
-            let _ = socket.send(Message::Text(frame.into())).await;
-        }
         // Each tick sends the protocol's ping, which a browser answers by
         // itself (whatever its page's scripts are doing), and Vite's text
         // ping for a client watching the socket. A client end silent for the
@@ -901,6 +896,10 @@ impl HmrGate {
                     };
                     if expired {
                         gate.flush(&state).await;
+                        // What held the gate did not finish: its batch ends here.
+                        if let Some(frame) = state.update_progress.hold_let_go() {
+                            let _ = state.reload_tx.send(frame);
+                        }
                     }
                 }
             });

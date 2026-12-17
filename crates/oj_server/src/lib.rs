@@ -410,8 +410,8 @@ struct ServerState {
     /// answers with re-exports of its own pre-bundles. See `vite_dep_id`.
     vite_deps_prefix: String,
     reload_tx: broadcast::Sender<String>,
-    /// The editor's update narration as state, for a socket that connects
-    /// mid-batch or lagged behind the broadcast. The start path writes it.
+    /// The editor's update narration as state, for a socket that lagged
+    /// behind the broadcast and for the gate's cap. The start path writes it.
     update_progress: Arc<UpdateProgress>,
     graph: Mutex<ModuleGraph>,
     resolver: Arc<OjResolver>,
@@ -913,7 +913,7 @@ pub struct BuiltApp {
     /// HMR + narration frames from. The start path pushes narration here.
     pub reload_tx: broadcast::Sender<String>,
     /// The editor's update narration as state, which the start path writes
-    /// through and every `/__ws` socket hears on connect: [`UpdateProgress`].
+    /// through and a `/__ws` socket hears after a lag: [`UpdateProgress`].
     pub update_progress: Arc<UpdateProgress>,
     /// The client plugin host, for the shutdown hooks (buildEnd, closeBundle).
     pub plugin_host: Option<Arc<PluginHost>>,
@@ -1576,7 +1576,7 @@ fn hmr_gate_of(server_cfg: &oj_config::ServerConfig) -> Option<Arc<HmrGate>> {
     );
     Some(Arc::new(HmrGate {
         full_reload,
-        max_hold: Duration::from_millis(240_000),
+        max_hold: Duration::from_millis(server_cfg.hmr_gate_max_hold_ms.unwrap_or(240_000)),
         inner: Mutex::new(GateInner::default()),
         held_reload: std::sync::atomic::AtomicBool::new(false),
     }))

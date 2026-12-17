@@ -105,13 +105,22 @@ pub fn boot_progress_frame(
 }
 
 /// The editor's `lovable:update-progress` narration as state: the newest
-/// batch's latest frame. A socket hears it as it connects and after a lag,
-/// so the editor's view converges on the server's whatever frames it missed;
-/// told the edges alone, a client whose socket skipped a done frame kept its
-/// "Applying changes" pill up until that socket reconnected.
+/// batch's latest frame. A socket whose receiver lagged hears it once the
+/// frames it kept are through, so the editor's view converges on the
+/// server's whatever frames the lag dropped; told the edges alone, a client
+/// whose socket skipped a done frame kept its "Applying changes" pill up
+/// until that socket reconnected. A batch whose rebundle never finishes ends
+/// when the editor gate lets its hold go ([`UpdateProgress::hold_let_go`]).
 #[derive(Default)]
 pub struct UpdateProgress {
-    latest: std::sync::Mutex<Option<(u64, String)>>,
+    latest: std::sync::Mutex<Option<Latest>>,
+}
+
+struct Latest {
+    batch: u64,
+    trigger: String,
+    done: bool,
+    frame: String,
 }
 
 impl UpdateProgress {
@@ -133,19 +142,39 @@ impl UpdateProgress {
             .latest
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if latest.as_ref().is_none_or(|(b, _)| *b <= batch) {
-            *latest = Some((batch, frame.clone()));
+        if latest.as_ref().is_none_or(|l| l.batch <= batch) {
+            *latest = Some(Latest {
+                batch,
+                trigger: trigger.to_string(),
+                done,
+                frame: frame.clone(),
+            });
         }
         frame
     }
 
-    /// The state for a socket that connects or lagged; None before any batch.
+    /// The state for a socket that lagged; None before any batch.
     pub fn latest(&self) -> Option<String> {
         self.latest
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(|(_, frame)| frame.clone())
+            .map(|l| l.frame.clone())
+    }
+
+    /// The editor gate let a hold go on its own: the open batch, if there is
+    /// one, ends as done, since what held it (a rebundle that hung or died)
+    /// will not say so. The done frame to broadcast; None with no open batch.
+    pub fn hold_let_go(&self) -> Option<String> {
+        let mut latest = self
+            .latest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let open = latest.as_mut().filter(|l| !l.done)?;
+        let frame = update_progress_frame(open.batch, &open.trigger, 0, 0, None, true);
+        open.done = true;
+        open.frame = frame.clone();
+        Some(frame)
     }
 }
 

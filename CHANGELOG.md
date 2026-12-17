@@ -7,13 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `server.hmrGateMaxHoldMs` in oj.config.json: how long the editor gate holds a change with no flush before it lets go, 240000 by default, which was the fixed value.
+
 ### Changed
 
 - StyleX: assembling the stylesheet no longer scales with rules × `defineConsts` constants, and a module that is added or removed is spliced into the dev sheet instead of rebuilding it. The sheet is byte for byte the same. On a 20,000-rule project with 300 constants, adding or removing a module goes from 41 ms to 1.0 ms, an edit from 1.6 ms to 1.0 ms, a full assembly from 29 ms to 12 ms, and an edit in an app whose sheet cannot be assembled incrementally from 67 ms to 14 ms.
 
 ### Fixed
 
-- The editor's "Applying changes…" pill no longer stays up when its `/__ws` socket skipped a batch's done frame. The `lovable:update-progress` narration is kept as state, the newest batch's latest frame. A socket whose receiver lagged behind the broadcast hears the state once the frames it kept are through, where the edges alone gave a client that missed the done frame no way to learn the batch had ended; a socket that connects mid-batch hears it too, and shows the pill for a batch it did not see open. The worker's done for a run that a later edit superseded does not displace that edit's open frame.
+- The editor's "Applying changes…" pill no longer stays up when its `/__ws` socket skipped a batch's done frame, or when the rebundle that opened the batch hung or died. The `lovable:update-progress` narration is kept as state, the newest batch's latest frame. A socket whose receiver lagged behind the broadcast hears the state once the frames it kept are through, where the edges alone gave a client that missed the done frame no way to learn the batch had ended. When the editor gate lets a hold go on its own, after `server.hmrGateMaxHoldMs` with no flush, the open batch ends as done, since what held it will not say so. The worker's done for a run that a later edit superseded does not displace that edit's open frame.
 
 ## [0.5.18] - 2026-12-16
 

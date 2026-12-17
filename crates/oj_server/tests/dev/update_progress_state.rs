@@ -1,8 +1,8 @@
 //! The editor's `lovable:update-progress` narration as state: a `/__ws`
-//! socket hears the newest batch's latest frame as it connects, and once the
-//! frames kept across a lag of its receiver are through, so an editor that
-//! connected mid-batch, or whose socket skipped the done frame, converges on
-//! the server's view instead of keeping its "Applying changes" pill up.
+//! socket hears the newest batch's latest frame once the frames kept across
+//! a lag of its receiver are through, and a batch whose rebundle never
+//! finishes ends when the editor gate lets its hold go, so the editor's
+//! "Applying changes" pill does not outlive the batch.
 
 use std::time::Duration;
 
@@ -28,35 +28,6 @@ async fn first_update_progress(socket: &mut Ws) -> Option<(u64, bool)> {
     None
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_socket_that_connects_hears_the_newest_batch_as_it_stands() {
-    let app = App::new(&[
-        (
-            "package.json",
-            r#"{"name":"progress-state","version":"1.0.0"}"#,
-        ),
-        ("src/main.js", "console.log(1);\n"),
-        ("index.html", crate::INDEX_HTML),
-    ]);
-    let server = app.serve().await;
-    let listening = server.listen().await;
-    let progress = &server.built.update_progress;
-
-    // Batch 1 opened, batch 2 opened behind it, then run 1's done lands late:
-    // batch 2 is the state, still open.
-    progress.frame(1, "watch", 0, 0, None, false);
-    progress.frame(2, "watch", 0, 0, None, false);
-    progress.frame(1, "watch", 0, 12, Some(0), true);
-    let (mut editor, _) = ws(listening.addr, "/__ws", Some("vite-hmr")).await;
-    assert_eq!(first_update_progress(&mut editor).await, Some((2, false)));
-
-    // Run 2 ends while this socket is not listening: an editor whose socket
-    // comes back still hears the batch done.
-    progress.frame(2, "watch", 0, 12, Some(0), true);
-    let (mut late, _) = ws(listening.addr, "/__ws", Some("vite-hmr")).await;
-    assert_eq!(first_update_progress(&mut late).await, Some((2, true)));
-}
-
 /// Every update-progress frame the socket hears before a half second of quiet.
 async fn update_progress_until_quiet(socket: &mut Ws) -> Vec<(u64, bool)> {
     let mut heard = Vec::new();
@@ -66,7 +37,7 @@ async fn update_progress_until_quiet(socket: &mut Ws) -> Vec<(u64, bool)> {
     heard
 }
 
-// Current-thread: the burst below is sent with no await between its frames,
+// Current-thread: each burst below is sent with no await between its frames,
 // so the socket's forwarder cannot run before the receiver has lagged.
 #[tokio::test]
 async fn a_socket_that_lagged_hears_the_newest_batch_after_the_frames_it_kept() {
@@ -108,13 +79,54 @@ async fn a_socket_that_lagged_hears_the_newest_batch_after_the_frames_it_kept() 
         [(1, false), (1, true), (1, true)]
     );
 
-    // The done skipped with the lag: the state is the only word of it.
+    // Every frame of two batches skipped with the lag, run 2's done landing
+    // after batch 3 opened: the state is the only word of them, and it is
+    // batch 3 open, which the late done did not displace.
     tx.send(progress.frame(2, "watch", 0, 0, None, false))
+        .unwrap();
+    tx.send(progress.frame(3, "watch", 0, 0, None, false))
         .unwrap();
     tx.send(progress.frame(2, "watch", 0, 12, Some(0), true))
         .unwrap();
     for _ in 0..70 {
         tx.send(filler.clone()).unwrap();
     }
-    assert_eq!(update_progress_until_quiet(&mut editor).await, [(2, true)]);
+    assert_eq!(update_progress_until_quiet(&mut editor).await, [(3, false)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_whose_hold_the_gate_let_go_ends_as_done() {
+    let app = App::new(&[
+        (
+            "package.json",
+            r#"{"name":"progress-cap","version":"1.0.0"}"#,
+        ),
+        (
+            "oj.config.json",
+            r#"{"server":{"hmrGate":true,"hmrGateMaxHoldMs":500}}"#,
+        ),
+        (
+            "src/main.js",
+            "import { color } from \"./color.js\";\nconsole.log(color);\n",
+        ),
+        ("src/color.js", "export const color = \"c0\";\n"),
+        ("index.html", crate::INDEX_HTML),
+    ]);
+    let server = app.serve().await;
+    let listening = server.listen().await;
+    let progress = &server.built.update_progress;
+    let tx = &server.built.reload_tx;
+    // A page has the module: an edit of it is held.
+    assert!(server.text("/src/color.js").await.contains("c0"));
+
+    let (mut editor, _) = ws(listening.addr, "/__ws", Some("vite-hmr")).await;
+    tx.send(progress.frame(1, "watch", 0, 0, None, false))
+        .unwrap();
+    assert_eq!(first_update_progress(&mut editor).await, Some((1, false)));
+
+    // The edit is held and nothing flushes it; the rebundle that would send
+    // the done frame never does. The gate lets go after its cap, and the
+    // batch ends with it.
+    app.write(&[("src/color.js", "export const color = \"c1\";\n")]);
+    assert_eq!(first_update_progress(&mut editor).await, Some((1, true)));
 }

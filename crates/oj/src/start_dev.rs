@@ -90,7 +90,7 @@ struct StartState {
     // update narration frames from (the start path's own /@oj-start/hmr socket
     // only drives the app iframe's live reload).
     ws_tx: broadcast::Sender<String>,
-    /// The narration as state, which every /__ws socket hears on connect.
+    /// The narration as state, which a /__ws socket hears after a lag.
     update_progress: Arc<oj_server::UpdateProgress>,
     /// A page's `import.meta.hot.send` (event, JSON data), to the plugins'
     /// `server.ws.on(event)` listeners.
