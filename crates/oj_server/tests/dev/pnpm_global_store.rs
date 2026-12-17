@@ -3,14 +3,16 @@
 
 //! A pnpm install with `enableGlobalVirtualStore`: every third-party package
 //! in `node_modules` is a symlink out of the repository into
-//! `<store>/v11/links/@/<name>/<version>/<hash>/node_modules/<name>`, and a
-//! package's own dependencies are symlinks beside it in that `node_modules`,
-//! never hoisted into the app's. A workspace package stays a symlink into
-//! the repository, with its own `node_modules` of store links. So a dep's
-//! real path lies outside every root oj knows, its imports resolve only by
-//! walking from that real path, and a workspace package's source reaches the
-//! page through two symlinks. The layout is built by hand here, as pnpm
-//! lays it out, so the test needs no pnpm.
+//! `<store>/v11/links/<bucket>/<name>/<version>/<hash>/node_modules/<name>`
+//! (the bucket is `@` for an unscoped name, the scope for a scoped one), and
+//! a package's own dependencies are symlinks beside it in that
+//! `node_modules`, never hoisted into the app's. A workspace package stays a
+//! symlink into the repository, with its own `node_modules` of store links.
+//! So a dep's real path lies outside every root oj knows, its imports resolve
+//! only by walking from that real path, and a workspace package's source
+//! reaches the page through two symlinks. The layout is built by hand here,
+//! as pnpm lays it out, so the test needs no pnpm; the packages are copied,
+//! not linked, since the store must be their real path.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -43,12 +45,17 @@ fn ui_source(version: &str) -> String {
 }
 
 /// The store's directory for `name@version`: pnpm's
-/// `links/@/<name>/<version>/<hash>/node_modules/<name>`.
+/// `links/<bucket>/<name>/<version>/<hash>/node_modules/<name>`, the bucket
+/// `@` for an unscoped name and the scope for a scoped one.
 fn store_entry(store: &Path, name: &str, version: &str) -> PathBuf {
     let hash = blake3::hash(format!("{name}@{version}").as_bytes()).to_hex();
+    let (bucket, rest) = name
+        .split_once('/')
+        .map_or(("@", name), |(scope, rest)| (scope, rest));
     store
-        .join("v11/links/@")
-        .join(name)
+        .join("v11/links")
+        .join(bucket)
+        .join(rest)
         .join(version)
         .join(hash.as_str())
         .join("node_modules")
@@ -62,12 +69,13 @@ fn link(link: &Path, target: &Path) {
     std::os::unix::fs::symlink(rel, link).unwrap();
 }
 
+/// Copies a tree, following any symlink in it.
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         let dest = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
+        if std::fs::metadata(entry.path()).unwrap().is_dir() {
             copy_dir(&entry.path(), &dest);
         } else {
             std::fs::copy(entry.path(), dest).unwrap();
@@ -75,6 +83,7 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
+/// Files under `dir`, which may lie outside the app.
 fn write(dir: &Path, files: &[(&str, &str)]) {
     for (rel, body) in files {
         let path = dir.join(rel);
@@ -114,13 +123,26 @@ fn installed(store: &Path, name: &str) -> PathBuf {
     dst
 }
 
+/// The workspace (the `App`, served from its `web/`) and the store beside
+/// it, outside the workspace as pnpm's global store lives under the home
+/// directory.
 struct Mono {
-    ws: PathBuf,
+    app: App,
     store: PathBuf,
 }
 
-/// The workspace and the store beside it (outside the workspace, as pnpm's
-/// global store lives under the home directory).
+impl Mono {
+    fn web(&self) -> PathBuf {
+        self.app.root.join("web")
+    }
+
+    async fn serve(&self) -> crate::Server {
+        let mut dev = self.app.dev();
+        dev.root = self.web();
+        crate::serve(dev).await
+    }
+}
+
 fn build() -> Mono {
     let app = App::new(&[
         ("package.json", r#"{"name":"mono","private":true}"#),
@@ -197,7 +219,10 @@ fn build() -> Mono {
                 "package.json",
                 r#"{"name":"kit-dep","version":"1.0.0","main":"index.js"}"#,
             ),
-            ("index.js", "module.exports = { dep: \"dep\" };\n"),
+            (
+                "index.js",
+                "module.exports = { dep: \"dep-from-store\" };\n",
+            ),
         ],
     );
     store_deps(&kit, &[&kit_dep]);
@@ -208,20 +233,12 @@ fn build() -> Mono {
     link(&nm.join("@store/kit"), &kit);
     link(&nm.join("@ws/ui"), &ws.join("packages/ui"));
     link(&ws.join("packages/ui/node_modules/clsx"), &clsx);
-    Mono { ws, store }
-}
-
-async fn serve(mono: &Mono) -> crate::Server {
-    let app = App {
-        root: mono.ws.clone(),
-    };
-    let mut dev = app.dev();
-    dev.root = mono.ws.join("web");
-    crate::serve(dev).await
+    Mono { app, store }
 }
 
 /// The urls the imports of the module at `url` were rewritten to, once
-/// every dep named in `settled` comes from the pre-bundle.
+/// every import whose url contains a needle of `settled` comes from the
+/// pre-bundle.
 async fn imports_of(server: &crate::Server, url: &str, settled: &[&str]) -> Vec<String> {
     let import = Regex::new(r#"import\s+(?:[^"';]*?\s+from\s+)?"([^"]+)""#).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -253,42 +270,103 @@ fn url_for<'a>(urls: &'a [String], needle: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no import url for {needle} in {urls:?}"))
 }
 
-fn bare_imports(text: &str) -> Vec<String> {
-    let import = Regex::new(r#"(?:from|import)\s*"([^"./@][^"]*)""#).unwrap();
-    import
-        .captures_iter(text)
-        .map(|c| c[1].to_string())
-        .collect()
+/// A pre-bundled dep's code: the module at `url` (for a dep with named
+/// exports, a short wrapper over the chunk) and every chunk it imports by
+/// relative path, joined.
+async fn bundle_of(server: &crate::Server, url: &str) -> String {
+    let relative = Regex::new(r#"from\s*"(\./[^"]+)""#).unwrap();
+    let (dir, query) = (
+        url.rsplit_once('/').map(|(d, _)| d).unwrap_or(""),
+        url.split_once('?').map(|(_, q)| q).unwrap_or(""),
+    );
+    let mut code = server.text(url).await;
+    let chunks: Vec<String> = relative
+        .captures_iter(&code)
+        .map(|c| format!("{dir}/{}?{query}", &c[1][2..]))
+        .collect();
+    for chunk in chunks {
+        code.push_str(&server.text(&chunk).await);
+    }
+    code
+}
+
+/// Bare specifiers a bundle still names: left as an import, or as rolldown's
+/// `__require("...")` for a CommonJS require it could not resolve.
+fn bare_refs(code: &str) -> Vec<String> {
+    // Statement-initial imports only: the dep's own strings say "from" too.
+    let bare = Regex::new(
+        r#"(?m)(?:^\s*(?:import|export)\b[^;\n]*?\bfrom\s*|^\s*import\s*|__require\(\s*)"([^"./][^"]*)""#,
+    )
+    .unwrap();
+    bare.captures_iter(code).map(|c| c[1].to_string()).collect()
+}
+
+/// The deps manifest's `metadata`, once it holds every key of `keys`. None
+/// when the cache dir is shared with other tests (`OJ_CACHE_DIR`), where the
+/// file is not this app's.
+async fn manifest_metadata(
+    web: &Path,
+    keys: &[&str],
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let root = oj_cache::cache_root(web);
+    if !root.starts_with(web) {
+        return None;
+    }
+    let path = root.join("deps/manifest.json");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let meta = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|m| m["metadata"].as_object().cloned());
+        if let Some(meta) = &meta {
+            if keys.iter().all(|k| meta.contains_key(*k)) {
+                return Some(meta.clone());
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the manifest at {} never held {keys:?}: {meta:?}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn store_deps_are_pre_bundled_and_find_their_own_deps_in_the_store() {
     require_fixture!("react", "react-dom", "scheduler", "clsx");
     let mono = build();
-    let server = serve(&mono).await;
-    let ws = std::fs::canonicalize(&mono.ws).unwrap();
+    let server = mono.serve().await;
+    let ws = std::fs::canonicalize(&mono.app.root).unwrap();
     let store = std::fs::canonicalize(&mono.store).unwrap();
 
     // Real paths under node_modules: pre-bundled, as Vite's isInNodeModules
-    // says of them, wherever the symlink leads.
+    // says of them, wherever the symlink leads. A dep with named exports is
+    // served as `<id>__oj_named.mjs`, a wrapper over its chunk.
     let urls = imports_of(
         &server,
         "/src/main.tsx",
-        // Bundle names are the dep ids flattened.
-        &["react__", "react-dom_client", "store_kit"],
+        &["react__oj_named", "react-dom_client__oj_named", "store_kit"],
     )
     .await;
-    let react_dom = url_for(&urls, "react-dom_client");
-    let bundle = server.text(react_dom).await;
+    // react-dom's chunk: scheduler bundled in (it lives only beside react-dom
+    // in the store), react reached as a chunk, nothing left bare.
+    let react_dom = bundle_of(&server, url_for(&urls, "react-dom_client__oj_named")).await;
     assert!(
-        bare_imports(&bundle).is_empty(),
-        "react-dom's bundle still imports by bare name (its deps live only beside it in the store): {:?}",
-        bare_imports(&bundle)
+        bare_refs(&react_dom).is_empty(),
+        "react-dom's bundle still names a bare dep (its deps live only beside it in the store): {:?}",
+        bare_refs(&react_dom)
     );
-    let kit = server.text(url_for(&urls, "store_kit")).await;
     assert!(
-        kit.contains("kit:") && !bare_imports(&kit).iter().any(|s| s == "kit-dep"),
-        "the store package's CommonJS dep was not bundled with it:\n{kit}"
+        react_dom.contains("unstable_scheduleCallback"),
+        "scheduler is not in react-dom's bundle"
+    );
+    let kit = bundle_of(&server, url_for(&urls, "store_kit")).await;
+    assert!(
+        kit.contains("dep-from-store") && bare_refs(&kit).is_empty(),
+        "the store package's CommonJS dep was not bundled with it ({:?}):\n{kit}",
+        bare_refs(&kit)
     );
 
     // The workspace package: a symlink into the repository, outside the
@@ -348,23 +426,17 @@ async fn store_deps_are_pre_bundled_and_find_their_own_deps_in_the_store() {
     );
 
     // The manifest: the store deps in, the workspace package out.
-    let manifest_path = oj_cache::cache_root(&mono.ws.join("web")).join("deps/manifest.json");
-    let manifest: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
-    let meta = manifest["metadata"]
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    for dep in ["react", "react-dom/client", "@store/kit", "clsx"] {
+    if let Some(meta) = manifest_metadata(
+        &mono.web(),
+        &["react", "react-dom/client", "@store/kit", "clsx"],
+    )
+    .await
+    {
         assert!(
-            meta.contains_key(dep),
-            "{dep} missing from the manifest: {meta:?}"
+            !meta.keys().any(|k| k.starts_with("@ws/ui")),
+            "the workspace package was pre-bundled: {meta:?}"
         );
     }
-    assert!(
-        !meta.keys().any(|k| k.starts_with("@ws/ui")),
-        "the workspace package was pre-bundled: {meta:?}"
-    );
 
     if browser::skip() {
         return;
@@ -372,7 +444,7 @@ async fn store_deps_are_pre_bundled_and_find_their_own_deps_in_the_store() {
     let listening = server.listen().await;
     let page = Page::open(&format!("http://127.0.0.1:{}/", listening.addr.port())).await;
     page.wait_for(
-        "document.title === 'ui-v1 star-icon kit:dep' && document.querySelector('#root p.ui.on') !== null",
+        "document.title === 'ui-v1 star-icon kit:dep-from-store' && document.querySelector('#root p.ui.on') !== null",
         Duration::from_secs(30),
     )
     .await;
@@ -380,36 +452,49 @@ async fn store_deps_are_pre_bundled_and_find_their_own_deps_in_the_store() {
     page.close().await;
 }
 
+/// An edit under the workspace package, reached through two links, reloads
+/// the page (the module accepts nothing), and the reload names the module
+/// by its real path, not by the link under the app's `node_modules`.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_edit_to_a_workspace_package_reaches_the_page_through_the_links() {
+async fn an_edit_to_a_workspace_package_reloads_the_page_by_its_real_path() {
     require_fixture!("react", "react-dom", "scheduler", "clsx");
     let mono = build();
-    let server = serve(&mono).await;
-    let urls = imports_of(&server, "/src/main.tsx", &["react"]).await;
+    let server = mono.serve().await;
+    let ws = std::fs::canonicalize(&mono.app.root).unwrap();
+    let urls = imports_of(&server, "/src/main.tsx", &["react__oj_named"]).await;
     let ui = url_for(&urls, "packages/ui/src/index.ts").to_string();
-    assert!(server.text(&ui).await.contains("ui-v1"));
+    // Its dep settled too, so no optimizer rerun's reload lands in between.
+    imports_of(&server, &ui, &["clsx"]).await;
     let mut rx = server.built.reload_tx.subscribe();
 
     // A watch added when the /@fs request was served starts delivering a
-    // moment later; rewrite until it does.
-    let file = mono.ws.join("packages/ui/src/index.ts");
+    // moment later; rewrite until a frame names the file.
+    let file = mono.app.root.join("packages/ui/src/index.ts");
+    let real = format!("{}/packages/ui/src/index.ts", ws.display());
     let deadline = Instant::now() + Duration::from_secs(90);
-    let mut frame = None;
-    for n in 0.. {
-        std::fs::write(&file, ui_source(&format!("ui-v2-{n}"))).unwrap();
-        if let Ok(Ok(f)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
-            frame = Some(f);
-            break;
+    let frame = 'edits: loop {
+        for n in 0.. {
+            std::fs::write(&file, ui_source(&format!("ui-v2-{n}"))).unwrap();
+            let until = Instant::now() + Duration::from_secs(2);
+            while let Some(left) = until.checked_duration_since(Instant::now()) {
+                if let Ok(Ok(frame)) = tokio::time::timeout(left, rx.recv()).await {
+                    if frame.contains(&real) {
+                        break 'edits frame;
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no reload naming {real} for an edit under the workspace package"
+            );
         }
-        assert!(
-            Instant::now() < deadline,
-            "no hot update for an edit under the workspace package"
-        );
-    }
-    let frame = frame.unwrap();
+    };
+    let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+    assert_eq!(frame["type"], "full-reload", "{frame}");
+    assert_eq!(frame["triggeredBy"], real, "{frame}");
     assert!(
-        frame.contains("packages/ui/src/index.ts"),
-        "the update names the workspace module: {frame}"
+        !frame.to_string().contains("node_modules/@ws/ui"),
+        "the reload names the link, not the file: {frame}"
     );
     let served = server.text(&ui).await;
     assert!(
@@ -427,31 +512,27 @@ async fn an_edit_to_a_workspace_package_reaches_the_page_through_the_links() {
 async fn package_imports_and_tsconfig_paths_resolve_through_the_links() {
     require_fixture!("react", "react-dom", "scheduler", "clsx");
     let mono = build();
-    let web = mono.ws.join("web");
-    write(
-        &web,
-        &[
-            (
-                "package.json",
-                r##"{"name":"web","private":true,"type":"module","imports":{"#shared/*":"./src/shared/*.ts","#ui":"@ws/ui","#ui/*":"@ws/ui/*"},"dependencies":{"@store/kit":"1.0.0","@ws/ui":"workspace:*","react":"^19.2.8","react-dom":"^19.2.8"}}"##,
-            ),
-            (
-                "vite.config.mjs",
-                "export default { resolve: { tsconfigPaths: true } };\n",
-            ),
-            (
-                "tsconfig.json",
-                r#"{"compilerOptions":{"baseUrl":".","paths":{"@app/*":["./src/*"]},"moduleResolution":"bundler","module":"esnext"}}"#,
-            ),
-            ("src/shared/greet.ts", "export const greet = \"hi\";\n"),
-            (
-                "src/entry.ts",
-                "import { greet } from \"#shared/greet\";\nimport { version } from \"#ui\";\nimport { greet as again } from \"@app/shared/greet\";\nimport { star } from \"#ui/icons/star\";\nexport const all = [greet, version, again, star];\n",
-            ),
-        ],
-    );
-    let server = serve(&mono).await;
-    let ws = std::fs::canonicalize(&mono.ws).unwrap();
+    mono.app.write(&[
+        (
+            "web/package.json",
+            r##"{"name":"web","private":true,"type":"module","imports":{"#shared/*":"./src/shared/*.ts","#ui":"@ws/ui","#ui/*":"@ws/ui/*"},"dependencies":{"@store/kit":"1.0.0","@ws/ui":"workspace:*","react":"^19.2.8","react-dom":"^19.2.8"}}"##,
+        ),
+        (
+            "web/vite.config.mjs",
+            "export default { resolve: { tsconfigPaths: true } };\n",
+        ),
+        (
+            "web/tsconfig.json",
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@app/*":["./src/*"]},"moduleResolution":"bundler","module":"esnext"}}"#,
+        ),
+        ("web/src/shared/greet.ts", "export const greet = \"hi\";\n"),
+        (
+            "web/src/entry.ts",
+            "import { greet } from \"#shared/greet\";\nimport { version } from \"#ui\";\nimport { greet as again } from \"@app/shared/greet\";\nimport { star } from \"#ui/icons/star\";\nexport const all = [greet, version, again, star];\n",
+        ),
+    ]);
+    let server = mono.serve().await;
+    let ws = std::fs::canonicalize(&mono.app.root).unwrap();
 
     let urls = imports_of(&server, "/src/entry.ts", &[]).await;
     assert_eq!(
