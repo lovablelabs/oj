@@ -5854,14 +5854,11 @@ async fn forward_document(
     if let Some(port) = state.plugin_serve.mw_port() {
         let stamp = document_stamp(state, hot_has);
         // The host's stand-in for Vite's public middleware ends the walk
-        // on this, so a post-hook middleware never sees a public file's url.
-        let mut asked = headers.clone();
-        // Never a client's own copy.
-        asked.remove("x-oj-public-hit");
-        if public.is_some() {
-            asked.insert("x-oj-public-hit", header::HeaderValue::from_static("1"));
-        }
-        match oj_server::forward_get_to_plugin_mw(port, &raw, &asked).await {
+        // on the mark, so a post-hook middleware never sees a public file's
+        // url (a middleware above it may still rewrite the url away).
+        match oj_server::forward_get_to_plugin_mw_marked(port, &raw, headers, public.is_some())
+            .await
+        {
             oj_server::Forwarded::Answered(resp) => {
                 if public.is_some() {
                     state.client_output_fresh().await;

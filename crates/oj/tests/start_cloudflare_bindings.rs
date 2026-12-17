@@ -148,6 +148,8 @@ fn prepare(root: &Path) {
         "public/binding-asset.html",
         "asset-html-from-public\n",
     );
+    // Extensionless, a document-shaped url: oj asks the middlewares first.
+    write(root, "public/rewritten", "public-not-the-worker\n");
     write(root, "src/server/bindings.ts", &server_fn("bindings-v1"));
     write(root, "src/routes/bindings.tsx", ROUTE);
 
@@ -160,6 +162,27 @@ fn prepare(root: &Path) {
     assert_ne!(
         edited, config,
         "cloudflare_config changed its plugin call; update this test"
+    );
+    // A configureServer middleware rewriting a public file's url to a route.
+    let edited = edited.replacen(
+        "    cloudflare({",
+        concat!(
+            "    {\n",
+            "      name: \"oj-test-rewrite\",\n",
+            "      configureServer(server) {\n",
+            "        server.middlewares.use((req, _res, next) => {\n",
+            "          if (req.url === \"/rewritten\") req.url = \"/bindings\";\n",
+            "          next();\n",
+            "        });\n",
+            "      },\n",
+            "    },\n",
+            "    cloudflare({",
+        ),
+        1,
+    );
+    assert!(
+        edited.contains("oj-test-rewrite"),
+        "the plugin call changed shape"
     );
     std::fs::write(root.join("vite.config.ts"), edited).unwrap();
 
@@ -266,6 +289,21 @@ fn every_binding_reaches_a_worker_render_and_survives_an_edit() {
         (200, "asset-from-public"),
         "the public file went to the worker:\n{}",
         server.output()
+    );
+    // A public file's url a configureServer middleware rewrites away: Vite's
+    // public middleware passes a url that names no file of its own, so the
+    // worker answers (its 404 of the original url, which the plugin's
+    // catch-all restores), and oj never serves the file.
+    let (status, body) = server.request("GET", "/rewritten", &[]);
+    assert!(
+        body.contains("data-oj-hmr=\"page\"") && !body.contains("public-not-the-worker"),
+        "the rewritten url was not the worker's answer ({status}):\n{body}"
+    );
+    // A client's own public-hit mark changes nothing: the worker renders.
+    let (status, body) = server.request("GET", "/bindings", &[("x-oj-public-hit", "1".into())]);
+    assert!(
+        status == 200 && body.contains("data-oj-hmr=\"page\""),
+        "a client's mark cut the walk short ({status}):\n{body}"
     );
 
     // An edit to the server function: the next render carries it, with the

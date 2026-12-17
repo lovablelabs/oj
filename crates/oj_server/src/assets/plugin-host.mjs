@@ -6389,9 +6389,14 @@ async function setupConfigureServer() {
       if (req.ojFromRust) {
         // oj holds the `public/` file this names: Vite serves it here,
         // ahead of the post-hook middlewares below, so the walk ends with
-        // the fall-through mark and oj serves it (or the url a middleware
-        // above rewrote it to, which the mark reports).
-        if (req.ojPublicHit) return fallThrough(req, res);
+        // the fall-through mark and oj serves it. Only while the url still
+        // names that file: a middleware above may have rewritten it away,
+        // and Vite's public middleware passes a url that is no file of its
+        // own on to the post-hook middlewares.
+        if (req.ojPublicHit) {
+          const asked = req.ojStrippedBase ? ojJoinBase(req.ojStrippedBase, req.url) : req.url;
+          if (asked === req.originalUrl) return fallThrough(req, res);
+        }
         return next();
       }
       // A bodyless GET alone: an upgrade, a body or another method is the

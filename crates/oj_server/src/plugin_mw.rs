@@ -219,9 +219,14 @@ const ENCRYPTED: &str = "x-oj-encrypted";
 pub fn is_loopback_private(name: &str) -> bool {
     matches!(
         name,
-        "x-oj-host" | REMOTE_ADDRESS | ENCRYPTED | "x-oj-plugin-host-origin"
+        "x-oj-host" | REMOTE_ADDRESS | ENCRYPTED | "x-oj-plugin-host-origin" | PUBLIC_HIT
     )
 }
+
+/// oj's word to the host that it holds the `public/` file a document url
+/// names (see the host's stand-in for Vite's public middleware): added
+/// after the client's copies are dropped, by [`forward_get_to_plugin_mw_marked`].
+pub const PUBLIC_HIT: &str = "x-oj-public-hit";
 
 /// `proxy_to_loopback` with the request body streamed through as it arrives
 /// (Vite pipes `req` into the app; an upload is never held whole in memory).
@@ -232,6 +237,19 @@ pub async fn proxy_to_loopback_streaming(
     headers: &HeaderMap,
     body: Option<Body>,
 ) -> Result<Response, String> {
+    proxy_to_loopback_marked(port, method, path_and_query, headers, body, &[]).await
+}
+
+/// [`proxy_to_loopback_streaming`] with oj's own hop headers (`extra`) put
+/// on after the browser's copies of them are dropped.
+async fn proxy_to_loopback_marked(
+    port: u16,
+    method: &str,
+    path_and_query: &str,
+    headers: &HeaderMap,
+    body: Option<Body>,
+    extra: &[(&'static str, &'static str)],
+) -> Result<Response, String> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let client = CLIENT.get_or_init(|| browser_hop_client(false));
     let target = format!("http://127.0.0.1:{port}{path_and_query}");
@@ -239,6 +257,9 @@ pub async fn proxy_to_loopback_streaming(
     let mut out = client.request(m, &target);
     for (name, value) in loopback_request_headers(headers) {
         out = out.header(name, value);
+    }
+    for (name, value) in extra {
+        out = out.header(*name, *value);
     }
     if let Some(b) = body {
         out = out.body(reqwest::Body::wrap_stream(b.into_data_stream()));
@@ -304,4 +325,32 @@ pub async fn forward_get_to_plugin_mw(
     headers: &HeaderMap,
 ) -> Forwarded {
     forward_to_plugin_mw(port, "GET", path_and_query, headers, None).await
+}
+
+/// [`forward_get_to_plugin_mw`] for a document url that names a file under
+/// `public/` (`public_hit`): the host's stand-in for Vite's public
+/// middleware ends the walk there, ahead of the post-hook middlewares, as
+/// Vite serves the file there.
+pub async fn forward_get_to_plugin_mw_marked(
+    port: u16,
+    path_and_query: &str,
+    headers: &HeaderMap,
+    public_hit: bool,
+) -> Forwarded {
+    let extra: &[(&str, &str)] = if public_hit {
+        &[(PUBLIC_HIT, "1")]
+    } else {
+        &[]
+    };
+    let Ok(response) =
+        proxy_to_loopback_marked(port, "GET", path_and_query, headers, None, extra).await
+    else {
+        return Forwarded::FellThrough { rewritten: None };
+    };
+    if response.headers().contains_key("x-oj-fallthrough") {
+        return Forwarded::FellThrough {
+            rewritten: rewritten_url(response.headers(), path_and_query),
+        };
+    }
+    Forwarded::Answered(response)
 }
