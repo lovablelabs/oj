@@ -405,7 +405,7 @@ fn a_file_routed_apps_routes_split_in_ojs_splitter_for_the_worker() {
     .unwrap();
     let server = boot(&root);
 
-    let (status, body) = first_render(&server, "/");
+    let (status, body) = worker_render(&server, "/", Duration::from_secs(60));
     let log = server.output();
     assert_eq!(status, 200, "the worker render failed:\n{body}\n{log}");
     assert_worker_served(&body, &log);
@@ -518,7 +518,7 @@ fn a_file_routed_apps_server_imports_are_checked_by_ojs_import_protection() {
     .unwrap();
     let server = boot(&root);
 
-    let (status, body) = first_render(&server, "/");
+    let (status, body) = worker_render(&server, "/", Duration::from_secs(60));
     let log = server.output();
     assert_eq!(status, 200, "the worker render failed:\n{body}\n{log}");
     assert_worker_served(&body, &log);
@@ -549,7 +549,7 @@ fn a_file_routed_apps_server_imports_are_checked_by_ojs_import_protection() {
 /// ahead of the `Origin`, which the worker compares with the URL it sees
 /// behind the proxy), retried while the ssr environment's optimizer reloads
 /// over a dependency the call's provider module discovered (see
-/// [`first_render`]).
+/// [`worker_render`]).
 fn first_call(server: &Server, id: &str) -> (u16, String) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -718,7 +718,7 @@ fn a_file_routed_apps_start_functions_compile_through_ojs_passes() {
     .unwrap();
     let server = boot(&root);
 
-    let (status, body) = first_render(&server, "/");
+    let (status, body) = worker_render(&server, "/", Duration::from_secs(60));
     let log = server.output();
     assert_eq!(status, 200, "the worker render failed:\n{body}\n{log}");
     assert_worker_served(&body, &log);
@@ -727,7 +727,7 @@ fn a_file_routed_apps_start_functions_compile_through_ojs_passes() {
         "the host kept the package's compiler for the runner environments:\n{log}"
     );
     // The count is whatever the loader reached: the optimizer's reload
-    // render ([`first_render`]) may have called the function before.
+    // render ([`worker_render`]) may have called the function before.
     assert!(
         body.contains("<p id=\"count\">count-") && body.contains("-stamped</p>"),
         "the loader's call:\n{body}\n{log}"
