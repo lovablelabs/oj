@@ -410,6 +410,9 @@ struct ServerState {
     /// answers with re-exports of its own pre-bundles. See `vite_dep_id`.
     vite_deps_prefix: String,
     reload_tx: broadcast::Sender<String>,
+    /// The editor's update narration as state, for a socket that connects
+    /// mid-batch or lagged behind the broadcast. The start path writes it.
+    update_progress: Arc<UpdateProgress>,
     graph: Mutex<ModuleGraph>,
     resolver: Arc<OjResolver>,
     /// `resolver` with the `require` condition in place of `import`, for the
@@ -909,6 +912,9 @@ pub struct BuiltApp {
     /// Sender for the `/__ws` broadcast: the channel the editor reads
     /// HMR + narration frames from. The start path pushes narration here.
     pub reload_tx: broadcast::Sender<String>,
+    /// The editor's update narration as state, which the start path writes
+    /// through and every `/__ws` socket hears on connect: [`UpdateProgress`].
+    pub update_progress: Arc<UpdateProgress>,
     /// The client plugin host, for the shutdown hooks (buildEnd, closeBundle).
     pub plugin_host: Option<Arc<PluginHost>>,
     /// `server.open`: launch the browser once bound.
@@ -2667,6 +2673,7 @@ impl DevServer {
 
         let started = Instant::now();
         let (reload_tx, _) = broadcast::channel::<String>(64);
+        let update_progress = Arc::new(UpdateProgress::default());
         let (crawl_tx, crawl_rx) = tokio::sync::watch::channel(false);
         let (watch_tx, watch_rx) = std::sync::mpsc::channel::<WatchMsg>();
         let (watch_ready_tx, watch_ready) = tokio::sync::watch::channel(false);
@@ -2726,6 +2733,7 @@ impl DevServer {
                 &oj_config::cache_dir(&config, &root),
             ),
             reload_tx: reload_tx.clone(),
+            update_progress: Arc::clone(&update_progress),
             graph: Mutex::new(ModuleGraph::new()),
             require_resolver: Arc::new(client_resolver.require_variant()),
             resolver: client_resolver,
@@ -2999,6 +3007,7 @@ impl DevServer {
             root,
             started,
             reload_tx,
+            update_progress,
             plugin_host,
             open,
             https: server_cfg.https.clone(),

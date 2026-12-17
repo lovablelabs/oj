@@ -126,6 +126,7 @@ mod tailwind_sheet_stale;
 mod tailwind_v4_persistent;
 mod tsconfig_module;
 mod unresolved_bare;
+mod update_progress_state;
 mod viewer_bridge;
 mod virtual_importer;
 mod vite_dep_paths;
