@@ -102,6 +102,26 @@ fn checked_early_errors_do_not_reach_codegen() {
 }
 
 #[test]
+fn typescript_the_module_grammar_refuses_is_an_error_not_invalid_output() {
+    // fuzz_compile: oxc's TypeScript grammar accepts what module grammar
+    // refuses, in a file that is already a module. An invalid escape before
+    // `<<` loses its diagnostic to the type-argument attempt and drops out of
+    // the output (`a <  << b`), and `export` is allowed below the top level,
+    // where a namespace keeps `export { x }` as written.
+    for source in [
+        "a<\\e<<b; export {}",
+        "{ export {} }",
+        "export namespace N { const x = 1; export { x } }",
+    ] {
+        match dev("/src/a.ts", source) {
+            Err(CompileError::Parse { .. }) => {}
+            Err(other) => panic!("{source:?}: unexpected error kind: {other}"),
+            Ok(out) => panic!("{source:?}: emitted {:?}", out.code),
+        }
+    }
+}
+
+#[test]
 fn escaped_control_characters_in_a_specifier_collect_cooked_and_emit_escaped() {
     // `import "a\nb"` is legal JavaScript: the reported specifier is the
     // COOKED value (a real newline), the same thing es-module-lexer's `n`

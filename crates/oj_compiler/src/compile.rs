@@ -5,7 +5,11 @@ use crate::scan::{export_names, scan, F_IMPORT_META_GLOB, F_IMPORT_PAREN};
 use crate::sourcemap::{compose_input_maps, map_json_to_data_url, InputMap};
 use crate::{glob, tsconfig};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Program, Statement};
+use oxc_ast::ast::{
+    Program, Statement, TSExternalModuleDeclaration, TSGlobalDeclaration, TSModuleBlock,
+    TSNamespaceDeclaration,
+};
+use oxc_ast_visit::{walk, Visit};
 use oxc_codegen::{Codegen, CodegenOptions, CodegenReturn};
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
@@ -529,14 +533,19 @@ fn transform<'a>(
 /// output runs as a module: every strict-mode rule (`++eval`, `var let`, a
 /// legacy octal) is still to be applied, so such a file is always checked.
 /// A module (and a `.cts`, sloppy on both sides) was checked under the
-/// output's grammar already, and three things remain. The checker leaves a
-/// name declared twice (an overload, a merged namespace) and an export of a
-/// name nothing declares to tsc, so a file with either gets the check back.
-/// JSX accepts a reserved word as a tag's object, which lowers to a member
-/// expression no parser accepts (`<import.x />`), two `__proto__`
-/// attributes on one element, which lower to the one duplicate key an
-/// object literal rejects, and an attribute string is exempt from the
-/// octal-escape rule the lowered object literal is not.
+/// output's grammar already, and what remains is where the TypeScript and
+/// JSX grammars are looser. A `\` in a TypeScript module that is not a
+/// `.cts` gets the check back: the parser can drop an invalid escape's
+/// diagnostic when it backs out of a type-argument attempt (`a<\e<<b`
+/// lowers to `a <  << b`). The checker leaves a name declared twice (an
+/// overload, a merged namespace) and an export of a name nothing declares
+/// to tsc, and the TypeScript parser allows `import` and `export` below the
+/// top level (it permits them in namespaces), so a file with any of these
+/// gets the check back. JSX accepts a reserved word as a tag's object,
+/// which lowers to a member expression no parser accepts (`<import.x />`),
+/// two `__proto__` attributes on one element, which lower to the one
+/// duplicate key an object literal rejects, and an attribute string is
+/// exempt from the octal-escape rule the lowered object literal is not.
 fn emitted_check_needed(source_text: &str, program: &Program<'_>, scoping: &Scoping) -> bool {
     use oxc_ast::ast::ModuleExportName;
     use oxc_semantic::SymbolFlags;
@@ -546,6 +555,10 @@ fn emitted_check_needed(source_text: &str, program: &Program<'_>, scoping: &Scop
         return false;
     }
     if source_type.is_script() {
+        return true;
+    }
+    let typescript_module = source_type.is_typescript() && !source_type.is_commonjs();
+    if typescript_module && memchr::memchr(b'\\', source_text.as_bytes()).is_some() {
         return true;
     }
     let declares = SymbolFlags::Value | SymbolFlags::Import;
@@ -580,10 +593,76 @@ fn emitted_check_needed(source_text: &str, program: &Program<'_>, scoping: &Scop
     if unresolved_export {
         return true;
     }
+    if source_type.is_typescript() && NestedModuleDeclaration::find(program) {
+        return true;
+    }
     source_type.is_jsx()
         && (jsx_reserved_tag_object(source_text)
             || has_backslash_digit(source_text)
             || source_text.contains("__proto__"))
+}
+
+/// Finds an `import` or `export` declaration below the top level that the
+/// lowering leaves in place, where the TypeScript parser allows one and
+/// module grammar does not (`{ export {} }`). In a namespace, an exported
+/// declaration lowers to a property assignment; any other module
+/// declaration there stays (`export { x }`). An ambient block is dropped.
+struct NestedModuleDeclaration {
+    found: bool,
+}
+
+impl NestedModuleDeclaration {
+    fn find(program: &Program<'_>) -> bool {
+        let mut finder = Self { found: false };
+        for statement in &program.body {
+            walk::walk_statement(&mut finder, statement);
+        }
+        finder.found
+    }
+}
+
+impl<'a> Visit<'a> for NestedModuleDeclaration {
+    fn visit_statement(&mut self, statement: &Statement<'a>) {
+        if self.found {
+            return;
+        }
+        if statement.is_module_declaration() {
+            self.found = true;
+            return;
+        }
+        walk::walk_statement(self, statement);
+    }
+
+    fn visit_ts_namespace_declaration(&mut self, declaration: &TSNamespaceDeclaration<'a>) {
+        if !declaration.declare {
+            walk::walk_ts_namespace_declaration(self, declaration);
+        }
+    }
+
+    fn visit_ts_external_module_declaration(
+        &mut self,
+        declaration: &TSExternalModuleDeclaration<'a>,
+    ) {
+        if !declaration.declare {
+            walk::walk_ts_external_module_declaration(self, declaration);
+        }
+    }
+
+    fn visit_ts_global_declaration(&mut self, declaration: &TSGlobalDeclaration<'a>) {
+        if !declaration.declare {
+            walk::walk_ts_global_declaration(self, declaration);
+        }
+    }
+
+    fn visit_ts_module_block(&mut self, block: &TSModuleBlock<'a>) {
+        for statement in &block.body {
+            if matches!(statement, Statement::ExportDeclaration(_)) {
+                walk::walk_statement(self, statement);
+            } else {
+                self.visit_statement(statement);
+            }
+        }
+    }
 }
 
 /// A tag written `<word.` where `word` is a reserved word; `this`, `null`,
@@ -1011,7 +1090,7 @@ mod tests {
             "export const x = <a b=\"\\01\" />;"
         ));
         assert!(!needs_check(
-            "/src/a.tsx",
+            "/src/a.jsx",
             "export const x = <a b=\"\\x01\" />;"
         ));
     }
