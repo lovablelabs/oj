@@ -123,6 +123,67 @@ pub fn cloudflare_app(name: &str) -> Option<CloudflareApp> {
     })
 }
 
+/// The app under @cloudflare/vite-plugin: the plugin ahead of Start in the
+/// fixture's `vite.config.ts`, rendering through its `ssr` environment in
+/// workerd with no inspector (its port is one per machine, and the tests
+/// run at once); a wrangler config naming Start's server entry; the
+/// optimizer's cache directory outside the root, so the watcher does not
+/// see it written and the `ssr` environment's optimizer (Vite's, writing
+/// deps_ssr) does not collide across the tests through the shared fixture's
+/// `node_modules`.
+pub fn cloudflare_config(root: &Path, name: &str) {
+    std::fs::write(
+        root.join("wrangler.jsonc"),
+        format!(
+            r#"{{"name":{},"main":"@tanstack/react-start/server-entry","compatibility_date":"2025-09-01","compatibility_flags":["nodejs_compat"]}}"#,
+            serde_json::json!(name)
+        ),
+    )
+    .unwrap();
+    let config = std::fs::read_to_string(root.join("vite.config.ts")).unwrap();
+    let config = config
+        .replacen(
+            "import { defineConfig } from \"vite\";",
+            "import { defineConfig } from \"vite\";\nimport { cloudflare } from \"@cloudflare/vite-plugin\";",
+            1,
+        )
+        .replacen(
+            "    tanstackStart(",
+            "    cloudflare({ viteEnvironment: { name: \"ssr\" }, inspectorPort: false }),\n    tanstackStart(",
+            1,
+        )
+        .replacen(
+            "export default defineConfig({",
+            &format!(
+                "export default defineConfig({{\n  cacheDir: {},",
+                serde_json::json!(root.parent().unwrap().join("vite-cache").to_string_lossy())
+            ),
+            1,
+        );
+    assert!(
+        config.contains("cloudflare(") && config.contains("cacheDir:"),
+        "the fixture's vite.config.ts changed shape; update cloudflare_config"
+    );
+    std::fs::write(root.join("vite.config.ts"), config).unwrap();
+}
+
+/// A render from workerd, as a browser gets it: the ssr environment's
+/// optimizer discovers the render's dependencies on the first request,
+/// Vite logs "optimized dependencies changed. reloading", the request in
+/// flight fails with an outdated-dep error (the worker answers 500) and the
+/// page reloads. So any answer but a 200 is asked again until `wait` has
+/// passed, and the last answer is the caller's to assert on.
+pub fn worker_render(server: &Server, path: &str, wait: Duration) -> (u16, String) {
+    let deadline = Instant::now() + wait;
+    loop {
+        let (status, body) = server.request("GET", path, &[]);
+        if status == 200 || Instant::now() > deadline {
+            return (status, body);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// Everything but installs and outputs: no node_modules, dist, caches, or a
 /// route tree an earlier run generated.
 fn copy_sources(from: &Path, to: &Path) {

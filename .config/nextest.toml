@@ -4,6 +4,7 @@
 
 [test-groups]
 shared-fixture = { max-threads = 1 }
+scale = { max-threads = 1 }
 
 # These build a fixture once per process at a path the whole test binary
 # shares (CARGO_TARGET_TMPDIR, or a fixed name under the temp dir), which is
@@ -11,6 +12,14 @@ shared-fixture = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = 'package(oj_stylex) | package(fru)'
 test-group = 'shared-fixture'
+
+# The scale tests (crates/oj/tests/start_scale.rs) each boot a 600-route
+# Start app and measure it against wall-clock budgets: one at a time, and
+# counted as a bigger share of the machine than the other boots.
+[[profile.default.overrides]]
+filter = 'package(oj) & binary(start_scale)'
+test-group = 'scale'
+threads-required = 6
 
 # Each of these boots the oj binary on a fixture app, which bundles on its own
 # thread pool; counting one as three keeps the machine from being oversubscribed.

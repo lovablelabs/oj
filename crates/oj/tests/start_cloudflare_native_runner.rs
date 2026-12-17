@@ -16,7 +16,7 @@ mod start_app;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use start_app::{cloudflare_app, Server};
+use start_app::{cloudflare_app, cloudflare_config, worker_render, Server};
 
 /// The fixture as a Cloudflare app: the plugin rendering `/` from workerd.
 /// The fixture's own `/` route is a probe collection for oj's Node SSR
@@ -48,58 +48,7 @@ fn prepare(root: &Path) {
         ),
     )
     .unwrap();
-    std::fs::write(
-        root.join("wrangler.jsonc"),
-        r#"{"name":"oj-start-fixture","main":"@tanstack/react-start/server-entry","compatibility_date":"2025-09-01","compatibility_flags":["nodejs_compat"]}"#,
-    )
-    .unwrap();
-    let config = std::fs::read_to_string(root.join("vite.config.ts")).unwrap();
-    let config = config
-        .replacen(
-            "import { defineConfig } from \"vite\";",
-            "import { defineConfig } from \"vite\";\nimport { cloudflare } from \"@cloudflare/vite-plugin\";",
-            1,
-        )
-        .replacen(
-            "    tanstackStart(",
-            // No inspector: its port is one per machine, and the tests run at once.
-            "    cloudflare({ viteEnvironment: { name: \"ssr\" }, inspectorPort: false }),\n    tanstackStart(",
-            1,
-        )
-        // Its own cacheDir, outside the root so the watcher does not see the
-        // optimizer write it: the default resolves through the node_modules
-        // symlink into the shared fixture, where the ssr environment's
-        // optimizer (Vite's, writing deps_ssr) collides across the tests
-        // running at once.
-        .replacen(
-            "export default defineConfig({",
-            &format!(
-                "export default defineConfig({{\n  cacheDir: {},",
-                serde_json::json!(root.parent().unwrap().join("vite-cache").to_string_lossy())
-            ),
-            1,
-        );
-    assert!(
-        config.contains("cloudflare(") && config.contains("cacheDir:"),
-        "the fixture's vite.config.ts changed shape; update this test"
-    );
-    std::fs::write(root.join("vite.config.ts"), config).unwrap();
-}
-
-/// A first render from workerd, as a browser gets it: the ssr environment's
-/// optimizer discovers the render's dependencies on the first request, Vite
-/// logs "optimized dependencies changed. reloading", the request in flight
-/// fails with an outdated-dep error (the worker answers 500) and the page
-/// reloads. The reload's request is the one the tests look at.
-fn first_render(server: &Server, path: &str) -> (u16, String) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let (status, body) = server.request("GET", path, &[]);
-        if status != 500 || Instant::now() > deadline {
-            return (status, body);
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    cloudflare_config(root, "oj-start-fixture");
 }
 
 fn boot(root: &Path) -> Server {
@@ -139,7 +88,7 @@ fn a_worker_render_runs_on_the_native_runner_transform() {
     prepare(&root);
     let server = boot(&root);
 
-    let (status, body) = first_render(&server, "/");
+    let (status, body) = worker_render(&server, "/", Duration::from_secs(60));
     let log = server.output();
     assert_eq!(status, 200, "the worker render failed:\n{body}\n{log}");
     assert_worker_served(&body, &log);
@@ -258,7 +207,7 @@ fn a_plugins_own_invalidation_still_reaches_the_worker() {
     std::fs::write(&about, edited).unwrap();
     let server = boot(&root);
 
-    let (status, body) = first_render(&server, "/about");
+    let (status, body) = worker_render(&server, "/about", Duration::from_secs(60));
     assert_eq!(
         status,
         200,
@@ -342,7 +291,7 @@ fn a_semicolon_less_js_module_renders_from_the_worker() {
     std::fs::write(&about, edited).unwrap();
     let server = boot(&root);
 
-    let (status, body) = first_render(&server, "/about");
+    let (status, body) = worker_render(&server, "/about", Duration::from_secs(60));
     let log = server.output();
     assert_eq!(status, 200, "the worker render failed:\n{body}\n{log}");
     assert_worker_served(&body, &log);
