@@ -4643,7 +4643,7 @@ async function runnerImportCheck() {
   if (!ojStartMode || !ojEngineRpc) return null;
   const status = await ctxRpc("importProtection", ["status"]);
   if (!status || status.unavailable) return null;
-  return { scopeDir: typeof status.scopeDir === "string" ? status.scopeDir : null, lookups: new Map() };
+  return { scopeDir: typeof status.scopeDir === "string" ? status.scopeDir : null };
 }
 function runnerImportProtection(p, check) {
   if (!check || typeof p?.name !== "string") return p;
@@ -4691,15 +4691,15 @@ function runnerImportResolve(p, check) {
           return undefined;
         }
         // A resolve ahead of the Start compiler: the dependency scan's, and
-        // a server-function lookup's (the module Start reads with the lookup
-        // query, and what that module imports).
-        const envName = this?.environment?.name ?? "";
-        let lookups = check.lookups.get(envName);
-        if (!lookups) check.lookups.set(envName, (lookups = new Set()));
+        // the imports of the module Start reads with the lookup query (its
+        // compiler ingests that copy and never runs it). The same file's own
+        // transform, and its provider's (`?tss-serverfn-split`), resolve
+        // their imports as real ones: Vite transforms each id once, so that
+        // resolve is the only check a kept import gets. (Start's plugin
+        // marks the file for good and confirms the deferred violations from
+        // the transform-cache graph it keeps; oj keeps no such graph.)
         const directLookup = !!importer && hasQueryFlag(importer, "server-fn-module-lookup");
-        if (directLookup) lookups.add(importerFile);
-        const lookup = directLookup || (!!importer && lookups.has(importerFile));
-        const pre = lookup || !!options?.scan ? "1" : "";
+        const pre = directLookup || !!options?.scan ? "1" : "";
         const before = await ctxRpc("importProtection", ["resolve", side, importer ?? "", source, pre]);
         if (!before || before.unavailable) return undefined;
         if (typeof before.error === "string") return this.error(before.error);
@@ -4709,7 +4709,6 @@ function runnerImportResolve(p, check) {
         if (options && "attributes" in options) resolveOptions.attributes = options.attributes;
         const resolved = await this.resolve(source, importer, resolveOptions);
         const file = resolved && !resolved.external ? resolved.id : "";
-        if (lookup && file) lookups.add(stripQueryAndHash(file));
         const after = await ctxRpc("importProtection", ["after", side, importer, source, file, pre]);
         if (after && typeof after.error === "string") return this.error(after.error);
         if (after && typeof after.id === "string") return after.id;

@@ -626,7 +626,11 @@ fn first_call(server: &Server, id: &str) -> (u16, String) {
 /// module), reads an isomorphic and a server-only function on the server's
 /// side, and renders a `<ClientOnly>` whose children never evaluate in the
 /// worker; a call by Start's dev id, as the browser makes it, is validated
-/// by oj's answer and runs.
+/// by oj's answer and runs. The provider module imports a `*.client.*` file
+/// for a handler: Start's compiler reads the module ahead of its transform
+/// (the lookup query), whose imports are not checked, and the provider's own
+/// transform resolves the import for real, so import protection reports it
+/// and the file never evaluates in the worker.
 #[test]
 fn a_file_routed_apps_start_functions_compile_through_ojs_passes() {
     let Some(cf) = cloudflare_app("native-start-compile") else {
@@ -697,6 +701,7 @@ fn a_file_routed_apps_start_functions_compile_through_ojs_passes() {
         concat!(
             "import { createServerFn } from \"@tanstack/react-start\";\n",
             "\n",
+            "import { browserLabel } from \"./label.client\";\n",
             "import { stamp } from \"./stamp\";\n",
             "\n",
             "let calls = 0;\n",
@@ -706,13 +711,25 @@ fn a_file_routed_apps_start_functions_compile_through_ojs_passes() {
             "  return `count-${calls}-${stamp()}`;\n",
             "});\n",
             "\n",
-            "export const echo = createServerFn({ method: \"POST\" }).handler(async () => \"echo-called\");\n",
+            "export const echo = createServerFn({ method: \"POST\" }).handler(async () => {\n",
+            "  if (calls < 0) browserLabel();\n",
+            "  return \"echo-called\";\n",
+            "});\n",
         ),
     )
     .unwrap();
     std::fs::write(
         root.join("src/lib/stamp.ts"),
         "export const stamp = () => \"stamped\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib/label.client.ts"),
+        concat!(
+            "console.log(\"label-client-evaluated\");\n",
+            "\n",
+            "export const browserLabel = () => \"browser label\";\n",
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -789,5 +806,18 @@ fn a_file_routed_apps_start_functions_compile_through_ojs_passes() {
         !server.output().contains("Invalid server function ID"),
         "{}",
         server.output()
+    );
+    // The provider's import of the browser-only file: reported from the
+    // provider's own transform (the lookup copy's imports are not checked),
+    // and the mock in its place.
+    let log = server.output();
+    assert!(
+        log.contains("[import-protection] Import denied in server environment")
+            && log.contains("Importer: src/lib/count.functions.ts"),
+        "the provider's denied import went unreported:\n{log}"
+    );
+    assert!(
+        !log.contains("label-client-evaluated"),
+        "the denied file evaluated in the worker:\n{log}"
     );
 }

@@ -2523,11 +2523,17 @@ impl PluginHost {
         Ok(worker)
     }
 
-    /// Start's import protection, when oj checks imports itself: in place
-    /// of the plugins this host left out, or for the environments the host
-    /// creates from the app's Vite ([`ImportCheck`]). Every container of
+    /// Start's import protection, when oj checks imports in place of the
+    /// plugins this host left out (`ojNativeImportProtection`): what the
+    /// client bundle and the server render check with. Every container of
     /// the host shares it, as Start's plugin shares its state across
-    /// environments.
+    /// environments. None where the check is for the environments the host
+    /// creates from the app's Vite alone ([`ImportCheck`]): Start's plugins
+    /// stay in the host's own lists and check the client bundle themselves,
+    /// so a bundle that took this one too would check every import twice;
+    /// the `importProtection` ctx RPC and
+    /// [`import_protection_changed`](Self::import_protection_changed) read
+    /// the slot directly.
     pub fn import_protection(
         &self,
     ) -> Option<std::sync::Arc<crate::import_protection::ImportProtection>> {
@@ -2535,6 +2541,7 @@ impl PluginHost {
             .boot
             .import_protection
             .get()
+            .filter(|check| !check.runner_environments)
             .map(|check| std::sync::Arc::clone(&check.ip))
     }
 
