@@ -5,6 +5,12 @@ All notable changes to oj are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A module whose first compile was still running when a dep rerun moved every optimized URL (a late dep splitting a served dep's chunk) is no longer cached with the old URLs. When its imports carried HMR stamps (an imported file had been edited), its dep imports used to answer 504 on every page load until the file itself changed; the compile is now served once and the next request compiles against the current map, as Vite's reload invalidation does.
+
 ## [0.5.19] - 2026-12-17
 
 ### Added

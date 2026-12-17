@@ -2972,6 +2972,8 @@ impl DevServer {
             state.optimized.set_on_commit(Box::new(move |newly| {
                 let Some(state) = weak.upgrade() else { return };
                 state.mtime_keys.lock().unwrap().clear();
+                // The optimizer publishes the new map before this runs, so a
+                // compile that reads the bumped generation never reads an older map.
                 {
                     let mut memory = state.memory.lock().unwrap();
                     state

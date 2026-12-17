@@ -10,8 +10,8 @@
 //! route answers with a 504 on every page load until the file itself changes.
 //!
 //! The module imports a stamped module, which sends its store through the
-//! re-key after the compile: that key reads the new map, so before the fix
-//! the stale output landed under the key every later request looks up. A
+//! re-key after the compile: that key reads the new browser version, so the
+//! stale output would land under the key every later request looks up. A
 //! `pre` plugin holds the compile in its bare-import resolution, which runs
 //! after the compile has read the dep map, until the test has seen the commit.
 
