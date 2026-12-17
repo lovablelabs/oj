@@ -6089,6 +6089,39 @@ async function setupConfigureServer() {
     });
     req.pipe(up);
   }
+  // The request on to oj's own listener, with the url as the stack left it
+  // (a base a middleware stripped put back, as the fall-through report does);
+  // oj's reply comes back as written, unless oj had nothing of its own for
+  // the url (its unclaimed mark): then the stack goes on, as Vite's does past
+  // its static and transform middlewares.
+  function forwardToOj(req, res, next) {
+    const port = ojDevListenerPort;
+    const wildcard =
+      ojDevListenerAddress === null ||
+      OJ_WILDCARD_HOSTS.has(ojDevListenerAddress) ||
+      ojDevListenerAddress === "0.0.0.0";
+    const host = wildcard ? "127.0.0.1" : ojDevListenerAddress;
+    const headers = { ...req.headers, "x-oj-plugin-host-origin": "1" };
+    delete headers["x-oj-host"];
+    headers.host = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+    let path = req.url;
+    try {
+      path = req.ojStrippedBase ? ojJoinBase(req.ojStrippedBase, req.url) : req.url;
+    } catch {}
+    const up = http.request({ host, port, method: req.method, path, headers }, (r) => {
+      if (r.headers["x-oj-unclaimed"]) {
+        r.resume();
+        return next();
+      }
+      res.writeHead(r.statusCode, r.headers);
+      r.pipe(res);
+    });
+    up.on("error", (e) => {
+      if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
+      res.end(`oj: dev server unreachable: ${e.message}`);
+    });
+    up.end();
+  }
   // @cloudflare/vite-plugin uses `server.middlewares` both as a callable
   // connect app (its workerd->node bridge) and via `.use()`, so provide both.
   function middlewares(req, res, done) {
@@ -6320,12 +6353,31 @@ async function setupConfigureServer() {
   // where it does under Vite, after the base strip. Without them the
   // plugin's `splice(-1, 0, item)` put it before the strip, where a copied
   // file asked for under a non-root base was looked up with the base on.
-  // The requests themselves oj serves natively; these only pass. An app
-  // whose plugins registered nothing and return no post hook keeps an
-  // empty stack, so no middleware server starts for it.
+  // The requests oj handed over it serves natively, so for those these only
+  // pass. A request that began inside this host (a plugin calling
+  // `server.middlewares(req, res)` itself with a request of its own making,
+  // as @cloudflare/vite-plugin does with the worker's outbound fetch of its
+  // own origin) counts on what Vite serves here, `public/` and the modules:
+  // oj serves it, and when oj has nothing of its own for the url the stack
+  // goes on, as Vite's would. An app whose plugins registered nothing and
+  // return no post hook keeps an empty stack, so no middleware server
+  // starts for it.
   if (ownsServer && (stack.length > 0 || post.length > 0)) {
-    middlewares.use(function viteServePublicMiddleware(_req, _res, next) {
-      next();
+    middlewares.use(function viteServePublicMiddleware(req, res, next) {
+      if (req.ojFromRust) {
+        // oj holds the `public/` file this names: Vite serves it here,
+        // ahead of the post-hook middlewares below, so the walk ends with
+        // the fall-through mark and oj serves it.
+        if (req.ojPublicHit) {
+          res.setHeader("x-oj-fallthrough", "1");
+          res.statusCode = 404;
+          res.end();
+          return;
+        }
+        return next();
+      }
+      if (!ojDevListenerPort || (req.method !== "GET" && req.method !== "HEAD")) return next();
+      forwardToOj(req, res, next);
     });
     middlewares.use(function viteTransformMiddleware(_req, _res, next) {
       next();
@@ -6435,12 +6487,28 @@ async function ensureConfigureServerMiddleware() {
 
   const srv = http.createServer((req, res) => {
     // The browser's Host travels as x-oj-host (hyper owns the loopback Host):
-    // middlewares read req.headers.host as they do under Vite.
+    // middlewares read req.headers.host as they do under Vite. The wire
+    // headers too: @cloudflare/vite-plugin builds the worker's request from
+    // `req.rawHeaders`, so its `request.url` names the browser's origin, not
+    // this loopback's, and the worker's fetch of its own origin reaches oj.
     if (typeof req.headers["x-oj-host"] === "string") {
       req.headers.host = req.headers["x-oj-host"].split(",")[0].trim() || req.headers.host;
       delete req.headers["x-oj-host"];
+      const raw = req.rawHeaders;
+      for (let i = 0; i + 1 < raw.length; i += 2) {
+        if (raw[i].toLowerCase() === "host") raw[i + 1] = req.headers.host;
+      }
     }
     restoreClientSocket(req);
+    // oj holds the `public/` file the url names (see viteServePublicMiddleware).
+    req.ojPublicHit = req.headers["x-oj-public-hit"] === "1";
+    delete req.headers["x-oj-public-hit"];
+    // The hop's own headers, off the wire form as off `req.headers`.
+    for (let i = req.rawHeaders.length - 2; i >= 0; i -= 2) {
+      if (/^x-oj-(host|remote-address|encrypted|public-hit)$/i.test(req.rawHeaders[i])) {
+        req.rawHeaders.splice(i, 2);
+      }
+    }
     if (req.method === "POST" && req.url === "/__oj_invalidate") {
       let body = "";
       req.on("data", (c) => (body += c));
@@ -6496,6 +6564,8 @@ async function ensureConfigureServerMiddleware() {
       });
       return;
     }
+    // oj handed this request over: a fall-through goes back to oj as a mark.
+    req.ojFromRust = true;
     middlewares(req, res);
   });
   // The Rust listener relays unclaimed browser upgrades here as real upgrade

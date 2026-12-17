@@ -18,6 +18,12 @@ pub(crate) async fn forward_to_plugin_middleware(
     let Some(port) = state.plugin_serve.mw_port() else {
         return Forwarded::FellThrough { rewritten: None };
     };
+    // A request the plugin host itself handed to oj, having walked its
+    // stack for it already: oj's own routing answers or misses, and the
+    // stack is not offered it a second time.
+    if headers.contains_key("x-oj-plugin-host-origin") {
+        return Forwarded::FellThrough { rewritten: None };
+    }
     let pq = uri
         .path_and_query()
         .map(|p| p.as_str())

@@ -16,38 +16,12 @@ mod start_app;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use start_app::{cloudflare_app, cloudflare_config, worker_render, Server};
+use start_app::{cloudflare_app, cloudflare_config, worker_render, worker_safe_index, Server};
 
-/// The fixture as a Cloudflare app: the plugin rendering `/` from workerd.
-/// The fixture's own `/` route is a probe collection for oj's Node SSR
-/// runner (a CommonJS package, a remote-URL import the runner stubs, raw
-/// claims), none of which a worker can import; the route here is a plain one
-/// with the same heading marker, and the route tree keeps importing it by
-/// its export name.
+/// The fixture as a Cloudflare app: the plugin rendering a plain `/` from
+/// workerd.
 fn prepare(root: &Path) {
-    std::fs::write(
-        root.join("src/routes/index.tsx"),
-        concat!(
-            "import { createRoute } from \"@tanstack/react-router\";\n",
-            "\n",
-            "import { rootRoute } from \"./__root\";\n",
-            "\n",
-            "export const indexRoute = createRoute({\n",
-            "  getParentRoute: () => rootRoute,\n",
-            "  path: \"/\",\n",
-            "  component: Index,\n",
-            "});\n",
-            "\n",
-            "function Index() {\n",
-            "  return (\n",
-            "    <main>\n",
-            "      <h1 className=\"fixture-heading\">index-page-marker</h1>\n",
-            "    </main>\n",
-            "  );\n",
-            "}\n",
-        ),
-    )
-    .unwrap();
+    worker_safe_index(root);
     cloudflare_config(root, "oj-start-fixture");
 }
 

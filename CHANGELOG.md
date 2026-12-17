@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A TanStack Start app under `@cloudflare/vite-plugin` serves a file under `public/` to the browser, and to the worker fetching its own origin, instead of handing the url to the worker: the plugin's catch-all is a middleware of its post hook, which Vite runs after its public one.
+- The worker's `request.url` names the browser's origin, as under Vite, not the loopback of oj's middleware server: the plugin builds the request from the wire headers, which the restored Host now reaches.
+- A request a plugin hands `server.middlewares` itself, with a request of its own making (the Cloudflare plugin's `ASSETS` binding, its workerd-to-node bridge), is served by oj where Vite's own middlewares would serve it, and goes on down the stack when oj has nothing of its own for it.
+
 ### Changed
 
 - StyleX: assembling the stylesheet no longer scales with rules × `defineConsts` constants, and a module that is added or removed is spliced into the dev sheet instead of rebuilding it. The sheet is byte for byte the same. On a 20,000-rule project with 300 constants, adding or removing a module goes from 41 ms to 1.0 ms, an edit from 1.6 ms to 1.0 ms, a full assembly from 29 ms to 12 ms, and an edit in an app whose sheet cannot be assembled incrementally from 67 ms to 14 ms.

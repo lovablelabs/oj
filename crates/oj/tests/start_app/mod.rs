@@ -167,6 +167,37 @@ pub fn cloudflare_config(root: &Path, name: &str) {
     std::fs::write(root.join("vite.config.ts"), config).unwrap();
 }
 
+/// The fixture's `/` route as a worker can import it. The fixture's own is
+/// a probe collection for oj's Node SSR runner (a CommonJS package, a
+/// remote-URL import the runner stubs, raw claims), none of which a worker
+/// can import; this one is plain, with the same heading marker, and the
+/// route tree keeps importing it by its export name.
+pub fn worker_safe_index(root: &Path) {
+    std::fs::write(
+        root.join("src/routes/index.tsx"),
+        concat!(
+            "import { createRoute } from \"@tanstack/react-router\";\n",
+            "\n",
+            "import { rootRoute } from \"./__root\";\n",
+            "\n",
+            "export const indexRoute = createRoute({\n",
+            "  getParentRoute: () => rootRoute,\n",
+            "  path: \"/\",\n",
+            "  component: Index,\n",
+            "});\n",
+            "\n",
+            "function Index() {\n",
+            "  return (\n",
+            "    <main>\n",
+            "      <h1 className=\"fixture-heading\">index-page-marker</h1>\n",
+            "    </main>\n",
+            "  );\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+}
+
 /// A render from workerd, as a browser gets it: the ssr environment's
 /// optimizer discovers the render's dependencies on the first request,
 /// Vite logs "optimized dependencies changed. reloading", the request in

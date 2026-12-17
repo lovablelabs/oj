@@ -356,7 +356,16 @@ async fn serve_fallback(
     if page && state.app_type == "spa" && is_spa_navigation(rel, headers) {
         return serve_index_html(state, &original_url(uri)).await;
     }
-    (StatusCode::NOT_FOUND, format!("oj: no such file: /{rel}")).into_response()
+    let mut missing = (StatusCode::NOT_FOUND, format!("oj: no such file: /{rel}")).into_response();
+    // The plugin host asked on behalf of a request that began inside it,
+    // at the place of Vite's static and transform middlewares: nothing of
+    // oj's own matched, so the host's stack goes on past that place.
+    if headers.contains_key("x-oj-plugin-host-origin") {
+        missing
+            .headers_mut()
+            .insert("x-oj-unclaimed", HeaderValue::from_static("1"));
+    }
+    missing
 }
 
 /// Dispatches a located file by query and extension.
