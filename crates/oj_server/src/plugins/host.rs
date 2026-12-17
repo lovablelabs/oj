@@ -207,6 +207,7 @@ pub struct HostPrewarm {
     resolvers: ResolverSlot,
     route_splitter: RouteSplitSlot,
     import_protection: ImportProtectionSlot,
+    start_compile: StartCompileSlot,
     bundles: BundleGraphs,
     registry: Option<oj_js::EngineRegistry>,
     boot_preseed: BootPreseed,
@@ -346,6 +347,13 @@ pub(crate) struct ImportCheck {
 /// engine generation.
 pub(crate) type ImportProtectionSlot = Arc<std::sync::OnceLock<ImportCheck>>;
 
+/// Whether the server environments the host creates from the app's Vite
+/// compile Start's functions through the dev server's own passes
+/// (plugin-host.mjs `runnerStartCompile`, [`super::start_compile`]); set
+/// ahead of the init that builds them, for a Start boot whose documents a
+/// worker runtime renders.
+pub(crate) type StartCompileSlot = Arc<std::sync::OnceLock<()>>;
+
 impl EnvResolverSlot {
     /// The resolver for environment `name` (consumer `server` or not), or None
     /// before the dev server sets the base.
@@ -442,6 +450,7 @@ fn new_host_engine(
     resolvers: ResolverSlot,
     route_splitter: RouteSplitSlot,
     import_protection: ImportProtectionSlot,
+    start_compile: StartCompileSlot,
     bundles: BundleGraphs,
     post_tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
     runtime: Option<tokio::runtime::Handle>,
@@ -468,6 +477,7 @@ fn new_host_engine(
                         env: import_meta_env.get(),
                         route_splitter: route_splitter.get(),
                         import_protection: import_protection.get(),
+                        start_compile: start_compile.get().is_some(),
                     };
                     ctx_rpc(method, args, &ctx)
                 })
@@ -520,6 +530,7 @@ pub(crate) struct BootContext {
     /// Start's import protection where the dev server checks the imports
     /// itself ([`ImportCheck`]); set once after spawn.
     import_protection: ImportProtectionSlot,
+    start_compile: StartCompileSlot,
     /// The bundle each container's hooks run inside (see [`BundleGraph`]).
     bundles: BundleGraphs,
     /// The runtime the host was spawned on: a respawn's engine and tasks
@@ -747,6 +758,9 @@ pub(crate) struct CtxRpc<'a> {
     pub(crate) route_splitter: Option<&'a Arc<dyn RouteSplitter>>,
     /// Start's import protection, when the dev server set one.
     pub(crate) import_protection: Option<&'a ImportCheck>,
+    /// Whether the host's server environments compile Start's functions
+    /// through the dev server ([`super::start_compile`]).
+    pub(crate) start_compile: bool,
 }
 
 /// The host's reverse ctx-RPC (`this.resolve` fallbacks, `this.load` module
@@ -909,6 +923,18 @@ pub(crate) fn ctx_rpc(
             }
             _ => Ok(serde_json::json!({ "unavailable": true })),
         },
+        // Start's compiler over a server environment the host created, and
+        // the dev ids its resolver asks about (plugin-host.mjs
+        // `runnerStartCompile`): the operations of `start_compile`.
+        // `{ unavailable: true }` when the dev server set no compile for
+        // those environments, which leaves Start's own transform in.
+        "startCompile" => {
+            if ctx.start_compile {
+                super::start_compile::rpc(root, args)
+            } else {
+                Ok(serde_json::json!({ "unavailable": true }))
+            }
+        }
         // With options (a Start build's composed plugin, plugin-host.mjs
         // `installStylexHost`): the plugin for them, and the module's rules
         // for the store the host keeps. Without: the dev server's plugin,
@@ -1211,6 +1237,7 @@ impl PluginHost {
             None,
             false,
             None,
+            false,
         )
         .await
     }
@@ -1247,6 +1274,7 @@ impl PluginHost {
         boot_preseed: Option<tokio::sync::watch::Receiver<bool>>,
         start_plugin_stand_in: bool,
         runner_import_protection: Option<Arc<crate::import_protection::ImportProtection>>,
+        runner_start_compile: bool,
     ) -> anyhow::Result<std::sync::Arc<PluginHost>> {
         let registry = prewarm
             .as_ref()
@@ -1263,6 +1291,7 @@ impl PluginHost {
             boot_preseed,
             start_plugin_stand_in,
             runner_import_protection,
+            runner_start_compile,
         )
         .await
     }
@@ -1291,6 +1320,7 @@ impl PluginHost {
         let resolvers = ResolverSlot::default();
         let route_splitter = RouteSplitSlot::default();
         let import_protection = ImportProtectionSlot::default();
+        let start_compile = StartCompileSlot::default();
         let stand_ins = oj_js::StandIns::default();
         let engine = new_host_engine(
             root,
@@ -1300,6 +1330,7 @@ impl PluginHost {
             Arc::clone(&resolvers),
             Arc::clone(&route_splitter),
             Arc::clone(&import_protection),
+            Arc::clone(&start_compile),
             Arc::clone(&bundles),
             post_tx,
             tokio::runtime::Handle::try_current().ok(),
@@ -1322,6 +1353,7 @@ impl PluginHost {
             resolvers,
             route_splitter,
             import_protection,
+            start_compile,
             bundles,
             registry,
             boot_preseed,
@@ -1347,6 +1379,7 @@ impl PluginHost {
             None,
             false,
             None,
+            false,
         )
         .await
     }
@@ -1363,6 +1396,7 @@ impl PluginHost {
         boot_preseed: Option<tokio::sync::watch::Receiver<bool>>,
         start_plugin_stand_in: bool,
         runner_import_protection: Option<Arc<crate::import_protection::ImportProtection>>,
+        runner_start_compile: bool,
     ) -> anyhow::Result<std::sync::Arc<PluginHost>> {
         // A prewarmed engine's switches are its own; the host sets them before
         // its first generation boots (the engine imported nothing but vite, or
@@ -1429,6 +1463,10 @@ impl PluginHost {
                     .as_ref()
                     .map(|p| Arc::clone(&p.import_protection))
                     .unwrap_or_default(),
+                start_compile: prewarm
+                    .as_ref()
+                    .map(|p| Arc::clone(&p.start_compile))
+                    .unwrap_or_default(),
                 bundles: prewarm
                     .as_ref()
                     .map(|p| Arc::clone(&p.bundles))
@@ -1468,6 +1506,9 @@ impl PluginHost {
                 ip,
                 runner_environments: true,
             });
+        }
+        if runner_start_compile {
+            let _ = core.boot.start_compile.set(());
         }
         let declared = environments
             .iter()
@@ -2938,6 +2979,7 @@ impl HostCore {
             Arc::clone(&self.boot.resolvers),
             Arc::clone(&self.boot.route_splitter),
             Arc::clone(&self.boot.import_protection),
+            Arc::clone(&self.boot.start_compile),
             Arc::clone(&self.boot.bundles),
             post_tx,
             self.boot.runtime.clone(),

@@ -594,3 +594,200 @@ fn a_file_routed_apps_server_imports_are_checked_by_ojs_import_protection() {
         "the denied file evaluated in the worker:\n{log}"
     );
 }
+
+/// A server function call as a browser makes it (a same-origin fetch, with
+/// the `Sec-Fetch-Site` a browser sends and Start's CSRF middleware reads
+/// ahead of the `Origin`, which the worker compares with the URL it sees
+/// behind the proxy), retried while the ssr environment's optimizer reloads
+/// over a dependency the call's provider module discovered (see
+/// [`first_render`]).
+fn first_call(server: &Server, id: &str) -> (u16, String) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (status, body) = server.request(
+            "POST",
+            &format!("/_serverFn/{id}"),
+            &[
+                ("Origin", server.url("")),
+                ("Sec-Fetch-Site", "same-origin".into()),
+                ("x-tsr-serverFn", "true".into()),
+            ],
+        );
+        if status != 500 || Instant::now() > deadline {
+            return (status, body);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// The worker's modules compile Start's functions through oj's passes in
+/// place of the package's compiler: a route's loader calls a server function
+/// (the ssr caller stub, through Start's dev resolver, into the provider
+/// module), reads an isomorphic and a server-only function on the server's
+/// side, and renders a `<ClientOnly>` whose children never evaluate in the
+/// worker; a call by Start's dev id, as the browser makes it, is validated
+/// by oj's answer and runs.
+#[test]
+fn a_file_routed_apps_start_functions_compile_through_ojs_passes() {
+    let Some(cf) = cloudflare_app("native-start-compile") else {
+        return;
+    };
+    let root = cf.app.0.clone();
+    prepare(&root);
+    let routes = root.join("src/routes");
+    std::fs::remove_dir_all(&routes).unwrap();
+    std::fs::create_dir_all(&routes).unwrap();
+    std::fs::write(
+        routes.join("__root.tsx"),
+        concat!(
+            "import { createRootRoute, HeadContent, Outlet, Scripts } from \"@tanstack/react-router\";\n",
+            "\n",
+            "export const Route = createRootRoute({\n",
+            "  head: () => ({ meta: [{ title: \"compiled functions\" }] }),\n",
+            "  component: RootComponent,\n",
+            "});\n",
+            "\n",
+            "function RootComponent() {\n",
+            "  return (\n",
+            "    <html lang=\"en\">\n",
+            "      <head>\n",
+            "        <HeadContent />\n",
+            "      </head>\n",
+            "      <body>\n",
+            "        <Outlet />\n",
+            "        <Scripts />\n",
+            "      </body>\n",
+            "    </html>\n",
+            "  );\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        routes.join("index.tsx"),
+        concat!(
+            "import { ClientOnly, createFileRoute } from \"@tanstack/react-router\";\n",
+            "import { getCount } from \"../lib/count.functions\";\n",
+            "import { Heavy } from \"../lib/heavy\";\n",
+            "import { serverSecret, whichSide } from \"../lib/sides\";\n",
+            "\n",
+            "export const Route = createFileRoute(\"/\")({\n",
+            "  loader: async () => ({ count: await getCount(), side: whichSide(), secret: serverSecret() }),\n",
+            "  component: Home,\n",
+            "});\n",
+            "\n",
+            "function Home() {\n",
+            "  const { count, side, secret } = Route.useLoaderData();\n",
+            "  return (\n",
+            "    <main>\n",
+            "      <p id=\"count\">{count}</p>\n",
+            "      <p id=\"side\">{side}</p>\n",
+            "      <p id=\"secret\">{secret}</p>\n",
+            "      <ClientOnly fallback={<p>fallback-shown</p>}>\n",
+            "        <Heavy />\n",
+            "      </ClientOnly>\n",
+            "    </main>\n",
+            "  );\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib/count.functions.ts"),
+        concat!(
+            "import { createServerFn } from \"@tanstack/react-start\";\n",
+            "\n",
+            "import { stamp } from \"./stamp\";\n",
+            "\n",
+            "let calls = 0;\n",
+            "\n",
+            "export const getCount = createServerFn({ method: \"GET\" }).handler(async () => {\n",
+            "  calls += 1;\n",
+            "  return `count-${calls}-${stamp()}`;\n",
+            "});\n",
+            "\n",
+            "export const echo = createServerFn({ method: \"POST\" }).handler(async () => \"echo-called\");\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib/stamp.ts"),
+        "export const stamp = () => \"stamped\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib/sides.ts"),
+        concat!(
+            "import { createIsomorphicFn, createServerOnlyFn } from \"@tanstack/react-start\";\n",
+            "\n",
+            "export const whichSide = createIsomorphicFn()\n",
+            "  .server(() => \"side-server\")\n",
+            "  .client(() => \"side-client\");\n",
+            "\n",
+            "export const serverSecret = createServerOnlyFn(() => \"secret-from-server\");\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib/heavy.tsx"),
+        concat!(
+            "console.log(\"heavy-evaluated\");\n",
+            "\n",
+            "export const Heavy = () => <b>heavy</b>;\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(root.join("src/routeTree.ts"), "export {};\n").unwrap();
+    std::fs::write(
+        root.join("src/router.tsx"),
+        concat!(
+            "import { createRouter } from \"@tanstack/react-router\";\n",
+            "import { routeTree } from \"./routeTree.gen\";\n",
+            "\n",
+            "export function getRouter() {\n",
+            "  return createRouter({ routeTree });\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let server = boot(&root);
+
+    let (status, body) = first_render(&server, "/");
+    let log = server.output();
+    assert_eq!(status, 200, "the worker render failed:\n{body}\n{log}");
+    assert_worker_served(&body, &log);
+    assert!(
+        log.contains("runner start compiler: native"),
+        "the host kept the package's compiler for the runner environments:\n{log}"
+    );
+    // The count is whatever the loader reached: the optimizer's reload
+    // render ([`first_render`]) may have called the function before.
+    assert!(
+        body.contains("<p id=\"count\">count-") && body.contains("-stamped</p>"),
+        "the loader's call:\n{body}\n{log}"
+    );
+    assert!(
+        body.contains("side-server") && !body.contains("side-client"),
+        "the isomorphic function's side:\n{body}"
+    );
+    assert!(body.contains("secret-from-server"), "{body}");
+    assert!(body.contains("fallback-shown"), "{body}");
+    assert!(
+        !log.contains("heavy-evaluated"),
+        "the <ClientOnly> children evaluated in the worker:\n{log}"
+    );
+    // The call a browser makes, under the id Start's own compiler gives the
+    // function: the dev resolver validates it and imports the provider.
+    let id = oj_compiler::server_fns::vite_dev_server_fn_id("src/lib/count.functions.ts", "echo");
+    let (status, body) = first_call(&server, &id);
+    assert!(
+        status == 200 && body.contains("echo-called"),
+        "the server function answered {status} {body:?}\n{}",
+        server.output()
+    );
+    assert!(
+        !server.output().contains("Invalid server function ID"),
+        "{}",
+        server.output()
+    );
+}

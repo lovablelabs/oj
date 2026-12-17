@@ -4466,8 +4466,12 @@ async function environmentsConfig() {
   applyEdits(base, configResolvedEdits);
   configResolvedEdits = [];
   const importCheck = await runnerImportCheck();
+  const reactStart = (base.plugins ?? []).some((p) => p?.name === "tanstack-react-start:config");
   const plugins = (base.plugins ?? []).map((p) =>
-    runnerImportProtection(runnerRouteSplit(runnerStylex(standInFor.get(p) ?? p)), importCheck),
+    runnerStartCompile(
+      runnerImportProtection(runnerRouteSplit(runnerStylex(standInFor.get(p) ?? p)), importCheck),
+      reactStart,
+    ),
   );
   const rc = { ...base, plugins, ...pluginHookUtils(plugins), environments: {} };
   // The host resolved silently; the environments log as the app's Vite would.
@@ -4496,11 +4500,13 @@ async function environmentsConfig() {
 // (`routesSplitInHost`: a splitter option only Start's runs, a router-plugin
 // oj's does not follow) the package's plugins stay, and so they do for a
 // module the dev server has no splitter for (the RPC says so): the module
-// takes the plugin's own handler.
+// takes the plugin's own handler. The dev server answers over the engine's
+// synchronous bridge (`ojEngineRpc`); a host without one (a node sidecar)
+// keeps the package's plugins, as the stand-ins below do.
 let runnerRouteSplitNoted = false;
 function runnerRouteSplit(p) {
   const name = p?.name;
-  if (!ojStartMode || routesSplitInHost || typeof name !== "string") return p;
+  if (!ojStartMode || !ojEngineRpc || routesSplitInHost || typeof name !== "string") return p;
   if (!name.startsWith("tanstack-router:code-splitter:")) return p;
   const transform = p.transform;
   const handler = typeof transform === "function" ? transform : transform?.handler;
@@ -4519,6 +4525,98 @@ function runnerRouteSplit(p) {
         const out = await ctxRpc("routeSplit", [id, code, consumer]);
         if (out && out.unavailable) return handler.call(this, code, id);
         return out && typeof out.code === "string" ? { code: out.code } : null;
+      },
+    },
+  };
+}
+// Start's compiler (`tanstack-start-core::server-fn:<env>`) over a server
+// environment the app's Vite runs here, and the `validate-server-fn-id`
+// load its dev resolver asks about a function before importing it. The
+// package compiles each module through Babel, resolving the imports a chain
+// roots in through the environment's own `transformRequest`; a runner
+// environment's modules compile through the dev server's passes instead
+// (the `startCompile` ctx RPC, oj_server's plugins::start_compile: the
+// environment-only functions, the server functions as the compiler's ssr
+// caller or `?tss-serverfn-split` provider under Start's dev ids,
+// `<ClientOnly>`), one parse each, behind the plugin's own filters. The
+// package's handler keeps a client environment's modules, a module with a
+// `<Hydrate>` boundary (the hydrate compiler plugin works on the AST the
+// compiler holds) and one the passes do not read (the RPC says so); the
+// whole plugin stays where the compiler runs the app's own
+// `compilerTransforms` or `compilerPlugins` (its code filter then names
+// patterns beyond Start's own), for a framework other than React (the
+// passes write the React package's imports) and where the dev server set no
+// compile (the RPC says so). The ids the dev resolver validates are the dev
+// ids the passes write, so a function it asks about is found in its file.
+const START_COMPILER = "tanstack-start-core::server-fn:";
+const START_VALIDATE = "tanstack-start-core:validate-server-fn-id";
+// start-plugin-core's KindDetectionPatterns and its hydrate compiler
+// plugin's `detect`: a code filter of these alone is the built-in
+// compiler's.
+const START_COMPILER_PATTERNS = new Set([
+  String.raw`\bcreateServerFn\b|\.\s*handler\s*\(`,
+  "createMiddleware",
+  "createIsomorphicFn",
+  "createServerOnlyFn",
+  "createClientOnlyFn",
+  String.raw`<ClientOnly|import\s*\{[^}]*\bClientOnly\b`,
+  String.raw`\bHydrate\b`,
+]);
+let runnerStartCompileNoted = false;
+function runnerStartCompile(p, reactStart) {
+  const name = p?.name;
+  if (!ojStartMode || !ojEngineRpc || !reactStart || typeof name !== "string") return p;
+  if (name === START_VALIDATE) return runnerServerFnValidate(p);
+  if (!name.startsWith(START_COMPILER)) return p;
+  const transform = p.transform;
+  const handler = typeof transform === "function" ? transform : transform?.handler;
+  if (typeof handler !== "function") return p;
+  const filters = transform && typeof transform === "object" ? transform : {};
+  const patterns = filters.filter?.code?.include;
+  const builtIn =
+    Array.isArray(patterns) && patterns.every((re) => re instanceof RegExp && START_COMPILER_PATTERNS.has(re.source));
+  if (!builtIn) return p;
+  return {
+    ...p,
+    transform: {
+      ...filters,
+      async handler(code, id) {
+        if (this?.environment?.config?.consumer === "client") return handler.call(this, code, id);
+        if (/\bHydrate\b/.test(code) && code.includes("@tanstack/react-start")) {
+          return handler.call(this, code, id);
+        }
+        const out = await ctxRpc("startCompile", ["transform", id, code]);
+        if (out && (out.unavailable || out.fallback)) return handler.call(this, code, id);
+        if (out && typeof out.error === "string") this.error(out.error);
+        if (!runnerStartCompileNoted) {
+          runnerStartCompileNoted = true;
+          hostPhase("runner start compiler: native");
+        }
+        return out && typeof out.code === "string" ? { code: out.code } : null;
+      },
+    },
+  };
+}
+// The dev resolver's check of an id (`virtual:tanstack-start-validate-server-fn-id?id=<fnId>`):
+// the dev server's answer first, the package's (its registry, then a lookup
+// through the compiler) for an id it does not know.
+function runnerServerFnValidate(p) {
+  const load = p.load;
+  const handler = typeof load === "function" ? load : load?.handler;
+  if (typeof handler !== "function") return p;
+  const filters = load && typeof load === "object" ? load : {};
+  return {
+    ...p,
+    load: {
+      ...filters,
+      async handler(id) {
+        const q = id.indexOf("?");
+        const fnId = q === -1 ? null : new URLSearchParams(id.slice(q + 1)).get("id");
+        if (fnId) {
+          const out = await ctxRpc("startCompile", ["validate", fnId]);
+          if (out && out.ok === true) return "export {}";
+        }
+        return handler.call(this, id);
       },
     },
   };
@@ -4542,7 +4640,7 @@ const IMPORT_MARKERS = new Set(
 );
 let runnerImportCheckNoted = false;
 async function runnerImportCheck() {
-  if (!ojStartMode) return null;
+  if (!ojStartMode || !ojEngineRpc) return null;
   const status = await ctxRpc("importProtection", ["status"]);
   if (!status || status.unavailable) return null;
   return { scopeDir: typeof status.scopeDir === "string" ? status.scopeDir : null, lookups: new Map() };
