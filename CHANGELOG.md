@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.20] - 2026-12-18
+
 ### Changed
 
 - The dev clients (`/@oj/client.js` and a TanStack Start app's live-reload client) no longer dial a lost dev server every second for as long as the page lives. A hidden page makes no attempt at all: the next comes when it is shown again, as Vite's client and Phoenix do. A visible page backs off from 1s, doubling to 5s, with jitter, and starts over once a connection opens; any sign of the user (a key, a pointer, focus, the page shown or resumed, the network back) tries at once. A tab left open on a server that is gone for good used to send it an upgrade or a ping a second, hidden or not.
