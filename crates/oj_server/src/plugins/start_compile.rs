@@ -58,7 +58,7 @@ pub(crate) fn rpc(root: &Path, args: &[Value]) -> Result<Value, String> {
     }
 }
 
-fn transform(root: &Path, id: &str, code: &str) -> Result<Value, String> {
+pub(crate) fn transform(root: &Path, id: &str, code: &str) -> Result<Value, String> {
     let (file, query) = match id.find(['?', '#']) {
         Some(at) => (&id[..at], &id[at..]),
         None => (id, ""),

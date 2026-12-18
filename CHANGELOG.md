@@ -5,6 +5,17 @@ All notable changes to oj are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A plugin hook filter written as a JavaScript regular expression with the `\0` escape (a virtual module id's prefix, as `/^\0virtual:cloudflare\//`) was read by the native pipeline's hook gate as a pattern it could not carry, so the gate offered every module to that hook; the escape now reads as the NUL character it is.
+- A value the Vite config writes into `process.env` while it loads (a git sha or build time computed at the top of `vite.config.ts`, a `VITE_` variable set in a plugin's `config` hook) now reaches `import.meta.env` in the modules oj compiles, as it does in Vite; before, those read `undefined` under the native pipeline.
+
+### Changed
+
+- A server environment the plugin host creates for a runner-backed config (@cloudflare/vite-plugin's `ssr` environment, rendering in workerd) has its module fetches answered by oj when every plugin of the environment filters its `load`, `transform` and `resolveId` hooks: a script or JSON module the filters leave alone is read, compiled and rewritten for the runner in one Rust pass (Start's server-function and route-splitting passes included, where the dev server runs them natively), its path imports resolved by oj's resolver and its bare ones by the environment's plugin container (so the optimizer's dependencies and their CommonJS interop are the ones Vite's import analysis would pick), and the module graph is told the same as Vite's `fetchModule` tells it, with the inline source map the runner's stack traces read. A module a filter claims, a virtual module, a stylesheet or an asset, and any module the pass is unsure of go to Vite's `fetchModule` as before, and an environment with a hook that filters nothing stays on it and says so in its `DEBUG=oj:boot` phase line. On a large TanStack Start app on Cloudflare (about 5,000 server modules) the first render of `/` on a warm boot goes from 10.8 s to 10.2 s (the modules its plugins claim, about two in five there, stay on Vite's path).
+
 ## [0.5.19] - 2026-12-17
 
 ### Added

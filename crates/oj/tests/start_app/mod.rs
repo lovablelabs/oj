@@ -167,6 +167,102 @@ pub fn cloudflare_config(root: &Path, name: &str) {
     std::fs::write(root.join("vite.config.ts"), config).unwrap();
 }
 
+/// The fixture's `vite.config.ts` as an app whose plugins all filter their
+/// hooks: the fixture's own probe plugins (an unfiltered `load` over every
+/// id, an unfiltered `transform`) and the two content plugins leave, and
+/// the Cloudflare plugin, Start and React stay with the config's resolver,
+/// define and per-environment options. The config `cloudflare_config` wrote
+/// has the `cacheDir` this keeps, so it runs after that one.
+pub fn filtered_plugins_config(root: &Path) {
+    let config = std::fs::read_to_string(root.join("vite.config.ts")).unwrap();
+    let cache_dir = config
+        .lines()
+        .find(|l| l.trim_start().starts_with("cacheDir:"))
+        .expect("the prepared vite.config.ts names a cacheDir");
+    std::fs::write(
+        root.join("vite.config.ts"),
+        format!(
+            concat!(
+                "import {{ tanstackStart }} from \"@tanstack/react-start/plugin/vite\";\n",
+                "import react from \"@vitejs/plugin-react\";\n",
+                "import {{ defineConfig }} from \"vite\";\n",
+                "import {{ cloudflare }} from \"@cloudflare/vite-plugin\";\n",
+                "\n",
+                // A value the config computes at load time and hands the app
+                // through import.meta.env, as Vite's env carries process.env
+                // as it stands once the config has run.
+                "process.env.VITE_FIXTURE_FROM_CONFIG = \"from-config-env\";\n",
+                "\n",
+                "export default defineConfig({{\n",
+                "{cache_dir}\n",
+                "  resolve: {{ tsconfigPaths: true }},\n",
+                "  publicDir: \"public\",\n",
+                "  define: {{ __FIXTURE_DEFINE__: JSON.stringify(\"fixture-define-marker\") }},\n",
+                "  envPrefix: [\"VITE_\", \"FIXTURE_\"],\n",
+                "  environments: {{\n",
+                "    client: {{ define: {{ __FIXTURE_SIDE__: JSON.stringify(\"client-side\") }} }},\n",
+                "    ssr: {{ define: {{ __FIXTURE_SIDE__: JSON.stringify(\"server-side\") }} }},\n",
+                "  }},\n",
+                "  plugins: [\n",
+                "    cloudflare({{ viteEnvironment: {{ name: \"ssr\" }}, inspectorPort: false }}),\n",
+                "    tanstackStart({{ server: {{ entry: \"ssr-entry\" }} }}),\n",
+                "    react(),\n",
+                // A plugin serving one virtual module behind filters: the gate
+                // leaves the other modules to the native path, and a module
+                // that imports this one resolves it through the plugin.
+                "    {{\n",
+                "      name: \"fixture-virtual-probe\",\n",
+                "      resolveId: {{ filter: {{ id: /^virtual:fixture-probe$/ }}, handler: (id) => \"\\0\" + id }},\n",
+                "      load: {{\n",
+                "        filter: {{ id: /^\\0virtual:fixture-probe$/ }},\n",
+                "        handler: () => \"export const probe = \\\"virtual-probe-marker\\\";\",\n",
+                "      }},\n",
+                "    }},\n",
+                "  ],\n",
+                "}});\n",
+            ),
+            cache_dir = cache_dir
+        ),
+    )
+    .unwrap();
+}
+
+/// The fixture's `/about` route with a loader that imports a plugin's
+/// virtual module dynamically: a bare specifier the native path hands to
+/// the plugin container and writes back as the url the runner fetches.
+pub fn about_route_with_virtual_import(root: &Path) {
+    std::fs::write(
+        root.join("src/routes/about.tsx"),
+        concat!(
+            "import { createRoute } from \"@tanstack/react-router\";\n",
+            "\n",
+            "import { rootRoute } from \"./__root\";\n",
+            "\n",
+            "export const aboutRoute = createRoute({\n",
+            "  getParentRoute: () => rootRoute,\n",
+            "  path: \"/about\",\n",
+            "  loader: async () => {\n",
+            "    const { probe } = await import(\"virtual:fixture-probe\");\n",
+            "    return { probe };\n",
+            "  },\n",
+            "  component: About,\n",
+            "});\n",
+            "\n",
+            "function About() {\n",
+            "  const { probe } = aboutRoute.useLoaderData();\n",
+            "  return (\n",
+            "    <main>\n",
+            "      <h1 className=\"fixture-heading\">about-page-marker</h1>\n",
+            "      <p className=\"fixture-probe\">{probe}</p>\n",
+            "      <p className=\"fixture-env\">{import.meta.env.VITE_FIXTURE_FROM_CONFIG}</p>\n",
+            "    </main>\n",
+            "  );\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+}
+
 /// The fixture's `/` route as a worker can import it. The fixture's own is
 /// a probe collection for oj's Node SSR runner (a CommonJS package, a
 /// remote-URL import the runner stubs, raw claims), none of which a worker

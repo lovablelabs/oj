@@ -4047,6 +4047,7 @@ async function buildEnvironments(server) {
       environments[name] = ei;
       if (serverEnvironments.has(name)) signalInvalidations(ei);
       if (nativeRunnerEnvironments.has(name)) installNativeRunnerTransform(ei);
+      if (nativeRunnerEnvironments.has(name)) installNativeRunnerFetch(ei);
       if (serverEnvironments.has(name)) installWarmupScheduler(ei);
       try {
         if (ei && typeof ei.init === "function") {
@@ -4318,6 +4319,10 @@ function installWarmupScheduler(env) {
   };
   env.warmupRequest = (url) => {
     if (env.depsOptimizer?.isOptimizedDepUrl?.(url)) return warmup(url).catch(() => {});
+    // A module the server answers (installNativeRunnerFetch) is no transform
+    // of this thread's: it runs on the server's workers and takes no slot;
+    // that path bounds its own warmups.
+    if (runnerFetchEnvironments.has(env) && runnerFetchEligible(url)) return warmup(url).catch(() => {});
     if (queued.has(url)) return Promise.resolve();
     queued.add(url);
     return new Promise((resolve) => {
@@ -4326,6 +4331,358 @@ function installWarmupScheduler(env) {
     });
   };
   hostPhase(`warmups: ${WARMUP_CONCURRENCY} at a time (${env.name})`);
+}
+
+// The module fetch of a runner environment, answered by the dev server's
+// own pipeline (oj_server's runner_fetch) for a module no plugin of the
+// environment's own claims. Vite's fetchModule runs the environment's
+// transformRequest: the whole plugin chain over the module on this one
+// thread (vite:oxc, vite:json, vite:define, vite:import-analysis with a
+// plugin resolve per import, then the native rewrite), and on an app with
+// ~5,000 server modules that chain is most of the first render. Here the
+// server reads, compiles and rewrites the module and resolves its relative
+// imports; this side keeps what is Vite's own to keep: the gate's plan (the
+// environment's plugins by their hook filters, Vite's own plugins and the
+// stand-ins above left out, since the server's compile does their work), the
+// module graph entries, the warmups of the static imports, and the imports
+// whose answer is Vite's resolver's (a bare specifier: the optimizer's
+// pre-bundle, whose CommonJS interop Vite's import analysis writes, or a
+// plugin's id). Anything the server is unsure of comes back null and goes
+// to Vite's fetchModule, so a module a filter names, a file outside the
+// allow list or a compile error is served and reported as before.
+const RUNNER_FETCH_NATIVE_PLUGINS = new Set([
+  "alias",
+  "vite:pre-alias",
+  "vite:resolve",
+  "vite:resolve-dev",
+  "vite:optimized-deps",
+  "vite:oxc",
+  "vite:json",
+  "vite:define",
+  "vite:dynamic-import-vars",
+  "vite:import-glob",
+  "vite:client-inject",
+  "vite:import-analysis",
+  "vite:css",
+  "vite:css-post",
+  "vite:css-analysis",
+  "vite:asset",
+  "vite:asset-import-meta-url",
+  "vite:wasm-helper",
+  "vite:wasm-fallback",
+  "vite:worker",
+  "vite:worker-import-meta-url",
+  "vite:html-inline-proxy",
+  "vite:modulepreload-polyfill",
+  // Nothing on a server consumer: oj compiles the server's modules with
+  // Fast Refresh off, as the plugin leaves them.
+  "vite:react-refresh",
+]);
+// The stand-ins above whose work the server's own compile does too (its
+// StyleX transform, its import protection), by the objects environmentsConfig
+// made.
+const runnerFetchStandIns = new WeakSet();
+// What runnerImportCheck answered, for the resolves this side makes.
+let runnerImportCheckResult = null;
+// The environments fetching through the server, for the warmup scheduler.
+const runnerFetchEnvironments = new WeakSet();
+// Fetches the server answers at once for warmups; the runner's own requests
+// never wait for one.
+const RUNNER_FETCH_WARMUPS = 16;
+// Vite's module runner url for a file: root-relative, or `/@fs/` elsewhere,
+// of a script or JSON file, with no query (a pre-bundle's `?v=`, a route's
+// `?tsr-split`) and no other `/@` namespace (a plugin's `/@id/`).
+const RUNNER_FETCH_URL_RE = /\.(?:[mc]?[jt]sx?|json)$/;
+function runnerFetchEligible(url) {
+  return (
+    typeof url === "string" &&
+    url[0] === "/" &&
+    (!url.startsWith("/@") || url.startsWith("/@fs/")) &&
+    !url.includes("?") &&
+    !url.includes("#") &&
+    RUNNER_FETCH_URL_RE.test(url)
+  );
+}
+// The gate's plan for an environment: its plugins' resolveId/load/transform
+// filters as getBuildHookPlan hands oj's other gates theirs (gatePatterns,
+// over-approximating: a function-form hook or a filter it cannot carry makes
+// the hook unfiltered, and no module is fetched here), and its builtins.
+// `off` names why the environment keeps Vite's fetchModule.
+function runnerFetchPlan(env) {
+  const config = env?.config ?? {};
+  if (env?.bundledDev) return { off: "bundled dev" };
+  // Vite's import analysis externalizes a bare import by `ssr.external` /
+  // `noExternal` for a server consumer; the server's resolution follows
+  // only the environment that bundles everything (a worker runtime's).
+  if (config.resolve?.noExternal !== true) return { off: "externals" };
+  // The container itself is read at fetch time: its getter throws before
+  // the environment's init, and the environments are planned as they are built.
+  if (!env.moduleGraph) return { off: "no module graph" };
+  const plugins = (env.plugins ?? []).filter(
+    (p) =>
+      p &&
+      !RUNNER_FETCH_NATIVE_PLUGINS.has(p.name) &&
+      !(typeof p.name === "string" && (p.name.startsWith("builtin:") || p.name.startsWith("oj:"))) &&
+      !runnerFetchStandIns.has(p),
+  );
+  const planFor = (name, withCode) => {
+    const entries = [];
+    let unfiltered = false;
+    let present = false;
+    for (const p of plugins) {
+      const h = p[name];
+      if (typeof hookHandler(h) !== "function") continue;
+      present = true;
+      const f = h && typeof h === "object" ? h.filter : null;
+      const id = f ? gatePatterns(f.id, "id") : null;
+      const code = withCode && f ? gatePatterns(f.code, "code") : null;
+      const idHas = Array.isArray(id) && id.length > 0;
+      const codeHas = Array.isArray(code) && code.length > 0;
+      if (
+        (id === null && f && f.id != null) ||
+        (withCode && code === null && f && f.code != null) ||
+        (!idHas && !codeHas)
+      ) {
+        unfiltered = true;
+        continue;
+      }
+      entries.push({ id: idHas ? id : [], code: codeHas ? code : [], beforeAsset: true });
+    }
+    return { present, unfiltered, unfilteredBeforeAsset: unfiltered, plugins: entries };
+  };
+  const builtins = [];
+  for (const b of config.resolve?.builtins ?? []) {
+    if (typeof b === "string") builtins.push(b);
+    else if (b instanceof RegExp) builtins.push({ source: b.source, flags: b.flags });
+  }
+  const transform = planFor("transform", true);
+  const load = planFor("load", false);
+  // A plugin whose load or transform hook names no filter may claim any
+  // module: every fetch would ask the server and come back for Vite's path.
+  if (transform.unfiltered || load.unfiltered) return { off: "a plugin hooks every module" };
+  return { transform, load, resolveId: planFor("resolveId", false), builtins };
+}
+// Vite's inlineSourceMap for a module runner result: the map inlined once,
+// the evaluator's line offset ahead of its mappings, the id as the sourceURL.
+const RUNNER_SOURCEMAP_MARK = "//# sourceMappingSource=vite-generated";
+const OTHER_SOURCEMAP_RE = /\/\/# sourceMappingURL=data:application\/json[^,]+base64,[A-Za-z0-9+/=]+$/gm;
+function inlineRunnerSourceMap(id, result, startOffset) {
+  const map = result.map;
+  let code = result.code;
+  if (!map || !("version" in map) || code.includes(RUNNER_SOURCEMAP_MARK)) return;
+  code = code.replace(OTHER_SOURCEMAP_RE, "");
+  const sourceMap = startOffset ? { ...map, mappings: ";".repeat(startOffset) + map.mappings } : map;
+  const encoded = Buffer.from(JSON.stringify(sourceMap)).toString("base64");
+  result.code =
+    `${code.trimEnd()}\n//# sourceURL=${id.replace(/\s/g, encodeURIComponent)}\n` +
+    `${RUNNER_SOURCEMAP_MARK}\n//# sourceMappingURL=data:application/json;base64,${encoded}\n`;
+}
+function installNativeRunnerFetch(env) {
+  if (!env || typeof env.fetchModule !== "function") return;
+  const plan = runnerFetchPlan(env);
+  if (plan.off) {
+    hostPhase(`runner fetch: Vite's (${env.name}: ${plan.off})`);
+    return;
+  }
+  const root = env.config.root;
+  const rootSlash = root.endsWith("/") ? root : root + "/";
+  const graph = env.moduleGraph;
+  const fetchModule = env.fetchModule.bind(env);
+  const warmupRequest = typeof env.warmupRequest === "function" ? env.warmupRequest.bind(env) : null;
+  // The plan reaches the server on the first fetch; a server that has no
+  // fetch for it (none set at the host's spawn) answers null, and the
+  // environment keeps Vite's path.
+  let planned = null;
+  const ensurePlanned = () =>
+    (planned ??= ctxRpc("runnerFetchPlan", [env.name, plan]).then(
+      (r) => {
+        if (!r?.ok) planned = null;
+        return !!r?.ok;
+      },
+      () => {
+        planned = null;
+        return false;
+      },
+    ));
+  // Vite's fileToModuleUrl / resolvedIdToModuleUrl / moduleUrlToBrowserUrl.
+  const fileToModuleUrl = (file) =>
+    file === root
+      ? "/"
+      : file.startsWith(rootSlash)
+        ? "/" + file.slice(rootSlash.length)
+        : "/@fs" + (file[0] === "/" ? file : "/" + file);
+  const moduleUrlFor = (id) => {
+    if (id.startsWith(rootSlash)) return fileToModuleUrl(id);
+    const clean = id.replace(/[?#].*$/s, "");
+    if (
+      env.depsOptimizer?.isOptimizedDepFile?.(id) ||
+      (id !== "/@react-refresh" && isAbsolute(id) && existsSync(clean))
+    ) {
+      return fileToModuleUrl(id);
+    }
+    return id[0] !== "." && id[0] !== "/" ? "/@id/" + id.replace("\0", "__x00__") : id;
+  };
+  // Vite's optimizedDepNeedsInterop: whether a named import of an optimized
+  // dependency reads off module.exports (its `needsInterop`, computed from
+  // its exports once a discovered dep's are known); undefined when not yet.
+  const needsInterop = async (id) => {
+    const optimizer = env.depsOptimizer;
+    if (!optimizer?.isOptimizedDepFile?.(id) || /\/chunk-[A-Z\d]{8}\.js/.test(id)) return false;
+    const file = id.replace(/[?#].*$/s, "");
+    const info = optimizer.metadata?.depInfoList?.find((d) => d.file === file);
+    if (!info) return false;
+    if (info.needsInterop === undefined) {
+      if (!info.exportsData) return undefined;
+      const exportsData = await info.exportsData;
+      info.needsInterop = !!env.config.optimizeDeps?.needsInterop?.includes(info.id) || !exportsData.hasModuleSyntax;
+    }
+    return !!info.needsInterop;
+  };
+  // Vite's import analysis for an import the server left to this side: the
+  // import protection's answer first where the environment checks through
+  // oj's (as runnerImportResolve asks it), then the plugin container's
+  // resolve. null sends the module to Vite's path, which reports the import
+  // as it does.
+  const resolveInHost = async (spec, importer) => {
+    let check = false;
+    if (runnerImportCheckResult) {
+      const before = await ctxRpc("importProtection", ["resolve", "server", importer, spec, ""]);
+      if (before && !before.unavailable) {
+        if (typeof before.error === "string") return null;
+        if (typeof before.id === "string") return { id: before.id, url: moduleUrlFor(before.id), interop: false };
+        check = !!before.check;
+      }
+    }
+    const resolved = await env.pluginContainer.resolveId(spec, importer);
+    if (!resolved) return null;
+    if (resolved.external) return { external: true };
+    let id = resolved.id;
+    if (check) {
+      const after = await ctxRpc("importProtection", ["after", "server", importer, spec, id, ""]);
+      if (after && typeof after.error === "string") return null;
+      if (after && typeof after.id === "string") id = after.id;
+    }
+    const interop = await needsInterop(id);
+    if (interop === undefined) return null;
+    env.safeModulePaths?.addId?.(id);
+    return { id, url: moduleUrlFor(id), interop };
+  };
+  const ensureEntry = (url, id) =>
+    typeof graph._ensureEntryFromUrl === "function"
+      ? graph._ensureEntryFromUrl(url, undefined, { id })
+      : graph.ensureEntryFromUrl(url);
+  // One fetch per url at a time, as Vite's transformRequest dedups by url.
+  const pending = new Map();
+  let warming = 0;
+  const waiting = [];
+  const warmupSlot = () =>
+    warming < RUNNER_FETCH_WARMUPS
+      ? (warming++, Promise.resolve())
+      : new Promise((resolve) => waiting.push(resolve)).then(() => warming++);
+  const releaseWarmup = () => {
+    warming--;
+    const next = waiting.shift();
+    if (next) next();
+  };
+  let noted = false;
+  // The first modules that take Vite's path, and why (DEBUG=oj:boot).
+  let skipsNoted = 0;
+  const noteSkip = (url, reason) => {
+    if (skipsNoted < 12) {
+      skipsNoted++;
+      hostPhase(`runner fetch: Vite's path for ${url} (${reason}) (${env.name})`);
+    }
+    return null;
+  };
+  // The module from the server: `{ mod, cached }`, or null for Vite's path.
+  // The server answers over the synchronous ctx RPC: the worker boots while
+  // this module's top level still runs (a plugin's configureServer imports
+  // the worker's entry), when no export of it can be called and no
+  // asynchronous answer would reach it.
+  const fastFetch = (url, warm) => {
+    const known = graph.urlToModuleMap?.get(url);
+    if (known?.transformResult) return Promise.resolve({ mod: known, cached: true });
+    let run = pending.get(url);
+    if (run) return run;
+    run = (async () => {
+      if (warm) await warmupSlot();
+      let token = null;
+      try {
+        if (!(await ensurePlanned())) return noteSkip(url, "no plan");
+        const first = await ctxRpc("runnerFetch", [env.name, url]);
+        if (!first || first.skip) return noteSkip(url, first?.skip ?? "no answer");
+        token = first.token;
+        const resolutions = {};
+        const deps = [];
+        for (const s of first.specifiers ?? []) {
+          if (s.external) continue;
+          if (typeof s.url === "string") {
+            deps.push({ url: s.url, id: s.id, static: !!s.static });
+            continue;
+          }
+          const r = await resolveInHost(s.spec, first.id);
+          if (!r) return noteSkip(url, `import ${s.spec} left to Vite`);
+          if (r.external) continue;
+          resolutions[s.spec] = { url: r.url, id: r.id, interop: r.interop };
+          deps.push({ url: r.url, id: r.id, static: !!s.static });
+        }
+        const second = await ctxRpc("runnerFetchCode", [token, resolutions]);
+        token = null;
+        if (!second || typeof second.code !== "string") return noteSkip(url, second?.skip ?? "no code");
+        const mod = await ensureEntry(url, first.id);
+        const result = { code: second.code, map: second.map ?? null, ssr: true };
+        graph.updateModuleTransformResult(mod, result);
+        const imported = new Set();
+        const statics = new Set();
+        for (const d of deps) {
+          imported.add(await ensureEntry(d.url, d.id));
+          if (d.static) statics.add(d.url);
+        }
+        await graph.updateModuleInfo(mod, imported, null, new Set(), null, false, statics);
+        if (!noted) {
+          noted = true;
+          hostPhase(`runner fetch: native modules (${env.name})`);
+        }
+        // Vite's import analysis warms every static import of a module it
+        // transformed (dev.preTransformRequests, on for these environments).
+        if (env.config.dev?.preTransformRequests && typeof env.warmupRequest === "function") {
+          for (const dep of statics) env.warmupRequest(dep);
+        }
+        return { mod, cached: false };
+      } catch (e) {
+        // A resolve that threw, an RPC that failed: Vite's path raises it.
+        return noteSkip(url, `threw: ${(e && e.message) || e}`);
+      } finally {
+        if (token != null) ctxRpc("runnerFetchDrop", [token]).catch(() => {});
+        if (warm) releaseWarmup();
+      }
+    })().finally(() => pending.delete(url));
+    pending.set(url, run);
+    return run;
+  };
+  env.fetchModule = async (url, importer, options = {}) => {
+    if (!runnerFetchEligible(url)) return fetchModule(url, importer, options);
+    const got = await fastFetch(url, false);
+    if (!got) return fetchModule(url, importer, options);
+    const { mod, cached } = got;
+    if (options.cached && cached) return { cache: true };
+    const result = mod.transformResult;
+    // Invalidated between the fetch and now: Vite's path transforms it again.
+    if (!result) return fetchModule(url, importer, options);
+    if (options.inlineSourceMap !== false) inlineRunnerSourceMap(mod.id, result, options.startOffset);
+    let code = result.code;
+    if (code[0] === "#") code = code.replace(/^#!.*/, (s) => " ".repeat(s.length));
+    return { code, file: mod.file, id: mod.id, url: mod.url, invalidate: !cached };
+  };
+  if (warmupRequest) {
+    env.warmupRequest = async (url) => {
+      if (!runnerFetchEligible(url)) return warmupRequest(url);
+      const got = await fastFetch(url, true);
+      if (!got) return warmupRequest(url);
+    };
+  }
+  runnerFetchEnvironments.add(env);
+  hostPhase(`runner fetch: native (${env.name})`);
 }
 
 // The deps a server environment's optimizer is handed while the server sets
@@ -4566,13 +4923,24 @@ async function environmentsConfig() {
   applyEdits(base, configResolvedEdits);
   configResolvedEdits = [];
   const importCheck = await runnerImportCheck();
+  runnerImportCheckResult = importCheck;
   const reactStart = (base.plugins ?? []).some((p) => p?.name === "tanstack-react-start:config");
-  const plugins = (base.plugins ?? []).map((p) =>
-    runnerStartCompile(
-      runnerImportProtection(runnerRouteSplit(runnerStylex(standInFor.get(p) ?? p)), importCheck),
-      reactStart,
-    ),
-  );
+  const plugins = (base.plugins ?? []).map((p) => {
+    const own = standInFor.get(p) ?? p;
+    // The stand-ins' work (StyleX, the route splitter, import protection,
+    // Start's compiler) is the server's own module fetch's too
+    // (installNativeRunnerFetch leaves them out of its gate; runner_fetch.rs
+    // runs the same passes).
+    const stylexed = runnerStylex(own);
+    if (stylexed !== own) runnerFetchStandIns.add(stylexed);
+    const split = runnerRouteSplit(stylexed);
+    if (split !== stylexed) runnerFetchStandIns.add(split);
+    const checked = runnerImportProtection(split, importCheck);
+    if (checked !== split) runnerFetchStandIns.add(checked);
+    const compiled = runnerStartCompile(checked, reactStart);
+    if (compiled !== checked) runnerFetchStandIns.add(compiled);
+    return compiled;
+  });
   const rc = { ...base, plugins, ...pluginHookUtils(plugins), environments: {} };
   // The host resolved silently; the environments log as the app's Vite would.
   const vite = await loadAppVite();

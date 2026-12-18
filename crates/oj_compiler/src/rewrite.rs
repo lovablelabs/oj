@@ -54,14 +54,15 @@ pub(crate) fn rewrite_module_specifiers<'a>(
         bindings.extend(&spec, names);
         imports.push(spec);
     }
-    if let Some(rewriter) = rewriter.as_deref_mut() {
-        DynamicImportRewriter {
-            allocator,
-            rewriter,
-            dynamic: &mut dynamic_imports,
-        }
-        .visit_program(program);
+    // The literal `import()` specifiers are collected with or without a
+    // rewriter: a served module's loader resolves them too (the SSR runner
+    // asks for each one by the url the caller maps it to).
+    DynamicImportRewriter {
+        allocator,
+        rewriter: rewriter.as_deref_mut(),
+        dynamic: &mut dynamic_imports,
     }
+    .visit_program(program);
     for spec in &dynamic_imports {
         bindings.extend(spec, vec!["*".to_string()]);
     }
@@ -161,30 +162,37 @@ impl BindingsBuilder {
     }
 }
 
-struct DynamicImportRewriter<'a, 'b> {
+struct DynamicImportRewriter<'a, 'b, 'r> {
     allocator: &'a Allocator,
-    rewriter: &'b mut ImportRewriter<'b>,
+    /// Rewrites each literal specifier in place; None collects them as written.
+    rewriter: Option<&'b mut ImportRewriter<'r>>,
     dynamic: &'b mut Vec<String>,
 }
 
-impl<'a> VisitMut<'a> for DynamicImportRewriter<'a, '_> {
+impl<'a> VisitMut<'a> for DynamicImportRewriter<'a, '_, '_> {
     fn visit_import_expression(&mut self, it: &mut ImportExpression<'a>) {
         // A template literal without a substitution is a literal specifier
-        // (Vite's importAnalysis, `templateLiteralRE`): it becomes the string
-        // it spells, then is rewritten like one.
+        // (Vite's importAnalysis, `templateLiteralRE`): with a rewriter it
+        // becomes the string it spells, then is rewritten like one.
         if let Expression::TemplateLiteral(tpl) = &it.source {
             let cooked = tpl.quasis.first().and_then(|q| q.value.cooked);
             if let (true, Some(cooked)) = (tpl.expressions.is_empty(), cooked) {
-                it.source = Expression::new_string_literal(
-                    tpl.span,
-                    cooked,
-                    None,
-                    &oxc_ast::builder::AstBuilder::new(self.allocator),
-                );
+                if self.rewriter.is_some() {
+                    it.source = Expression::new_string_literal(
+                        tpl.span,
+                        cooked,
+                        None,
+                        &oxc_ast::builder::AstBuilder::new(self.allocator),
+                    );
+                } else {
+                    self.dynamic.push(crate::lit_str(cooked).to_string());
+                }
             }
         }
         if let Expression::StringLiteral(lit) = &mut it.source {
-            rewrite_literal(self.allocator, lit, self.rewriter);
+            if let Some(rewriter) = self.rewriter.as_deref_mut() {
+                rewrite_literal(self.allocator, lit, rewriter);
+            }
             self.dynamic.push(crate::lit_str(lit.value).to_string());
         }
         walk_mut::walk_import_expression(self, it);
@@ -197,6 +205,49 @@ mod tests {
     use std::path::Path;
 
     use crate::compile::{compile, compile_module, CompileOptions};
+
+    // The SSR runner resolves a module's `import()` specifiers as the browser
+    // path does, so a compile with no rewriter still lists them, as written.
+    #[test]
+    fn a_served_compile_lists_dynamic_imports_without_a_rewriter() {
+        let src = r#"
+export async function boot(locale) {
+  const { ensureLocale } = await import("virtual:i18n-ssr-runtime");
+  const page = await import(`./pages/home`);
+  const other = await import(`./pages/${locale}`);
+  return [ensureLocale, page, other];
+}
+"#;
+        let opts = CompileOptions {
+            ssr: true,
+            ..CompileOptions::dev()
+        };
+        let out = compile_module(Path::new("/app/src/start.ts"), src, &opts, None).unwrap();
+        assert_eq!(
+            out.dynamic_imports,
+            vec![
+                "virtual:i18n-ssr-runtime".to_string(),
+                "./pages/home".to_string()
+            ]
+        );
+        // The code is as written: the template stays a template, the
+        // specifiers wait for the runner path's own rewrite.
+        assert!(out.code.contains("import(`./pages/home`)"), "{}", out.code);
+        assert!(
+            out.code.contains("import(\"virtual:i18n-ssr-runtime\")"),
+            "{}",
+            out.code
+        );
+        // Without ssr the build keeps them too (a bundle reads them).
+        let built = compile_module(
+            Path::new("/app/src/start.ts"),
+            src,
+            &CompileOptions::prod(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(built.dynamic_imports, out.dynamic_imports);
+    }
 
     #[test]
     fn rewrites_relative_specifiers_and_collects_imports() {

@@ -163,6 +163,14 @@ fn rust_only_regex_syntax_reads_as_js_does() {
     assert!(re(r"^\s$").is_match("\u{FEFF}"));
     assert!(re(r"^\W$").is_match("é"));
     assert_eq!(js(r"\.svg$", "i").as_deref(), Some(r"(?i)\.svg$"));
+    // JS's \0 is NUL, a virtual id's prefix (a plugin's `/^\0virtual:/`),
+    // written as itself or as the escape; Rust reads \0 as an octal escape
+    // it refuses, which would make the filter match everything.
+    assert!(re(r"^\0virtual:cloudflare\/").is_match("\0virtual:cloudflare/x"));
+    assert!(!re(r"^\0virtual:cloudflare\/").is_match("/app/src/main.tsx"));
+    assert!(re("^\0virtual:x$").is_match("\0virtual:x"));
+    assert!(!re("^\0virtual:x$").is_match("virtual:x"));
+    assert_eq!(js(r"\01", "").as_deref(), Some(r"\01"));
 }
 
 #[test]

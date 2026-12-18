@@ -21,6 +21,9 @@ pub struct ViteValues {
     /// carries them.
     pub watch_ignored: Option<Vec<String>>,
     pub define: Option<serde_json::Map<String, serde_json::Value>>,
+    /// `__envDelta`: the env the evaluation wrote (the config's top level,
+    /// the plugins' config() hooks), name and value.
+    pub env_delta: Vec<(String, String)>,
     pub alias: Option<serde_json::Map<String, serde_json::Value>>,
     pub headers: Option<serde_json::Map<String, serde_json::Value>>,
     pub rollup_options: Option<serde_json::Value>,
@@ -1327,6 +1330,15 @@ pub(crate) fn parse_vite_values(json: &serde_json::Value) -> ViteValues {
         fs_strict: json.get("fsStrict").and_then(|v| v.as_bool()),
         watch_ignored: json.get("watchIgnored").and_then(string_list),
         define: json.get("define").and_then(|v| v.as_object()).cloned(),
+        env_delta: json
+            .get("__envDelta")
+            .and_then(|v| v.as_object())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default(),
         alias: json.get("alias").and_then(|v| v.as_object()).cloned(),
         headers: json.get("headers").and_then(|v| v.as_object()).cloned(),
         rollup_options: non_null(json, "rollupOptions"),
@@ -1551,6 +1563,14 @@ pub(crate) fn merge_vite_values(config: &mut oj_config::OjConfig, v: ViteValues)
             def.entry(k).or_insert(val);
         }
     }
+    // The prefixed names only: import.meta.env carries those, as the
+    // plugin host's own env delta is folded (lib.rs fold_plugin_defines).
+    let prefixes = oj_config::env_prefixes(config);
+    config.vite_env_delta = v
+        .env_delta
+        .into_iter()
+        .filter(|(k, _)| prefixes.iter().any(|p| k.starts_with(p.as_str())))
+        .collect();
     if v.hmr_disabled {
         let sc = config.server.get_or_insert_with(Default::default);
         if sc.hmr.is_none() {

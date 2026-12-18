@@ -158,6 +158,7 @@ mod runtime_env;
 pub use runtime_env::RuntimeEnvConfig;
 pub mod tls;
 pub use html::*;
+mod runner_fetch;
 mod ssr;
 mod style_file;
 pub mod stylex;
@@ -516,7 +517,7 @@ struct ServerState {
     /// dep files do not change within a session, like `dir_cache`.
     cjs_dep_memo: Mutex<HashMap<PathBuf, bool>>,
     /// See [`plugin_routes::importer_format`].
-    importer_formats: plugin_routes::ImporterFormats,
+    importer_formats: Arc<plugin_routes::ImporterFormats>,
     /// See `canonicalize_memo`.
     canon_memo: Mutex<std::collections::HashMap<String, PathBuf>>,
     jsx_overrides: std::collections::BTreeMap<String, String>,
@@ -1441,6 +1442,7 @@ async fn spawn_plugin_host(
     boot_preseed: Option<tokio::sync::watch::Receiver<bool>>,
     runner_import_protection: Option<Arc<import_protection::ImportProtection>>,
     runner_start_compile: bool,
+    runner_fetch: Option<Arc<runner_fetch::Service>>,
 ) -> anyhow::Result<Option<Arc<PluginHost>>> {
     let label = &file.label;
     if start_plugin_stand_in {
@@ -1461,6 +1463,7 @@ async fn spawn_plugin_host(
         start_plugin_stand_in,
         runner_import_protection,
         runner_start_compile,
+        runner_fetch,
     )
     .await;
     // A config whose plugins cannot load fails the boot, as it fails Vite's
@@ -2364,7 +2367,10 @@ impl DevServer {
             ),
             config: &config,
         };
-        let defines = client_defines.build(&[]);
+        // With the env the config wrote while it loaded: a module compiled
+        // before the plugin host reports its own delta (the runner fetch of a
+        // worker booting under the host's init) reads the same import.meta.env.
+        let defines = client_defines.build(&config.vite_env_delta);
         let ClientDefines { app: app_env, .. } = client_defines;
 
         let server_cfg = config.server.clone().unwrap_or_default();
@@ -2423,6 +2429,41 @@ impl DevServer {
         // Before the host: a runner environment's boot-time imports (the
         // Cloudflare plugin's, from configureServer) compile StyleX through it.
         let stylex = stylex::plugin_for(&root, &config, "serve").map_err(|e| anyhow::anyhow!(e))?;
+        // The module fetch of the environments the host creates from the
+        // app's Vite, standing before the host: its worker boots through it
+        // while the host initializes.
+        let fs_allow = Arc::new(Mutex::new(fs_allow_list(&root, &server_cfg)));
+        let importer_formats = Arc::new(plugin_routes::ImporterFormats::new(
+            config
+                .legacy
+                .as_ref()
+                .and_then(|l| l.inconsistent_cjs_interop)
+                == Some(true),
+        ));
+        let runner_fetch = Arc::new(runner_fetch::Service::new(
+            root.clone(),
+            Arc::new(config.clone()),
+            stylex.clone(),
+            Arc::clone(&fs_allow),
+            Arc::clone(&importer_formats),
+            runner_fetch::Base {
+                jsx: jsx_config_of(&config),
+                env: Arc::new(oj_compiler::ImportMetaEnv::new(
+                    defines.clone(),
+                    oj_env::fold_env_keys_into_object(oj_config::environment_defines(
+                        &config, "ssr",
+                    )),
+                )),
+                glob_alias: Arc::from(oj_config::resolve_alias(&config, "client")),
+                source_tags: dev_source_tags(&root, &config, &dev_mode, self.source_tags),
+                fs_strict: server_cfg.fs.as_ref().and_then(|f| f.strict) != Some(false),
+                fs_deny: compile_fs_deny(&oj_config::server_fs_deny(&config)),
+                alias_finds: oj_config::top_level_alias(&config)
+                    .into_iter()
+                    .map(|(find, _)| find)
+                    .collect(),
+            },
+        ));
         boot_phase("plugin host spawning");
         // A realm the config already ran in without a run to take over is
         // no host's: a fresh engine then.
@@ -2441,6 +2482,7 @@ impl DevServer {
                     boot_preseed,
                     runner_import_protection,
                     runner_start_compile,
+                    Some(Arc::clone(&runner_fetch)),
                 )
                 .await?
             }
@@ -2509,7 +2551,7 @@ impl DevServer {
             config: &config,
         };
         let mut defines = if reread {
-            client_defines.build(&[])
+            client_defines.build(&config.vite_env_delta)
         } else {
             defines
         };
@@ -2808,7 +2850,7 @@ impl DevServer {
             glob_alias: Arc::from(css_resolve.alias.clone()),
             css_resolve,
             csp_nonce: oj_config::html_csp_nonce(&config),
-            fs_allow: Arc::new(Mutex::new(fs_allow_list(&root, &server_cfg))),
+            fs_allow,
             ssr_imports: Mutex::default(),
             fs_strict,
             fs_deny: compile_fs_deny(&oj_config::server_fs_deny(&config)),
@@ -2827,13 +2869,7 @@ impl DevServer {
                     .collect(),
             ),
             cjs_dep_memo: Mutex::new(HashMap::new()),
-            importer_formats: plugin_routes::ImporterFormats::new(
-                config
-                    .legacy
-                    .as_ref()
-                    .and_then(|l| l.inconsistent_cjs_interop)
-                    == Some(true),
-            ),
+            importer_formats,
             canon_memo: Mutex::new(std::collections::HashMap::new()),
             virtual_modules: config.virtual_modules.clone().unwrap_or_default(),
             source_tags: source_tags.clone(),
@@ -2916,6 +2952,17 @@ impl DevServer {
                     oj_config::optimize_deps_needs_interop(&config),
                 ))
             },
+        });
+        // The server's own compile inputs for the runner environments'
+        // fetches, in place of the boot's.
+        runner_fetch.set_base(runner_fetch::Base {
+            jsx: state.jsx.clone(),
+            env: Arc::clone(&state.import_meta_env),
+            glob_alias: Arc::clone(&state.glob_alias),
+            source_tags: state.source_tags.clone(),
+            fs_strict: state.fs_strict,
+            fs_deny: state.fs_deny.clone(),
+            alias_finds: state.alias_finds.clone(),
         });
         spawn_state_tasks(&state, watch_rx, watch_ready_tx);
         // A dep re-optimization that changed previously served chunks (or

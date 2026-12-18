@@ -299,6 +299,11 @@ pub(crate) fn rust_regex_from_js(source: &str, flags: &str) -> Option<String> {
             };
             if e.is_ascii_alphabetic() && !JS_LETTER_ESCAPES.contains(e) {
                 out.push(e);
+            } else if e == '0' && !chars.get(i).is_some_and(char::is_ascii_digit) {
+                // JS's \0 is the NUL character (a virtual module id's prefix,
+                // as `/^\0virtual:/`); Rust's regex reads \0 as an octal
+                // escape it does not support.
+                out.push_str("\\x00");
             } else if let Some(class) = class {
                 let negated = e.is_ascii_uppercase();
                 if in_set {
@@ -321,6 +326,12 @@ pub(crate) fn rust_regex_from_js(source: &str, flags: &str) -> Option<String> {
         }
         if in_set && c == '-' && chars.get(i) == Some(&'-') {
             return None;
+        }
+        // A NUL character written as itself (a RegExp built from a string
+        // with "\0" in it) is spelled out, as a pattern with it is read.
+        if c == '\0' {
+            out.push_str("\\x00");
+            continue;
         }
         if in_set && matches!(c, '[' | '&' | '~') {
             out.push('\\');

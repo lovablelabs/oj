@@ -16,7 +16,10 @@ mod start_app;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use start_app::{cloudflare_app, cloudflare_config, worker_render, worker_safe_index, Server};
+use start_app::{
+    about_route_with_virtual_import, cloudflare_app, cloudflare_config, filtered_plugins_config,
+    worker_render, worker_safe_index, Server,
+};
 
 /// The fixture as a Cloudflare app: the plugin rendering a plain `/` from
 /// workerd.
@@ -746,5 +749,115 @@ fn a_file_routed_apps_start_functions_compile_through_ojs_passes() {
     assert!(
         !log.contains("label-client-evaluated"),
         "the denied file evaluated in the worker:\n{log}"
+    );
+}
+
+/// When every plugin of the worker's environment filters its hooks, the
+/// host answers the runner's module fetches itself (oj_server::runner_fetch,
+/// through the `runnerFetch` RPCs): the file is read, compiled and rewritten
+/// for the runner in Rust, with the plugin container asked only for the bare
+/// specifiers. A render of `/` runs on those modules, a second route's
+/// modules come the same way, and an edit still reaches the next render.
+/// The fixture's own config keeps the path off: its probe plugins hook every
+/// module, so Vite's `fetchModule` keeps answering there.
+#[test]
+fn a_worker_render_fetches_its_modules_from_the_native_path() {
+    let Some(cf) = cloudflare_app("native-fetch") else {
+        return;
+    };
+    let root = cf.app.0.clone();
+    prepare(&root);
+    filtered_plugins_config(&root);
+    about_route_with_virtual_import(&root);
+    let server = boot(&root);
+
+    let (status, body) = worker_render(&server, "/", Duration::from_secs(60));
+    let log = server.output();
+    assert_eq!(status, 200, "the worker render failed:\n{body}\n{log}");
+    assert_worker_served(&body, &log);
+    assert!(body.contains("index-page-marker"), "{body}");
+    assert!(
+        log.contains("runner fetch: native (ssr)"),
+        "the ssr environment's fetches stayed Vite's:\n{log}"
+    );
+    assert!(
+        log.contains("runner fetch: native modules (ssr)"),
+        "no module of the render came from the native fetch:\n{log}"
+    );
+    assert!(
+        !log.contains("the module runner transform of"),
+        "a module failed the native rewrite:\n{log}"
+    );
+    assert!(
+        !log.contains("Parse failure:"),
+        "Vite's own ssrTransform ran on a module:\n{log}"
+    );
+
+    let (status, body) = server.request("GET", "/about", &[]);
+    assert_eq!(
+        status,
+        200,
+        "the second worker render failed:\n{}",
+        server.output()
+    );
+    assert_worker_served(&body, &server.output());
+    assert!(body.contains("about-page-marker"), "{body}");
+    // The loader's `import("virtual:fixture-probe")` went through the
+    // plugin, by the url the native path wrote for it.
+    assert!(
+        body.contains("virtual-probe-marker"),
+        "the dynamic import of the virtual module did not load:\n{body}\n{}",
+        server.output()
+    );
+    // import.meta.env carries the value the config wrote into process.env
+    // while it loaded, for a module compiled before the plugin host reported
+    // its env.
+    assert!(
+        body.contains("from-config-env"),
+        "the config's env write did not reach import.meta.env:\n{body}"
+    );
+
+    let about = root.join("src/routes/about.tsx");
+    let source = std::fs::read_to_string(&about).unwrap();
+    std::fs::write(
+        &about,
+        source.replace("about-page-marker", "about-page-edited"),
+    )
+    .unwrap();
+    assert!(
+        settles(Duration::from_secs(30), || {
+            let (status, body) = server.request("GET", "/about", &[]);
+            status == 200
+                && body.contains("about-page-edited")
+                && body.contains("data-oj-hmr=\"page\"")
+        }),
+        "the edit never reached the worker render:\n{}",
+        server.output()
+    );
+}
+
+/// The fixture's stock config: a plugin with an unfiltered `load` hooks
+/// every module, so the native fetch stays off for the environment and says
+/// why, and the render is Vite's `fetchModule`'s.
+#[test]
+fn an_unfiltered_plugin_keeps_the_runner_fetches_vites() {
+    let Some(cf) = cloudflare_app("native-fetch-off") else {
+        return;
+    };
+    let root = cf.app.0.clone();
+    prepare(&root);
+    let server = boot(&root);
+
+    let (status, body) = worker_render(&server, "/", Duration::from_secs(60));
+    let log = server.output();
+    assert_eq!(status, 200, "the worker render failed:\n{body}\n{log}");
+    assert_worker_served(&body, &log);
+    assert!(
+        log.contains("runner fetch: Vite's (ssr:"),
+        "the native fetch did not report staying off:\n{log}"
+    );
+    assert!(
+        !log.contains("runner fetch: native modules"),
+        "a module came from the native fetch under an unfiltered plugin:\n{log}"
     );
 }
