@@ -59,7 +59,9 @@ async fn a_hidden_page_leaves_a_gone_dev_server_alone_and_backs_off_once_shown()
     page.wait_for(&said_line("dev server connected"), WAIT)
         .await;
 
-    // The tab goes to the background, then its server goes away.
+    // The tab goes to the background, then its server goes away: one ping
+    // at once, as Vite's client makes (a server already back reloads the
+    // page now), and nothing more while hidden.
     page.eval::<bool>("(__ojShow(false), true)").await;
     proxy.refuse();
     page.wait_for(&said_line("connection lost, polling for restart"), WAIT)
@@ -67,8 +69,8 @@ async fn a_hidden_page_leaves_a_gone_dev_server_alone_and_backs_off_once_shown()
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(
         proxy.attempts(),
-        0,
-        "a hidden page dialed its gone dev server: {:?}",
+        1,
+        "a hidden page dialed its gone dev server past the ping at the loss: {:?}",
         said(&page).await
     );
 
@@ -89,7 +91,11 @@ async fn a_hidden_page_leaves_a_gone_dev_server_alone_and_backs_off_once_shown()
     );
 
     // The server is back: the next ping answers, the page reloads onto it,
-    // and the edit after that arrives through the new socket.
+    // and the edit after that arrives through the new socket. The console
+    // record is cleared first: the lines waited for must be the reloaded
+    // document's, not the first one's.
+    page.eval::<bool>("(sessionStorage.setItem('said', '[]'), true)")
+        .await;
     proxy.restore();
     page.wait_for(
         &said_line("dev server restarted, reloading"),

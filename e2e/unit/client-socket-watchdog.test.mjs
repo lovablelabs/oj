@@ -515,3 +515,28 @@ test("a burst of css updates for one sheet ends on one link, the newest", async 
   assert.deepEqual(hrefs(), ["http://app.test/src/app.css?t=6", "http://app.test/src/other.css"]);
   assert.deepEqual(page.log, [], "no reload");
 });
+
+// The way back after a loss (socket-watchdog.js `ojReconnectSchedule`): a
+// page that never connected and is hidden waits to be shown; one that had a
+// connection pings once at the loss, then on the schedule.
+test("a hidden page that never connected does not try again until it is shown", () => {
+  const page = loadPage({});
+  page.page.document.visibilityState = "hidden";
+  page.ws().emit("close");
+  assert.equal(page.timers.length, 0, "no retry while hidden");
+  assert.equal(page.sockets.length, 1);
+  page.page.document.visibilityState = "visible";
+  page.fireDoc("visibilitychange");
+  assert.equal(page.sockets.length, 2, "shown, it connects at once");
+});
+
+test("a lost connection pings at once, hidden or not, and a server already back reloads the page", async () => {
+  const page = loadPage({});
+  page.ws().emit("open");
+  page.page.document.visibilityState = "hidden";
+  page.ws().emit("close");
+  assert.deepEqual(page.log, [["poll"]], "one ping at the loss, as Vite's client makes");
+  await page.settle();
+  assert.deepEqual(page.log, [["poll"], ["reload"]]);
+  assert.equal(page.timers.length, 0, "no retry: the ping answered");
+});

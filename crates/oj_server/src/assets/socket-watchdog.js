@@ -110,16 +110,21 @@ function ojSocketWatchdog({ pingMs, socket, recover }) {
 // long as the page lived: a tab left open on a dev server gone for good (a
 // server stopped for the night, a sandbox that went away) dialed it every
 // second, hidden or not, since a timer set from a close handler is no timer
-// chain and the browser never throttles it. Now, as Vite's client and Phoenix
-// do, a hidden page makes no attempt at all: the next comes when it is shown
-// again. A visible page backs off from 1s, doubling to 5s, where Phoenix,
-// Socket.IO and Next.js stop too, from the second attempt on with Socket.IO's
-// ±50% jitter so pages lost together do not keep dialing together, and
-// starts over once a connection opens. Any sign of the user (a key, a
-// pointer, focus, the page shown or resumed, the network back) tries at once
-// and starts the schedule over: a dev server restarted under someone's eyes
-// is back as fast as it was. `attempt` is the client's try: a connect, or
-// whatever it does to find its server again.
+// chain, and a hidden tab only aligns it to the second (the once-a-minute
+// throttling needs a chain of five). Now, as Phoenix does, and Vite's client
+// after its first ping, a hidden page makes no attempt at all: the next
+// comes when it is shown again. A visible page backs off from 1s, doubling
+// to 5s, where Phoenix's and Socket.IO's delays stop growing too, from the
+// second attempt on with Socket.IO's ±50% jitter (under the cap, as there)
+// so pages lost together do not keep dialing together, and starts over once
+// a connection opens. Any sign of the user (a key, a pointer, focus, the
+// page shown or resumed, the network back) tries at once and starts the
+// schedule over, as Next.js's client does on visible and online: a dev
+// server restarted under someone's eyes is back as fast as it was. A key
+// held down or a run of clicks makes one attempt a second at most, the
+// rate the old timer made.
+// `attempt` is the client's try: a connect, or whatever it does to find its
+// server again.
 function ojReconnectSchedule({ attempt }) {
   const hasDocument = typeof document !== "undefined";
   const hidden = () => hasDocument && document.visibilityState === "hidden";
@@ -127,6 +132,8 @@ function ojReconnectSchedule({ attempt }) {
   let timer = null;
   let deferred = false;
   let tries = 0;
+  // When the last attempt was made: none yet.
+  let attemptedAt = -Infinity;
   const clear = () => {
     clearTimeout(timer);
     timer = null;
@@ -138,6 +145,7 @@ function ojReconnectSchedule({ attempt }) {
       deferred = true;
       return;
     }
+    attemptedAt = Date.now();
     attempt();
   };
   const lost = () => {
@@ -146,12 +154,13 @@ function ojReconnectSchedule({ attempt }) {
       deferred = true;
       return;
     }
-    const delay = tries === 0 ? 1000 : Math.min(1000 * 2 ** tries, 5000) * (0.5 + Math.random());
+    const delay = tries === 0 ? 1000 : Math.min(1000 * 2 ** tries * (0.5 + Math.random()), 5000);
     tries++;
     timer = setTimeout(go, delay);
   };
-  const back = () => {
+  const back = (event) => {
     if (timer == null && !deferred) return;
+    if ((event && event.repeat) || Date.now() - attemptedAt < 1000) return;
     tries = 0;
     go();
   };
@@ -168,6 +177,9 @@ function ojReconnectSchedule({ attempt }) {
   }
   return {
     lost,
+    // An attempt at once (the watchdog's drop: the server may well be there),
+    // unless the page is hidden, when it waits to be shown like any other.
+    now: go,
     // A connection opened: the next loss starts from 1s again.
     opened: () => {
       tries = 0;

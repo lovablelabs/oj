@@ -56,13 +56,16 @@ impl SilentProxy {
             let relays = Arc::clone(&relays);
             async move {
                 while let Ok((client, _)) = listener.accept().await {
+                    // Under the lock `refuse` takes: a connection accepted as
+                    // the server goes is either refused or in the list it
+                    // drains, never between the two.
+                    let mut relays = relays.lock().unwrap();
                     if refusing.load(Ordering::SeqCst) {
                         accepted.fetch_add(1, Ordering::SeqCst);
                         drop(client);
                         continue;
                     }
                     let relay = tokio::spawn(relay(client, upstream, Arc::clone(&generation)));
-                    let mut relays = relays.lock().unwrap();
                     relays.retain(|relay| !relay.is_finished());
                     relays.push(relay);
                 }
@@ -92,9 +95,10 @@ impl SilentProxy {
     ///
     /// [`attempts`]: SilentProxy::attempts
     pub fn refuse(&self) {
+        let mut relays = self.relays.lock().unwrap();
         self.refusing.store(true, Ordering::SeqCst);
         self.accepted.store(0, Ordering::SeqCst);
-        for relay in self.relays.lock().unwrap().drain(..) {
+        for relay in relays.drain(..) {
             relay.abort();
         }
     }

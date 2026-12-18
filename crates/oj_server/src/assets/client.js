@@ -325,11 +325,6 @@ function swapCss(update) {
 let socket = null;
 let hadConnection = false;
 
-// The way back after a lost socket (socket-watchdog.js): nothing while the
-// page is hidden, a backoff while it is shown. Before a first connection the
-// attempt is a connect; after one, a ping (see `lost`).
-const schedule = ojReconnectSchedule({ attempt: () => (hadConnection ? ping() : connect()) });
-
 // Liveness (socket-watchdog.js, served ahead of this file): the server pings
 // every open socket each `pingMs` with Vite's {"type":"ping"}, and a socket
 // silent past the deadline died without a close. Dropping it takes the path
@@ -344,6 +339,13 @@ const watchdog = ojSocketWatchdog({
     lost(dead);
   },
 });
+
+// The way back after a lost socket (socket-watchdog.js): nothing while the
+// page is hidden, a backoff while it is shown. Before a first connection the
+// attempt is a connect; after one, a ping (see `lost`). Made after the
+// watchdog, so on `online` the watchdog drops the socket of the network
+// before, and the schedule's attempt comes after, not under, that drop.
+const schedule = ojReconnectSchedule({ attempt: () => (hadConnection ? ping() : connect()) });
 
 // The page's socket when it is open and still within its deadline, else
 // null. The deadline is checked first, as engine.io checks its ping timeout
@@ -788,16 +790,17 @@ function connect() {
 // The page's socket closed, or the watchdog dropped it.
 function lost(ws) {
   emit("vite:ws:disconnect", { webSocket: ws });
-  // After a connection, the server went away (a config or .env change
-  // restarts it): its module graph, defines, caches and socket token are
-  // new, so the page's modules are stale. Like Vite's client, ping until it
-  // answers again, then reload (the fresh page loads a client carrying the
-  // new token).
-  console.log(
-    hadConnection
-      ? "[oj] dev server connection lost, polling for restart..."
-      : "[oj] dev server disconnected, reconnecting",
-  );
+  if (hadConnection) {
+    // The server went away (a config or .env change restarts it): its module
+    // graph, defines, caches and socket token are new, so the page's modules
+    // are stale. Like Vite's client, ping at once (a restart that is already
+    // back reloads the page now), then on the schedule until it answers, and
+    // reload (the fresh page loads a client carrying the new token).
+    console.log("[oj] dev server connection lost, polling for restart...");
+    ping();
+    return;
+  }
+  console.log("[oj] dev server disconnected, reconnecting");
   schedule.lost();
 }
 
@@ -825,9 +828,10 @@ if (globalThis.__ojPageClient === "pending") {
   connect();
 }
 
-// One of Vite's waitForSuccessfulPing's pings: any HTTP answer from the
-// socket's host means the server is back (the ws route itself replies to a
-// plain GET), and the page reloads; none, and the schedule sets the next.
+// One ping of Vite 5's waitForSuccessfulPing (today's pings with a
+// `vite-ping` socket): any HTTP answer from the socket's host means the
+// server is back (the ws route itself replies to a plain GET), and the page
+// reloads; none, and the schedule sets the next.
 async function ping() {
   const url = socketUrl().replace(/^ws/, "http").split("?")[0];
   try {

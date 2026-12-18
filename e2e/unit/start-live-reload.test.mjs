@@ -66,6 +66,8 @@ function loadPage({
   };
   const sockets = [];
   const timers = [];
+  // Each timer's delay, in the order set.
+  const delays = [];
   const intervals = [];
   const docListeners = {};
   const listeners = {};
@@ -145,7 +147,7 @@ function loadPage({
     addEventListener: (type, fn) => (listeners[type] ??= []).push(fn),
     Date: { now: () => clock.now },
     // A timer is its function; clearTimeout takes it back out.
-    setTimeout: (fn) => (timers.push(fn), fn),
+    setTimeout: (fn, ms) => (timers.push(fn), delays.push(ms), fn),
     clearTimeout: (fn) => {
       const i = timers.indexOf(fn);
       if (i >= 0) timers.splice(i, 1);
@@ -212,11 +214,23 @@ function loadPage({
     url: sockets[0].url,
     sockets,
     timers,
+    delays,
     intervals,
     clock,
     tick,
     advanceTo,
     page,
+    // The page is hidden, or shown again (its visibilitychange fires).
+    hide: () => {
+      page.document.visibilityState = "hidden";
+      emit(docListeners, "visibilitychange");
+    },
+    show: () => {
+      page.document.visibilityState = "visible";
+      emit(docListeners, "visibilitychange");
+    },
+    // A sign of the user: a window event (`keydown`, `pointerdown`, `focus`).
+    signal: (type, event = {}) => emit(listeners, type, event),
     visible: () => emit(docListeners, "visibilitychange"),
     resume: () => emit(docListeners, "resume"),
     pagehide: (persisted) => emit(listeners, "pagehide", { persisted }),
@@ -1300,4 +1314,84 @@ test("a frame the dev client left in the outbox before this script ran goes out 
     ["send", { type: "oj:client", id: "c1" }],
     ["send", frame],
   ]);
+});
+
+// The way back after a close (socket-watchdog.js `ojReconnectSchedule`): a
+// hidden page makes no attempt, a shown one backs off.
+test("a hidden page's closed socket is not reopened until the page is shown", () => {
+  const { open, sockets, timers, hide, show } = loadPage();
+  open();
+  hide();
+  sockets[0].onclose();
+  assert.equal(timers.length, 0, "no retry while hidden");
+  assert.equal(sockets.length, 1);
+  show();
+  assert.equal(sockets.length, 2, "shown, it connects at once");
+  assert.equal(timers.length, 0);
+});
+
+test("a retry due while the page is hidden waits for it to be shown", () => {
+  const { open, sockets, timers, elapse, hide, show } = loadPage();
+  open();
+  sockets[0].onclose();
+  assert.equal(timers.length, 1);
+  hide();
+  elapse();
+  assert.equal(sockets.length, 1, "the timer fired on a hidden page: no socket");
+  show();
+  assert.equal(sockets.length, 2);
+});
+
+test("the retries back off from a second to five at most, and start over once a socket opens", () => {
+  const { open, sockets, delays, elapse } = loadPage();
+  open();
+  const lose = () => {
+    sockets[sockets.length - 1].onclose();
+    const delay = delays[delays.length - 1];
+    elapse();
+    return delay;
+  };
+  assert.equal(lose(), 1000, "the first retry a second later, as before");
+  const second = lose();
+  assert.ok(second >= 1000 && second <= 3000, `2s with jitter: ${second}`);
+  const third = lose();
+  assert.ok(third >= 2000 && third <= 5000, `4s with jitter, under the cap: ${third}`);
+  for (let i = 0; i < 4; i++) {
+    const later = lose();
+    assert.ok(later >= 2500 && later <= 5000, `at the cap: ${later}`);
+  }
+  sockets[sockets.length - 1].onopen();
+  assert.equal(lose(), 1000, "a socket opened: from a second again");
+});
+
+test("a held key or a run of clicks makes one attempt a second at most; a press after a quiet second tries at once", () => {
+  const { open, sockets, timers, clock, signal } = loadPage();
+  open();
+  clock.now = 10_000;
+  sockets[0].onclose();
+  assert.equal(timers.length, 1);
+  signal("keydown", { repeat: false });
+  assert.equal(sockets.length, 2, "a key: an attempt at once");
+  assert.equal(timers.length, 0, "in place of the retry");
+  sockets[1].onclose();
+  signal("keydown", { repeat: false });
+  signal("pointerdown");
+  assert.equal(sockets.length, 2, "within the second: nothing more");
+  clock.now += 2000;
+  signal("keydown", { repeat: true });
+  assert.equal(sockets.length, 2, "a key held down counts no further");
+  signal("pointerdown");
+  assert.equal(sockets.length, 3, "a quiet second later: at once");
+});
+
+test("the watchdog's drop of a silent socket on a hidden page waits for it to be shown", () => {
+  const { open, sockets, timers, advanceTo, hide, show } = loadPage({ ping: 1000 });
+  open();
+  hide();
+  advanceTo(3500);
+  assert.equal(sockets[0].onclose, null, "the dead socket is detached");
+  assert.equal(sockets.length, 1, "and not replaced while hidden");
+  assert.equal(timers.length, 0);
+  show();
+  assert.equal(sockets.length, 2, "shown, the replacement opens");
 });

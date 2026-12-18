@@ -490,9 +490,12 @@
   const watchdog = ojSocketWatchdog({
     pingMs,
     socket: () => ws,
+    // At once, through the schedule: a hidden page waits to be shown
+    // instead (a socket stuck connecting to a host that answers nothing is
+    // dropped at every deadline).
     recover: (dead) => {
       dead.onopen = dead.onmessage = dead.onclose = null;
-      connect();
+      schedule.now();
     },
   });
   const heard = watchdog.heard;
