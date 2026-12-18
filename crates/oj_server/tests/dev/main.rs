@@ -115,6 +115,7 @@ mod runtime_env;
 mod silent_proxy;
 mod source_tags;
 mod spa_socket_keepalive;
+mod spa_socket_reconnect;
 mod ssr_externalize;
 mod stylex;
 mod svelte;

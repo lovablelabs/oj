@@ -340,6 +340,13 @@ const watchdog = ojSocketWatchdog({
   },
 });
 
+// The way back after a lost socket (socket-watchdog.js): nothing while the
+// page is hidden, a backoff while it is shown. Before a first connection the
+// attempt is a connect; after one, a ping (see `lost`). Made after the
+// watchdog, so on `online` the watchdog drops the socket of the network
+// before, and the schedule's attempt comes after, not under, that drop.
+const schedule = ojReconnectSchedule({ attempt: () => (hadConnection ? ping() : connect()) });
+
 // The page's socket when it is open and still within its deadline, else
 // null. The deadline is checked first, as engine.io checks its ping timeout
 // before a write (a throttled timer may not have fired yet): a frame never
@@ -768,6 +775,7 @@ function connect() {
   ws.addEventListener("open", () => {
     if (!current()) return;
     watchdog.heard();
+    schedule.opened();
     hadConnection = true;
     emit("vite:ws:connect", { webSocket: ws });
     for (const frame of forwardQueue.splice(0)) ws.send(frame);
@@ -780,21 +788,20 @@ function connect() {
 }
 
 // The page's socket closed, or the watchdog dropped it.
-async function lost(ws) {
+function lost(ws) {
   emit("vite:ws:disconnect", { webSocket: ws });
   if (hadConnection) {
     // The server went away (a config or .env change restarts it): its module
     // graph, defines, caches and socket token are new, so the page's modules
-    // are stale. Like Vite's client, poll until it answers again, then reload
-    // (the fresh page loads a client carrying the new token).
+    // are stale. Like Vite's client, ping at once (a restart that is already
+    // back reloads the page now), then on the schedule until it answers, and
+    // reload (the fresh page loads a client carrying the new token).
     console.log("[oj] dev server connection lost, polling for restart...");
-    await waitForSuccessfulPing();
-    console.log("[oj] dev server restarted, reloading");
-    location.reload();
+    ping();
     return;
   }
-  console.log("[oj] dev server disconnected, retrying in 1s…");
-  setTimeout(connect, 1000);
+  console.log("[oj] dev server disconnected, reconnecting");
+  schedule.lost();
 }
 
 // On a TanStack Start document (Start dev's `/@vite/client`) Start's client
@@ -821,16 +828,18 @@ if (globalThis.__ojPageClient === "pending") {
   connect();
 }
 
-// Vite's waitForSuccessfulPing: any HTTP answer from the socket's host means
-// the server is back (the ws route itself replies to a plain GET).
-async function waitForSuccessfulPing(ms = 1000) {
+// One ping of Vite 5's waitForSuccessfulPing (today's pings with a
+// `vite-ping` socket): any HTTP answer from the socket's host means the
+// server is back (the ws route itself replies to a plain GET), and the page
+// reloads; none, and the schedule sets the next.
+async function ping() {
   const url = socketUrl().replace(/^ws/, "http").split("?")[0];
-  for (;;) {
-    try {
-      await fetch(url, { mode: "no-cors", headers: { Accept: "text/x-vite-ping" } });
-      return;
-    } catch {
-      await new Promise((r) => setTimeout(r, ms));
-    }
+  try {
+    await fetch(url, { mode: "no-cors", headers: { Accept: "text/x-vite-ping" } });
+  } catch {
+    schedule.lost();
+    return;
   }
+  console.log("[oj] dev server restarted, reloading");
+  location.reload();
 }

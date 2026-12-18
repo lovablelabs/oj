@@ -490,20 +490,24 @@
   const watchdog = ojSocketWatchdog({
     pingMs,
     socket: () => ws,
+    // At once, through the schedule: a hidden page waits to be shown
+    // instead (a socket stuck connecting to a host that answers nothing is
+    // dropped at every deadline).
     recover: (dead) => {
       dead.onopen = dead.onmessage = dead.onclose = null;
-      connect();
+      schedule.now();
     },
   });
   const heard = watchdog.heard;
-  // The retry a close scheduled. Whatever opens a socket first cancels it,
-  // as Phoenix resets its reconnect timer: one scheduled before a page went
-  // into the back/forward cache fires on the way back, after pageshow
-  // already connected, and two sockets would carry every frame twice.
-  let retry = null;
+  // The way back after a close (socket-watchdog.js): nothing while the page
+  // is hidden, a backoff while it is shown. Whatever opens a socket first
+  // drops the attempt scheduled, as Phoenix resets its reconnect timer: one
+  // scheduled before a page went into the back/forward cache fires on the
+  // way back, after pageshow already connected, and two sockets would carry
+  // every frame twice.
+  const schedule = ojReconnectSchedule({ attempt: () => connect() });
   const connect = () => {
-    clearTimeout(retry);
-    retry = null;
+    schedule.cancel();
     const query = [];
     if (stamp != null) query.push("g=" + encodeURIComponent(stamp));
     if (hotHas != null) query.push("h=" + hotHas);
@@ -520,6 +524,7 @@
     heard();
     ws.onopen = () => {
       heard();
+      schedule.opened();
       if (bus.runtime) send({ type: "oj:client", id: bus.runtime.clientId });
       while (outbox.length && send(outbox[0])) outbox.shift();
     };
@@ -530,7 +535,7 @@
       if (ev.data === PING) return;
       inbox = inbox.then(() => handle(ev.data)).catch((err) => console.error("[oj]", err));
     };
-    ws.onclose = () => (retry = setTimeout(connect, 1000));
+    ws.onclose = () => schedule.lost();
   };
   // The back/forward cache, as Phoenix does: a page going in closes its
   // socket (an open one can keep it out, and would be dead on the way back
@@ -541,6 +546,7 @@
     const old = ws;
     old.onopen = old.onmessage = old.onclose = null;
     ws = null;
+    schedule.cancel();
     try {
       old.close(1000, "oj: page cached");
     } catch {}

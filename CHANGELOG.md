@@ -5,6 +5,14 @@ All notable changes to oj are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.5.20] - 2026-12-18
+
+### Changed
+
+- The dev clients (`/@oj/client.js` and a TanStack Start app's live-reload client) no longer dial a lost dev server every second for as long as the page lives. A hidden page makes no attempt at all (`/@oj/client.js` still pings once at the loss, as Vite's client does, so a server already back reloads the page at once): the next comes when it is shown again, as Phoenix does. A watchdog drop takes the same way. A visible page backs off from 1s, doubling to 5s, with jitter, and starts over once a connection opens; any sign of the user (a key, a pointer, focus, the page shown or resumed, the network back) tries at once, one attempt a second at most under a held key or a run of clicks. A tab left open on a server that is gone for good used to send it an upgrade or a ping a second, hidden or not.
+
 ## [0.5.19] - 2026-12-17
 
 ### Added
