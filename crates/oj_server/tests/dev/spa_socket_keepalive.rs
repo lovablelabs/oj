@@ -18,7 +18,7 @@ use crate::browser::Page;
 use crate::silent_proxy::SilentProxy;
 use crate::{require_fixture, App};
 
-const WAIT: Duration = Duration::from_secs(20);
+pub(crate) const WAIT: Duration = Duration::from_secs(20);
 /// A 3s deadline (two pings and one more): short enough to see, long enough
 /// that a loaded test machine does not miss it on a healthy socket.
 const PING: Duration = Duration::from_millis(1000);
@@ -27,26 +27,26 @@ const WATCHDOG: &str = "[oj] no word from the dev server in 3000ms; reconnecting
 const INDEX: &str = r#"<!doctype html><html><head><title>t</title></head><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>"#;
 const MAIN: &str = "import { createRoot } from \"react-dom/client\";\nimport { App } from \"./App\";\ncreateRoot(document.getElementById(\"root\")!).render(<App />);\n";
 
-fn app_tsx(text: &str) -> String {
+pub(crate) fn app_tsx(text: &str) -> String {
     format!("export function App() {{\n  return <h1>{text}</h1>;\n}}\n")
 }
 
-fn h1_is(text: &str) -> String {
+pub(crate) fn h1_is(text: &str) -> String {
     format!(r#"(document.querySelector("h1")?.textContent ?? "") === {text:?}"#)
 }
 
 /// The page's console.log lines, across its reloads.
-const RECORD_LOG: &str = "const log = console.log; console.log = (...a) => { const said = JSON.parse(sessionStorage.getItem('said') || '[]'); said.push(a.join(' ')); sessionStorage.setItem('said', JSON.stringify(said)); log(...a); };";
+pub(crate) const RECORD_LOG: &str = "const log = console.log; console.log = (...a) => { const said = JSON.parse(sessionStorage.getItem('said') || '[]'); said.push(a.join(' ')); sessionStorage.setItem('said', JSON.stringify(said)); log(...a); };";
 
-async fn said(page: &Page) -> Vec<String> {
+pub(crate) async fn said(page: &Page) -> Vec<String> {
     let json: String = page.eval("sessionStorage.getItem('said') || '[]'").await;
     serde_json::from_str(&json).unwrap()
 }
 
 /// The app, its server and listener (kept alive), and the proxy the page goes through.
-type Served = (App, crate::Server, crate::listen::Listening, SilentProxy);
+pub(crate) type Served = (App, crate::Server, crate::listen::Listening, SilentProxy);
 
-async fn app_behind_proxy(ping: Option<Duration>) -> Option<Served> {
+pub(crate) async fn app_behind_proxy(ping: Option<Duration>) -> Option<Served> {
     if crate::browser::skip() {
         return None;
     }

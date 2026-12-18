@@ -104,3 +104,76 @@ function ojSocketWatchdog({ pingMs, socket, recover }) {
   // not have fired yet).
   return { heard, check };
 }
+
+// The way back after a lost socket, shared the same way. A close (or the
+// watchdog's drop) used to set a timer for a second later, and that for as
+// long as the page lived: a tab left open on a dev server gone for good (a
+// server stopped for the night, a sandbox that went away) dialed it every
+// second, hidden or not, since a timer set from a close handler is no timer
+// chain and the browser never throttles it. Now, as Vite's client and Phoenix
+// do, a hidden page makes no attempt at all: the next comes when it is shown
+// again. A visible page backs off from 1s, doubling to 5s, where Phoenix,
+// Socket.IO and Next.js stop too, from the second attempt on with Socket.IO's
+// ±50% jitter so pages lost together do not keep dialing together, and
+// starts over once a connection opens. Any sign of the user (a key, a
+// pointer, focus, the page shown or resumed, the network back) tries at once
+// and starts the schedule over: a dev server restarted under someone's eyes
+// is back as fast as it was. `attempt` is the client's try: a connect, or
+// whatever it does to find its server again.
+function ojReconnectSchedule({ attempt }) {
+  const hasDocument = typeof document !== "undefined";
+  const hidden = () => hasDocument && document.visibilityState === "hidden";
+  // The attempt scheduled, or deferred to the page being shown.
+  let timer = null;
+  let deferred = false;
+  let tries = 0;
+  const clear = () => {
+    clearTimeout(timer);
+    timer = null;
+    deferred = false;
+  };
+  const go = () => {
+    clear();
+    if (hidden()) {
+      deferred = true;
+      return;
+    }
+    attempt();
+  };
+  const lost = () => {
+    clear();
+    if (hidden()) {
+      deferred = true;
+      return;
+    }
+    const delay = tries === 0 ? 1000 : Math.min(1000 * 2 ** tries, 5000) * (0.5 + Math.random());
+    tries++;
+    timer = setTimeout(go, delay);
+  };
+  const back = () => {
+    if (timer == null && !deferred) return;
+    tries = 0;
+    go();
+  };
+  if (hasDocument) {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") back();
+    });
+    document.addEventListener("resume", back);
+    addEventListener("pageshow", back);
+    addEventListener("focus", back);
+    addEventListener("online", back);
+    addEventListener("pointerdown", back, { capture: true, passive: true });
+    addEventListener("keydown", back, { capture: true, passive: true });
+  }
+  return {
+    lost,
+    // A connection opened: the next loss starts from 1s again.
+    opened: () => {
+      tries = 0;
+    },
+    // Whatever connects by itself (a page restored from the cache) drops
+    // the attempt scheduled before it.
+    cancel: clear,
+  };
+}
