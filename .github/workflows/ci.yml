@@ -178,7 +178,7 @@ jobs:
         run: node e2e/warm-cache.mjs
       - name: ssr dev + hydration
         if: contains(matrix.shards, '2')
-        run: node e2e/ssr-dev.mjs
+        run: exit 1
       - name: ssr dev serves a raw-TypeScript dependency through the pipeline
         if: contains(matrix.shards, '1')
         run: node e2e/ssr-node-modules-ts.mjs
