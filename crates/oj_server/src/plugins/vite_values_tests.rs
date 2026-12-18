@@ -1728,6 +1728,7 @@ fn merge_adopts_only_unset_fields() {
         start_router: None,
         start_import_protection: None,
         resolve_error: None,
+        env_delta: Vec::new(),
     };
     merge_vite_values(&mut config, v);
     assert_eq!(config.base.as_deref(), Some("/vite-base/"));
@@ -1798,6 +1799,7 @@ fn merge_never_overrides_config() {
         start_router: None,
         start_import_protection: None,
         resolve_error: None,
+        env_delta: Vec::new(),
     };
     merge_vite_values(&mut config, v);
     assert_eq!(config.base.as_deref(), Some("/oj-base/"));

@@ -285,12 +285,14 @@ export { statik, lazy, nested, dynamic };
 }
 
 #[test]
-fn dynamic_imports_are_only_collected_when_a_rewriter_is_present() {
-    // The crawler passes a rewriter; a plain `compile` does not, and then only
-    // static imports are known.
+fn dynamic_imports_are_collected_as_written_without_a_rewriter() {
+    // The crawler passes a rewriter; a plain `compile` does not, and then
+    // lists the literal specifiers as the source spells them (a served
+    // module's loader resolves them too).
     let source = "const lazy = () => import(\"./lazy\");";
     let out = dev("/src/App.ts", source).unwrap();
-    assert!(out.dynamic_imports.is_empty());
+    assert_eq!(out.dynamic_imports, vec!["./lazy".to_string()]);
+    assert!(out.code.contains("import(\"./lazy\")"), "{}", out.code);
 }
 
 #[test]

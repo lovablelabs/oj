@@ -168,6 +168,20 @@ function installOutputCapture(chunks) {
 // NODE_ENV dance and loadEnv writes never leak into oj or a parallel
 // extraction) and pin `process.cwd()` to the app root, where the old child
 // ran. fs calls on relative paths still resolve against oj's real cwd.
+// The env as the process started, for `__envDelta`: what the config and
+// its plugins' config() hooks wrote (a value computed at config time, such
+// as a git sha read into a VITE_ var), which Vite's import.meta.env carries.
+// Only the `envPrefix` names go out: the output is cached on disk, and a
+// config that loads a .env file into process.env writes its secrets there.
+const envAtStart = { ...process.env };
+function envDelta(prefixes) {
+  const delta = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v !== "string" || envAtStart[k] === v) continue;
+    if (prefixes.some((p) => k.startsWith(p))) delta[k] = v;
+  }
+  return delta;
+}
 function isolateProcessForExtraction() {
   try {
     Object.defineProperty(process, "env", {
@@ -2617,6 +2631,9 @@ async function extractValues(input) {
         c.envDir === false || c.envFile === false ? false : typeof c.envDir === "string" ? c.envDir : null,
       );
       closeListing();
+      const envPrefixes = (Array.isArray(c.envPrefix) ? c.envPrefix : [c.envPrefix ?? "VITE_"]).filter(
+        (p) => typeof p === "string",
+      );
       return {
         __ok: true,
         // Config imports plus the config-shaped files (.json/.jsonc/.toml,
@@ -2630,12 +2647,15 @@ async function extractValues(input) {
         // sweep is __envEnumerated instead): the Rust cache stamps these
         // values, so another value is a miss as Vite re-reads them.
         __envReads: [...observedEnvReads].sort(),
+        // The env the evaluation wrote (the config's own top level and the
+        // plugins' config() hooks): the server's import.meta.env carries a
+        // prefixed one as Vite's does, for what compiles before the plugin
+        // host reports its own delta.
+        __envDelta: envDelta(envPrefixes),
         __envProbed: [...observedEnvProbed].sort(),
         __envListed: observedEnvListed,
         __envEnumerated: observedEnvEnumerated || observedEnvCopied,
-        __envPrefixes: (Array.isArray(c.envPrefix) ? c.envPrefix : [c.envPrefix ?? "VITE_"]).filter(
-          (p) => typeof p === "string",
-        ),
+        __envPrefixes: envPrefixes,
         base: typeof c.base === "string" ? c.base : null,
         publicDir: typeof c.publicDir === "string" ? c.publicDir : c.publicDir === false ? false : null,
         cacheDir: typeof c.cacheDir === "string" ? c.cacheDir : null,

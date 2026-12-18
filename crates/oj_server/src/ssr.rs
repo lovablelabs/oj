@@ -450,6 +450,26 @@ impl Builtin {
         }
     }
 
+    /// An environment's `resolve.builtins` as the plugin host serializes
+    /// them: strings, and a RegExp as `{ source, flags }`.
+    pub(crate) fn list_from_json(v: Option<&serde_json::Value>) -> Vec<Builtin> {
+        let Some(items) = v.and_then(|v| v.as_array()) else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|b| match b {
+                serde_json::Value::String(s) => Some(Builtin::Id(s.clone())),
+                serde_json::Value::Object(o) => {
+                    let source = o.get("source")?.as_str()?;
+                    let flags = o.get("flags").and_then(|f| f.as_str()).unwrap_or("");
+                    js_regex(source, flags).ok().map(Builtin::Pattern)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The extracted `ssr.builtins` (strings, `{ regex, flags }`), when the
     /// config resolved them. None for a runner-backed ssr environment: its
     /// list describes that runtime (workerd's `cloudflare:*`), and oj's Node

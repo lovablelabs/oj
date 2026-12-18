@@ -70,6 +70,8 @@ fn strip(mut evaluated: serde_json::Value) -> serde_json::Value {
     fields.remove("__envListed");
     fields.remove("__envEnumerated");
     fields.remove("__envPrefixes");
+    // What the evaluation wrote to the env: a static read runs nothing.
+    fields.remove("__envDelta");
     // The transcript, stored apart from the values in the cache.
     fields.remove("__stderr");
     evaluated

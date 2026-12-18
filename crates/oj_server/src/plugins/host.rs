@@ -238,6 +238,7 @@ pub struct HostPrewarm {
     route_splitter: RouteSplitSlot,
     import_protection: ImportProtectionSlot,
     start_compile: StartCompileSlot,
+    runner_fetch: RunnerFetchSlot,
     bundles: BundleGraphs,
     registry: Option<oj_js::EngineRegistry>,
     boot_preseed: BootPreseed,
@@ -384,6 +385,11 @@ pub(crate) type ImportProtectionSlot = Arc<std::sync::OnceLock<ImportCheck>>;
 /// worker runtime renders.
 pub(crate) type StartCompileSlot = Arc<std::sync::OnceLock<()>>;
 
+/// The dev server's module fetch for the environments the host creates from
+/// the app's Vite ([`crate::runner_fetch`]), set ahead of the init whose
+/// worker boots through it; unset, the host fetches through Vite's path.
+pub(crate) type RunnerFetchSlot = Arc<std::sync::OnceLock<Arc<crate::runner_fetch::Service>>>;
+
 impl EnvResolverSlot {
     /// The resolver for environment `name` (consumer `server` or not), or None
     /// before the dev server sets the base.
@@ -481,6 +487,7 @@ fn new_host_engine(
     route_splitter: RouteSplitSlot,
     import_protection: ImportProtectionSlot,
     start_compile: StartCompileSlot,
+    runner_fetch: RunnerFetchSlot,
     bundles: BundleGraphs,
     post_tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
     runtime: Option<tokio::runtime::Handle>,
@@ -508,6 +515,7 @@ fn new_host_engine(
                         route_splitter: route_splitter.get(),
                         import_protection: import_protection.get(),
                         start_compile: start_compile.get().is_some(),
+                        runner_fetch: runner_fetch.get(),
                     };
                     ctx_rpc(method, args, &ctx)
                 })
@@ -561,6 +569,7 @@ pub(crate) struct BootContext {
     /// itself ([`ImportCheck`]); set once after spawn.
     import_protection: ImportProtectionSlot,
     start_compile: StartCompileSlot,
+    runner_fetch: RunnerFetchSlot,
     /// The bundle each container's hooks run inside (see [`BundleGraph`]).
     bundles: BundleGraphs,
     /// The runtime the host was spawned on: a respawn's engine and tasks
@@ -791,6 +800,8 @@ pub(crate) struct CtxRpc<'a> {
     /// Whether the host's server environments compile Start's functions
     /// through the dev server ([`super::start_compile`]).
     pub(crate) start_compile: bool,
+    /// The dev server's module fetch for those environments, when set.
+    pub(crate) runner_fetch: Option<&'a Arc<crate::runner_fetch::Service>>,
 }
 
 /// The host's reverse ctx-RPC (`this.resolve` fallbacks, `this.load` module
@@ -969,6 +980,22 @@ pub(crate) fn ctx_rpc(
         // `installStylexHost`): the plugin for them, and the module's rules
         // for the store the host keeps. Without: the dev server's plugin,
         // whose store is its own.
+        // The runner environments' module fetches (plugin-host.mjs
+        // `installNativeRunnerFetch`): Null sends the host to Vite's.
+        "runnerFetchPlan" | "runnerFetchDefines" | "runnerFetch" | "runnerFetchCode"
+        | "runnerFetchDrop" => match ctx.runner_fetch {
+            Some(service) => service
+                .answer(
+                    method,
+                    args,
+                    ctx.resolvers,
+                    ctx.import_protection,
+                    ctx.route_splitter,
+                    ctx.start_compile,
+                )
+                .unwrap_or(Ok(serde_json::Value::Null)),
+            None => Ok(serde_json::Value::Null),
+        },
         "stylexTransform" => Ok(match args.get(2).filter(|o| !o.is_null()) {
             Some(options) => match crate::stylex::build_transform(root, arg(0), arg(1), options)? {
                 Some((code, map, rules)) => {
@@ -1268,6 +1295,7 @@ impl PluginHost {
             false,
             None,
             false,
+            None,
         )
         .await
     }
@@ -1305,6 +1333,7 @@ impl PluginHost {
         start_plugin_stand_in: bool,
         runner_import_protection: Option<Arc<crate::import_protection::ImportProtection>>,
         runner_start_compile: bool,
+        runner_fetch: Option<Arc<crate::runner_fetch::Service>>,
     ) -> anyhow::Result<std::sync::Arc<PluginHost>> {
         let registry = prewarm
             .as_ref()
@@ -1322,6 +1351,7 @@ impl PluginHost {
             start_plugin_stand_in,
             runner_import_protection,
             runner_start_compile,
+            runner_fetch,
         )
         .await
     }
@@ -1351,6 +1381,7 @@ impl PluginHost {
         let route_splitter = RouteSplitSlot::default();
         let import_protection = ImportProtectionSlot::default();
         let start_compile = StartCompileSlot::default();
+        let runner_fetch = RunnerFetchSlot::default();
         let stand_ins = oj_js::StandIns::default();
         let engine = new_host_engine(
             root,
@@ -1361,6 +1392,7 @@ impl PluginHost {
             Arc::clone(&route_splitter),
             Arc::clone(&import_protection),
             Arc::clone(&start_compile),
+            Arc::clone(&runner_fetch),
             Arc::clone(&bundles),
             post_tx,
             tokio::runtime::Handle::try_current().ok(),
@@ -1384,6 +1416,7 @@ impl PluginHost {
             route_splitter,
             import_protection,
             start_compile,
+            runner_fetch,
             bundles,
             registry,
             boot_preseed,
@@ -1410,6 +1443,7 @@ impl PluginHost {
             false,
             None,
             false,
+            None,
         )
         .await
     }
@@ -1427,6 +1461,7 @@ impl PluginHost {
         start_plugin_stand_in: bool,
         runner_import_protection: Option<Arc<crate::import_protection::ImportProtection>>,
         runner_start_compile: bool,
+        runner_fetch: Option<Arc<crate::runner_fetch::Service>>,
     ) -> anyhow::Result<std::sync::Arc<PluginHost>> {
         // A prewarmed engine's switches are its own; the host sets them before
         // its first generation boots (the engine imported nothing but vite, or
@@ -1497,6 +1532,10 @@ impl PluginHost {
                     .as_ref()
                     .map(|p| Arc::clone(&p.start_compile))
                     .unwrap_or_default(),
+                runner_fetch: prewarm
+                    .as_ref()
+                    .map(|p| Arc::clone(&p.runner_fetch))
+                    .unwrap_or_default(),
                 bundles: prewarm
                     .as_ref()
                     .map(|p| Arc::clone(&p.bundles))
@@ -1539,6 +1578,9 @@ impl PluginHost {
         }
         if runner_start_compile {
             let _ = core.boot.start_compile.set(());
+        }
+        if let Some(service) = runner_fetch {
+            let _ = core.boot.runner_fetch.set(service);
         }
         let declared = environments
             .iter()
@@ -3024,6 +3066,7 @@ impl HostCore {
             Arc::clone(&self.boot.route_splitter),
             Arc::clone(&self.boot.import_protection),
             Arc::clone(&self.boot.start_compile),
+            Arc::clone(&self.boot.runner_fetch),
             Arc::clone(&self.boot.bundles),
             post_tx,
             self.boot.runtime.clone(),

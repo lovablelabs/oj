@@ -77,6 +77,8 @@ struct RefCollector<'b> {
     edits: Vec<Edit>,
     /// Span starts of shorthand values already rewritten with their key.
     handled: HashSet<u32>,
+    /// See [`Specifiers`]: what a literal `import()` specifier becomes.
+    specifiers: &'b mut dyn Specifiers,
 }
 
 impl<'b> RefCollector<'b> {
@@ -239,7 +241,50 @@ impl<'a> Visit<'a> for RefCollector<'_> {
             end: e.span.start + 6,
             text: "__vite_ssr_dynamic_import__".into(),
         });
+        // A literal specifier (a string, or a template with no substitution,
+        // as Vite's import analysis reads one) goes through the hook; one the
+        // hook changes is written in its place as a JSON string.
+        let literal = match &e.source {
+            Expression::StringLiteral(lit) => Some((lit.span, crate::lit_str(lit.value))),
+            Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() => tpl
+                .quasis
+                .first()
+                .and_then(|q| q.value.cooked)
+                .map(|cooked| (tpl.span, crate::lit_str(cooked))),
+            _ => None,
+        };
+        if let Some((span, spec)) = literal {
+            let written = self.specifiers.specifier(spec, false);
+            if written != spec {
+                self.edits.push(Edit {
+                    start: span.start,
+                    end: span.end,
+                    text: json_str(&written),
+                });
+            }
+        }
         walk::walk_import_expression(self, e);
+    }
+}
+
+/// What the transform writes for each import specifier it moves: the
+/// static imports and re-exports it hoists, and the literal `import()`
+/// specifiers it rewrites in place. Vite's import analysis runs ahead of its
+/// ssrTransform and writes each specifier as the url the module runner
+/// fetches; a caller that resolves the specifiers itself does the same here,
+/// in the transform's one parse.
+pub trait Specifiers {
+    /// The specifier to write for `spec` (`spec` itself to leave it), with
+    /// whether it is a static import's.
+    fn specifier(&mut self, spec: &str, is_static: bool) -> String;
+}
+
+/// Every specifier as written.
+struct AsWritten;
+
+impl Specifiers for AsWritten {
+    fn specifier(&mut self, spec: &str, _is_static: bool) -> String {
+        spec.to_string()
     }
 }
 
@@ -256,6 +301,16 @@ pub fn ssr_transform(source: &str, path: &Path) -> String {
 /// to a module runner wants to know, since the runner would fail on the
 /// `import` statements left in place.
 pub fn ssr_transform_checked(source: &str, path: &Path) -> Result<String, String> {
+    ssr_transform_specifiers(source, path, &mut AsWritten)
+}
+
+/// [`ssr_transform_checked`] with each import specifier written as
+/// `specifiers` says (see [`Specifiers`]).
+pub fn ssr_transform_specifiers(
+    source: &str,
+    path: &Path,
+    specifiers: &mut dyn Specifiers,
+) -> Result<String, String> {
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
     let parsed = Parser::new(&allocator, source, source_type).parse();
@@ -285,7 +340,7 @@ pub fn ssr_transform_checked(source: &str, path: &Path) -> Result<String, String
         .semantic
         .into_scoping();
 
-    let mut hoister = Hoister::new(&scoping);
+    let mut hoister = Hoister::new(&scoping, specifiers);
     for stmt in &program.body {
         hoister.statement(stmt);
     }
@@ -294,6 +349,7 @@ pub fn ssr_transform_checked(source: &str, path: &Path) -> Result<String, String
         mut edits,
         hoisted_exports,
         hoisted_imports,
+        specifiers,
         ..
     } = hoister;
 
@@ -303,6 +359,7 @@ pub fn ssr_transform_checked(source: &str, path: &Path) -> Result<String, String
         imports: &imports,
         edits: Vec::new(),
         handled: HashSet::new(),
+        specifiers,
     };
     collector.visit_program(&program);
     edits.extend(collector.edits);
@@ -337,10 +394,12 @@ struct Hoister<'s> {
     /// The imports in source order, an `__vite_ssr_exportAll__` after its own.
     hoisted_imports: Vec<String>,
     uid: usize,
+    /// See [`Specifiers`]: what a hoisted import's specifier becomes.
+    specifiers: &'s mut dyn Specifiers,
 }
 
 impl<'s> Hoister<'s> {
-    fn new(scoping: &'s Scoping) -> Self {
+    fn new(scoping: &'s Scoping, specifiers: &'s mut dyn Specifiers) -> Self {
         Self {
             scoping,
             imports: HashMap::new(),
@@ -348,6 +407,7 @@ impl<'s> Hoister<'s> {
             hoisted_exports: Vec::new(),
             hoisted_imports: Vec::new(),
             uid: 0,
+            specifiers,
         }
     }
 
@@ -375,9 +435,10 @@ impl<'s> Hoister<'s> {
             let list: Vec<String> = names.iter().map(|n| json_str(n)).collect();
             format!(", {{\"importedNames\":[{}]}}", list.join(","))
         };
+        let src = self.specifiers.specifier(src, true);
         self.hoisted_imports.push(format!(
             "const __vite_ssr_import_{uid}__ = await __vite_ssr_import__({}{meta});",
-            json_str(src)
+            json_str(&src)
         ));
         uid
     }
@@ -627,6 +688,57 @@ mod tests {
 
     fn t(src: &str) -> String {
         ssr_transform(src, Path::new("m.js"))
+    }
+
+    /// The specifier hook: every specifier of `./` written as its url.
+    struct Urls;
+
+    impl super::Specifiers for Urls {
+        fn specifier(&mut self, spec: &str, _is_static: bool) -> String {
+            match spec.strip_prefix("./") {
+                Some(rest) => format!("/src/{rest}.js"),
+                None => spec.to_string(),
+            }
+        }
+    }
+
+    #[test]
+    fn specifiers_are_written_as_the_hook_says() {
+        let o = super::ssr_transform_specifiers(
+            "import { a } from './a';\nexport * from './b';\nexport { c } from './c';\nimport 'react';\nconst d = import('./d');\nconst e = import(`./e`);\nconst f = import(x);\n",
+            Path::new("m.js"),
+            &mut Urls,
+        )
+        .unwrap();
+        assert!(
+            o.contains("__vite_ssr_import__(\"/src/a.js\", {\"importedNames\":[\"a\"]})"),
+            "{o}"
+        );
+        assert!(o.contains("__vite_ssr_import__(\"/src/b.js\")"), "{o}");
+        assert!(
+            o.contains("__vite_ssr_import__(\"/src/c.js\", {\"importedNames\":[\"c\"]})"),
+            "{o}"
+        );
+        // A specifier the hook leaves is written as it was.
+        assert!(o.contains("__vite_ssr_import__(\"react\")"), "{o}");
+        // A literal dynamic import, a template with no substitution included,
+        // is rewritten in place as a JSON string; a computed one is left.
+        assert!(
+            o.contains("__vite_ssr_dynamic_import__(\"/src/d.js\")"),
+            "{o}"
+        );
+        assert!(
+            o.contains("__vite_ssr_dynamic_import__(\"/src/e.js\")"),
+            "{o}"
+        );
+        assert!(o.contains("__vite_ssr_dynamic_import__(x)"), "{o}");
+        // Without a hook, the specifiers stay as written.
+        let plain = t("import { a } from './a';\nconst d = import('./d');");
+        assert!(plain.contains("__vite_ssr_import__(\"./a\""), "{plain}");
+        assert!(
+            plain.contains("__vite_ssr_dynamic_import__('./d')"),
+            "{plain}"
+        );
     }
 
     // Vite's order: the export getters ahead of the imports, so a module in an

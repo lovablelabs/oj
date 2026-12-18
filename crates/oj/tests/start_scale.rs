@@ -40,7 +40,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use start_app::{app, cloudflare_app, cloudflare_config, worker_render, Server, WAIT};
+use start_app::{
+    app, cloudflare_app, cloudflare_config, filtered_plugins_config, worker_render, Server, WAIT,
+};
 
 /// Leaf routes, `ROUTES_PER_SECTION` under each section layout.
 const ROUTES: usize = 600;
@@ -738,6 +740,9 @@ fn a_product_sized_start_app_renders_from_workerd_on_the_patched_runner() {
     let root = cf.app.0.clone();
     generate(&root);
     cloudflare_config(&root, "oj-start-scale");
+    // The fixture's probe plugins hook every module; a product's plugins
+    // filter theirs, and the host answers the runner's fetches itself.
+    filtered_plugins_config(&root);
     let mut m = Measures(Vec::new());
 
     let started = epoch_ms();
@@ -765,6 +770,7 @@ fn a_product_sized_start_app_renders_from_workerd_on_the_patched_runner() {
     for line in [
         "runner transform: native rewrite (ssr)",
         "runner revalidation: off until a hot update",
+        "runner fetch: native modules (ssr)",
     ] {
         assert!(
             log.contains(line),

@@ -243,6 +243,7 @@ fn strip(mut evaluated: serde_json::Value) -> serde_json::Value {
     fields.remove("__envListed");
     fields.remove("__envEnumerated");
     fields.remove("__envPrefixes");
+    fields.remove("__envDelta");
     fields.remove("__stderr");
     evaluated
 }

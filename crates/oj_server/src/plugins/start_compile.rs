@@ -44,10 +44,13 @@ const PROVIDER_QUERY: &str = "tss-serverfn-split";
 /// did, `{ fallback: true }` for one the passes do not read, `{ error }`
 /// for the compiler's own error over it), `["validate", fnId]` for a dev
 /// id Start's resolver asks about (`{ ok: true }` when the function is
-/// declared where the id says, null otherwise).
+/// declared where the id says, null otherwise), `["status"]` for whether
+/// the compile is set at all (`{ ok: true }`; the host's RPC answers
+/// `{ unavailable: true }` in its place when it is not).
 pub(crate) fn rpc(root: &Path, args: &[Value]) -> Result<Value, String> {
     let arg = |i: usize| args.get(i).and_then(|v| v.as_str()).unwrap_or("");
     match arg(0) {
+        "status" => Ok(json!({ "ok": true })),
         "transform" => transform(root, arg(1), arg(2)),
         "validate" => Ok(if validates(root, arg(1)) {
             json!({ "ok": true })
@@ -58,7 +61,7 @@ pub(crate) fn rpc(root: &Path, args: &[Value]) -> Result<Value, String> {
     }
 }
 
-fn transform(root: &Path, id: &str, code: &str) -> Result<Value, String> {
+pub(crate) fn transform(root: &Path, id: &str, code: &str) -> Result<Value, String> {
     let (file, query) = match id.find(['?', '#']) {
         Some(at) => (&id[..at], &id[at..]),
         None => (id, ""),

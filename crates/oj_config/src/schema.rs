@@ -77,6 +77,13 @@ pub struct OjConfig {
     /// extraction (not a config key). `Some(0)`: no host is needed.
     #[serde(skip)]
     pub vite_active_plugins: Option<usize>,
+    /// The prefixed env the config and its plugins' config() hooks wrote
+    /// while loading, from extraction (not a config key): Vite's
+    /// import.meta.env carries process.env as it stands once the config has
+    /// run, so a value computed at load time (a git sha read into a VITE_
+    /// var) reaches the modules.
+    #[serde(skip)]
+    pub vite_env_delta: Vec<(String, String)>,
     /// The config's `@stylexjs/unplugin`, from extraction (not a config key):
     /// `{ options }`, the object its `stylex.vite(...)` call received.
     #[serde(skip)]

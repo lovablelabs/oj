@@ -204,7 +204,7 @@ mod extract;
 mod hook_plan;
 mod host;
 pub(crate) mod route_split_gate;
-mod start_compile;
+pub(crate) mod start_compile;
 pub(crate) mod static_config;
 pub(crate) mod static_start_config;
 pub use self::extract::*;
