@@ -3,7 +3,9 @@
 
 //! A TCP proxy that leaves WebSocket connections half-open, or refuses every
 //! connection, on demand; shared by the dev socket keepalive and reconnect
-//! tests (oj_server's SPA client, oj's Start client).
+//! tests (oj_server's SPA client, oj's Start client). Each test crate uses
+//! a part of it.
+#![allow(dead_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

@@ -19,7 +19,6 @@
 #[allow(dead_code)]
 mod browser;
 #[path = "../../oj_server/tests/dev/silent_proxy.rs"]
-#[allow(dead_code)]
 mod silent_proxy;
 #[allow(dead_code)]
 mod start_app;
