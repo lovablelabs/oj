@@ -122,9 +122,15 @@ jobs:
           cargo check -p oj_wasm --target wasm32-unknown-unknown
 
   e2e:
-    name: e2e
+    name: e2e${{ matrix.shards != '123' && format(' {0}/3', matrix.shards) || '' }}
     runs-on: ubuntu-latest-m-public
     timeout-minutes: 150
+    # A pull request runs each script in the one of three jobs its `if:`
+    # names; main runs every script in one job, which saves the cache.
+    # A new script step needs an `if:` naming one shard, or every shard runs it.
+    strategy:
+      matrix:
+        shards: ${{ fromJSON(github.event_name == 'pull_request' && '["1","2","3"]' || '["123"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # e2e and the prod build smoke job both build the debug `oj` binary, so
@@ -150,6 +156,7 @@ jobs:
         run: npm ci --prefix e2e/fixtures/start-app
       - run: npx --prefix e2e playwright install --with-deps chromium
       - name: install wasm-pack + www deps (wasm playground e2e)
+        if: contains(matrix.shards, '3')
         # A version-pinned release tarball, not `curl | sh` of whatever the
         # installer page serves today.
         run: |
@@ -158,227 +165,335 @@ jobs:
             | tar xz --strip-components=1 -C "$HOME/.cargo/bin" --wildcards '*/wasm-pack'
           wasm-pack --version
           npm ci --prefix www
+      - name: build oj
+        run: cargo build -p oj
       - name: run e2e suite
+        if: contains(matrix.shards, '1')
         run: node e2e/run.mjs
       - name: wasm playground (editor, preview, error strip)
+        if: contains(matrix.shards, '3')
         run: node e2e/wasm-playground.mjs
       - name: warm-cache plugin side effects
+        if: contains(matrix.shards, '1')
         run: node e2e/warm-cache.mjs
       - name: ssr dev + hydration
+        if: contains(matrix.shards, '2')
         run: node e2e/ssr-dev.mjs
       - name: ssr dev serves a raw-TypeScript dependency through the pipeline
+        if: contains(matrix.shards, '1')
         run: node e2e/ssr-node-modules-ts.mjs
       - name: ESM dependency's bare import of a UMD-main sibling (detect-gpu shape)
+        if: contains(matrix.shards, '2')
         run: node e2e/dep-esm-bare-import.mjs
       - name: ESM dependency's named import of an unbundled UMD sibling (proj4 shape)
+        if: contains(matrix.shards, '2')
         run: node e2e/dep-esm-umd-interop.mjs
       - name: ESM dependency's extensionless relative imports (functions-js shape)
+        if: contains(matrix.shards, '2')
         run: node e2e/dep-esm-relative-import.mjs
       - name: dependency's browser field remaps its own relative imports (axios shape)
+        if: contains(matrix.shards, '2')
         run: node e2e/dep-browser-field-relative.mjs
       - name: edits to linked workspace packages trigger HMR (monorepo shape)
+        if: contains(matrix.shards, '2')
         run: node e2e/hmr-linked-workspace-package.mjs
       - name: client graph names node builtin exports (crypto HMAC shape)
+        if: contains(matrix.shards, '3')
         run: node e2e/client-node-shim.mjs
       - name: build plugin spawns node:worker_threads (vite-plugin-pwa shape)
+        if: contains(matrix.shards, '3')
         run: node e2e/plugin-worker-threads.mjs
       - name: runner environments prewarm unprompted (transform + render warm)
+        if: contains(matrix.shards, '1')
         run: node e2e/runner-env-prewarm.mjs
       - name: --debug=mem gc endpoint (issue 202 memory probing)
+        if: contains(matrix.shards, '2')
         run: node e2e/debug-gc.mjs
       - name: diagnostics ring + NDJSON stderr (/@oj/diagnostics)
+        if: contains(matrix.shards, '3')
         run: node e2e/diagnostics.mjs
       - name: forwardConsole server half over a raw vite-hmr socket
+        if: contains(matrix.shards, '1')
         run: node e2e/forward-console.mjs
       - name: forwardConsole through a real browser (stack remap)
+        if: contains(matrix.shards, '1')
         run: node e2e/forward-console-browser.mjs
       - name: ssr streaming prod build + hydration
+        if: contains(matrix.shards, '1')
         run: node e2e/ssr-prod.mjs
       - name: native addon re-registration across one-shot engines (rolldown 1.1.0)
+        if: contains(matrix.shards, '1')
         run: node e2e/native-addon-reregister.mjs
       - name: server fast-paths (cache bound, mtime, hmr gating)
+        if: contains(matrix.shards, '2')
         run: |
           node e2e/memory-cache.mjs
           node e2e/mtime-fastpath.mjs
           node e2e/hmr-hook-skip.mjs
       - name: watcher rescans after an inotify queue overflow (small queues)
+        if: contains(matrix.shards, '2')
         run: |
           trap 'sudo sysctl -w fs.inotify.max_queued_events=16384' EXIT
           sudo sysctl -w fs.inotify.max_queued_events=1
           node e2e/watch-rescan.mjs
           node e2e/watch-rescan-quiet.mjs
       - name: startup compile error overlay + recovery by reload
+        if: contains(matrix.shards, '3')
         run: node e2e/hmr-overlay-recovery.mjs
       - name: plugin-owned websocket upgrades (tunnel plugins)
+        if: contains(matrix.shards, '2')
         run: node e2e/plugin-ws-upgrade.mjs
       - name: plugin process contract (listening emit at bind, process.exit)
+        if: contains(matrix.shards, '2')
         run: node e2e/plugin-server-process.mjs
       - name: json import edit reaches the boundary (stamped import)
+        if: contains(matrix.shards, '3')
         run: node e2e/hmr-json-update.mjs
       - name: a non-root base serves the HMR client and refresh preamble
+        if: contains(matrix.shards, '1')
         run: node e2e/dev-base-hmr.mjs
       - name: build resolves /src and public-dir imports by URL
+        if: contains(matrix.shards, '3')
         run: node e2e/build-root-imports.mjs
       - name: unresolved relative import errors, creating the file recovers
+        if: contains(matrix.shards, '2')
         run: node e2e/hmr-unresolved-import.mjs
       - name: an env-file edit restarts dev and the open page reloads
+        if: contains(matrix.shards, '2')
         run: node e2e/hmr-client-behaviors.mjs
       - name: lingui macros warn they get the runtime identity shim
+        if: contains(matrix.shards, '3')
         run: node e2e/lingui-macro-shim.mjs
       - name: server.proxy regex (^) contexts match path plus query
+        if: contains(matrix.shards, '1')
         run: node e2e/proxy-regex-context.mjs
       - name: server.proxy URL/object targets and a bypass string served locally
+        if: contains(matrix.shards, '2')
         run: node e2e/proxy-target-forms.mjs
       - name: request paths (encoded filenames, traversal containment)
+        if: contains(matrix.shards, '3')
         run: node e2e/awkward-paths.mjs
       - name: plugin resolveId without a load hook serves from disk
+        if: contains(matrix.shards, '2')
         run: node e2e/plugin-resolve-no-load.mjs
       - name: a plugin-resolved app file is watched and hot-updates
+        if: contains(matrix.shards, '1')
         run: node e2e/plugin-file-hmr.mjs
       - name: client env define (dotenv + process env + plugin config mutations)
+        if: contains(matrix.shards, '3')
         run: node e2e/env-define.mjs
       - name: a config edit whose plugins fail to resolve keeps the running server, like Vite's restart
+        if: contains(matrix.shards, '3')
         run: node e2e/config-restart-failure.mjs
       - name: a vite.config that fails to load is an error, not an empty config
+        if: contains(matrix.shards, '2')
         run: node e2e/config-load-failure.mjs
       # These drive a dev server (and svgr-plugin also a browser via playwright),
       # so they belong here where e2e deps + chromium are installed, not in the
       # prod build smoke job, which has neither.
       - name: plugin load runs before the disk read (load-first)
+        if: contains(matrix.shards, '1')
         run: node e2e/plugin-load-first.mjs
       - name: plain .svg import goes through the svgr plugin transform
+        if: contains(matrix.shards, '3')
         run: node e2e/svgr-plugin.mjs
       - name: .js-suffixed aliased and tsconfig-paths imports remap to .ts (dev + build)
+        if: contains(matrix.shards, '2')
         run: node e2e/ts-output-remap.mjs
       - name: require() in a served CJS dep resolves with the require condition
+        if: contains(matrix.shards, '2')
         run: node e2e/cjs-require-condition.mjs
       - name: optimizeDeps.exclude'd packages run through every plugin load/transform
+        if: contains(matrix.shards, '3')
         run: node e2e/plugin-excluded-dep.mjs
       - name: start prod build honors outDir, base, sourcemap, minify
+        if: contains(matrix.shards, '2')
         run: node e2e/start-build-options.mjs
       - name: start build empties outDir by Vite's emptyOutDir rule
+        if: contains(matrix.shards, '2')
         run: node e2e/start-build-outdir.mjs
       - name: start build shares plugin instances, runs moduleParsed, buildApp and emitAssets
+        if: contains(matrix.shards, '2')
         run: node e2e/start-shared-plugins.mjs
       - name: start build bundles workers with worker.plugins, worker.format and worker.rolldownOptions
+        if: contains(matrix.shards, '2')
         run: node e2e/start-worker-plugins.mjs
       - name: throwing lifecycle hooks fail the build and dev startup
+        if: contains(matrix.shards, '3')
         run: node e2e/plugin-lifecycle-errors.mjs
       - name: plugin config() define reaches dev and build compiles
+        if: contains(matrix.shards, '1')
         run: node e2e/plugin-config-define.mjs
       - name: removed files reach hotUpdate / watchChange as delete
+        if: contains(matrix.shards, '3')
         run: node e2e/plugin-hot-update-delete.mjs
       - name: start dev applies config define to the client bundle; --mode selects .env.<mode>
+        if: contains(matrix.shards, '3')
         run: node e2e/start-define-mode.mjs
       - name: start server code reads every .env var from process.env
+        if: contains(matrix.shards, '1')
         run: node e2e/start-dotenv-process-env.mjs
       - name: start dev runs @tanstack/devtools inject-source on SSR and client
+        if: contains(matrix.shards, '2')
         run: node e2e/start-devtools-source.mjs
       - name: start dev client chunks revalidate by ETag and gzip
+        if: contains(matrix.shards, '1')
         run: node e2e/start-client-transfer.mjs
       - name: start dev config loads write no temp file into the app root
+        if: contains(matrix.shards, '2')
         run: node e2e/start-config-temp.mjs
       - name: start dev evaluates vite.config only where its plugins run, at boot and restart
+        if: contains(matrix.shards, '1')
         run: node e2e/start-config-once.mjs
       - name: start dev runs every environment on one set of plugin instances
+        if: contains(matrix.shards, '3')
         run: node e2e/start-plugin-environments.mjs
       - name: start prod build honors ssr.external (bare imports, server still renders)
+        if: contains(matrix.shards, '3')
         run: node e2e/start-ssr-external.mjs
       - name: start dev SIGTERM sweeps plugin children; detached child outlives
+        if: contains(matrix.shards, '1')
         run: node e2e/start-shutdown-children.mjs
       - name: start dev stop runs wrapped server.close, buildEnd, closeBundle before sweep
+        if: contains(matrix.shards, '3')
         run: node e2e/start-graceful-close.mjs
       - name: tanstack start ssr worker queries + post plugins see JS
+        if: contains(matrix.shards, '1')
         run: node e2e/start-ssr-worker-url.mjs
       - name: start server fn called from the browser (handler comments with parens)
+        if: contains(matrix.shards, '3')
         run: node e2e/start-server-fn-client.mjs
       - name: start environment functions compile per side (no server code in the browser)
+        if: contains(matrix.shards, '2')
         run: node e2e/start-env-fns.mjs
       - name: start server code root-absolute import.meta.glob (Vite toAbsoluteGlob + root keys)
+        if: contains(matrix.shards, '1')
         run: node e2e/start-server-root-glob.mjs
       - name: start dev alias import of a created file resolves without HMR (Vite resolves from disk)
+        if: contains(matrix.shards, '2')
         run: node e2e/start-new-file-alias.mjs
       - name: plugin middleware redirects and cookies reach the browser (spa + start)
+        if: contains(matrix.shards, '1')
         run: node e2e/redirect-passthrough.mjs
       - name: ssr runner module cache + selective invalidation (hmr-ssr core)
+        if: contains(matrix.shards, '1')
         run: node e2e/ssr-hmr.mjs
       - name: ssr externalized-dep export-shape interop (Vite ssr-deps matrix)
+        if: contains(matrix.shards, '2')
         run: node e2e/ssr-external-interop.mjs
       - name: dep sourcemap path traversal must not leak file contents
+        if: contains(matrix.shards, '3')
         run: node e2e/sourcemap-source-leak.mjs
       - name: css dependency edits hot-swap the importing stylesheet
+        if: contains(matrix.shards, '1')
         run: node e2e/css-dep-hmr.mjs
       - name: import.meta.hot.data persists across swaps
+        if: contains(matrix.shards, '1')
         run: node e2e/hmr-hot-data.mjs
       - name: acceptExports partial boundary (accept + propagate past)
+        if: contains(matrix.shards, '2')
         run: node e2e/hmr-accept-exports.mjs
       - name: ssr dev stack frames map back to the original .ts lines
+        if: contains(matrix.shards, '2')
         run: node e2e/ssr-stacktrace.mjs
       - name: stylesheet Vite parity (alias, root-absolute, hacks, css modules, ?inline, postcss order)
+        if: contains(matrix.shards, '3')
         run: node e2e/css-vite-parity.mjs
       - name: CSS module class names are Vite's (default names, dev + build, live Vite check)
+        if: contains(matrix.shards, '1')
         run: node e2e/css-modules-vite-names.mjs
       - name: .sss / .pcss / .postcss are stylesheets (sugarss imports, dev + build, live Vite check)
+        if: contains(matrix.shards, '2')
         run: node e2e/css-postcss-langs.mjs
       - name: UnoCSS + a plugin-served stylesheet build as in Vite (html pre hooks, css-post, live Vite check)
+        if: contains(matrix.shards, '2')
         run: node e2e/css-plugin-unocss.mjs
       - name: dev stylesheet plugin transforms run in Vite's pre/normal/post slots (live Vite check)
+        if: contains(matrix.shards, '1')
         run: node e2e/css-plugin-slots.mjs
       - name: start stylesheet plugin transforms run in Vite's slots per environment (live Vite check)
+        if: contains(matrix.shards, '3')
         run: node e2e/start-css-plugin-slots.mjs
       - name: start UnoCSS ships its generated sheet as in Vite (live Vite check)
+        if: contains(matrix.shards, '1')
         run: node e2e/start-css-plugin-unocss.mjs
       - name: start prod build for @cloudflare/vite-plugin is a Worker bundle that renders in workerd
+        if: contains(matrix.shards, '2')
         run: node e2e/start-cloudflare.mjs
       - name: start dev for @cloudflare/vite-plugin serves from the worker; an edit yields a fresh document
+        if: contains(matrix.shards, '3')
         run: node e2e/start-cloudflare-dev.mjs
       - name: start dev with ssr in workerd leaves client edits to the page's HMR (no rebundle, no reload)
+        if: contains(matrix.shards, '3')
         run: node e2e/start-cloudflare-hmr.mjs
       - name: start dev for @cloudflare/vite-plugin evaluates vite.config once, one workerd
+        if: contains(matrix.shards, '2')
         run: node e2e/start-cloudflare-config-once.mjs
       - name: experimental.bundledDev is coerced off; the standard dev client entry serves and the page hydrates
+        if: contains(matrix.shards, '3')
         run: node e2e/bundleddev-coerce.mjs
       - name: server.proxy covers the worker's outbound fetch (one proxy in the middleware stack), function rewrite applied
+        if: contains(matrix.shards, '1')
         run: node e2e/proxy-worker-fetch.mjs
       - name: transformIndexHtml ctx (path, filename, server, bundle, chunk) and hook errors fail
+        if: contains(matrix.shards, '3')
         run: node e2e/plugin-html-ctx.mjs
       - name: buildEnd(error) and closeBundle on failed builds and dev close
+        if: contains(matrix.shards, '3')
         run: node e2e/plugin-close-hooks.mjs
       - name: relative imports claimed by a resolveId filter go to the plugins first
+        if: contains(matrix.shards, '1')
         run: node e2e/plugin-resolve-relative.mjs
       - name: Vite config adoption and lazy warmup
+        if: contains(matrix.shards, '2')
         run: node e2e/vite-config-adoption.mjs
       - name: server.fs allow list, strict:false, workspace-root default
+        if: contains(matrix.shards, '3')
         run: node e2e/server-fs-allow.mjs
       - name: optimized deps are versioned and served immutable with an ETag
+        if: contains(matrix.shards, '1')
         run: node e2e/dep-optimize.mjs
       - name: the dep scan resolves through the app's plugins and pre-bundles on oj's rolldown
+        if: contains(matrix.shards, '1')
         run: node e2e/dep-optimize-rolldown.mjs
       - name: a dep the scan missed is discovered at serve time and re-optimized
+        if: contains(matrix.shards, '2')
         run: node e2e/dep-optimize-discover.mjs
       - name: an optimized dep imported by another optimized dep evaluates once
+        if: contains(matrix.shards, '3')
         run: node e2e/dep-optimize-entry-instance.mjs
       - name: the dep scan keeps the plugin host answering hooks (no watchdog starvation)
+        if: contains(matrix.shards, '3')
         run: node e2e/scan-starvation.mjs
       - name: thousands of plugin fs.watch handles register and deliver under a write storm
+        if: contains(matrix.shards, '2')
         run: node e2e/fs-watch-many-watchers.mjs
       - name: top-level files and dirs created after boot are watched (new shared/ tree shape)
+        if: contains(matrix.shards, '2')
         run: node e2e/watch-new-root-dir.mjs
       - name: server.https serves ALPN h2 + http/1.1 with the HMR socket over TLS
+        if: contains(matrix.shards, '2')
         run: node e2e/dev-https-h2.mjs
       - name: mid-boot SIGTERM kills plugin children; next boot reaps a SIGKILLed server's orphans
+        if: contains(matrix.shards, '3')
         run: node e2e/orphan-reap.mjs
       - name: worker build forms (?worker, inline, url, new URL) and worker-only chunks skip document helpers
+        if: contains(matrix.shards, '1')
         run: node e2e/worker-build.mjs
       - name: publicDir files served verbatim; publicDir path and false honored
+        if: contains(matrix.shards, '1')
         run: node e2e/public-dir.mjs
       - name: css.modules options (localsConvention, generateScopedName, globalModulePaths, composes from)
+        if: contains(matrix.shards, '2')
         run: node e2e/css-modules-options.mjs
       - name: ?no-inline asset query (dev url module, build never inlines)
+        if: contains(matrix.shards, '2')
         run: node e2e/assets-no-inline.mjs
       - name: html.cspNonce stamps scripts, styles and preload links (dev + build)
+        if: contains(matrix.shards, '2')
         run: node e2e/html-csp-nonce.mjs
       - name: hmr protocol parity round 2 (css module exports, prune, html reload scope)
+        if: contains(matrix.shards, '2')
         run: |
           node e2e/hmr-css-module-exports.mjs
           node e2e/hmr-prune-html-scope.mjs
@@ -390,52 +505,76 @@ jobs:
           node e2e/hmr-gate-noop-rewrite.mjs
           node e2e/watch-config-deps-ignored.mjs
       - name: transformIndexHtml per-page ctx (dev + build) via the css fixture
+        if: contains(matrix.shards, '3')
         run: node e2e/html-transform-ctx.mjs
       - name: dev page inline styles and style attributes compile like Vite's
+        if: contains(matrix.shards, '3')
         run: node e2e/html-inline-style-vite.mjs
       - name: start dotted non-GET server routes, streamed bodies, set-cookie (dev + prod server)
+        if: contains(matrix.shards, '3')
         run: node e2e/start-server-routes.mjs
       - name: generic ssr dev runs requests concurrently, action bodies stay bytes
+        if: contains(matrix.shards, '1')
         run: node e2e/ssr-concurrent.mjs
       - name: start dev holds the page reload behind the editor HMR gate until the flush
+        if: contains(matrix.shards, '1')
         run: node e2e/start-hmr-gate.mjs
       - name: start dev keeps edits hot behind a granular editor HMR gate, released by the flush
+        if: contains(matrix.shards, '3')
         run: node e2e/start-hmr-gate-hot.mjs
       - name: start dev's hot bundle hydrates a fresh page, the refresh preamble ahead of every wrapped module
+        if: contains(matrix.shards, '2')
         run: node e2e/start-refresh-preamble.mjs
       - name: start dev skips rebundle and reload for changes outside every served graph
+        if: contains(matrix.shards, '2')
         run: node e2e/start-rebundle-gate.mjs
       - name: start dev keeps one client plugin container, a buildStart codegen write never loops
+        if: contains(matrix.shards, '3')
         run: node e2e/start-plugin-state.mjs
       - name: a src/start.ts created or deleted mid-session restarts start dev
+        if: contains(matrix.shards, '1')
         run: node e2e/start-entry-restart.mjs
       - name: a plugin's server.restart() reboots like a fresh launch (bundle cache hit, edited .env wins)
+        if: contains(matrix.shards, '2')
         run: node e2e/start-plugin-restart.mjs
       - name: start dev's route tree writes always carry the framework's own footer
+        if: contains(matrix.shards, '2')
         run: node e2e/start-route-tree-writers.mjs
       - name: the app's output.codeSplitting groups shape the start dev bundle and prod client build
+        if: contains(matrix.shards, '2')
         run: node e2e/start-chunk-policy.mjs
       - name: start dev serves a raw-TypeScript dependency through the pipeline
+        if: contains(matrix.shards, '3')
         run: node e2e/start-node-modules-ts.mjs
       - name: start dev ssr ignores the browser main field, the client bundle keeps it
+        if: contains(matrix.shards, '1')
         run: node e2e/start-ssr-browser-field.mjs
       - name: start dev and build client bundles apply the app's resolve.alias to every importer
+        if: contains(matrix.shards, '3')
         run: node e2e/start-app-alias.mjs
       - name: start dev shows a failed client bundle in the error overlay, never a blank page
+        if: contains(matrix.shards, '1')
         run: node e2e/start-error-overlay.mjs
       - name: start dev names a rebundle that fails before the build in the overlay and the log
+        if: contains(matrix.shards, '3')
         run: node e2e/start-rebundle-failure.mjs
       - name: start dev stays up when the route tree cannot be generated at boot, as vite dev does
+        if: contains(matrix.shards, '2')
         run: node e2e/start-boot-route-errors.mjs
       - name: start dev ssr renders route, module and css module edits
+        if: contains(matrix.shards, '1')
         run: node e2e/start-ssr-hmr.mjs
       - name: start dev applies a component edit in place and reloads what no module accepts
+        if: contains(matrix.shards, '3')
         run: node e2e/start-hot-update.mjs
       - name: start css modules scope the same class on server, client and stylesheet
+        if: contains(matrix.shards, '1')
         run: node e2e/start-css-modules.mjs
       - name: start css options (preprocessorOptions, cssMinify, css.lightningcss) reach dev and build
+        if: contains(matrix.shards, '1')
         run: node e2e/start-css-options.mjs
       - name: dev ssr compiles sass with css.preprocessorOptions like the client
+        if: contains(matrix.shards, '1')
         run: node e2e/ssr-css-preprocessor-options.mjs
 
   # i need to fix this or automate
