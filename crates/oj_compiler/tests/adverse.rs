@@ -110,6 +110,7 @@ fn typescript_the_module_grammar_refuses_is_an_error_not_invalid_output() {
     // where a namespace keeps `export { x }` as written.
     for source in [
         "a<\\e<<b; export {}",
+        "(/=//a); a<\\e<<b; export {}",
         "{ export {} }",
         "export namespace N { const x = 1; export { x } }",
     ] {

@@ -6,6 +6,7 @@ use crate::sourcemap::{compose_input_maps, map_json_to_data_url, InputMap};
 use crate::{glob, tsconfig};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
+    BindingIdentifier, IdentifierName, IdentifierReference, LabelIdentifier, PrivateIdentifier,
     Program, Statement, TSExternalModuleDeclaration, TSGlobalDeclaration, TSModuleBlock,
     TSNamespaceDeclaration,
 };
@@ -13,7 +14,7 @@ use oxc_ast_visit::{walk, Visit};
 use oxc_codegen::{Codegen, CodegenOptions, CodegenReturn};
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
-use oxc_span::SourceType;
+use oxc_span::{SourceType, Span};
 use oxc_transformer::{JsxRuntime, ReactRefreshOptions, TransformOptions, Transformer};
 use oxc_transformer_plugins::ReplaceGlobalDefines;
 use std::path::{Path, PathBuf};
@@ -534,9 +535,9 @@ fn transform<'a>(
 /// legacy octal) is still to be applied, so such a file is always checked.
 /// A module (and a `.cts`, sloppy on both sides) was checked under the
 /// output's grammar already, and what remains is where the TypeScript and
-/// JSX grammars are looser. A `\` in a TypeScript module that is not a
-/// `.cts` gets the check back: the parser can drop an invalid escape's
-/// diagnostic when it backs out of a type-argument attempt (`a<\e<<b`
+/// JSX grammars are looser. An identifier escape in a TypeScript module
+/// that is not a `.cts` gets the check back: the parser can drop an invalid
+/// one's diagnostic when it backs out of a type-argument attempt (`a<\e<<b`
 /// lowers to `a <  << b`). The checker leaves a name declared twice (an
 /// overload, a merged namespace) and an export of a name nothing declares
 /// to tsc, and the TypeScript parser allows `import` and `export` below the
@@ -558,7 +559,7 @@ fn emitted_check_needed(source_text: &str, program: &Program<'_>, scoping: &Scop
         return true;
     }
     let typescript_module = source_type.is_typescript() && !source_type.is_commonjs();
-    if typescript_module && memchr::memchr(b'\\', source_text.as_bytes()).is_some() {
+    if typescript_module && IdentifierEscape::find(source_text, program) {
         return true;
     }
     let declares = SymbolFlags::Value | SymbolFlags::Import;
@@ -600,6 +601,61 @@ fn emitted_check_needed(source_text: &str, program: &Program<'_>, scoping: &Scop
         && (jsx_reserved_tag_object(source_text)
             || has_backslash_digit(source_text)
             || source_text.contains("__proto__"))
+}
+
+/// Finds an identifier written with an escape, whose source text is not
+/// its name.
+struct IdentifierEscape<'s> {
+    source: &'s str,
+    found: bool,
+}
+
+impl<'s> IdentifierEscape<'s> {
+    fn find(source_text: &'s str, program: &Program<'_>) -> bool {
+        if memchr::memchr(b'\\', source_text.as_bytes()).is_none() {
+            return false;
+        }
+        let mut finder = Self {
+            source: source_text,
+            found: false,
+        };
+        finder.visit_program(program);
+        finder.found
+    }
+
+    fn check(&mut self, span: Span, name: &str) {
+        if span.source_text(self.source) != name {
+            self.found = true;
+        }
+    }
+}
+
+impl<'a> Visit<'a> for IdentifierEscape<'_> {
+    fn visit_statement(&mut self, statement: &Statement<'a>) {
+        if !self.found {
+            walk::walk_statement(self, statement);
+        }
+    }
+
+    fn visit_identifier_name(&mut self, it: &IdentifierName<'a>) {
+        self.check(it.span, &it.name);
+    }
+
+    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+        self.check(it.span, &it.name);
+    }
+
+    fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
+        self.check(it.span, &it.name);
+    }
+
+    fn visit_label_identifier(&mut self, it: &LabelIdentifier<'a>) {
+        self.check(it.span, &it.name);
+    }
+
+    fn visit_private_identifier(&mut self, it: &PrivateIdentifier<'a>) {
+        self.check(Span::new(it.span.start + 1, it.span.end), &it.name);
+    }
 }
 
 /// Finds an `import` or `export` declaration below the top level that the
@@ -1090,7 +1146,7 @@ mod tests {
             "export const x = <a b=\"\\01\" />;"
         ));
         assert!(!needs_check(
-            "/src/a.jsx",
+            "/src/a.tsx",
             "export const x = <a b=\"\\x01\" />;"
         ));
     }
