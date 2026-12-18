@@ -129,6 +129,7 @@ jobs:
     # names; main runs every script in one job, which saves the cache.
     # A new script step needs an `if:` naming one shard, or every shard runs it.
     strategy:
+      fail-fast: false
       matrix:
         shards: ${{ fromJSON(github.event_name == 'pull_request' && '["1","2","3"]' || '["123"]') }}
     steps:
