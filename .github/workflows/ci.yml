@@ -42,13 +42,19 @@ jobs:
       - run: tools/check-baked-source-paths.sh
 
   unit:
-    name: unit tests
+    name: unit tests${{ matrix.part && format(' {0}/{1}', matrix.part, strategy.job-total) || '' }}
     runs-on: ubuntu-latest-m-public
     timeout-minutes: 90
     # The profile the tests run under: release on main, debug on a pull
     # request (see the cargo test step). Only main's release build is cached:
     # a pull request's debug build compiles from nothing in under three
     # minutes, so a cache of it would save little and cost 2.3 GB of the limit.
+    # A pull request waits on the slowest of several jobs, each running a
+    # share of the tests, instead of on all of them; main keeps one job.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(github.event_name == 'pull_request' && '["1","2","3"]' || '[""]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -106,17 +112,22 @@ jobs:
       # under one profile, so the second builds nothing the first did not.
       - run: |
           nextest="$(tools/fetch-nextest.sh)"
-          "$nextest" nextest run --workspace --no-fail-fast $PROFILE
-          cargo test --workspace --doc $PROFILE
+          "$nextest" nextest run --workspace --no-fail-fast $PROFILE ${PART:+--partition hash:$PART/$PARTS}
+          if [ "${PART:-1}" = 1 ]; then cargo test --workspace --doc $PROFILE; fi
         env:
           PROFILE: ${{ github.event_name == 'push' && '--release' || '' }}
+          PART: ${{ matrix.part }}
+          PARTS: ${{ strategy.job-total }}
           OJ_REQUIRE_BROWSER: "1"
           OJ_REQUIRE_FIXTURES: "1"
       - name: js unit tests (adapter helpers)
+        if: matrix.part == '' || matrix.part == '1'
         run: node --test e2e/unit/*.test.mjs
       - name: fuzz targets still build
+        if: matrix.part == '' || matrix.part == '2'
         run: cargo check --manifest-path fuzz/Cargo.toml --all-targets
       - name: oj_wasm still builds for wasm32
+        if: matrix.part == '' || matrix.part == '3'
         run: |
           rustup target add wasm32-unknown-unknown
           cargo check -p oj_wasm --target wasm32-unknown-unknown
