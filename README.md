@@ -229,6 +229,7 @@ Production builds (`oj build` vs `vite build`) produce the same output on the 10
 cargo run -p oj -- dev playground                 # dev server for ./playground on :5199
 cargo run -p oj -- dev playground --ssr src/entry-server.tsx # streaming SSR + hydration
 cargo run -p oj -- build playground               # production build into playground/dist
+cargo build -p oj --profile release-fast          # optimized local build, much faster to build than release; not for benchmarks
 make test                                         # rust unit + integration tests (nextest, in parallel)
 node --test e2e/unit/*.test.mjs                   # js unit tests (adapter helpers)
 node e2e/run.mjs                                  # browser e2e suite

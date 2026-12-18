@@ -374,3 +374,10 @@ oj_tsrs_transformers = { opt-level = 3 }
 oj_tsrs_tsoptions = { opt-level = 3 }
 oj_tsrs_vfs = { opt-level = 3 }
 # tsrs:end profile
+
+# Release optimizations for a local build that cannot wait for `release`.
+# Its binary is slower and bigger, so releases and benchmarks use `release`.
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
