@@ -50,6 +50,7 @@ use crate::ssr::Builtin;
 
 /// The dev server's compile inputs the fetch shares with its own pipeline:
 /// the boot's config's until the server stands, then the server's.
+#[derive(Clone)]
 pub(crate) struct Base {
     pub(crate) jsx: oj_compiler::JsxConfig,
     pub(crate) env: Arc<oj_compiler::ImportMetaEnv>,
@@ -71,12 +72,28 @@ pub struct Service {
     /// The server's `server.fs.allow` roots, grown as modules resolve.
     fs_allow: Arc<Mutex<HashSet<PathBuf>>>,
     importer_formats: Arc<ImporterFormats>,
+    /// The boot's import.meta.env from the env the host's config run wrote
+    /// and the defines its config hooks returned (`runnerFetchDefines`);
+    /// None where the boot folds none.
+    env_builder: Option<EnvBuilder>,
+    /// `resolve.preserveSymlinks`: a module's id is the path as resolved,
+    /// not the real one.
+    preserve_symlinks: bool,
     base: RwLock<Arc<Base>>,
     envs: Mutex<HashMap<String, Arc<EnvFetch>>>,
     pending: Mutex<HashMap<u64, Pending>>,
     next: AtomicU64,
     boot_resolvers: Mutex<HashMap<String, Arc<OjResolver>>>,
 }
+
+/// What folds the host's env delta and config-hook defines into the client
+/// defines as the dev server does once it stands (lib.rs `fold_defines`),
+/// for the fetches made under the host's init.
+pub(crate) type EnvBuilder = Box<
+    dyn Fn(&[(String, String)], &[(String, String)]) -> Arc<oj_compiler::ImportMetaEnv>
+        + Send
+        + Sync,
+>;
 
 /// One environment the host fetches through here.
 struct EnvFetch {
@@ -87,10 +104,30 @@ struct EnvFetch {
     /// The environment's `resolve.builtins`: a specifier they name stays as
     /// written, for the runner to externalize.
     builtins: Vec<Builtin>,
+    /// Whether the host stands in for the route splitter plugins here: their
+    /// modules are the package's until a Start boot sets the splitter.
+    route_split_stand_in: bool,
     /// The files an answered module's imports resolved to, here or in the
     /// host: Vite's `safeModulePaths`, which lets a resolved import load from
     /// outside `server.fs.allow`.
     safe: Mutex<HashSet<PathBuf>>,
+}
+
+impl EnvFetch {
+    /// Vite's `safeModulePaths.addId`: the file an import resolved to, by
+    /// the spellings `fetch` looks a module up by (no query or hash, the
+    /// path as given and its real one).
+    fn admit(&self, file: &Path) {
+        let given = file.to_string_lossy();
+        let clean = PathBuf::from(given.split(['?', '#']).next().unwrap_or(&given));
+        let mut safe = self.safe.lock().unwrap();
+        if let Ok(real) = std::fs::canonicalize(&clean) {
+            if real != clean {
+                safe.insert(real);
+            }
+        }
+        safe.insert(clean);
+    }
 }
 
 /// A module between `runnerFetch` and `runnerFetchCode`.
@@ -116,14 +153,18 @@ impl Service {
         stylex: Option<Arc<oj_stylex::plugin::StylexPlugin>>,
         fs_allow: Arc<Mutex<HashSet<PathBuf>>>,
         importer_formats: Arc<ImporterFormats>,
+        env_builder: Option<EnvBuilder>,
         base: Base,
     ) -> Self {
+        let preserve_symlinks = oj_config::resolve_preserve_symlinks(&config);
         Self {
             root,
             config,
             stylex,
             fs_allow,
             importer_formats,
+            env_builder,
+            preserve_symlinks,
             base: RwLock::new(Arc::new(base)),
             envs: Mutex::default(),
             pending: Mutex::default(),
@@ -136,6 +177,38 @@ impl Service {
     /// be the one the plugins' config hooks resolved).
     pub(crate) fn set_base(&self, base: Base) {
         *self.base.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(base);
+    }
+
+    /// `runnerFetchDefines`: the env the host's config run wrote and the
+    /// `define` entries its config hooks returned, folded into the boot
+    /// Base's import.meta.env as the dev server folds them once it stands,
+    /// so a module compiled under the host's init reads what one compiled
+    /// after does (the extraction's cached delta stood in until now).
+    fn set_defines(&self, env_delta: Option<&Value>, defines: Option<&Value>) -> Value {
+        let Some(build) = &self.env_builder else {
+            return json!({ "ok": false });
+        };
+        let pairs = |v: Option<&Value>| -> Vec<(String, String)> {
+            v.and_then(Value::as_object)
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, v)| {
+                            let expr = match v {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            (k.clone(), expr)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let env = build(&pairs(env_delta), &pairs(defines));
+        let mut guard = self.base.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = Base::clone(&guard);
+        next.env = env;
+        *guard = Arc::new(next);
+        json!({ "ok": true })
     }
 
     fn base(&self) -> Arc<Base> {
@@ -162,6 +235,7 @@ impl Service {
         };
         Some(Ok(match method {
             "runnerFetchPlan" => self.register(arg(0), args.get(1)),
+            "runnerFetchDefines" => self.set_defines(args.first(), args.get(1)),
             "runnerFetch" => self.fetch(arg(0), arg(1), resolvers, ip, &passes),
             "runnerFetchCode" => self.code(args.first().and_then(Value::as_u64), args.get(1)),
             "runnerFetchDrop" => {
@@ -186,6 +260,11 @@ impl Service {
                 resolve_id: HookFilterPlan::from_json(v.get("resolveId")),
             },
             builtins: Builtin::list_from_json(v.get("builtins")),
+            route_split_stand_in: v
+                .get("standIns")
+                .and_then(|s| s.get("routeSplit"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             safe: Mutex::default(),
         };
         self.envs
@@ -256,9 +335,17 @@ impl Service {
         };
         // Vite's resolver answers a file by its real path (`preserveSymlinks`
         // off), and the module graph is keyed by that id.
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let path = if self.preserve_symlinks {
+            path
+        } else {
+            std::fs::canonicalize(&path).unwrap_or(path)
+        };
         let id = path.to_string_lossy().into_owned();
         let base = self.base();
+        // Vite resolves the url through its alias plugin too.
+        if crate::ssr::matches_alias(&base.alias_finds, url) {
+            return skip("an alias");
+        }
         if !(self.allowed(&base, &path) || env.safe.lock().unwrap().contains(&path)) {
             return skip("outside server.fs.allow");
         }
@@ -278,6 +365,21 @@ impl Service {
         // recorded: Vite's path records it.
         if source.contains("import.meta.glob") {
             return skip("import.meta.glob");
+        }
+        // vite:import-analysis records a module's `import.meta.hot.accept`
+        // boundaries in the graph, where a hot update's walk stops: Vite's
+        // path records them.
+        if source.contains("import.meta.hot") {
+            return skip("import.meta.hot");
+        }
+        // A Start boot sets its route splitter once the tree is generated,
+        // after the host's init: until then a route module is the package's
+        // splitter's (the stand-in's handler falls back to it on Vite's path).
+        if env.route_split_stand_in
+            && passes.splitter.is_none()
+            && oj_compiler::route_options::names_a_route_factory(&source)
+        {
+            return skip("a route before the splitter");
         }
         if env.plan.transform.wants(&id, Some(&source)) {
             return skip("a plugin's transform filter");
@@ -493,7 +595,7 @@ impl Service {
         }
         let dep_url = url_of(&self.root, &file);
         let dep_id = file.to_string_lossy().into_owned();
-        env.safe.lock().unwrap().insert(file);
+        env.admit(&file);
         Ok(Some((dep_url, dep_id)))
     }
 
@@ -515,9 +617,9 @@ impl Service {
                 }
                 urls.insert(spec.clone(), url.to_string());
                 if let Some(id) = answer.get("id").and_then(Value::as_str) {
-                    let file = Path::new(id.split(['?', '#']).next().unwrap_or(id));
+                    let file = Path::new(id);
                     if file.is_absolute() {
-                        pending.env.safe.lock().unwrap().insert(file.to_path_buf());
+                        pending.env.admit(file);
                     }
                 }
             }
@@ -766,6 +868,159 @@ mod tests {
         assert!(has_word("$Hydrate", "Hydrate"));
         assert!(!has_word("const useHydrate = 1; Hydrated()", "Hydrate"));
         assert!(!has_word("", "Hydrate"));
+    }
+
+    fn service_at(root: &Path, env_builder: Option<EnvBuilder>) -> Service {
+        Service::new(
+            root.to_path_buf(),
+            Arc::new(oj_config::OjConfig::default()),
+            None,
+            Arc::new(Mutex::new(HashSet::new())),
+            Arc::new(ImporterFormats::new(false)),
+            env_builder,
+            Base {
+                jsx: oj_compiler::JsxConfig::default(),
+                env: Arc::new(oj_compiler::ImportMetaEnv::new(Vec::new(), Vec::new())),
+                glob_alias: Arc::from(Vec::<(String, String)>::new()),
+                source_tags: None,
+                fs_strict: false,
+                fs_deny: Vec::new(),
+                alias_finds: Vec::new(),
+            },
+        )
+    }
+
+    /// A plan with no plugin on any hook (a missing hook reads fail-open).
+    fn plan(stand_ins: Value) -> Value {
+        let none = json!({ "present": false, "unfiltered": false, "plugins": [] });
+        json!({ "transform": none, "load": none, "resolveId": none, "standIns": stand_ins })
+    }
+
+    fn fetch(service: &Service, env: &str, url: &str) -> Value {
+        service
+            .answer(
+                "runnerFetch",
+                &[json!(env), json!(url)],
+                &EnvResolverSlot::default(),
+                None,
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap()
+    }
+
+    // A route module of an environment the host stands in for the splitter
+    // in takes Vite's path until a splitter is set; one of an environment
+    // without the stand-in compiles here; a module with `import.meta.hot`
+    // takes Vite's path, which records its boundaries.
+    #[test]
+    fn the_gates_hold_a_route_before_the_splitter_and_a_hot_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src/routes")).unwrap();
+        std::fs::write(
+            root.join("src/routes/a.tsx"),
+            "import { createFileRoute } from \"@tanstack/react-router\";\nexport const Route = createFileRoute(\"/a\")({ component: () => null });\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/hot.ts"),
+            "export const a = 1;\nif (import.meta.hot) import.meta.hot.accept();\n",
+        )
+        .unwrap();
+        let service = service_at(&root, None);
+        assert_eq!(
+            service.register("ssr", Some(&plan(json!({ "routeSplit": true })))),
+            json!({ "ok": true })
+        );
+        assert_eq!(
+            service.register("plain", Some(&plan(json!({})))),
+            json!({ "ok": true })
+        );
+        assert_eq!(
+            fetch(&service, "ssr", "/src/routes/a.tsx"),
+            json!({ "skip": "a route before the splitter" })
+        );
+        let answered = fetch(&service, "plain", "/src/routes/a.tsx");
+        assert!(answered.get("token").is_some(), "{answered}");
+        assert_eq!(
+            answered.get("id").and_then(Value::as_str),
+            Some(root.join("src/routes/a.tsx").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            fetch(&service, "plain", "/src/hot.ts"),
+            json!({ "skip": "import.meta.hot" })
+        );
+    }
+
+    // `runnerFetchDefines` folds the host's env delta and config-hook defines
+    // into the Base's env through the boot's builder, the rest of the Base
+    // kept; a service without a builder says so.
+    #[test]
+    fn the_hosts_defines_replace_the_boot_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let built = Arc::new(oj_compiler::ImportMetaEnv::new(Vec::new(), Vec::new()));
+        let builder: EnvBuilder = {
+            let seen = Arc::clone(&seen);
+            let built = Arc::clone(&built);
+            Box::new(move |delta, defines| {
+                seen.lock()
+                    .unwrap()
+                    .push((delta.to_vec(), defines.to_vec()));
+                Arc::clone(&built)
+            })
+        };
+        let service = service_at(dir.path(), Some(builder));
+        let before = service.base();
+        let out = service
+            .answer(
+                "runnerFetchDefines",
+                &[
+                    json!({ "VITE_X": "1" }),
+                    json!({ "__Y__": "2", "__N__": 3 }),
+                ],
+                &EnvResolverSlot::default(),
+                None,
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(out, json!({ "ok": true }));
+        let after = service.base();
+        assert!(Arc::ptr_eq(&after.env, &built));
+        assert!(!Arc::ptr_eq(&before.env, &after.env));
+        assert_eq!(before.fs_strict, after.fs_strict);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, vec![("VITE_X".to_string(), "1".to_string())]);
+        let mut defines = seen[0].1.clone();
+        defines.sort();
+        assert_eq!(
+            defines,
+            vec![
+                ("__N__".to_string(), "3".to_string()),
+                ("__Y__".to_string(), "2".to_string())
+            ]
+        );
+
+        let without = service_at(dir.path(), None);
+        assert_eq!(
+            without
+                .answer(
+                    "runnerFetchDefines",
+                    &[json!({}), json!({})],
+                    &EnvResolverSlot::default(),
+                    None,
+                    None,
+                    false
+                )
+                .unwrap()
+                .unwrap(),
+            json!({ "ok": false })
+        );
     }
 
     #[test]

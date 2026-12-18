@@ -1496,13 +1496,25 @@ async fn spawn_plugin_host(
 /// `define` entries the hooks returned (Vite merges them into config.define; the
 /// plugin's value wins) into the client defines before any module compiles.
 async fn fold_plugin_defines(host: &PluginHost, defines: &ClientDefines<'_>) -> Option<Defines> {
-    let prefixed: Vec<(String, String)> = host
-        .env_delta()
-        .await
-        .into_iter()
-        .filter(|(k, _)| defines.has_prefix(k))
-        .collect();
+    let env_delta: Vec<(String, String)> = host.env_delta().await.into_iter().collect();
     let plugin_defines = host.config_defines().await;
+    fold_defines(defines, &env_delta, &plugin_defines)
+}
+
+/// The fold itself, over the host's env delta and the `define` entries its
+/// config hooks returned; None when neither has anything for the client.
+/// The runner environments' fetch folds the same ahead of the host's init
+/// (runner_fetch.rs `set_defines`).
+fn fold_defines(
+    defines: &ClientDefines<'_>,
+    env_delta: &[(String, String)],
+    plugin_defines: &[(String, String)],
+) -> Option<Defines> {
+    let prefixed: Vec<(String, String)> = env_delta
+        .iter()
+        .filter(|(k, _)| defines.has_prefix(k))
+        .cloned()
+        .collect();
     if prefixed.is_empty() && plugin_defines.is_empty() {
         return None;
     }
@@ -2440,12 +2452,37 @@ impl DevServer {
                 .and_then(|l| l.inconsistent_cjs_interop)
                 == Some(true),
         ));
+        // The host's own env delta and config-hook defines, pushed before
+        // its environments build (plugin-host.mjs `runnerFetchDefines`),
+        // folded as `fold_plugin_defines` folds them for the server below;
+        // the extraction's delta where the host reports nothing for the
+        // client, as below.
+        let boot_config = Arc::new(config.clone());
+        let env_builder: runner_fetch::EnvBuilder = {
+            let app = app_env.clone();
+            let config = Arc::clone(&boot_config);
+            Box::new(move |env_delta, plugin_defines| {
+                let client = ClientDefines {
+                    app: app.clone(),
+                    config: &config,
+                };
+                let defines = fold_defines(&client, env_delta, plugin_defines)
+                    .unwrap_or_else(|| client.build(&config.vite_env_delta));
+                Arc::new(oj_compiler::ImportMetaEnv::new(
+                    defines,
+                    oj_env::fold_env_keys_into_object(oj_config::environment_defines(
+                        &config, "ssr",
+                    )),
+                ))
+            })
+        };
         let runner_fetch = Arc::new(runner_fetch::Service::new(
             root.clone(),
-            Arc::new(config.clone()),
+            boot_config,
             stylex.clone(),
             Arc::clone(&fs_allow),
             Arc::clone(&importer_formats),
+            Some(env_builder),
             runner_fetch::Base {
                 jsx: jsx_config_of(&config),
                 env: Arc::new(oj_compiler::ImportMetaEnv::new(

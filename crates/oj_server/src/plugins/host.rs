@@ -982,21 +982,20 @@ pub(crate) fn ctx_rpc(
         // whose store is its own.
         // The runner environments' module fetches (plugin-host.mjs
         // `installNativeRunnerFetch`): Null sends the host to Vite's.
-        "runnerFetchPlan" | "runnerFetch" | "runnerFetchCode" | "runnerFetchDrop" => {
-            match ctx.runner_fetch {
-                Some(service) => service
-                    .answer(
-                        method,
-                        args,
-                        ctx.resolvers,
-                        ctx.import_protection,
-                        ctx.route_splitter,
-                        ctx.start_compile,
-                    )
-                    .unwrap_or(Ok(serde_json::Value::Null)),
-                None => Ok(serde_json::Value::Null),
-            }
-        }
+        "runnerFetchPlan" | "runnerFetchDefines" | "runnerFetch" | "runnerFetchCode"
+        | "runnerFetchDrop" => match ctx.runner_fetch {
+            Some(service) => service
+                .answer(
+                    method,
+                    args,
+                    ctx.resolvers,
+                    ctx.import_protection,
+                    ctx.route_splitter,
+                    ctx.start_compile,
+                )
+                .unwrap_or(Ok(serde_json::Value::Null)),
+            None => Ok(serde_json::Value::Null),
+        },
         "stylexTransform" => Ok(match args.get(2).filter(|o| !o.is_null()) {
             Some(options) => match crate::stylex::build_transform(root, arg(0), arg(1), options)? {
                 Some((code, map, rules)) => {

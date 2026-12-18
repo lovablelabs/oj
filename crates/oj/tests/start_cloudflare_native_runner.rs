@@ -823,6 +823,22 @@ fn a_worker_render_fetches_its_modules_from_the_native_path() {
         "the text module did not load:\n{body}\n{}",
         server.output()
     );
+    // The server function the route calls: Start's compile ran over the
+    // module on the native path (the fixture's plugin core is one the dev
+    // server compiles for).
+    assert!(
+        body.contains("server-fn-marker"),
+        "the server function's answer did not render:\n{body}\n{}",
+        server.output()
+    );
+    // An asset import with a query: resolved by the native path to the url
+    // the asset pipeline then answers (a small SVG inlines).
+    assert!(
+        body.contains("class=\"fixture-logo\" src=\"/src/logo.svg\"")
+            || body.contains("class=\"fixture-logo\" src=\"data:image/svg+xml"),
+        "the ?url import did not resolve to the asset's url:\n{body}\n{}",
+        server.output()
+    );
     // The pages' own modules came from the native path (the phase line
     // names the first modules that take Vite's, and why: the fixture's
     // resolve-error.tsx does, for the import it cannot resolve).

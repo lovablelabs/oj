@@ -228,8 +228,11 @@ pub fn filtered_plugins_config(root: &Path) {
 }
 
 /// The fixture's `/about` route with a loader that imports a plugin's
-/// virtual module dynamically: a bare specifier the native path hands to
-/// the plugin container and writes back as the url the runner fetches.
+/// virtual module dynamically (a bare specifier the native path hands to
+/// the plugin container and writes back as the url the runner fetches) and
+/// calls a server function (Start's compile over the module, on the native
+/// path where the dev server runs it), and an asset import with a query
+/// (resolved here, fetched on Vite's path).
 pub fn about_route_with_virtual_import(root: &Path) {
     // A text module: @cloudflare/vite-plugin resolves it `external: true`
     // under a module id of its own, which the worker's fetch serves.
@@ -238,28 +241,35 @@ pub fn about_route_with_virtual_import(root: &Path) {
         root.join("src/routes/about.tsx"),
         concat!(
             "import { createRoute } from \"@tanstack/react-router\";\n",
+            "import { createServerFn } from \"@tanstack/react-start\";\n",
             "\n",
             "import { rootRoute } from \"./__root\";\n",
             "import note from \"../about-note.txt\";\n",
+            "import logoUrl from \"../logo.svg?url\";\n",
+            "\n",
+            "const stamp = createServerFn({ method: \"GET\" }).handler(async () => \"server-fn-marker\");\n",
             "\n",
             "export const aboutRoute = createRoute({\n",
             "  getParentRoute: () => rootRoute,\n",
             "  path: \"/about\",\n",
             "  loader: async () => {\n",
             "    const { probe } = await import(\"virtual:fixture-probe\");\n",
-            "    return { probe };\n",
+            "    const stamped = await stamp();\n",
+            "    return { probe, stamped };\n",
             "  },\n",
             "  component: About,\n",
             "});\n",
             "\n",
             "function About() {\n",
-            "  const { probe } = aboutRoute.useLoaderData();\n",
+            "  const { probe, stamped } = aboutRoute.useLoaderData();\n",
             "  return (\n",
             "    <main>\n",
             "      <h1 className=\"fixture-heading\">about-page-marker</h1>\n",
             "      <p className=\"fixture-probe\">{probe}</p>\n",
+            "      <p className=\"fixture-stamp\">{stamped}</p>\n",
             "      <p className=\"fixture-env\">{import.meta.env.VITE_FIXTURE_FROM_CONFIG}</p>\n",
             "      <p className=\"fixture-note\">{note.trim()}</p>\n",
+            "      <img className=\"fixture-logo\" src={logoUrl} alt=\"\" />\n",
             "    </main>\n",
             "  );\n",
             "}\n",
