@@ -34,7 +34,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -80,6 +80,10 @@ pub struct Service {
     /// not the real one.
     preserve_symlinks: bool,
     base: RwLock<Arc<Base>>,
+    /// Whether the base is the server's (`set_base` ran): a host generation
+    /// that starts after it (a revive, an init past the boot deadlines)
+    /// pushes its defines too, and they must not replace the server's env.
+    settled: AtomicBool,
     envs: Mutex<HashMap<String, Arc<EnvFetch>>>,
     pending: Mutex<HashMap<u64, Pending>>,
     next: AtomicU64,
@@ -166,6 +170,7 @@ impl Service {
             env_builder,
             preserve_symlinks,
             base: RwLock::new(Arc::new(base)),
+            settled: AtomicBool::new(false),
             envs: Mutex::default(),
             pending: Mutex::default(),
             next: AtomicU64::new(0),
@@ -176,14 +181,19 @@ impl Service {
     /// The dev server's own compile inputs, once it stands (its config may
     /// be the one the plugins' config hooks resolved).
     pub(crate) fn set_base(&self, base: Base) {
-        *self.base.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(base);
+        let mut guard = self.base.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Arc::new(base);
+        self.settled.store(true, Ordering::Release);
     }
 
     /// `runnerFetchDefines`: the env the host's config run wrote and the
     /// `define` entries its config hooks returned, folded into the boot
     /// Base's import.meta.env as the dev server folds them once it stands,
     /// so a module compiled under the host's init reads what one compiled
-    /// after does (the extraction's cached delta stood in until now).
+    /// after does (the extraction's cached delta stood in until now). Once
+    /// the server's base stands its env is the one, with what the boot's
+    /// fold has not (the runtime env's redirect, Start's dev-styles define):
+    /// a later host generation's push is acknowledged and kept out.
     fn set_defines(&self, env_delta: Option<&Value>, defines: Option<&Value>) -> Value {
         let Some(build) = &self.env_builder else {
             return json!({ "ok": false });
@@ -203,8 +213,11 @@ impl Service {
                 })
                 .unwrap_or_default()
         };
-        let env = build(&pairs(env_delta), &pairs(defines));
         let mut guard = self.base.write().unwrap_or_else(|e| e.into_inner());
+        if self.settled.load(Ordering::Acquire) {
+            return json!({ "ok": true, "kept": "server" });
+        }
+        let env = build(&pairs(env_delta), &pairs(defines));
         let mut next = Base::clone(&guard);
         next.env = env;
         *guard = Arc::new(next);
@@ -993,10 +1006,10 @@ mod tests {
         assert!(Arc::ptr_eq(&after.env, &built));
         assert!(!Arc::ptr_eq(&before.env, &after.env));
         assert_eq!(before.fs_strict, after.fs_strict);
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].0, vec![("VITE_X".to_string(), "1".to_string())]);
-        let mut defines = seen[0].1.clone();
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, vec![("VITE_X".to_string(), "1".to_string())]);
+        let mut defines = calls[0].1.clone();
         defines.sort();
         assert_eq!(
             defines,
@@ -1005,6 +1018,27 @@ mod tests {
                 ("__Y__".to_string(), "2".to_string())
             ]
         );
+        drop(calls);
+
+        // The server stands: a later generation's push (a revive) keeps its env.
+        let servers = Arc::new(oj_compiler::ImportMetaEnv::new(Vec::new(), Vec::new()));
+        let mut base = Base::clone(&service.base());
+        base.env = Arc::clone(&servers);
+        service.set_base(base);
+        let out = service
+            .answer(
+                "runnerFetchDefines",
+                &[json!({ "VITE_X": "2" }), json!({})],
+                &EnvResolverSlot::default(),
+                None,
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(out, json!({ "ok": true, "kept": "server" }));
+        assert!(Arc::ptr_eq(&service.base().env, &servers));
+        assert_eq!(seen.lock().unwrap().len(), 1);
 
         let without = service_at(dir.path(), None);
         assert_eq!(
