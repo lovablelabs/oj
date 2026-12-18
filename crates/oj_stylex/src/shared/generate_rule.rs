@@ -367,29 +367,7 @@ fn convert_style_to_class_name_uncached(
     ))
 }
 
-pub fn generate_css_rule(
-    class_name: &str,
-    key: &str,
-    values: &[String],
-    pseudos: &[&str],
-    at_rules: &[&str],
-    const_rules: &[&str],
-    ctx: RtlContext,
-) -> StylexRule {
-    css_rule_in(
-        &mut String::new(),
-        class_name,
-        key,
-        values,
-        pseudos,
-        at_rules,
-        const_rules,
-        ctx,
-    )
-}
-
-// `generate_css_rule` with the rule text assembled in the caller's scratch
-// buffer: each side costs one allocation, its `Arc<str>`.
+// Assembles the rule text in the caller's scratch buffer, reused across rules.
 #[allow(clippy::too_many_arguments)]
 fn css_rule_in(
     text: &mut String,

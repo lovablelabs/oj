@@ -230,19 +230,8 @@ fn splice_parsed(
     ))
 }
 
-/// [`transform_source`] that also returns the fs-dependency log the cache
+/// [`transform_source_in`] that also returns the fs-dependency log the cache
 /// needs (crate::cache); recording costs one package.json read per hit dir.
-pub fn transform_source_with_dep_log(
-    ctx: &FileContext<'_>,
-    options: &ResolvedOptions,
-    fs: &dyn FsProvider,
-) -> Result<(Option<SourceCompileResult>, crate::cache::DepLog), StylexError> {
-    let allocator = Allocator::default();
-    transform_source_with_dep_log_in(&allocator, ctx, options, fs)
-}
-
-/// [`transform_source_with_dep_log`] in the caller's arena (see
-/// [`transform_source_in`]).
 pub fn transform_source_with_dep_log_in(
     allocator: &Allocator,
     ctx: &FileContext<'_>,
@@ -398,20 +387,6 @@ pub(crate) fn compile_rules(
         rules: state.rules,
         create_objects: out.create_objects,
     })
-}
-
-/// [`transform_program`] with the cache's fs-dependency log, mirroring
-/// [`transform_source_with_dep_log`].
-pub fn transform_program_with_dep_log<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    ctx: &FileContext<'_>,
-    options: &ResolvedOptions,
-    fs: &dyn FsProvider,
-) -> Result<(CompileResult, crate::cache::DepLog), StylexError> {
-    let recorder = crate::cache::RecordingFs::new(fs, ctx.cwd);
-    let result = transform_program(allocator, program, ctx, options, &recorder)?;
-    Ok((result, recorder.into_log()))
 }
 
 // Dormant (`None`): no stylex binding, no possible sx prop (it compiles with no
