@@ -4047,8 +4047,8 @@ async function buildEnvironments(server) {
       environments[name] = ei;
       if (serverEnvironments.has(name)) signalInvalidations(ei);
       if (nativeRunnerEnvironments.has(name)) installNativeRunnerTransform(ei);
-      if (nativeRunnerEnvironments.has(name)) installNativeRunnerFetch(ei);
       if (serverEnvironments.has(name)) installWarmupScheduler(ei);
+      if (nativeRunnerEnvironments.has(name)) installNativeRunnerFetch(ei, server.watcher);
       try {
         if (ei && typeof ei.init === "function") {
           await ei.init({ watcher: server.watcher });
@@ -4319,10 +4319,6 @@ function installWarmupScheduler(env) {
   };
   env.warmupRequest = (url) => {
     if (env.depsOptimizer?.isOptimizedDepUrl?.(url)) return warmup(url).catch(() => {});
-    // A module the server answers (installNativeRunnerFetch) is no transform
-    // of this thread's: it runs on the server's workers and takes no slot;
-    // that path bounds its own warmups.
-    if (runnerFetchEnvironments.has(env) && runnerFetchEligible(url)) return warmup(url).catch(() => {});
     if (queued.has(url)) return Promise.resolve();
     queued.add(url);
     return new Promise((resolve) => {
@@ -4384,15 +4380,16 @@ const RUNNER_FETCH_NATIVE_PLUGINS = new Set([
 const runnerFetchStandIns = new WeakSet();
 // What runnerImportCheck answered, for the resolves this side makes.
 let runnerImportCheckResult = null;
-// The environments fetching through the server, for the warmup scheduler.
-const runnerFetchEnvironments = new WeakSet();
-// Fetches the server answers at once for warmups; the runner's own requests
-// never wait for one.
+// Fetches the server answers at once for warmups; the runner's own request
+// for a module takes it out of the queue. A module the server leaves to Vite
+// warms through the warmup scheduler, which this wraps.
 const RUNNER_FETCH_WARMUPS = 16;
 // Vite's module runner url for a file: root-relative, or `/@fs/` elsewhere,
 // of a script or JSON file, with no query (a pre-bundle's `?v=`, a route's
 // `?tsr-split`) and no other `/@` namespace (a plugin's `/@id/`).
-const RUNNER_FETCH_URL_RE = /\.(?:[mc]?[jt]sx?|json)$/;
+const RUNNER_FETCH_URL_RE = /\.(?:m?[jt]sx?|json)$/;
+// Vite's externalRE: a resolution to one is an import of that url.
+const RUNNER_EXTERNAL_URL_RE = /^(?:[a-z]+:)?\/\//i;
 function runnerFetchEligible(url) {
   return (
     typeof url === "string" &&
@@ -4415,6 +4412,9 @@ function runnerFetchPlan(env) {
   // `noExternal` for a server consumer; the server's resolution follows
   // only the environment that bundles everything (a worker runtime's).
   if (config.resolve?.noExternal !== true) return { off: "externals" };
+  // A package `resolve.external` names is externalized over `noExternal`.
+  const external = config.resolve?.external;
+  if (external === true || (Array.isArray(external) && external.length > 0)) return { off: "externals" };
   // The container itself is read at fetch time: its getter throws before
   // the environment's init, and the environments are planned as they are built.
   if (!env.moduleGraph) return { off: "no module graph" };
@@ -4427,6 +4427,7 @@ function runnerFetchPlan(env) {
   );
   const planFor = (name, withCode) => {
     const entries = [];
+    // The name of the first plugin whose hook names no filter, or false.
     let unfiltered = false;
     let present = false;
     for (const p of plugins) {
@@ -4443,12 +4444,12 @@ function runnerFetchPlan(env) {
         (withCode && code === null && f && f.code != null) ||
         (!idHas && !codeHas)
       ) {
-        unfiltered = true;
+        unfiltered ||= typeof p.name === "string" ? p.name : "a plugin";
         continue;
       }
       entries.push({ id: idHas ? id : [], code: codeHas ? code : [], beforeAsset: true });
     }
-    return { present, unfiltered, unfilteredBeforeAsset: unfiltered, plugins: entries };
+    return { present, unfiltered: !!unfiltered, unfilteredBeforeAsset: !!unfiltered, plugins: entries, by: unfiltered };
   };
   const builtins = [];
   for (const b of config.resolve?.builtins ?? []) {
@@ -4457,10 +4458,14 @@ function runnerFetchPlan(env) {
   }
   const transform = planFor("transform", true);
   const load = planFor("load", false);
-  // A plugin whose load or transform hook names no filter may claim any
-  // module: every fetch would ask the server and come back for Vite's path.
-  if (transform.unfiltered || load.unfiltered) return { off: "a plugin hooks every module" };
-  return { transform, load, resolveId: planFor("resolveId", false), builtins };
+  const resolveId = planFor("resolveId", false);
+  // A plugin whose load, transform or resolveId hook names no filter may
+  // claim any module (Vite resolves a fetched url through the resolveId
+  // hooks too): every fetch would ask the server and come back for Vite's
+  // path.
+  const hooksAll = transform.by || load.by || resolveId.by;
+  if (hooksAll) return { off: `${hooksAll} hooks every module` };
+  return { transform, load, resolveId, builtins };
 }
 // Vite's inlineSourceMap for a module runner result: the map inlined once,
 // the evaluator's line offset ahead of its mappings, the id as the sourceURL.
@@ -4477,7 +4482,7 @@ function inlineRunnerSourceMap(id, result, startOffset) {
     `${code.trimEnd()}\n//# sourceURL=${id.replace(/\s/g, encodeURIComponent)}\n` +
     `${RUNNER_SOURCEMAP_MARK}\n//# sourceMappingURL=data:application/json;base64,${encoded}\n`;
 }
-function installNativeRunnerFetch(env) {
+function installNativeRunnerFetch(env, watcher) {
   if (!env || typeof env.fetchModule !== "function") return;
   const plan = runnerFetchPlan(env);
   if (plan.off) {
@@ -4511,6 +4516,11 @@ function installNativeRunnerFetch(env) {
       : file.startsWith(rootSlash)
         ? "/" + file.slice(rootSlash.length)
         : "/@fs" + (file[0] === "/" ? file : "/" + file);
+  // Vite's unwrapId: the module url the graph and the warmups key a module
+  // by (`\0virtual:x`), from the browser url the rewritten code imports it
+  // by (`/@id/__x00__virtual:x`); a file's are the same string.
+  const moduleUrlOf = (browserUrl) =>
+    browserUrl.startsWith("/@id/") ? browserUrl.slice(5).replace("__x00__", "\0") : browserUrl;
   const moduleUrlFor = (id) => {
     if (id.startsWith(rootSlash)) return fileToModuleUrl(id);
     const clean = id.replace(/[?#].*$/s, "");
@@ -4555,8 +4565,13 @@ function installNativeRunnerFetch(env) {
     }
     const resolved = await env.pluginContainer.resolveId(spec, importer);
     if (!resolved) return null;
-    if (resolved.external) return { external: true };
     let id = resolved.id;
+    // Vite's import analysis for a server consumer: a resolution to an
+    // external url is an import of that url (the specifier rewritten to
+    // it); a plugin's `external: true` on any other id makes a module of
+    // the environment all the same, which the runner's own fetch decides
+    // on (@cloudflare/vite-plugin's additional modules go that way).
+    if (RUNNER_EXTERNAL_URL_RE.test(id)) return { external: true, url: id };
     if (check) {
       const after = await ctxRpc("importProtection", ["after", "server", importer, spec, id, ""]);
       if (after && typeof after.error === "string") return null;
@@ -4571,18 +4586,31 @@ function installNativeRunnerFetch(env) {
     typeof graph._ensureEntryFromUrl === "function"
       ? graph._ensureEntryFromUrl(url, undefined, { id })
       : graph.ensureEntryFromUrl(url);
-  // One fetch per url at a time, as Vite's transformRequest dedups by url.
+  // One fetch per url at a time, as Vite's transformRequest dedups by url:
+  // `{ promise, promote }`, promote taking a queued warmup's slot at once.
   const pending = new Map();
   let warming = 0;
   const waiting = [];
-  const warmupSlot = () =>
-    warming < RUNNER_FETCH_WARMUPS
-      ? (warming++, Promise.resolve())
-      : new Promise((resolve) => waiting.push(resolve)).then(() => warming++);
+  const warmupSlot = () => {
+    if (warming < RUNNER_FETCH_WARMUPS) {
+      warming++;
+      return { ready: Promise.resolve(), promote: null };
+    }
+    const waiter = {};
+    const ready = new Promise((resolve) => (waiter.resolve = resolve)).then(() => warming++);
+    waiting.push(waiter);
+    const promote = () => {
+      const at = waiting.indexOf(waiter);
+      if (at < 0) return;
+      waiting.splice(at, 1);
+      waiter.resolve();
+    };
+    return { ready, promote };
+  };
   const releaseWarmup = () => {
     warming--;
     const next = waiting.shift();
-    if (next) next();
+    if (next) next.resolve();
   };
   let noted = false;
   // The first modules that take Vite's path, and why (DEBUG=oj:boot).
@@ -4602,11 +4630,25 @@ function installNativeRunnerFetch(env) {
   const fastFetch = (url, warm) => {
     const known = graph.urlToModuleMap?.get(url);
     if (known?.transformResult) return Promise.resolve({ mod: known, cached: true });
-    let run = pending.get(url);
-    if (run) return run;
-    run = (async () => {
-      if (warm) await warmupSlot();
+    const running = pending.get(url);
+    if (running) {
+      // The runner asks for a module whose warmup still waits for a slot:
+      // it runs now, as Vite's transformRequest would for the request.
+      if (!warm) running.promote?.();
+      return running.promise;
+    }
+    const entry = { promise: null, promote: null };
+    entry.promise = (async () => {
+      if (warm) {
+        const slot = warmupSlot();
+        entry.promote = slot.promote;
+        await slot.ready;
+        entry.promote = null;
+      }
       let token = null;
+      // Vite's transformRequest keeps a result only when no invalidation
+      // of the module came after the request began.
+      const timestamp = Date.now();
       try {
         if (!(await ensurePlanned())) return noteSkip(url, "no plan");
         const first = await ctxRpc("runnerFetch", [env.name, url]);
@@ -4617,19 +4659,32 @@ function installNativeRunnerFetch(env) {
         for (const s of first.specifiers ?? []) {
           if (s.external) continue;
           if (typeof s.url === "string") {
-            deps.push({ url: s.url, id: s.id, static: !!s.static });
+            // Vite's import analysis admits every import it resolved to
+            // the serving allow list.
+            if (typeof s.id === "string") env.safeModulePaths?.addId?.(s.id);
+            deps.push({ url: moduleUrlOf(s.url), id: s.id, static: !!s.static });
             continue;
           }
           const r = await resolveInHost(s.spec, first.id);
           if (!r) return noteSkip(url, `import ${s.spec} left to Vite`);
-          if (r.external) continue;
+          if (r.external) {
+            if (r.url !== s.spec) resolutions[s.spec] = { url: r.url, interop: false };
+            continue;
+          }
           resolutions[s.spec] = { url: r.url, id: r.id, interop: r.interop };
-          deps.push({ url: r.url, id: r.id, static: !!s.static });
+          deps.push({ url: moduleUrlOf(r.url), id: r.id, static: !!s.static });
         }
         const second = await ctxRpc("runnerFetchCode", [token, resolutions]);
         token = null;
         if (!second || typeof second.code !== "string") return noteSkip(url, second?.skip ?? "no code");
         const mod = await ensureEntry(url, first.id);
+        if (timestamp <= mod.lastInvalidationTimestamp) return noteSkip(url, "invalidated while fetching");
+        // A soft invalidation's kept result (handleModuleSoftInvalidation
+        // consumes it on Vite's path) is superseded by this compile.
+        mod.invalidationState = undefined;
+        // Vite's ensureWatchedFile: a module outside the root is watched by
+        // name (oj's watcher takes the host's adds).
+        if (watcher && mod.file && !mod.file.startsWith(rootSlash)) watcher.add(mod.file);
         const result = { code: second.code, map: second.map ?? null, ssr: true };
         graph.updateModuleTransformResult(mod, result);
         const imported = new Set();
@@ -4657,8 +4712,8 @@ function installNativeRunnerFetch(env) {
         if (warm) releaseWarmup();
       }
     })().finally(() => pending.delete(url));
-    pending.set(url, run);
-    return run;
+    pending.set(url, entry);
+    return entry.promise;
   };
   env.fetchModule = async (url, importer, options = {}) => {
     if (!runnerFetchEligible(url)) return fetchModule(url, importer, options);
@@ -4681,7 +4736,6 @@ function installNativeRunnerFetch(env) {
       if (!got) return warmupRequest(url);
     };
   }
-  runnerFetchEnvironments.add(env);
   hostPhase(`runner fetch: native (${env.name})`);
 }
 

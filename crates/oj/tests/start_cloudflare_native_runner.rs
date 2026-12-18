@@ -816,6 +816,25 @@ fn a_worker_render_fetches_its_modules_from_the_native_path() {
         body.contains("from-config-env"),
         "the config's env write did not reach import.meta.env:\n{body}"
     );
+    // The `.txt` import resolved `external: true` by the Cloudflare plugin
+    // is a module of the environment, as Vite's import analysis has it.
+    assert!(
+        body.contains("text-module-marker"),
+        "the text module did not load:\n{body}\n{}",
+        server.output()
+    );
+    // The pages' own modules came from the native path (the phase line
+    // names the first modules that take Vite's, and why: the fixture's
+    // resolve-error.tsx does, for the import it cannot resolve).
+    for route in ["/src/routes/about.tsx", "/src/routes/__root.tsx"] {
+        assert!(
+            !server
+                .output()
+                .contains(&format!("runner fetch: Vite's path for {route}")),
+            "{route} took Vite's path:\n{}",
+            server.output()
+        );
+    }
 
     let about = root.join("src/routes/about.tsx");
     let source = std::fs::read_to_string(&about).unwrap();

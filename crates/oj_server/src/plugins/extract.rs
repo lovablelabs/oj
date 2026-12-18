@@ -1563,14 +1563,6 @@ pub(crate) fn merge_vite_values(config: &mut oj_config::OjConfig, v: ViteValues)
             def.entry(k).or_insert(val);
         }
     }
-    // The prefixed names only: import.meta.env carries those, as the
-    // plugin host's own env delta is folded (lib.rs fold_plugin_defines).
-    let prefixes = oj_config::env_prefixes(config);
-    config.vite_env_delta = v
-        .env_delta
-        .into_iter()
-        .filter(|(k, _)| prefixes.iter().any(|p| k.starts_with(p.as_str())))
-        .collect();
     if v.hmr_disabled {
         let sc = config.server.get_or_insert_with(Default::default);
         if sc.hmr.is_none() {
@@ -1759,6 +1751,15 @@ pub(crate) fn merge_vite_values(config: &mut oj_config::OjConfig, v: ViteValues)
             config.env_prefix = Some(oj_config::StringOrList::Many(p));
         }
     }
+    // The prefixed names only, by the prefixes just adopted: import.meta.env
+    // carries those, as the plugin host's own env delta is folded (lib.rs
+    // fold_plugin_defines).
+    let prefixes = oj_config::env_prefixes(config);
+    config.vite_env_delta = v
+        .env_delta
+        .into_iter()
+        .filter(|(k, _)| prefixes.iter().any(|p| k.starts_with(p.as_str())))
+        .collect();
     if config.env_dir.is_none() {
         config.env_dir = v.env_dir;
     }

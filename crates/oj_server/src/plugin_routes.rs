@@ -349,7 +349,8 @@ pub(crate) fn is_cjs_dep_file(memo: &Mutex<HashMap<PathBuf, bool>>, path: &Path)
 /// imports of CommonJS deps (see [`importer_format`]).
 pub(crate) struct ImporterFormats {
     /// Vite's `legacy.inconsistentCjsInterop`: no importer is in Node mode.
-    legacy: bool,
+    /// Set again when the config is reread after the plugin host boots.
+    legacy: std::sync::atomic::AtomicBool,
     /// Each package.json read so far.
     manifests: Mutex<HashMap<PathBuf, (ManifestStamp, ManifestType)>>,
     /// The format each served module was last compiled under, by url: a
@@ -365,10 +366,16 @@ type ManifestType = Option<Option<String>>;
 impl ImporterFormats {
     pub(crate) fn new(legacy: bool) -> Self {
         Self {
-            legacy,
+            legacy: std::sync::atomic::AtomicBool::new(legacy),
             manifests: Mutex::default(),
             compiled: Mutex::default(),
         }
+    }
+
+    /// Sets `legacy.inconsistentCjsInterop` from a reread config.
+    pub(crate) fn set_legacy(&self, legacy: bool) {
+        self.legacy
+            .store(legacy, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Records the format `url` is being compiled under.
@@ -410,7 +417,7 @@ pub(crate) fn importer_format(
         esm: false,
         explicit: false,
     };
-    if formats.legacy {
+    if formats.legacy.load(std::sync::atomic::Ordering::Relaxed) {
         return none;
     }
     // Vite tests the whole id, so a query hides the extension.

@@ -2556,6 +2556,19 @@ impl DevServer {
             defines
         };
         let server_cfg = config.server.clone().unwrap_or_default();
+        if reread {
+            // A config hook may have grown `server.fs.allow` or set
+            // `legacy.inconsistentCjsInterop`: the lists the runner fetch
+            // and the server share follow the reread config.
+            *fs_allow.lock().unwrap() = fs_allow_list(&root, &server_cfg);
+            importer_formats.set_legacy(
+                config
+                    .legacy
+                    .as_ref()
+                    .and_then(|l| l.inconsistent_cjs_interop)
+                    == Some(true),
+            );
+        }
         let (port, strict_port, host, proxy) = if reread {
             let proxy = proxy_table(&server_cfg);
             // These values were resolved under the command line's (Vite's

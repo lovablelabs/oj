@@ -265,9 +265,20 @@ impl Service {
         if env.plan.load.wants(&id, None) {
             return skip("a plugin's load filter");
         }
+        // Vite resolves a fetched url through the resolveId hooks too, for a
+        // module not yet in the graph (doTransform).
+        if env.plan.resolve_id.wants(url, None) || env.plan.resolve_id.wants(&id, None) {
+            return skip("a plugin's resolveId filter");
+        }
         let Ok(source) = std::fs::read_to_string(&path) else {
             return skip("unreadable");
         };
+        // vite:import-glob's hotUpdate invalidates a glob's importer when a
+        // file the glob matches is added or removed, from what its transform
+        // recorded: Vite's path records it.
+        if source.contains("import.meta.glob") {
+            return skip("import.meta.glob");
+        }
         if env.plan.transform.wants(&id, Some(&source)) {
             return skip("a plugin's transform filter");
         }
@@ -563,9 +574,10 @@ pub(crate) struct Passes<'a> {
     pub(crate) start_compile: bool,
 }
 
-/// Whether `code` has `word` outside a longer identifier (`\bword\b`).
+/// Whether `code` has `word` outside a longer word (JavaScript's
+/// `\bword\b`: letters, digits and `_` are word characters).
 fn has_word(code: &str, word: &str) -> bool {
-    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut from = 0;
     while let Some(at) = code[from..].find(word) {
         let start = from + at;
@@ -751,6 +763,7 @@ mod tests {
     fn a_word_is_found_outside_longer_identifiers() {
         assert!(has_word("import { Hydrate } from \"x\";", "Hydrate"));
         assert!(has_word("<Hydrate>", "Hydrate"));
+        assert!(has_word("$Hydrate", "Hydrate"));
         assert!(!has_word("const useHydrate = 1; Hydrated()", "Hydrate"));
         assert!(!has_word("", "Hydrate"));
     }

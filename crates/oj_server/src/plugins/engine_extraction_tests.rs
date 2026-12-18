@@ -823,28 +823,37 @@ export default { define: { __L__: JSON.stringify(launcher), __N__: String(n) } }
 // still keys the entry. The fixture's `vite` is a stand-in with Vite 8.4's
 // loop (the real package is not installed here).
 // The env the config writes while it loads (a value computed then, as a
-// git sha read into a VITE_ var) is reported whole; the server keeps the
-// prefixed names for import.meta.env.
+// git sha read into a VITE_ var) is reported by the `envPrefix` names, for
+// import.meta.env; an unprefixed write (a .env loaded into process.env)
+// stays out of the output, which the cache keeps on disk.
 #[test]
 fn a_configs_env_writes_are_reported() {
     let _g = lock();
     let dir = app(r#"process.env.VITE_FROM_CONFIG = "computed";
+process.env.FIXTURE_FROM_CONFIG = "by-prefix";
 process.env.OJ_EXTRACT_TEST_PLAIN = "also";
-export default { plugins: [{ name: "p", config() { process.env.VITE_FROM_HOOK = "hooked"; } }] };"#);
+export default {
+  envPrefix: ["VITE_", "FIXTURE_"],
+  plugins: [{ name: "p", config() { process.env.VITE_FROM_HOOK = "hooked"; } }],
+};"#);
     let root = dir.path();
     extract_vite_values_with(root, None, "serve", "development", true).unwrap();
     let json = cached_output(root, "vite.config.mjs");
     assert_eq!(json["__envDelta"]["VITE_FROM_CONFIG"], "computed", "{json}");
     assert_eq!(json["__envDelta"]["VITE_FROM_HOOK"], "hooked", "{json}");
-    assert_eq!(
-        json["__envDelta"]["OJ_EXTRACT_TEST_PLAIN"], "also",
+    assert!(
+        json["__envDelta"].get("OJ_EXTRACT_TEST_PLAIN").is_none(),
         "{json}"
     );
     let mut config = oj_config::OjConfig::default();
     merge_vite_values(&mut config, parse_vite_values(&json));
+    // The config's own envPrefix, adopted in the same merge, decides.
+    let mut delta = config.vite_env_delta.clone();
+    delta.sort();
     assert_eq!(
-        config.vite_env_delta,
+        delta,
         vec![
+            ("FIXTURE_FROM_CONFIG".to_string(), "by-prefix".to_string()),
             ("VITE_FROM_CONFIG".to_string(), "computed".to_string()),
             ("VITE_FROM_HOOK".to_string(), "hooked".to_string()),
         ]
