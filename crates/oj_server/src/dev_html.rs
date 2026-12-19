@@ -193,7 +193,7 @@ fn decode_uri(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            if let Some(Ok(v)) = s.get(i + 1..i + 3).map(|h| u8::from_str_radix(h, 16)) {
                 if RESERVED.contains(&v) {
                     out.extend_from_slice(&bytes[i..i + 3]);
                 } else {
