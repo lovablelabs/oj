@@ -188,37 +188,37 @@ oxlint comes from the project (`node_modules/.bin/oxlint`, from the current dire
 
 ## Benchmarks
 
-Generated fanout-10 React component trees, measured save-to-paint with Playwright against Vite 8.3.5 (Rolldown-based) on an Apple M5 Max, in both its default dev mode (vite) and its experimental bundled dev mode (vite-fbm). p50/p95 over 5 cold+warm restart cycles and 10 HMR edits. Measured with oj 0.2.46.
+Generated fanout-10 React component trees, measured save-to-paint with Playwright against Vite 8.4.0 (on rolldown 1.3.4; oj embeds rolldown 1.3.2), in both its default dev mode (vite) and its experimental bundled dev mode (vite-fbm). p50/p95 over 5 cold+warm restart cycles and 10 HMR edits. Measured with oj 0.5.20 on a Linux x64 VM (AMD EPYC 7B13, 56 cores) with Chromium 143. Absolute times depend on the machine: the Apple M5 Max an earlier table was measured on was about three times faster across the board.
 
-Memory is measured over the whole process tree, and reported two ways: resident set (tree RSS) and macOS physical footprint, which excludes clean and reclaimable resident pages and so bounds retained memory. Forced-GC RSS is not a column because it cannot be measured symmetrically (Node exposes an external GC handle through its inspector; embedded V8 does not). For reference, forcing GC before measuring lowered vite's tree RSS by roughly a third in our runs, still well above its footprint. Methodology corrections owe to [#202](https://github.com/lovablelabs/oj/issues/202).
+Memory is measured over the whole process tree, and reported two ways: resident set (tree RSS) and a footprint that counts a shared page once. On Linux that is the proportional set size (PSS) from `/proc`; on macOS the physical footprint, which also excludes clean and reclaimable resident pages and so bounds retained memory. Forced-GC RSS is not a column because it cannot be measured symmetrically (Node exposes an external GC handle through its inspector; embedded V8 does not). Methodology corrections owe to [#202](https://github.com/lovablelabs/oj/issues/202).
 
-**1,000 components (p50/p95):**
-
-| tool | cold start | warm start | reload | HMR | tree RSS | footprint |
-|---|---|---|---|---|---|---|
-| **oj** | **466/558ms** | **321/327ms** | **166/168ms** | **57/59ms** | **180MB** | **136MB** |
-| vite | 641/648ms | 600/606ms | 167/167ms | 38/76ms | 398MB | 338MB |
-| vite-fbm | 317/356ms | 317/323ms | 47/48ms | 56/59ms | 357MB | 306MB |
-
-**5,000 components (p50/p95):**
+1,000 components (p50/p95):
 
 | tool | cold start | warm start | reload | HMR | tree RSS | footprint |
 |---|---|---|---|---|---|---|
-| **oj** | **1280/1451ms** | **1024/1038ms** | **722/726ms** | **61/62ms** | **398MB** | **146MB** |
-| vite | 2312/2321ms | 2133/2153ms | 710/713ms | 156/158ms | 848MB | 731MB |
-| vite-fbm | 989/995ms | 998/1000ms | 177/179ms | 60/67ms | 978MB | 931MB |
+| oj | 1433/1526ms | 1158/1194ms | 869/895ms | 34/48ms | 186MB | 184MB |
+| vite | 2455/2503ms | 2314/2360ms | 856/890ms | 67/68ms | 257MB | 217MB |
+| vite-fbm | 858/871ms | 856/867ms | 209/215ms | 34/49ms | 637MB | 597MB |
 
-**10,000 components (p50/p95):**
+5,000 components (p50/p95):
 
 | tool | cold start | warm start | reload | HMR | tree RSS | footprint |
 |---|---|---|---|---|---|---|
-| **oj** | **2380/2395ms** | **1929/1942ms** | **1431/1452ms** | **66/175ms** | **684MB** | **201MB** |
-| vite | 4554/4559ms | 4163/4185ms | 1383/1407ms | 152/157ms | 1414MB | 1331MB |
-| vite-fbm | 1379/1381ms | 1373/1378ms | 266/273ms | 67/72ms | 1740MB | 1741MB |
+| oj | 5028/5103ms | 4643/4708ms | 3739/3791ms | 37/56ms | 234MB | 232MB |
+| vite | 9839/9934ms | 9183/9284ms | 3679/3822ms | 125/146ms | 583MB | 543MB |
+| vite-fbm | 2508/2519ms | 2481/2522ms | 733/739ms | 42/73ms | 826MB | 786MB |
 
-Against Vite's default dev, oj starts faster at every size: cold 1.4x at 1k to 1.9x at 10k, warm 1.9x to 2.2x. Reload is level with it. Vite's experimental bundled dev starts faster than oj and reloads far faster, because it serves one bundle instead of thousands of modules. HMR matches bundled dev at every size, and beats default dev from 5k up (default dev is faster at 1k). Memory is oj's largest and most consistent win: a 136-201MB footprint against Vite's 306MB-1.7GB, from 2.5x less than default dev at 1k to 6.6x less at 10k, measured over whole process trees.
+10,000 components (p50/p95):
 
-Production builds (`oj build` vs `vite build`) produce the same output on the 10,000-component app. `oj build` is currently slower there: 697ms against Vite's 476ms with oj's cache cleared before each build, 523ms against 479ms primed (median of 7 interleaved runs).
+| tool | cold start | warm start | reload | HMR | tree RSS | footprint |
+|---|---|---|---|---|---|---|
+| oj | 9415/9544ms | 8764/8840ms | 7300/7349ms | 42/85ms | 293MB | 291MB |
+| vite | 19047/19249ms | 17636/17906ms | 7772/7952ms | 215/250ms | 896MB | 856MB |
+| vite-fbm | 4369/4607ms | 4338/4405ms | 1277/1283ms | 63/104ms | 1265MB | 1225MB |
+
+Against Vite's default dev, oj starts faster at every size: cold 1.7x at 1k to 2.0x at 10k, warm 2.0x throughout. Reload is level with it. Vite's experimental bundled dev starts faster than oj and reloads far faster, because it serves one bundle instead of thousands of modules. HMR matches bundled dev at every size and beats default dev at every size, 2x at 1k to 5x at 10k. Memory is oj's largest win: a 184-291MB footprint against default dev's 217-856MB (1.2x less at 1k, 2.9x less at 10k) and bundled dev's 597MB-1.2GB (3.2x to 4.2x less), measured over whole process trees.
+
+Production builds (`oj build` vs `vite build`) produce output of the same size on the 10,000-component app (1.9MB of JS). `oj build` is currently slower there: 1122ms against Vite's 734ms with oj's cache cleared before each build, 959ms against 734ms primed (median of 7 interleaved runs).
 
 ## Reference reading
 

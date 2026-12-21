@@ -107,12 +107,34 @@ function treeRssMb(root) {
   }
 }
 
+// On Linux the nearest reading is the tree's proportional set size (PSS):
+// shared pages counted once, divided among the processes that map them.
+// A process that exited between the ps snapshot and its read is skipped, so
+// the sum covers the processes still alive.
 function treeFootprintMb(root) {
   try {
     const { pids } = processTree(root);
     let total = 0;
+    if (process.platform === "linux") {
+      for (const p of pids) {
+        let rollup;
+        try {
+          rollup = fs.readFileSync(`/proc/${p}/smaps_rollup`, "utf8");
+        } catch {
+          continue;
+        }
+        const m = rollup.match(/^Pss:\s+(\d+) kB/m);
+        if (m) total += Number(m[1]) / 1024;
+      }
+      return Math.round(total);
+    }
     for (const p of pids) {
-      const out = execSync(`vmmap --summary ${p} 2>/dev/null | grep -m1 "Physical footprint:"`).toString();
+      let out;
+      try {
+        out = execSync(`vmmap --summary ${p} 2>/dev/null | grep -m1 "Physical footprint:"`).toString();
+      } catch {
+        continue;
+      }
       const m = out.match(/Physical footprint:\s+([\d.]+)([KMG])/);
       if (m) total += parseFloat(m[1]) * (m[2] === "G" ? 1024 : m[2] === "K" ? 1 / 1024 : 1);
     }
@@ -150,7 +172,7 @@ async function session(tool, cold) {
 }
 
 async function bench(tool) {
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ executablePath: process.env.OJ_TEST_CHROME || undefined });
   const result = { tool, cold: [], warm: [], reload: [], hmr: [] };
 
   for (let i = 0; i < ITERS; i++) {
@@ -204,7 +226,7 @@ for (const tool of Object.keys(TOOLS)) {
 
 // again, table??
 console.log(
-  `\n${N} components (fanout-10 tree), ${ITERS} restarts, ${HMR_EDITS} hmr edits — p50/p95, macOS ${process.arch}, ${new Date().toISOString().slice(0, 10)}`,
+  `\n${N} components (fanout-10 tree), ${ITERS} restarts, ${HMR_EDITS} hmr edits — p50/p95, ${process.platform} ${process.arch}, ${new Date().toISOString().slice(0, 10)}`,
 );
 console.log("tool      | cold start   | warm start   | reload       | HMR         | tree RSS | footprint");
 console.log("----------|--------------|--------------|--------------|-------------|----------|----------");
