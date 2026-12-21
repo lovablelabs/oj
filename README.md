@@ -10,6 +10,40 @@ Experimental next generation frontend tooling.
 
 It optimizes for memory and cold start, where running many builds (CI, agents, multi-tenant) under Vite gets expensive. OJ is meant to run real production React apps without changes to their source.
 
+## Quickstart
+
+Install the CLI from crates.io, then run `oj` in any app:
+
+```sh
+cargo install oj --locked                       # install the `oj` CLI
+oj dev                                           # dev server for the current app on :5199
+oj build                                         # production build into ./dist
+```
+
+Or with [Homebrew](https://formulae.brew.sh/formula/lovable-oj):
+
+```sh
+brew install lovable-oj
+```
+
+Or on Arch Linux, from the [AUR](https://aur.archlinux.org/packages/lovable-oj-bin) (a prebuilt package, with an AUR helper):
+
+```sh
+yay -S lovable-oj-bin
+```
+
+Or with Nix:
+
+```sh
+nix run github:lovablelabs/oj -- dev
+```
+
+### Supported targets
+
+oj embeds V8, so it builds on the targets rusty_v8 ships prebuilt static
+libs for: Linux glibc x64/arm64, Linux musl x64/arm64, macOS x64/arm64, and
+Windows MSVC x64/arm64.
+
 ## Engineless dev server
 
 Run the dev server without the JavaScript Engine. It depends of the configuration file and if the plugins can be served completely native.
@@ -131,20 +165,23 @@ oj dev-typecheck web --changed src/App.tsx       # names a file just written, so
 oj dev-typecheck web --json                      # the report as JSON
 ```
 
-How the warm checker works:
-
 - `oj dev --typecheck` starts a checker in a child `oj` process beside the dev server, so a crash or hang in it never takes the server down; the next check starts a new one. It opens the projects `tsc -b` would build from the root `tsconfig.json` once the server has served its first page and been quiet for a second (sooner when a check is requested), so it never competes with that page, and the dev server's watcher forwards every change to it. Once changes settle it checks again, so a request usually finds a current report.
 - Every dev server writes its address (app root, pid, host, port and whether it runs `--typecheck`) to `.oj-cache/v1/dev-server.json`; apps that share an `OJ_CACHE_DIR` share the file, and a server without `--typecheck` leaves a live `--typecheck` server's entry in place. `oj dev-typecheck <dir>` reads it and posts to the server's `/@oj/typecheck`, which answers only local callers (not browsers or the preview proxy). Files named with `--changed` are re-read before the answer, so it never waits on the watcher. It does not check on its own: with no dev server running for that root it says `no dev server found`, with one started without `--typecheck` it says `dev server was started without --typecheck`, and it cannot reach a server that runs over https; all exit 1. With no root named it asks about the root `oj dev` would serve.
 - After an edit, only the files it affects are checked again, as `tsc --watch` does: each project keeps an incremental program whose per-file results carry over to the next one. An edit that leaves a file's exported types unchanged re-checks only that file. An edit that changes them also re-checks every file that imports it, directly or not, which can be most of an app for a widely shared module.
 - That needs each file's declaration signature, which the checker records in the background once it has heard nothing (no change, no check) for a second after a check; a burst of edits records once, after it. A check that arrives while it records stops it before the next file. It leaves out the files whose declaration emit is slow: the TanStack Router route tree (`tsr.config.json`'s `generatedRouteTree`, `src/routeTree.gen.ts` by default), whose one declaration types every route, and any file it once took a second or more to emit. A change to one of those re-checks the files that import it.
 - An edit to a tsconfig, `package.json` or a lockfile opens the projects again from scratch.
 
-
 ## Running a snippet in the pages from beside the server
 
-`oj dev --viewer-bridge` serves `POST /__oj/execute` to a tool on the same machine as the dev server (an agent's CLI, a test runner): `{"code", "timeout_ms"}` runs `code` as an async function body in every page whose dev client is connected and answers `{"request_id", "viewer_count", "responded_count", "left_count", "timed_out_count", "results": [{"viewer_id", "ok", "value" | "error", "duration_ms"}]}` once each page has answered or left or the timeout (1500 ms unsaid, at most 5000) is up (a wait for reloading pages, below, has the same budget again before it) (`left_count`: asked, then gone before answering; `timed_out_count`: still there and silent); a value goes back as JSON (a BigInt as its digits, a cycle as `"[Circular]"`, an Error as its name, message and stack); a page on a TanStack Start document answers through Start's own socket (a document a worker environment renders, a Cloudflare app's, through the dev client's own; Start's dials with `hmr=page` and is not a viewer); a value over 512 KiB as JSON comes back as a `TooLarge` failure. The server counts the pages itself and knows when it told them to reload (a flush of the full-reload gate, a full-reload for every page or for the SPA shell), so a snippet sent on the heels of a reload waits, up to the timeout, for the pages to be back before it goes out, instead of landing on one mid-unload; any new connection counts as a page back, and a page not back within ten seconds was closed, and is waited for no longer. How many pages are connected rides the gate status: `GET /__hmr_gate` answers `viewerCount` under the flag, for a tool that asks before it runs anything, and `connectionSeq`, the pages connected so far (a page that reloads leaves the count and moves the sequence), withheld from a cross-origin page and from a proxy as the other local endpoints are. A page is a viewer; a tool on Vite's client channel (a `vite-hmr` dial at the root), a client offering `oj-hmr` on a Start page socket (a readiness probe) and a worker running the dev client (it dials with `scope=worker`) are not, since none answers. Execute runs code in every open page, so it is a control surface: without the flag it is 404, a browser's request (it carries `Origin`) or one through a proxy (`X-Forwarded-Host`) is refused, and so is a connection from another machine or one a local proxy relays.
+`oj dev --viewer-bridge` lets a tool on the same machine as the dev server (an agent's CLI, a test runner) run code in every open page. `POST /__oj/execute` with `{"code", "timeout_ms"}` runs `code` as an async function body in every page whose dev client is connected. It answers `{"request_id", "viewer_count", "responded_count", "left_count", "timed_out_count", "results": [{"viewer_id", "ok", "value" | "error", "duration_ms"}]}` once each page has answered or left, or the timeout (1500 ms by default, at most 5000) is up. `left_count` is pages asked and then gone, `timed_out_count` pages still there and silent. A value comes back as JSON (a BigInt as its digits, a cycle as `"[Circular]"`, an Error as its name, message and stack); over 512 KiB it is a `TooLarge` failure.
 
-`oj dev --forward-console-log=<path>` appends every `server.forwardConsole` event the pages send (uncaught errors, unhandled rejections and the forwarded console levels: a config's `server.forwardConsole.logLevels`, else `error` and `warn`, so `console.log` is not in the file unless the config names `log`) to that file as one JSON line each, `{"type", "data", "receivedAt", "viewerId"}` (the page's connection as the bridge numbers it; absent for a worker) with the payload as the page sent it and the epoch milliseconds it arrived, for a supervisor that reads the browser's errors back after the fact. The file is created empty at boot (its directory with it; a restart on a config or env change is a boot too), so it holds this server's events; an event past 256 KiB is replaced by a line that says so. The flag takes its path with `=`; the bare flag writes to the file `OJ_FORWARD_CONSOLE_FILE` names, so a supervisor can fix the path in the environment and turn the log on per run; the variable on its own turns nothing on, and the flag's own path beats it. The flag turns forwarding on, over the config and `OJ_FORWARD_CONSOLE` alike (a config read from Vite carries Vite's own default for the setting, which cannot be told from one the app made), keeping the console levels a config names.
+A snippet sent right after a reload waits, up to the same timeout again, for the pages to come back before it runs, so it never lands on a page mid-unload. The server knows when it told pages to reload (a flush of the full-reload gate, a full reload) and counts the pages itself; any new connection counts as a page back, and a page not back within ten seconds counts as closed. Under the flag, `GET /__hmr_gate` also answers `viewerCount` (pages connected now) and `connectionSeq` (pages connected so far), for a tool that asks before it runs anything.
+
+A page is a viewer. A tool on Vite's client channel, a readiness probe on a Start page socket and a worker running the dev client are not, since none answers. A page on a TanStack Start document answers through Start's own socket; a document a worker environment renders (a Cloudflare app's) answers through the dev client's own.
+
+Execute runs code in every open page, so it is a control surface. Without the flag it is 404. A request from a browser (it carries `Origin`), through a proxy (`X-Forwarded-Host`) or from another machine is refused.
+
+`oj dev --forward-console-log=<path>` appends every `server.forwardConsole` event the pages send to that file, one JSON line each: `{"type", "data", "receivedAt", "viewerId"}`, the payload as the page sent it, the epoch milliseconds it arrived and the page's connection number (absent for a worker). A supervisor can read the browser's errors back after the fact. The events are uncaught errors, unhandled rejections and the forwarded console levels, from the config's `server.forwardConsole.logLevels`, else `error` and `warn`; `console.log` is not in the file unless the config names `log`. The file is created empty at every boot (a restart on a config or env change is a boot too), so it holds this server's events; an event past 256 KiB is replaced by a line that says so. The bare flag writes to the file `OJ_FORWARD_CONSOLE_FILE` names, so a supervisor can fix the path in the environment and turn the log on per run; the variable alone turns nothing on, and a path on the flag beats it. The flag turns forwarding on over the config and `OJ_FORWARD_CONSOLE` alike, keeping the console levels a config names.
 
 ## Linting
 
@@ -156,34 +193,6 @@ oj lint --fix src          # oxlint's own flags pass through
 ```
 
 oxlint comes from the project (`node_modules/.bin/oxlint`, from the current directory up; `OJ_OXLINT_PATH` names another). A project that runs oxlint itself can point it at oj instead: `OXLINT_TSGOLINT_PATH=$(which oj) oxlint --type-aware`.
-
-## Quickstart
-
-Install the CLI from crates.io, then run `oj` in any app:
-
-```sh
-cargo install oj --locked                       # install the `oj` CLI
-oj dev                                           # dev server for the current app on :5199
-oj build                                         # production build into ./dist
-```
-
-Or with [Homebrew](https://formulae.brew.sh/formula/lovable-oj):
-
-```sh
-brew install lovable-oj
-```
-
-Or with Nix:
-
-```sh
-nix run github:lovablelabs/oj -- dev
-```
-
-### Supported targets
-
-oj embeds V8, so it builds on the targets rusty_v8 ships prebuilt static
-libs for: Linux glibc x64/arm64, Linux musl x64/arm64, macOS x64/arm64, and
-Windows MSVC x64/arm64.
 
 ## Benchmarks
 
@@ -227,32 +236,6 @@ Production builds (`oj build` vs `vite build`) produce the same output on the 10
 - [vite/packages/vite/src/node/server](https://github.com/vitejs/vite/tree/main/packages/vite/src/node/server): HMR propagation, `import.meta.hot` protocol
 - [rolldown/rolldown](https://github.com/rolldown/rolldown): plugin hook filters, the prod linker oj embeds
 
-## Misc
-
-```sh
-cargo run -p oj -- dev playground                 # dev server for ./playground on :5199
-cargo run -p oj -- dev playground --ssr src/entry-server.tsx # streaming SSR + hydration
-cargo run -p oj -- build playground               # production build into playground/dist
-make test                                         # rust unit + integration tests (nextest, in parallel)
-node --test e2e/unit/*.test.mjs                   # js unit tests (adapter helpers)
-node e2e/run.mjs                                  # browser e2e suite
-node e2e/ssr-dev.mjs                              # SSR dev e2e, e2e/ssr-prod.mjs for the built server
-cargo test -p oj --test start                     # tanstack start integration (see e2e/fixtures/start-app)
-node e2e/dep-optimize.mjs                         # dependency pre-bundle + cjs interop integration
-cargo test -p oj --bin oj plugin_api_tests       # build plugin API, rollupOptions, ssr, css and assetsDir options (in-process)
-cargo test -p oj_server --test dev                # dev server config, css, plugin hooks, ws and HMR sockets (in-process)
-node e2e/config-proxy.mjs                         # adopt vite.config server.proxy + ignored-config warnings
-node e2e/proxy-regex-context.mjs                  # server.proxy "^..." regex contexts (path + query), like Vite
-node e2e/hmr-overlay-recovery.mjs                 # startup compile error: buffered overlay, reload on first update
-node e2e/hmr-json-update.mjs                      # editing an imported .json hot-updates its boundary (?t= stamp)
-node e2e/hmr-unresolved-import.mjs                # missing ./import fails with an overlay; creating the file recovers
-node e2e/host-binding.mjs                         # dev/preview --host + server.host bind all interfaces
-node e2e/awkward-paths.mjs                         # percent-encoded filenames served, traversal contained
-node bench/generate.mjs 1000                      # generate a benchmark app (then npm i inside it)
-node bench/run.mjs 1000                           # p50/p95 benchmark vs vite
-node bench/card.mjs                               # render bench/card.html to oj-benchmarks.png
-```
-
 ## Testing
 
 ```sh
@@ -265,7 +248,6 @@ input, boundary shapes, contention, injected faults, and properties that hold
 for every input ~ and `docs/development/testing.md` describes the layers, the
 fuzz targets, and the behaviours that are deliberate boundaries rather than
 gaps.
-
 
 ## License
 
