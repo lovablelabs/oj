@@ -3,12 +3,16 @@
 
 const { chromium } = require("playwright");
 const fs = require("fs");
+const os = require("os");
+const path = require("path");
 
-const APP = require("path").join(__dirname, "..", "playground") + "/src/App.tsx";
+const APP = path.join(__dirname, "..", "playground") + "/src/App.tsx";
 const URL = "http://localhost:5199/";
 
 (async () => {
   const original = fs.readFileSync(APP, "utf8");
+  const shots = fs.mkdtempSync(path.join(os.tmpdir(), "oj-fast-refresh-"));
+  console.log("screenshots in:      ", shots);
   const browser = await chromium.launch();
   const page = await browser.newPage();
   const errors = [];
@@ -37,14 +41,14 @@ const URL = "http://localhost:5199/";
     if (!(await button.textContent()).includes("Clicks: 3")) {
       throw new Error("counter did not reach 3: " + (await button.textContent()));
     }
-    await page.screenshot({ path: "before-edit.png" });
+    await page.screenshot({ path: path.join(shots, "before-edit.png") });
 
     fs.writeFileSync(APP, original.replace("oj playground", "oj playground — HOT"));
     await page.waitForSelector("h1:has-text('oj playground — HOT')", { timeout: 10000 });
 
     const afterText = await button.textContent();
     const marker = await page.evaluate(() => window.__no_reload_marker);
-    await page.screenshot({ path: "after-edit.png" });
+    await page.screenshot({ path: path.join(shots, "after-edit.png") });
 
     console.log("heading updated:      yes");
     console.log("counter after edit:  ", afterText.trim());
