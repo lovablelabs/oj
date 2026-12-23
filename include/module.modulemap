@@ -1,0 +1,4 @@
+module OjMobile {
+  header "oj_mobile.h"
+  export *
+}

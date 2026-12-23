@@ -17,6 +17,7 @@ members = [
     "crates/oj_route_tree",
     "crates/fru",
     "crates/oj_wasm",
+    "crates/oj_mobile",
     "crates/oj_deno_napi",
     "crates/oj_notify",
     "crates/oj_notify_debouncer_full",

@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Raphael Amorim
+[package]
+name = "oj_mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "oj's dev server as a static library behind a C ABI, for an app that embeds it"
+# Linked into an app, never installed from crates.io: a publish verify would
+# build it for the host and ship nothing anyone fetches.
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+oj_server.workspace = true
+oj_compiler.workspace = true
+oj_env.workspace = true
+oj_diag.workspace = true
+anyhow.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio.workspace = true
+# The workspace archive an app hands the server: gzip over tar, read in
+# Rust so the app needs no archive code of its own.
+tar = "0.4.44"
+flate2 = "1.1"
+
+# A phone's toolchain compiles no C for these two: blake3's NEON kernel is a C
+# file (the pure-Rust kernel is slower and needs no target C compiler), and
+# rquickjs ships prebuilt bindings for neither target.
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+blake3 = { workspace = true, features = ["pure"] }
+rquickjs = { version = "0.14.0", features = ["bindgen"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -763,6 +763,9 @@ fn new_watcher<F: notify::EventHandler>(handler: F) -> notify::Result<notify::Re
 /// channel, so the thread owns the watcher outright with no lock.
 pub(crate) enum WatchMsg {
     Fs(notify::Result<notify::Event>),
+    /// A change a host told the server about ([`BuiltApp::notify_changed`])
+    /// in place of a filesystem notification: taken as one, feed included.
+    Told(notify::Event),
     Dir(PathBuf),
     /// Stop watching (Vite's `server.close()` closes its watcher); acked once
     /// the watcher is dropped, so no event can follow.
@@ -1664,6 +1667,12 @@ pub(crate) fn spawn_watcher(
         loop {
             let first = match rx.recv() {
                 Ok(WatchMsg::Fs(Ok(ev))) => ev,
+                Ok(WatchMsg::Told(ev)) => {
+                    state
+                        .watch_feed
+                        .publish(&ev, &state.watch_ignored, &state.root, &cache_base);
+                    ev
+                }
                 Ok(WatchMsg::Fs(Err(_))) => continue,
                 Ok(WatchMsg::Dir(dir)) => {
                     watch_served_dir(&mut watchers, &mut served_dirs, dir);
@@ -1695,6 +1704,24 @@ pub(crate) fn spawn_watcher(
             loop {
                 let left = quiet_at.saturating_duration_since(std::time::Instant::now());
                 match rx.recv_timeout(left) {
+                    Ok(WatchMsg::Told(ev)) => {
+                        state.watch_feed.publish(
+                            &ev,
+                            &state.watch_ignored,
+                            &state.root,
+                            &cache_base,
+                        );
+                        if ingest_event(
+                            &state,
+                            &mut watchers,
+                            &cache_base,
+                            &mut changes,
+                            &mut batch,
+                            &ev,
+                        ) {
+                            quiet_at = std::time::Instant::now() + debounce;
+                        }
+                    }
                     Ok(WatchMsg::Fs(Ok(ev))) => {
                         if ingest_event(
                             &state,

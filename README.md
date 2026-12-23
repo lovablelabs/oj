@@ -220,6 +220,10 @@ Against Vite's default dev, oj starts faster at every size: cold 1.7x at 1k to 2
 
 Production builds (`oj build` vs `vite build`) produce output of the same size on the 10,000-component app (1.9MB of JS). `oj build` is currently slower there: 1122ms against Vite's 734ms with oj's cache cleared before each build, 959ms against 734ms primed (median of 7 interleaved runs).
 
+## Inside an app
+
+`crates/oj_mobile` builds the dev server as a static library with a C ABI, for an app that shows a project in a WebView and serves it from inside the app over the loopback interface. The app unpacks a workspace archive, starts the server, points the WebView at the port, and tells the server of the files it writes. `tools/mobile/build-ios.sh` assembles an XCFramework. See [docs/mobile.md](docs/mobile.md).
+
 ## Reference reading
 
 - [oxc_transformer/examples/transformer.rs](https://github.com/oxc-project/oxc/blob/main/crates/oxc_transformer/examples/transformer.rs): the pipeline oj's compiler is based on
