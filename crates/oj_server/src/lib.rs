@@ -1054,6 +1054,55 @@ impl BuiltApp {
             let _ = done.recv_timeout(Duration::from_secs(10));
         }
     }
+
+    /// Tells the server of files a host changed itself, for a host whose
+    /// edits reach the disk through no path the watcher sees in time or at
+    /// all (an app embedding the server that writes the files it syncs). Each
+    /// path goes down the watcher's own road as a notification of its kind
+    /// would: the feed, the batch, HMR, a restart for a config file. A
+    /// relative path is under the root. A host that cannot tell a creation
+    /// from an edit may name a new file as modified; its module still
+    /// compiles on the next request, only a resolution that failed before it
+    /// existed is not retried until the next change.
+    pub fn notify_changed(&self, changes: &FileChanges) {
+        use notify::event::{CreateKind, DataChange, EventKind, ModifyKind, RemoveKind};
+        let absolute = |paths: &[PathBuf]| -> Vec<PathBuf> {
+            paths
+                .iter()
+                .map(|p| {
+                    if p.is_absolute() {
+                        p.clone()
+                    } else {
+                        self.root.join(p)
+                    }
+                })
+                .collect()
+        };
+        for (kind, paths) in [
+            (EventKind::Create(CreateKind::File), &changes.created),
+            (
+                EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                &changes.modified,
+            ),
+            (EventKind::Remove(RemoveKind::File), &changes.removed),
+        ] {
+            let paths = absolute(paths);
+            if paths.is_empty() {
+                continue;
+            }
+            let mut event = notify::Event::new(kind);
+            event.paths = paths;
+            let _ = self.watch_tx.send(WatchMsg::Told(event));
+        }
+    }
+}
+
+/// Files a host changed itself, for [`BuiltApp::notify_changed`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FileChanges {
+    pub created: Vec<PathBuf>,
+    pub modified: Vec<PathBuf>,
+    pub removed: Vec<PathBuf>,
 }
 
 /// A dev socket bound before the app that serves it is built, so a host

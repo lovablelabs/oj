@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `crates/oj_mobile`: the dev server as a static library behind a C ABI (`include/oj_mobile.h`), for an app that embeds it and serves a project to its own WebView over the loopback interface. It unpacks a workspace archive, starts and stops the server, reports its status, takes the files the app wrote itself (`oj_mobile_files_changed`, which goes down the watcher's own road), and restarts in process on a config change where `oj dev` execs itself. `tools/mobile/build-ios.sh` assembles an XCFramework; see docs/mobile.md.
+- `BuiltApp::notify_changed`: a host of the dev server tells it of files it created, modified or removed itself.
+
 ## [0.5.20] - 2026-12-18
 
 ### Changed
