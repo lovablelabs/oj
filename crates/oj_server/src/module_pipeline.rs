@@ -312,11 +312,14 @@ pub(crate) async fn ensure_module_as(
         source
     };
 
-    // A `?react` import a plugin's `load` already componentized (vite-plugin-svgr's
-    // default `include` is `**/*.svg?react`) is its code; only markup takes
-    // oj's own svgr.
-    let source = if react_svg && svgr::is_svg_markup(&source) {
-        svgr::svg_to_component(&source)
+    // A `?react` import a plugin already componentized is its code. An
+    // unchanged disk SVG is always data, even when it starts with JavaScript
+    // rather than '<'; the markup predicate alone cannot establish that a
+    // plugin produced a module.
+    let plugin_produced_source = !from_disk || transformed.changed;
+    let source = if react_svg && (!plugin_produced_source || svgr::is_svg_markup(&source)) {
+        svgr::try_svg_to_component(&source)
+            .map_err(|e| format!("SVG compile error for {url}: {e}"))?
     } else {
         source
     };
@@ -325,7 +328,8 @@ pub(crate) async fn ensure_module_as(
     // another plugin's): it is the URL asset it is under Vite. Stored under
     // the compile key like any module, so the next request for the unchanged
     // file is the warm path (one stat), not the hooks again.
-    let svgr_componentized = svgr_candidate && !svgr::is_svg_markup(&source);
+    let svgr_componentized =
+        svgr_candidate && plugin_produced_source && !svgr::is_svg_markup(&source);
     if svgr_candidate && !svgr_componentized {
         let module = Arc::new(url_asset_module_with(
             state,
@@ -866,6 +870,8 @@ pub(crate) struct Transformed {
     pub(crate) code: String,
     pub(crate) watch_files: Vec<String>,
     maps: Vec<String>,
+    // Only an actual plugin rewrite can turn disk SVG data into a module.
+    changed: bool,
 }
 
 impl Transformed {
@@ -875,6 +881,7 @@ impl Transformed {
             code,
             watch_files: Vec::new(),
             maps: Vec::new(),
+            changed: false,
         }
     }
 }
@@ -1007,6 +1014,7 @@ pub(crate) async fn plugin_transform_phase(
     };
     match transformed {
         Ok(t) => Ok(Transformed {
+            changed: t.code != source,
             code: t.code,
             watch_files: t.watch_files,
             maps: t.maps,
