@@ -23,25 +23,33 @@
 pub mod archive;
 pub mod server;
 
+use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::path::Path;
-use std::sync::Mutex;
 
-static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+thread_local! {
+    // errno's shape: the error of the last call made on this thread, so a
+    // host polling the status on one thread never reads another's failure.
+    static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
 
-fn set_error(message: String) {
-    *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
+fn set_error(message: Option<String>) {
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = message);
 }
 
 /// Runs `f`, turning a panic or an error into -1 with the message kept for
-/// `oj_mobile_last_error`.
+/// `oj_mobile_last_error`; a call that succeeds clears the last error.
 fn guarded(f: impl FnOnce() -> anyhow::Result<i32>) -> i32 {
-    // The closures only write to locals of their own entry point; a panic
-    // leaves nothing half-updated that a later call reads.
+    // The supervisor keeps its own state consistent under a panic (a boot
+    // panics on its own thread and fails that start); the closures here
+    // only write locals of their entry point.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(Ok(value)) => value,
+        Ok(Ok(value)) => {
+            set_error(None);
+            value
+        }
         Ok(Err(err)) => {
-            set_error(format!("{err:#}"));
+            set_error(Some(format!("{err:#}")));
             -1
         }
         Err(panic) => {
@@ -50,7 +58,7 @@ fn guarded(f: impl FnOnce() -> anyhow::Result<i32>) -> i32 {
                 .map(|s| s.to_string())
                 .or_else(|| panic.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "panic".to_string());
-            set_error(format!("oj panicked: {message}"));
+            set_error(Some(format!("oj panicked: {message}")));
             -1
         }
     }
@@ -177,17 +185,14 @@ pub unsafe extern "C" fn oj_mobile_unpack(archive: *const c_char, dest: *const c
     })
 }
 
-/// The last error's message, freed with `oj_mobile_free`; null when none.
+/// The last error of a call made on this thread, freed with
+/// `oj_mobile_free`; null when that call succeeded or none was made.
 #[no_mangle]
 pub extern "C" fn oj_mobile_last_error() -> *mut c_char {
-    match LAST_ERROR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
+    LAST_ERROR.with(|slot| match slot.borrow().as_ref() {
         Some(message) => into_c(message.clone()),
         None => std::ptr::null_mut(),
-    }
+    })
 }
 
 /// Frees a string this library returned.

@@ -59,17 +59,22 @@ struct Running {
 struct Inner {
     state: Option<State>,
     running: Option<Running>,
+    /// The root the host named, canonical: what a restart comes back on.
     root: Option<PathBuf>,
     options: StartOptions,
     error: Option<String>,
     /// Counts starts, restarts included: a host polling the status sees a
     /// restart that came and went between two polls.
     generation: u64,
+    /// Moves on every stop the host asks for: a start or a restart that
+    /// began before it gives up instead of bringing a server back.
+    stop_epoch: u64,
     /// The last restart's reason, for the status.
     restart_reason: Option<String>,
-    /// The watcher thread asked for the restart under way and sits parked in
-    /// the hook, so closing the watcher would wait for an ack that never comes.
-    restart_from_hook: bool,
+    /// Changes told while a server was starting or coming back, replayed to
+    /// it once it serves: its boot read the disk as it was, and a write that
+    /// landed between that read and the watcher's start is nobody else's.
+    told_while_starting: Vec<FileChanges>,
 }
 
 static INNER: Mutex<Inner> = Mutex::new(Inner {
@@ -85,8 +90,9 @@ static INNER: Mutex<Inner> = Mutex::new(Inner {
     },
     error: None,
     generation: 0,
+    stop_epoch: 0,
     restart_reason: None,
-    restart_from_hook: false,
+    told_while_starting: Vec::new(),
 });
 
 fn inner() -> std::sync::MutexGuard<'static, Inner> {
@@ -95,8 +101,9 @@ fn inner() -> std::sync::MutexGuard<'static, Inner> {
 
 /// What `oj`'s main does once before anything runs, here on the first start:
 /// the env snapshot every reader uses, the panic hook that reports instead
-/// of aborting, the launch directory a restart resolves paths from, and the
-/// restart hook that keeps a restart in this process.
+/// of aborting, the launch directory a restart resolves paths from, the
+/// restart hook that keeps a restart in this process, and room for the file
+/// descriptors a watcher takes on a platform that gives a process few.
 fn init_process() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
@@ -104,13 +111,49 @@ fn init_process() {
         oj_diag::install_panic_hook();
         oj_server::capture_startup_cwd();
         oj_server::set_restart_hook(restart_hook);
+        raise_fd_limit();
     });
 }
+
+/// kqueue (iOS) holds one descriptor per watched file, and the default soft
+/// limit there is 256: take the hard limit, as `oj dev` does on its platforms.
+#[cfg(unix)]
+fn raise_fd_limit() {
+    let mut limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit/setrlimit with a valid pointer to an owned rlimit.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) == 0
+            && limits.rlim_cur < limits.rlim_max
+        {
+            limits.rlim_cur = limits.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limits);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_fd_limit() {}
 
 /// Starts the server on `root`; the port it listens on.
 pub fn start(root: &Path, options: StartOptions) -> anyhow::Result<u16> {
     init_process();
-    {
+    let root = match root.canonicalize() {
+        Ok(root) => root,
+        Err(err) => {
+            let mut inner = inner();
+            let err =
+                anyhow::Error::from(err).context(format!("app root not found: {}", root.display()));
+            if inner.running.is_none() && inner.state != Some(State::Starting) {
+                inner.state = Some(State::Failed);
+                inner.error = Some(format!("{err:#}"));
+            }
+            return Err(err);
+        }
+    };
+    let epoch = {
         let mut inner = inner();
         if let Some(running) = &inner.running {
             anyhow::bail!(
@@ -123,27 +166,66 @@ pub fn start(root: &Path, options: StartOptions) -> anyhow::Result<u16> {
         }
         inner.state = Some(State::Starting);
         inner.error = None;
-        inner.root = Some(root.to_path_buf());
+        inner.root = Some(root.clone());
         inner.options = options.clone();
-    }
-    match boot(root, &options) {
+        inner.told_while_starting.clear();
+        inner.stop_epoch
+    };
+    // The build runs on a stack as deep as `oj dev`'s: the host's thread may
+    // be a small one. A panic in it fails this start instead of leaving the
+    // state at "starting" for good.
+    let booted = std::thread::Builder::new()
+        .name("oj-mobile-boot".into())
+        .stack_size(oj_compiler::COMPILE_STACK_SIZE)
+        .spawn({
+            let root = root.clone();
+            let options = options.clone();
+            move || boot(&root, &options)
+        })
+        .context("spawn the boot thread")
+        .and_then(|thread| {
+            thread
+                .join()
+                .map_err(|panic| anyhow::anyhow!("the boot panicked: {}", panic_text(&panic)))
+        })
+        .and_then(|result| result);
+    match booted {
         Ok(running) => {
             let port = running.port;
-            let mut inner = inner();
-            inner.running = Some(running);
-            inner.state = Some(State::Running);
-            inner.generation += 1;
-            inner.restart_from_hook = false;
+            let told = {
+                let mut inner = inner();
+                if inner.stop_epoch != epoch {
+                    // The host stopped meanwhile: what came up goes again.
+                    inner.state = Some(State::Stopped);
+                    drop(inner);
+                    shut_down(running);
+                    anyhow::bail!("stopped while starting");
+                }
+                inner.running = Some(running);
+                inner.state = Some(State::Running);
+                inner.generation += 1;
+                std::mem::take(&mut inner.told_while_starting)
+            };
+            for changes in &told {
+                let _ = files_changed(changes);
+            }
             Ok(port)
         }
         Err(err) => {
             let mut inner = inner();
             inner.state = Some(State::Failed);
             inner.error = Some(format!("{err:#}"));
-            inner.restart_from_hook = false;
             Err(err)
         }
     }
+}
+
+fn panic_text(panic: &Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic".to_string())
 }
 
 fn boot(root: &Path, options: &StartOptions) -> anyhow::Result<Running> {
@@ -187,26 +269,33 @@ fn boot(root: &Path, options: &StartOptions) -> anyhow::Result<Running> {
     })
 }
 
-/// Stops the server, if one runs, and returns once it is gone.
+/// Stops the server, if one runs, and returns once it is gone. A start or a
+/// restart under way gives up instead of bringing one back.
 pub fn stop() -> anyhow::Result<()> {
-    let (running, from_hook) = {
+    stop_as(true);
+    Ok(())
+}
+
+/// `host`: the host asked, so nothing comes back; a restart's own stop keeps
+/// the state at restarting and the epoch where it is.
+fn stop_as(host: bool) {
+    let running = {
         let mut inner = inner();
-        let running = inner.running.take();
-        let from_hook = std::mem::take(&mut inner.restart_from_hook);
-        if inner.state != Some(State::Restarting) {
+        if host {
+            inner.stop_epoch += 1;
             inner.state = Some(State::Stopped);
+            inner.told_while_starting.clear();
         }
-        (running, from_hook)
+        inner.running.take()
     };
     if let Some(running) = running {
-        shut_down(running, from_hook);
+        shut_down(running);
     }
-    Ok(())
 }
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-fn shut_down(running: Running, watcher_parked: bool) {
+fn shut_down(running: Running) {
     let Running {
         runtime,
         rolldown,
@@ -214,11 +303,11 @@ fn shut_down(running: Running, watcher_parked: bool) {
         serve,
         ..
     } = running;
-    // The watcher thread that asked for a restart is parked in the hook for
-    // good: it cannot ack a close, so none is asked of it.
-    if !watcher_parked {
-        built.close_watcher();
-    }
+    // The watcher first: its thread owns the notify watchers and a hold on
+    // the server's state. It is never the thread a restart parks (the
+    // restarter runs its check and the hook on a thread of its own), so the
+    // close is acked; were it not, the close gives up after 10 s.
+    built.close_watcher();
     // Vite's server.close() for the plugins, then the host's engine.
     if let Some(host) = &built.plugin_host {
         let closing = Arc::clone(host);
@@ -234,27 +323,38 @@ fn shut_down(running: Running, watcher_parked: bool) {
 }
 
 /// The server asked for a restart: `oj dev` would exec itself here. The
-/// caller is the watcher thread (a config file changed) or a plugin's
-/// `server.restart()`; either way it expects never to return, so the stop
-/// and the start run on a thread of their own and this one parks for good.
-fn restart_hook(_root: &Path, reason: &str) -> ! {
-    {
+/// restarter calls it on a check thread of its own and expects never to
+/// return, so the stop and the start run on another thread and this one
+/// parks for good. A restart for a root that is no longer the one served (a
+/// check that outlived its server) only parks.
+fn restart_hook(root: &Path, reason: &str) -> ! {
+    let (ours, epoch) = {
         let mut inner = inner();
-        inner.state = Some(State::Restarting);
-        inner.restart_reason = Some(reason.to_string());
-        inner.restart_from_hook = true;
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let ours = inner.running.is_some()
+            && inner
+                .root
+                .as_deref()
+                .is_some_and(|served| served == root || served == canonical);
+        if ours {
+            inner.state = Some(State::Restarting);
+            inner.restart_reason = Some(reason.to_string());
+        }
+        (ours, inner.stop_epoch)
+    };
+    if ours {
+        eprintln!("oj: {reason}; restarting the embedded dev server");
+        std::thread::Builder::new()
+            .name("oj-mobile-restart".into())
+            .spawn(move || restart(epoch))
+            .expect("spawn the restart thread");
     }
-    eprintln!("oj: {reason}; restarting the embedded dev server");
-    std::thread::Builder::new()
-        .name("oj-mobile-restart".into())
-        .spawn(restart)
-        .expect("spawn the restart thread");
     loop {
         std::thread::park();
     }
 }
 
-fn restart() {
+fn restart(epoch: u64) {
     let (root, mut options, port) = {
         let inner = inner();
         (
@@ -263,10 +363,19 @@ fn restart() {
             inner.running.as_ref().map_or(0, |r| r.port),
         )
     };
-    let _ = stop();
+    stop_as(false);
     let Some(root) = root else {
         return;
     };
+    {
+        let mut inner = inner();
+        if inner.stop_epoch != epoch || inner.state != Some(State::Restarting) {
+            // The host stopped meanwhile: it stays stopped.
+            return;
+        }
+        // The start below takes it from here; told changes keep queuing.
+        inner.state = Some(State::Stopped);
+    }
     // The port the server had: a page connected to it reconnects there.
     if options.port == 0 {
         options.port = port;
@@ -276,15 +385,15 @@ fn restart() {
     }
 }
 
-/// Tells the running server of files the host changed itself.
+/// Tells the running server of files the host changed itself. A server
+/// starting or coming back takes them once it serves.
 pub fn files_changed(changes: &FileChanges) -> anyhow::Result<()> {
-    let inner = inner();
+    let mut inner = inner();
     match &inner.running {
         Some(running) => running.built.notify_changed(changes),
-        // A server starting or coming back reads the disk as it is, these
-        // changes included: nothing to tell, and the restart is often what a
-        // config file the platform's watcher saw first set off.
-        None if matches!(inner.state, Some(State::Starting | State::Restarting)) => {}
+        None if matches!(inner.state, Some(State::Starting | State::Restarting)) => {
+            inner.told_while_starting.push(changes.clone());
+        }
         None => anyhow::bail!("no server is running"),
     }
     Ok(())

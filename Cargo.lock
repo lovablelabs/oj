@@ -6662,6 +6662,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "flate2",
+ "libc",
  "oj_compiler",
  "oj_diag",
  "oj_env",

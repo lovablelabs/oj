@@ -1060,10 +1060,12 @@ impl BuiltApp {
     /// all (an app embedding the server that writes the files it syncs). Each
     /// path goes down the watcher's own road as a notification of its kind
     /// would: the feed, the batch, HMR, a restart for a config file. A
-    /// relative path is under the root. A host that cannot tell a creation
-    /// from an edit may name a new file as modified; its module still
-    /// compiles on the next request, only a resolution that failed before it
-    /// existed is not retried until the next change.
+    /// relative path is under the root; an absolute one is read as the
+    /// server reads its root, through any symlink on the way, so the path
+    /// the host spells and the path the graph holds agree. A host that
+    /// cannot tell a creation from an edit may name a new file as modified;
+    /// its module still compiles on the next request, only a resolution that
+    /// failed before it existed is not retried until the next change.
     pub fn notify_changed(&self, changes: &FileChanges) {
         use notify::event::{CreateKind, DataChange, EventKind, ModifyKind, RemoveKind};
         let absolute = |paths: &[PathBuf]| -> Vec<PathBuf> {
@@ -1071,7 +1073,7 @@ impl BuiltApp {
                 .iter()
                 .map(|p| {
                     if p.is_absolute() {
-                        p.clone()
+                        canonical_place(p)
                     } else {
                         self.root.join(p)
                     }
@@ -1094,6 +1096,21 @@ impl BuiltApp {
             event.paths = paths;
             let _ = self.watch_tx.send(WatchMsg::Told(event));
         }
+    }
+}
+
+/// `path` as the filesystem spells it: canonical where it exists, and for
+/// a file that is gone its canonical directory with its name, so a removed
+/// file still names the entry the graph held.
+fn canonical_place(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => std::fs::canonicalize(dir)
+            .map(|d| d.join(name))
+            .unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
     }
 }
 

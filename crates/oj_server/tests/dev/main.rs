@@ -126,6 +126,7 @@ mod tailwind_postcss_imports;
 mod tailwind_sheet_cache;
 mod tailwind_sheet_stale;
 mod tailwind_v4_persistent;
+mod told_changes;
 mod tsconfig_module;
 mod unresolved_bare;
 mod update_progress_state;
