@@ -228,6 +228,15 @@ fn locate_rejects_traversal_in_every_spelling_after_decoding() {
             "{encoded}"
         );
     }
+    // An absolute path used to replace both root and publicDir, including
+    // extensionless requests that locate resolves to a compilable file.
+    std::fs::write(base.join("secret.tsx"), "s3cret").unwrap();
+    for name in ["secret.txt", "secret"] {
+        let absolute = base.join(name).to_string_lossy().into_owned();
+        assert_eq!(locate(&root, Some(&public), &absolute), None);
+        let encoded = absolute.replace('/', "%2f").replace('\\', "%5c");
+        assert_eq!(locate(&root, Some(&public), &urldecode(&encoded)), None);
+    }
     // A name that merely contains dots is not traversal.
     std::fs::write(root.join("src").join("..dotted.tsx"), "x").unwrap();
     assert!(locate(&root, Some(&public), "src/..dotted.tsx").is_some());

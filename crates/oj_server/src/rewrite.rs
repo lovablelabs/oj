@@ -514,7 +514,7 @@ pub(crate) fn normalize(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn locate(root: &Path, public_dir: Option<&Path>, rel: &str) -> Option<PathBuf> {
-    if rel.split('/').any(|seg| seg == "..") {
+    if !is_safe_relative_path(rel) {
         return None;
     }
     let base = root.join(rel);

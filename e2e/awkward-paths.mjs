@@ -9,6 +9,7 @@
 
 import { spawn, execSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
@@ -26,6 +27,10 @@ const app = fs.mkdtempSync(path.join(os.tmpdir(), "oj-awkward-"));
 const outside = fs.mkdtempSync(path.join(os.tmpdir(), "oj-outside-"));
 const secret = "SECRET-OUTSIDE-THE-APP";
 fs.writeFileSync(path.join(outside, "secret.txt"), secret);
+fs.writeFileSync(path.join(outside, "noext"), secret);
+fs.writeFileSync(path.join(outside, "sibling.html"), secret);
+fs.mkdirSync(path.join(outside, "page"));
+fs.writeFileSync(path.join(outside, "page", "index.html"), secret);
 
 fs.mkdirSync(path.join(app, "src"), { recursive: true });
 fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({ name: "awkward-app", version: "1.0.0" }));
@@ -46,6 +51,22 @@ async function get(port, urlPath) {
   return { status: res.status, body: await res.text() };
 }
 
+// Unlike fetch's URL parser, send the request target without normalizing
+// dot segments or separators before the server can validate them.
+function rawGet(port, urlPath) {
+  return new Promise((resolve, reject) => {
+    const req = http.get({ hostname: "127.0.0.1", port, path: urlPath }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => { body += chunk; });
+      res.on("end", () => resolve({ status: res.statusCode, body }));
+      res.on("error", reject);
+    });
+    req.setTimeout(5000, () => req.destroy(new Error("request timed out")));
+    req.on("error", reject);
+  });
+}
+
 async function reachable(port) {
   return waitUp(`http://127.0.0.1:${port}/`, { init: () => ({ signal: AbortSignal.timeout(1500) }) }).then(
     () => true,
@@ -63,6 +84,7 @@ const traversals = [
   `/@fs${path.join(outside, "secret.txt")}`,
   `/@fs${path.join(outside, "secret.txt").replace(/\//g, "%2f")}`,
   `/..${outside}/secret.txt`,
+  `/${encodeURIComponent(path.join(outside, "secret.txt"))}`,
 ];
 
 let failed = false;
@@ -98,8 +120,24 @@ try {
 
   {
     execSync(`${oj} build ${app}`, { stdio: "ignore" });
-    fs.writeFileSync(path.join(app, "dist", "Cool Asset.txt"), "spaced-asset-served\n");
-    const srv = spawn(oj, ["preview", app, "--port", "5487"], { stdio: "ignore" });
+    const dist = path.join(app, "dist");
+    for (const [name, body] of [
+      ["Cool Asset.txt", "spaced-asset-served"],
+      ["café.txt", "unicode-asset-served"],
+      ["100%.txt", "percent-asset-served"],
+      ["%2F.txt", "encoded-percent-asset-served"],
+      ["about.html", "about-page"],
+    ]) fs.writeFileSync(path.join(dist, name), body);
+    fs.mkdirSync(path.join(dist, "nested"));
+    fs.writeFileSync(path.join(dist, "nested", "index.html"), "nested-page");
+    if (process.platform !== "win32") {
+      fs.symlinkSync(path.join(outside, "secret.txt"), path.join(dist, "leak.txt"));
+      fs.symlinkSync(path.join(outside, "noext"), path.join(dist, "leak-noext"));
+      fs.symlinkSync(path.join(outside, "page"), path.join(dist, "leak-page"));
+      fs.symlinkSync(path.join(outside, "sibling.html"), path.join(dist, "leak-sibling.html"));
+      fs.symlinkSync(path.join(dist, "Cool Asset.txt"), path.join(dist, "safe-link.txt"));
+    }
+    const srv = spawn(oj, ["preview", app, "--port", "5487", "--base", "/app/"], { stdio: "ignore" });
     try {
       assert.ok(await reachable(5487), "preview server reachable");
 
@@ -111,6 +149,50 @@ try {
         const res = await get(5487, target);
         assert.ok(!res.body.includes(secret), `preview leaked a file outside the app: ${target}`);
         assert.ok(!res.body.includes("root:"), `preview leaked /etc/passwd: ${target}`);
+      }
+      for (const [name, expected] of [
+        ["caf%C3%A9.txt", "unicode-asset-served"],
+        ["100%25.txt", "percent-asset-served"],
+        ["%252F.txt", "encoded-percent-asset-served"],
+        ["nested", "nested-page"],
+        ["nested/", "nested-page"],
+        ["about", "about-page"],
+        ...(process.platform === "win32" ? [] : [["safe-link.txt", "spaced-asset-served"]]),
+      ]) {
+        const res = await rawGet(5487, `/app/${name}`);
+        assert.equal(res.status, 200, name);
+        assert.equal(res.body, expected, name);
+      }
+      const escapes = [
+        ...["secret.txt", "noext", "page", "sibling"].map((name) => encodeURIComponent(path.join(outside, name))),
+        "%2Fetc/passwd",
+        "%2F%2Fserver/share/file.txt",
+        "C%3A/Windows/win.ini",
+        "C%3AWindows/win.ini",
+        "./C%3A/Windows/win.ini",
+        "%5CWindows%5Cwin.ini",
+        "%5C%5Cserver%5Cshare%5Cfile.txt",
+        "%5C%5C%3F%5CC%3A%5CWindows%5Cwin.ini",
+        "../secret.txt",
+        "a%2F..%2F..%2Fsecret.txt",
+        "a%5C..%5C..%5Csecret.txt",
+        ...(process.platform === "win32" ? [] : ["leak.txt", "leak-noext", "leak-page", "leak-page/", "leak-sibling"]),
+      ];
+      for (const prefix of ["/", "/app/"]) {
+        for (const target of escapes) {
+          const res = await rawGet(5487, `${prefix}${target}`);
+          assert.equal(res.status, 403, `preview must reject ${prefix}${target}`);
+          assert.ok(!res.body.includes(secret), `preview leaked ${prefix}${target}`);
+        }
+      }
+      if (process.platform !== "win32") {
+        fs.unlinkSync(path.join(dist, "index.html"));
+        fs.symlinkSync(path.join(outside, "sibling.html"), path.join(dist, "index.html"));
+        for (const target of ["/app/", "/app/index.html", "/app/missing/route"]) {
+          const res = await rawGet(5487, target);
+          assert.equal(res.status, 403, `preview root fallback must reject ${target}`);
+          assert.ok(!res.body.includes(secret), `preview leaked ${target}`);
+        }
       }
       console.log("[preview] awkward filenames served, traversal contained OK");
     } finally {

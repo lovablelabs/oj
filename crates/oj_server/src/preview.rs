@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(test)]
+#[path = "preview_tests.rs"]
+mod tests;
+
 /// What `oj preview` serves with: Vite's resolved preview options (each one
 /// `preview.x ?? server.x`, the port aside) plus the build's base and assetsDir.
 #[derive(Debug, Default, Clone)]
@@ -135,7 +139,7 @@ pub(crate) fn preview_rel(path: &str, base: &str) -> Option<String> {
         .strip_prefix(base.trim_end_matches('/'))
         .unwrap_or(path);
     let rel = urldecode(trimmed.trim_start_matches('/'));
-    if rel.split('/').any(|seg| seg == "..") {
+    if !is_safe_relative_path(&rel) {
         return None;
     }
     Some(if rel.is_empty() {
@@ -192,6 +196,17 @@ pub(crate) async fn preview_serve(State(state): State<Arc<PreviewState>>, uri: U
         }
     } else {
         return (StatusCode::NOT_FOUND, format!("oj: not found: {rel}")).into_response();
+    };
+
+    // All selections (including HTML fallbacks) pass the same boundary.
+    // Resolve symlinks, compare path components against the canonical build
+    // dir, and read that resolved path rather than the unchecked candidate.
+    let target = match target.canonicalize() {
+        Ok(target) if target.starts_with(dir) => target,
+        Ok(_) => {
+            return (StatusCode::FORBIDDEN, "oj: path traversal denied").into_response();
+        }
+        Err(_) => return (StatusCode::NOT_FOUND, "oj: not found").into_response(),
     };
 
     // Hashed build assets cache forever; unhashed HTML must revalidate.
