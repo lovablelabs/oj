@@ -107,6 +107,14 @@ pub(crate) fn fs_gate(state: &ServerState, candidate: &Path) -> Option<PathBuf> 
     Some(candidate.to_path_buf())
 }
 
+/// Load source for a request-driven diagnostic only when it is already
+/// readable under the server's filesystem policy. Naming an importer must not
+/// grant access to its file or package.
+pub(crate) fn read_diagnostic_source(state: &ServerState, candidate: &Path) -> Option<String> {
+    let file = fs_gate(state, candidate)?;
+    std::fs::read_to_string(file).ok()
+}
+
 /// Allow roots are inserted raw AND canonicalized (Vite resolves `fs.allow` up
 /// front), so `fs_gate` never canonicalizes roots per request. A root whose
 /// symlink is retargeted mid-session keeps its old canonical entry until restart.

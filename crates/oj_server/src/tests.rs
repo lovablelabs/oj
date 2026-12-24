@@ -1426,6 +1426,13 @@ fn unresolved_import_error_points_at_the_specifier() {
     assert!(!is_unresolved_import_error(
         "compile error:\nparse error in x.tsx"
     ));
+    // Unavailable or forbidden source keeps the diagnostic, not a code frame.
+    let err = unresolved_import_error(root, file, "", "./gone");
+    assert!(is_unresolved_import_error(&err));
+    assert!(!err.contains(" | "), "{err}");
+    let frame: serde_json::Value = serde_json::from_str(&error_frame(&err)).unwrap();
+    assert_eq!(frame["err"]["loc"]["line"], 1);
+    assert!(!frame["err"]["message"].as_str().unwrap().contains(" | "));
 }
 
 #[test]
