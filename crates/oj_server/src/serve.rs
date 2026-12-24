@@ -29,6 +29,12 @@ pub(crate) async fn serve_path(
     {
         return resp;
     }
+    // Internal routes and explicit /@fs URLs have their own policies. An
+    // ordinary URL must remain relative after decoding, before any join or
+    // fallback (including a plugin middleware rewrite).
+    if crate::fs_url_path(path).is_none() && !is_relative_url_path(rel) {
+        return (StatusCode::FORBIDDEN, "oj: path traversal denied").into_response();
+    }
     // A pre-bundle requested by its own path (`/@fs/…` or under the root) is
     // the bundle's URL, which waits for the bundle like any dep request.
     let named = match rel.strip_prefix("@fs") {
@@ -250,6 +256,31 @@ fn original_url(uri: &Uri) -> String {
         .unwrap_or_else(|| uri.path().to_string())
 }
 
+/// Ordinary file lookup, shared by direct requests, middleware rewrites and
+/// HTML fallback. Never let a found file reach dispatch without the canonical
+/// filesystem policy (including targets reached through symlinks).
+pub(crate) fn locate_served_file(
+    state: &ServerState,
+    rel: &str,
+) -> Result<Option<PathBuf>, Box<Response>> {
+    if !is_relative_url_path(rel) {
+        return Err(Box::new(
+            (StatusCode::FORBIDDEN, "oj: path traversal denied").into_response(),
+        ));
+    }
+    let Some(file) = locate(&state.root, state.public_dir.as_deref(), rel) else {
+        return Ok(None);
+    };
+    if path_is_denied(&file, &state.root, &state.fs_deny) {
+        return Err(Box::new(
+            (StatusCode::FORBIDDEN, "oj: path denied by server.fs.deny").into_response(),
+        ));
+    }
+    rooted_file_gate(state, &file).map(Some).ok_or_else(|| {
+        Box::new((StatusCode::FORBIDDEN, "oj: path not allow-listed").into_response())
+    })
+}
+
 /// The file a request names: a gated `/@fs` path, or `rel` under the root or
 /// publicDir. A miss is answered here (plugin middleware, plugin load, html
 /// fallback, 404).
@@ -259,7 +290,12 @@ async fn request_file(
     uri: &Uri,
     rel: &str,
 ) -> Result<PathBuf, Box<Response>> {
-    if let Some(abs) = crate::fs_url_path(uri.path()) {
+    let path = state
+        .base
+        .as_deref()
+        .and_then(|b| strip_base(uri.path(), b))
+        .unwrap_or_else(|| uri.path());
+    if let Some(abs) = crate::fs_url_path(path) {
         let abs = PathBuf::from(urldecode(abs).into_owned());
         // Only an existing file is refused or served; a miss goes on to the
         // app, as sirv hands it on in Vite's serveRawFsMiddleware.
@@ -276,7 +312,7 @@ async fn request_file(
         ensure_watched_file(state, &real);
         return Ok(real);
     }
-    match locate(&state.root, state.public_dir.as_deref(), rel) {
+    match locate_served_file(state, rel)? {
         Some(file) => Ok(file),
         None => Err(Box::new(serve_missing(state, headers, uri, rel).await)),
     }
@@ -320,11 +356,10 @@ async fn serve_rewritten(state: &Arc<ServerState>, headers: &HeaderMap, uri: &Ur
     } else {
         &decoded
     };
-    if let Some(file) = locate(&state.root, state.public_dir.as_deref(), rel) {
-        if path_is_denied(&file, &state.root, &state.fs_deny) {
-            return (StatusCode::FORBIDDEN, "oj: path denied by server.fs.deny").into_response();
-        }
-        return serve_file(state, headers, uri, &file, rel).await;
+    match locate_served_file(state, rel) {
+        Ok(Some(file)) => return serve_file(state, headers, uri, &file, rel).await,
+        Err(resp) => return *resp,
+        Ok(None) => {}
     }
     serve_fallback(state, headers, uri, rel).await
 }
@@ -353,9 +388,14 @@ async fn serve_fallback(
     // Vite's indexHtml middleware serves no page to a module request.
     let page = !fetches_script(headers);
     if page && state.app_type != "custom" && accepts_html_fallback(headers) {
-        if let Some(page) = html_fallback_candidate(rel)
-            .and_then(|c| locate(&state.root, state.public_dir.as_deref(), &c))
-        {
+        let candidate = match html_fallback_candidate(rel) {
+            Some(candidate) => match locate_served_file(state, &candidate) {
+                Ok(file) => file,
+                Err(resp) => return *resp,
+            },
+            None => None,
+        };
+        if let Some(page) = candidate {
             return match tokio::fs::read(&page).await {
                 Ok(bytes) => {
                     serve_html(state, bytes, &format!("/{rel}"), &original_url(uri), &page).await

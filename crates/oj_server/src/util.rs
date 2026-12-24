@@ -93,18 +93,68 @@ pub(crate) fn now_millis() -> u128 {
 // symlinks); uncanonicalizable paths are refused. Returns the ORIGINAL candidate so a
 // `preserveSymlinks` caller keeps the module identity it asked for.
 pub(crate) fn fs_gate(state: &ServerState, candidate: &Path) -> Option<PathBuf> {
+    file_gate(state, candidate, false)
+}
+
+/// Ordinary URLs may name the project or publicDir, including a configured
+/// publicDir outside the project. Symlink targets must still be in one of
+/// those roots or allowed by the explicit filesystem policy.
+pub(crate) fn rooted_file_gate(state: &ServerState, candidate: &Path) -> Option<PathBuf> {
+    file_gate(state, candidate, true)
+}
+
+fn file_gate(state: &ServerState, candidate: &Path, rooted: bool) -> Option<PathBuf> {
     let real = std::fs::canonicalize(candidate).ok()?;
     // Vite's isFileLoadingAllowed: `server.fs.strict: false` skips the allow
     // list entirely (the deny list below still applies). Roots are stored raw
     // AND canonical (insert_allow_root), so this is hash lookups per ancestor.
-    let allowed = !state.fs_strict || {
-        let allow = state.fs_allow.lock().unwrap();
-        real.ancestors().any(|a| allow.contains(a))
-    };
-    if !allowed || path_is_denied(&real, &state.root, &state.fs_deny) {
+    let allowed = !state.fs_strict
+        || (rooted
+            && (canonical_path_in_root(&real, &state.root)
+                || state
+                    .public_dir
+                    .as_deref()
+                    .is_some_and(|root| canonical_path_in_root(&real, root))))
+        || {
+            let allow = state.fs_allow.lock().unwrap();
+            real.ancestors().any(|a| allow.contains(a))
+        };
+    if !allowed
+        || path_is_denied(&real, &state.root, &state.fs_deny)
+        || path_is_denied(candidate, &state.root, &state.fs_deny)
+    {
         return None;
     }
     Some(candidate.to_path_buf())
+}
+
+/// Validate a decoded URL path before joining it to a filesystem root. Check
+/// Windows spellings on every platform, not just on a Windows build.
+pub(crate) fn is_relative_url_path(rel: &str) -> bool {
+    let bytes = rel.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    !drive
+        && !rel.contains(['\\', '\0'])
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+/// `real` has already been canonicalized; canonicalize the root as well so
+/// configured symlink roots work without allowing symlink escapes.
+pub(crate) fn canonical_path_in_root(real: &Path, root: &Path) -> bool {
+    root.canonicalize().is_ok_and(|root| real.starts_with(root))
+}
+
+/// An existing regular file named relative to a single confined root. Keep
+/// the original spelling for callers that use it as the file's URL identity.
+pub(crate) fn file_in_root(root: &Path, rel: &str) -> Option<PathBuf> {
+    if !is_relative_url_path(rel) {
+        return None;
+    }
+    let file = root.join(rel);
+    let real = file.canonicalize().ok()?;
+    (real.is_file() && canonical_path_in_root(&real, root)).then_some(file)
 }
 
 /// Allow roots are inserted raw AND canonicalized (Vite resolves `fs.allow` up
