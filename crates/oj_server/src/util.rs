@@ -143,6 +143,23 @@ pub(crate) fn canonicalize_memo(state: &ServerState, p: &str) -> PathBuf {
     }
 }
 
+/// Whether a decoded URL path can be joined to a filesystem root. Reject
+/// Windows separators and drive prefixes on every platform, not just Windows.
+/// Deliberately absolute paths such as `/@fs` use their own access policy.
+pub(crate) fn is_safe_relative_path(rel: &str) -> bool {
+    let first = rel
+        .split('/')
+        .find(|part| !part.is_empty() && *part != ".")
+        .unwrap_or("")
+        .as_bytes();
+    let drive = first.len() >= 2 && first[0].is_ascii_alphabetic() && first[1] == b':';
+    !drive
+        && !rel.contains('\\')
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
 /// `input` with its `%XX` escapes decoded: the input itself when it has
 /// none (most request paths), else one new string.
 pub(crate) fn urldecode(input: &str) -> std::borrow::Cow<'_, str> {
