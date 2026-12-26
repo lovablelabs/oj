@@ -49,6 +49,8 @@ fn bad_gateway(msg: String) -> Response {
 pub struct ProxyRoute {
     pub context: String,
     pub entry: oj_config::ProxyEntry,
+    /// Parsed independently of request data; an invalid target fails closed.
+    target: Option<reqwest::Url>,
     /// `Some` for a `^` context the engine compiled; `None` for a prefix, and
     /// for a `^` context it could not compile, which never matches here.
     pub(crate) context_regex: Option<regex::Regex>,
@@ -62,6 +64,9 @@ pub struct ProxyRoute {
 
 impl ProxyRoute {
     pub fn new(context: String, entry: oj_config::ProxyEntry) -> Self {
+        let target = reqwest::Url::parse(entry.target()).ok().filter(|url| {
+            matches!(url.scheme(), "http" | "https" | "ws" | "wss") && url.host_str().is_some()
+        });
         let context_regex = proxy_context_regex(&context);
         let rewrite = entry.rewrite().and_then(|(from, to)| {
             regex::Regex::new(from)
@@ -86,6 +91,7 @@ impl ProxyRoute {
         Self {
             context,
             entry,
+            target,
             context_regex,
             rewrite,
             headers,
@@ -98,7 +104,15 @@ impl ProxyRoute {
 /// `to` its JS replacement (`$1`, `$&`), as the plugin host applies it,
 /// Vite's rewrite seeing `req.url`; a `from` oj's engine cannot compile is
 /// taken literally (the host is kept for such an entry).
-pub(crate) fn proxy_target(route: &ProxyRoute, path: &str, query: Option<&str>) -> String {
+pub(crate) fn proxy_target(
+    route: &ProxyRoute,
+    path: &str,
+    query: Option<&str>,
+) -> Result<String, String> {
+    let mut target = route
+        .target
+        .clone()
+        .ok_or_else(|| format!("oj proxy: invalid target for {}", route.context))?;
     let mut url = match query {
         Some(q) => format!("{path}?{q}"),
         None => path.to_string(),
@@ -109,7 +123,19 @@ pub(crate) fn proxy_target(route: &ProxyRoute, path: &str, query: Option<&str>) 
             None => url.replacen(from, to, 1),
         };
     }
-    format!("{}{}", route.entry.target().trim_end_matches('/'), url)
+    // A rewrite is path/query data, never a URL reference: neither `@host`
+    // nor `//host` (nor backslashes) may change the configured authority.
+    // Keep the target's base path, rather than resolving with Url::join,
+    // which would replace it for an absolute path.
+    let (path, query) = match url.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (url.as_str(), None),
+    };
+    let path = format!("{}{path}", target.path().trim_end_matches('/'));
+    target.set_path(&path);
+    target.set_query(query);
+    target.set_fragment(None);
+    Ok(target.to_string())
 }
 
 /// A JS `String.replace` replacement as the regex crate reads it: `$&` is
@@ -179,7 +205,10 @@ pub(crate) async fn proxy_middleware(
     // `ws: true` upgrades are tunneled by the Rust proxy; the Node proxy never
     // handles upgrades (a worker's outbound fetch is never one).
     if route.entry.ws() && is_websocket_upgrade(req.headers()) {
-        let target = proxy_target(route, &path, req.uri().query());
+        let target = match proxy_target(route, &path, req.uri().query()) {
+            Ok(target) => target,
+            Err(msg) => return bad_gateway(msg),
+        };
         return proxy_websocket(state, req, Some(route), &target).await;
     }
 
@@ -200,7 +229,10 @@ pub(crate) async fn proxy_middleware(
 
     // Fallback (no plugin host, or the boot window before the middleware port
     // is known): the Rust proxy forwards directly with the {from,to} rewrite.
-    let target = proxy_target(route, &path, req.uri().query());
+    let target = match proxy_target(route, &path, req.uri().query()) {
+        Ok(target) => target,
+        Err(msg) => return bad_gateway(msg),
+    };
     forward_direct(&state, req, route, &target).await
 }
 
