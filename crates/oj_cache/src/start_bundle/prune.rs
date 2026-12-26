@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{
-    entry_size, read_current, read_manifest, StartBundleStore, BLOBS_DIR, KEEP_GENERATIONS,
-    LEGACY_POINTER_FILE, TOUCH_FILE,
+    entry_size, generation_dir, is_content_key, read_current, read_manifest, StartBundleStore,
+    BLOBS_DIR, KEEP_GENERATIONS, LEGACY_POINTER_FILE, TOUCH_FILE,
 };
 
 /// A `.tmp-` entry younger than this is presumed live (a persist mid-copy,
@@ -110,8 +110,10 @@ impl StartBundleStore {
             .map(|(h, _)| h)
             .collect();
         // `current` may have moved since the scan (a concurrent persist).
-        if let Some(now_current) = read_current(&self.dir) {
-            live.extend(manifest_hashes(&self.dir.join(now_current)));
+        if let Some(current) =
+            read_current(&self.dir).and_then(|key| generation_dir(&self.dir, &key))
+        {
+            live.extend(manifest_hashes(&current));
         }
         for hash in blob_sizes.keys() {
             if !live.contains(hash) {
@@ -135,13 +137,16 @@ fn scan_generations(entries: fs::ReadDir, keep: &str) -> Vec<Generation> {
     for e in entries.flatten() {
         let path = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
-        if name == BLOBS_DIR || !path.is_dir() {
+        if !e.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         if name.starts_with(".tmp-") {
             if tmp_is_stale(&path) {
                 let _ = fs::remove_dir_all(&path);
             }
+            continue;
+        }
+        if !is_content_key(&name) {
             continue;
         }
         let refs = manifest_hashes(&path);
@@ -252,7 +257,10 @@ fn rename_aside_overflow(dir: &Path, keep: &str, max_generations: usize) -> Vec<
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let path = e.path();
-        if name == BLOBS_DIR || name == keep || name.starts_with(".tmp-") || !path.is_dir() {
+        if !is_content_key(&name)
+            || name == keep
+            || !e.file_type().is_ok_and(|kind| kind.is_dir())
+        {
             continue;
         }
         gens.push((generation_stamp(&path), path));
@@ -287,7 +295,7 @@ fn live_blob_hashes(dir: &Path) -> HashSet<String> {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let path = e.path();
-            if name == BLOBS_DIR || name.starts_with(".tmp-") || !path.is_dir() {
+            if !is_content_key(&name) || !e.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
             live.extend(manifest_hashes(&path));
