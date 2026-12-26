@@ -827,6 +827,231 @@ fn missing_memo_falls_back_to_full_hash_and_heals() {
 }
 
 #[test]
+fn untrusted_current_cannot_select_cleanup_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = StartBundleStore::new(tmp.path(), "pointer-test", VerifyMode::Standard);
+    store.dir = tmp.path().join("cache/start-bundle");
+    let outside = tmp.path().join("outside");
+    let start = tmp.path().join("start");
+    fs::create_dir_all(&store.dir).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&start).unwrap();
+    fs::write(outside.join("sentinel"), b"keep").unwrap();
+    fs::write(store.dir.join("sentinel"), b"keep").unwrap();
+    let pointers = [
+        outside.to_str().unwrap().to_string(),
+        "../../outside".into(),
+        "../..".into(),
+        "..".into(),
+        ".".into(),
+        "".into(),
+        " \n\t".into(),
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        "g".repeat(64),
+        format!("{}/../..", "a".repeat(64)),
+    ];
+    for closure in [None, Some("not json"), Some("[]")] {
+        match closure {
+            Some(text) => fs::write(outside.join(CLOSURE_FILE), text).unwrap(),
+            None => {
+                let _ = fs::remove_file(outside.join(CLOSURE_FILE));
+            }
+        }
+        for pointer in &pointers {
+            fs::write(store.dir.join(CURRENT_FILE), pointer).unwrap();
+            assert_eq!(
+                store.restore(&start, |_| panic!("invalid pointer reached glob lookup")),
+                Err(Miss::NoPreviousBuild),
+                "{pointer:?}"
+            );
+            assert_eq!(read_current(&store.dir), None, "{pointer:?}");
+            assert_eq!(fs::read(outside.join("sentinel")).unwrap(), b"keep");
+            assert_eq!(fs::read(store.dir.join("sentinel")).unwrap(), b"keep");
+        }
+    }
+}
+
+#[test]
+fn valid_current_only_removes_its_corrupt_generation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = StartBundleStore::new(tmp.path(), "pointer-valid", VerifyMode::Standard);
+    store.dir = tmp.path().join("store");
+    let key = "0123456789abcdef".repeat(4);
+    let entry = store.dir.join(&key);
+    fs::create_dir_all(&store.dir).unwrap();
+    fs::write(store.dir.join("sentinel"), b"keep").unwrap();
+    for closure in [None, Some("not json"), Some("[]")] {
+        fs::create_dir_all(&entry).unwrap();
+        if let Some(text) = closure {
+            fs::write(entry.join(CLOSURE_FILE), text).unwrap();
+        }
+        fs::write(store.dir.join(CURRENT_FILE), format!(" {key}\n")).unwrap();
+        assert_eq!(read_current(&store.dir).as_deref(), Some(key.as_str()));
+        assert_eq!(
+            store.restore(tmp.path(), no_globs),
+            Err(Miss::ClosureUnreadable)
+        );
+        assert!(!entry.exists());
+        assert_eq!(fs::read(store.dir.join("sentinel")).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn persist_and_prune_ignore_untrusted_generation_paths() {
+    let fx = Fixture::new("pointer-persist-prune");
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = fx.store();
+    store.dir = tmp.path().join("cache/start-bundle");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&store.dir).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join(MEMO_FILE), b"not json").unwrap();
+    fs::write(store.dir.join(CURRENT_FILE), "../../outside").unwrap();
+    let unknown = store.dir.join("not-a-generation");
+    fs::create_dir(&unknown).unwrap();
+    fs::write(unknown.join("sentinel"), b"keep").unwrap();
+    let (key, _) = store.persist(&fx.start).unwrap();
+    store.join_eviction();
+    assert_eq!(fs::read(outside.join(MEMO_FILE)).unwrap(), b"not json");
+    assert_eq!(read_current(&store.dir).as_deref(), Some(key.as_str()));
+    assert_eq!(store.restore(&fx.start, no_globs).unwrap().0.key, key);
+    store.prune(0);
+    store.enforce_window(1);
+    store.join_eviction();
+    assert_eq!(fs::read(unknown.join("sentinel")).unwrap(), b"keep");
+    assert!(store.restore(&fx.start, no_globs).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn generation_symlinks_are_not_followed() {
+    use std::os::unix::fs::symlink;
+    let fx = Fixture::new("pointer-symlink");
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = fx.store();
+    store.dir = tmp.path().join("store");
+    let (key, _) = store.persist(&fx.start).unwrap();
+    store.join_eviction();
+    let outside = tmp.path().join("outside");
+    fs::rename(store.dir.join(&key), &outside).unwrap();
+    fs::write(outside.join(MEMO_FILE), b"not json").unwrap();
+    symlink(&outside, store.dir.join(&key)).unwrap();
+    assert_eq!(store.restore(&fx.start, no_globs), Err(Miss::NoPreviousBuild));
+    assert!(store.persist(&fx.start).is_none());
+    store.prune(0);
+    store.enforce_window(0);
+    store.join_eviction();
+    assert_eq!(fs::read(outside.join(MEMO_FILE)).unwrap(), b"not json");
+    assert!(fs::symlink_metadata(store.dir.join(&key)).unwrap().is_symlink());
+}
+
+#[test]
+fn manifest_hashes_cannot_select_blob_cleanup_targets() {
+    let fx = Fixture::new("manifest-paths");
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = fx.store();
+    store.dir = tmp.path().join("store");
+    let outside = tmp.path().join("outside-sentinel");
+    fs::write(&outside, b"keep").unwrap();
+    let poison = |key: &str, hash: &str| {
+        let path = store.dir.join(key).join(MANIFEST_FILE);
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        manifest["files"]["client-entry.js"]["hash"] = serde_json::json!(hash);
+        manifest["files"]["client-entry.js"]["size"] = serde_json::json!(0);
+        fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    };
+    for hash in [outside.to_str().unwrap(), "../../outside-sentinel"] {
+        let (key, _) = store.persist(&fx.start).unwrap();
+        store.join_eviction();
+        poison(&key, hash);
+        assert_eq!(store.restore(&fx.start, no_globs), Err(Miss::EntryCorrupt(key)));
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    }
+    let (old, _) = store.persist(&fx.start).unwrap();
+    store.join_eviction();
+    fx.write_module("a.tsx", "export const a = 23;");
+    fx.write_build("bundle-v2");
+    store.persist(&fx.start).unwrap();
+    store.join_eviction();
+    poison(&old, outside.to_str().unwrap());
+    store.enforce_window(1);
+    store.join_eviction();
+    assert!(!store.dir.join(old).exists());
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    assert!(store.restore(&fx.start, no_globs).is_ok());
+}
+
+#[test]
+fn closure_reads_and_hashing_are_bounded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("input");
+    let bytes = vec![42; 150_000];
+    fs::write(&input, &bytes).unwrap();
+    assert_eq!(hash_file(&input), Some(blake3::hash(&bytes)));
+    assert!(read_regular_file(&input, 32).is_none());
+    assert_eq!(read_regular_file(&input, bytes.len() as u64).unwrap(), bytes);
+    let oversized = tmp.path().join("oversized");
+    fs::File::create(&oversized)
+        .unwrap()
+        .set_len(MAX_HASH_FILE_BYTES + 1)
+        .unwrap();
+    assert!(hash_file(&oversized).is_none());
+    assert_eq!(verified_digests(&[oversized], None).hashes, vec![None]);
+    assert!(hash_file(tmp.path()).is_none());
+    let closure = tmp.path().join(CLOSURE_FILE);
+    fs::File::create(&closure)
+        .unwrap()
+        .set_len(MAX_CLOSURE_BYTES + 1)
+        .unwrap();
+    assert!(read_closure(&closure).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn special_closure_inputs_cannot_be_hashed_or_memoized() {
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("socket");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let device_link = tmp.path().join("device-link");
+    symlink("/dev/null", &device_link).unwrap();
+    let paths = vec![PathBuf::from("/dev/null"), device_link, socket];
+    let mut entries = serde_json::Map::new();
+    for path in &paths {
+        let meta = fs::metadata(path).unwrap();
+        entries.insert(
+            path.to_str().unwrap().to_string(),
+            serde_json::json!({
+                "size": meta.len(),
+                "mtime_ns": mtime_ns(&meta).unwrap(),
+                "digest": blake3::hash(b"").to_hex().to_string(),
+            }),
+        );
+        assert!(hash_file(path).is_none());
+    }
+    fs::write(
+        tmp.path().join(MEMO_FILE),
+        serde_json::to_vec(&serde_json::json!({
+            "written_at_ns": now_ns(),
+            "files": entries,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let memo = read_memo(tmp.path()).unwrap();
+    assert!(verified_digests(&paths, Some(&memo)).hashes.iter().all(Option::is_none));
+    let source = tmp.path().join("source");
+    let source_link = tmp.path().join("source-link");
+    fs::write(&source, b"source").unwrap();
+    symlink(&source, &source_link).unwrap();
+    assert_eq!(hash_file(&source_link), Some(blake3::hash(b"source")));
+}
+
+#[test]
 fn corrupt_memo_is_dropped_and_falls_back() {
     let fx = Fixture::new("memo-corrupt");
     fx.settle_modules();
