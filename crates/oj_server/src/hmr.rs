@@ -436,14 +436,8 @@ pub(crate) fn handle_client_message(state: &Arc<ServerState>, text: &str, viewer
         ingest_hmr_result(&msg["data"]);
         forward_custom_to_host(state, &msg);
     } else if msg["type"] == "custom" && msg["event"].is_string() {
-        let _ = state.reload_tx.send(
-            serde_json::json!({
-                "type": "custom",
-                "event": msg["event"],
-                "data": msg["data"],
-            })
-            .to_string(),
-        );
+        // Client events belong to server-side listeners, not other clients.
+        // Only an explicit plugin ws.send may put them on the HMR broadcast.
         forward_custom_to_host(state, &msg);
     }
 }

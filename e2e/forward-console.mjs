@@ -5,7 +5,7 @@
 // websocket (no browser): a `vite:forward-console` error becomes a
 // client-sourced runtime_error diagnostic, a forwarded console.error becomes
 // a console_error, an `oj:hmr-result` failure becomes hmr_apply_failed, and
-// neither is re-broadcast to other clients (a plain custom event is). With
+// neither is re-broadcast to other clients (nor is a plain custom event). With
 // OJ_FORWARD_CONSOLE=1 the served client carries enabled options.
 
 import { spawn, execSync } from "node:child_process";
@@ -116,7 +116,7 @@ try {
       data: { ok: false, path: "/app.ts", error: "TypeError: accept callback threw" },
     }),
   );
-  // A control custom event, which still re-broadcasts to other clients.
+  // An ordinary client event is server-bound too, not a broadcast.
   a.send(JSON.stringify({ type: "custom", event: "my:event", data: { n: 1 } }));
 
   assert.ok(
@@ -158,12 +158,13 @@ try {
   assert.ok(!stderr.includes("\x1b[31m"), "ANSI escapes are scrubbed");
   assert.match(stderr, new RegExp(`before .*forged.*after`), "the message survived on one line");
 
-  // Re-broadcast policy: the plain custom event reaches the other client,
-  // the console/hmr channels never do.
-  assert.ok(await settles(() => seenByB.some((m) => m.event === "my:event")), "a plain custom event is re-broadcast");
+  // All client custom events are server-bound. Give an unintended relay
+  // time to arrive; the Rust socket tests also check this with plugin replies
+  // as ordering barriers.
+  await sleep(300);
   assert.ok(
-    !seenByB.some((m) => m.event === "vite:forward-console" || m.event === "oj:hmr-result"),
-    "console/hmr-result frames are not re-broadcast",
+    !seenByB.some((m) => ["my:event", "vite:forward-console", "oj:hmr-result"].includes(m.event)),
+    "client custom frames are not re-broadcast",
   );
 
   console.log("PASS forward-console");
