@@ -81,6 +81,17 @@ struct InputScan {
     rehashed: usize,
 }
 
+/// The inputs as they stood at one moment: their key, and each file's size
+/// and modification time.
+///
+/// The times tell a file that was deleted and written back with the same
+/// bytes, as a `git rebase` does, from one that never moved.
+#[derive(PartialEq, Eq)]
+pub struct InputSnapshot {
+    key: String,
+    stamps: Vec<(PathBuf, u64, u64)>,
+}
+
 impl StartCodegenStore {
     pub fn new(
         root: &Path,
@@ -138,14 +149,61 @@ impl StartCodegenStore {
     pub fn persist(&self, inputs: &[PathBuf], outputs: &[(&str, &Path)]) -> Option<String> {
         let scan = self.scan(inputs);
         let (key, _) = self.key_from(&scan.inputs, &scan.infos).ok()?;
-        let entry = self.dir.join(&key);
+        self.persist_scan(&key, &scan, outputs)?;
+        Some(key)
+    }
+
+    fn persist_scan(&self, key: &str, scan: &InputScan, outputs: &[(&str, &Path)]) -> Option<()> {
+        let entry = self.dir.join(key);
         if !entry.is_dir() {
-            self.publish_entry(&key, &entry, outputs)?;
+            self.publish_entry(key, &entry, outputs)?;
         }
         self.write_memo(&build_memo(&self.root, &scan.inputs, &scan.infos));
         touch(&entry);
         self.prune(DEFAULT_KEEP_ENTRIES);
-        Some(key)
+        Some(())
+    }
+
+    /// The inputs as they stand now, or None when one of them cannot be read.
+    pub fn snapshot(&self, inputs: &[PathBuf]) -> Option<InputSnapshot> {
+        self.snapshot_scan(inputs).map(|(snapshot, _)| snapshot)
+    }
+
+    /// [`Self::persist`] for outputs made since `before` was taken, unless an
+    /// input moved in the meantime. Answers whether they all held still.
+    ///
+    /// Outputs made while a file was missing would otherwise be kept under the
+    /// key of the inputs with that file, and restored on every later start.
+    pub fn persist_unchanged(
+        &self,
+        before: &InputSnapshot,
+        inputs: &[PathBuf],
+        outputs: &[(&str, &Path)],
+    ) -> bool {
+        let Some((after, scan)) = self.snapshot_scan(inputs) else {
+            return false;
+        };
+        if after != *before {
+            return false;
+        }
+        self.persist_scan(&after.key, &scan, outputs);
+        true
+    }
+
+    /// The stamps are read ahead of the content: a file that moves between
+    /// the two then differs from the other snapshot in one or the other.
+    fn snapshot_scan(&self, inputs: &[PathBuf]) -> Option<(InputSnapshot, InputScan)> {
+        let stamps = sorted(inputs)
+            .into_iter()
+            .map(|path| {
+                let meta = fs::metadata(&path).ok()?;
+                let mtime = mtime_ns(&meta)?;
+                Some((path, meta.len(), mtime))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let scan = self.scan(inputs);
+        let (key, _) = self.key_from(&scan.inputs, &scan.infos).ok()?;
+        Some((InputSnapshot { key, stamps }, scan))
     }
 
     /// Stages the outputs plus their manifest in a temp dir, then renames it
