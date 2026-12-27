@@ -4268,6 +4268,23 @@ fn generate_server_fn_resolver(root: &Path, cache: &Path, dev: bool) -> anyhow::
 /// [`generate_server_fn_resolver`], answering whether the resolver came from
 /// the cache.
 fn server_fn_resolver(root: &Path, cache: &Path, dev: bool) -> anyhow::Result<bool> {
+    server_fn_resolver_with(root, cache, dev, || {
+        crate::start_bundle::write_server_fn_resolver(root, cache, dev)
+    })
+}
+
+/// How many scans for server functions one generation makes at most, each
+/// but the first because a file moved under the one before it. When one moved
+/// under the last too, its resolver is served and not cached.
+const SERVER_FN_SCANS: usize = 3;
+
+/// [`server_fn_resolver`] with the scan that writes the resolver given.
+fn server_fn_resolver_with(
+    root: &Path,
+    cache: &Path,
+    dev: bool,
+    mut write: impl FnMut() -> std::io::Result<usize>,
+) -> anyhow::Result<bool> {
     let kind = if dev { "server-fn" } else { "server-fn-build" };
     let store = codegen_store(root, cache, kind, None, None, &[]);
     let file = crate::start_bundle::server_fn_resolver_file(dev);
@@ -4297,14 +4314,21 @@ fn server_fn_resolver(root: &Path, cache: &Path, dev: bool) -> anyhow::Result<bo
         }
         Err(miss) => println!("  oj start: server-fn resolver cache miss ({miss})"),
     }
-    let count = crate::start_bundle::write_server_fn_resolver(root, cache, dev)
-        .map_err(|e| anyhow::anyhow!("server-fn resolver: {e}"))?;
-    eprintln!(
-        "{}: server-fn resolver ({count} function(s))",
-        oj_server::oj_brand()
-    );
-    // The scan just written names the modules this resolver depends on.
-    store.persist(&server_fn_inputs(root, &reads_dest), &outputs);
+    for _ in 0..SERVER_FN_SCANS {
+        let before = store.snapshot(&server_fn_inputs(root, &reads_dest));
+        let count = write().map_err(|e| anyhow::anyhow!("server-fn resolver: {e}"))?;
+        eprintln!(
+            "{}: server-fn resolver ({count} function(s))",
+            oj_server::oj_brand()
+        );
+        // The scan just written names the modules this resolver depends on:
+        // one it read for the first time counts as moved, and the next scan
+        // starts from it.
+        let inputs = server_fn_inputs(root, &reads_dest);
+        if before.is_some_and(|before| store.persist_unchanged(&before, &inputs, &outputs)) {
+            break;
+        }
+    }
     Ok(false)
 }
 
@@ -9987,6 +10011,65 @@ mod tests {
         std::fs::read_to_string(cache.join(crate::start_bundle::server_fn_resolver_file(true)))
             .unwrap()
             .contains(&id)
+    }
+
+    // A file that is away while the scan runs and back right after it, as a
+    // `git rebase` leaves one: the resolver without its functions was cached
+    // under the key of the sources with it, and every later start restored
+    // it, so the functions answered 500 until some source file was edited.
+    #[test]
+    fn a_file_that_returns_during_the_scan_is_in_the_resolver_and_in_its_cache() {
+        for there_before in [false, true] {
+            let (root, cache) = aliased_builder_app(&format!("resolver-race-{there_before}"));
+            let fns = root.join("src/lib/aliased.functions.ts");
+            let code = std::fs::read(&fns).unwrap();
+            if !there_before {
+                std::fs::remove_file(&fns).unwrap();
+            }
+            let mut scans = 0;
+            let restored = server_fn_resolver_with(&root, &cache, true, || {
+                scans += 1;
+                if scans > 1 {
+                    return crate::start_bundle::write_server_fn_resolver(&root, &cache, true);
+                }
+                let _ = std::fs::remove_file(&fns);
+                let count = crate::start_bundle::write_server_fn_resolver(&root, &cache, true);
+                std::fs::write(&fns, &code).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&fns)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
+                    .unwrap();
+                count
+            })
+            .unwrap();
+            assert!(!restored);
+            assert!(resolver_maps(&cache, "first"), "{there_before}");
+            assert!(server_fn_resolver(&root, &cache, true).unwrap());
+            assert!(resolver_maps(&cache, "first"), "{there_before}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    // Sources that move under every scan leave a resolver that is served and
+    // not cached: the next start scans again.
+    #[test]
+    fn a_resolver_whose_sources_never_held_still_is_not_cached() {
+        let (root, cache) = aliased_builder_app("resolver-restless");
+        let plain = root.join("src/lib/plain.ts");
+        let mut scans = 0;
+        server_fn_resolver_with(&root, &cache, true, || {
+            scans += 1;
+            let count = crate::start_bundle::write_server_fn_resolver(&root, &cache, true);
+            std::fs::write(&plain, format!("export const plain = {scans}00;\n")).unwrap();
+            count
+        })
+        .unwrap();
+        assert_eq!(scans, SERVER_FN_SCANS);
+        assert!(!server_fn_resolver(&root, &cache, true).unwrap());
+        assert!(server_fn_resolver(&root, &cache, true).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // The resolver cached for an app is not restored once a file that keys it

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- TanStack Start dev: a server function no longer answers 500 (`Server function info not found`) for good after a `git rebase` or a branch switch under a running dev server. A source file that was away while oj scanned for server functions and back when it cached the result left a resolver without that file's functions under the key of the sources with it, so every later start restored it, until some file under `src/` was edited. The resolver is now cached only when no source file moved during the scan, and scanned again when one did. A resolver an earlier version cached this way is not restored: the version is part of the key.
+
 ## [0.5.20] - 2026-12-18
 
 ### Changed
