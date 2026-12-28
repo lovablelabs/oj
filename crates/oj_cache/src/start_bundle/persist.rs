@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use super::memo::{build_memo, read_memo, verified_digests, write_memo};
 use super::{
-    hash_file, par_map, read_chunk_index, read_closure, read_css_urls, read_current, read_manifest,
-    touch, ChunkIndexFile, GenerationManifest, ManifestFile, PinnedBundle, StartBundleStore,
-    ARTIFACTS, BLOBS_DIR, CHUNKS_DIR, CLOSURE_FILE, KEEP_GENERATIONS, MANIFEST_FILE,
+    generation_dir, hash_file, par_map, read_chunk_index, read_closure, read_css_urls, read_current,
+    read_manifest, touch, ChunkIndexFile, GenerationManifest, ManifestFile, PinnedBundle,
+    StartBundleStore, ARTIFACTS, BLOBS_DIR, CHUNKS_DIR, CLOSURE_FILE, KEEP_GENERATIONS, MANIFEST_FILE,
     START_BUNDLE_FORMAT,
 };
 
@@ -34,7 +34,9 @@ impl StartBundleStore {
         // A dev rebundle persists after every edit: files the current
         // generation's memo still vouches for (same size and mtime, settled
         // past its freshness window) keep their digest unread.
-        let memo = read_current(&self.dir).and_then(|key| read_memo(&self.dir.join(key)));
+        let memo = read_current(&self.dir)
+            .and_then(|key| generation_dir(&self.dir, &key))
+            .and_then(|entry| read_memo(&entry));
         let digests = verified_digests(&files, memo.as_ref());
         let key = self.key_from(&files, &digests.hashes).ok()?;
         if !as_built() {
@@ -52,12 +54,21 @@ impl StartBundleStore {
             files: manifest_files,
         };
         let entry = self.dir.join(&key);
+        // Never use an existing symlink (including a dangling one) or a
+        // non-directory as a generation. A cache miss is safe to rebuild.
+        match fs::symlink_metadata(&entry) {
+            Ok(meta) if !meta.is_dir() => return None,
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return None,
+            _ => {}
+        }
         // The same sources bundled again to other chunks: the bundle just
         // built takes the key. The stored one was built from something the
         // key does not cover, and kept, every restore would bring it back.
         // Renamed aside before it is deleted: a restore in another process
         // finds the generation whole or not at all.
-        if entry.is_dir() && read_manifest(&entry).as_ref() != Some(&manifest) {
+        if generation_dir(&self.dir, &key).is_some()
+            && read_manifest(&entry).as_ref() != Some(&manifest)
+        {
             let aside = self.dir.join(format!(
                 ".tmp-replaced-{}-{}",
                 key.get(..16)?,
@@ -69,9 +80,10 @@ impl StartBundleStore {
             }
             let _ = fs::remove_dir_all(&aside);
         }
-        if !entry.is_dir() {
+        if generation_dir(&self.dir, &key).is_none() {
             self.commit_generation(start_dir, &key, &manifest, &entry)?;
         }
+        let entry = generation_dir(&self.dir, &key)?;
         write_memo(&entry, &build_memo(&files, &digests));
         touch(&entry);
         self.write_current(&key);
@@ -123,9 +135,7 @@ impl StartBundleStore {
         }
         if fs::rename(&tmp, entry).is_err() {
             let _ = fs::remove_dir_all(&tmp);
-            if !entry.is_dir() {
-                return None;
-            }
+            generation_dir(&self.dir, key)?;
         }
         Some(())
     }

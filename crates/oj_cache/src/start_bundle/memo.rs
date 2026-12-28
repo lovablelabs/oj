@@ -10,7 +10,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{hash_file, mtime_ns, now_ns, par_map, MEMO_FILE};
+use super::{
+    hash_file, mtime_ns, now_ns, par_map, regular_file_metadata, MAX_HASH_FILE_BYTES, MEMO_FILE,
+};
 use crate::integrity;
 
 /// Files modified this close to the memo write are not memoized: a later
@@ -96,9 +98,10 @@ pub(super) fn verified_digests(files: &[PathBuf], memo: Option<&Memo>) -> Digest
     let statted_at_ns = now_ns();
     let rehashed = AtomicUsize::new(0);
     let both = par_map(files, |p| {
-        let stat = fs::metadata(p)
-            .ok()
-            .and_then(|meta| Some((meta.len(), mtime_ns(&meta)?)));
+        // A matching memo must not turn a device, FIFO or oversized input
+        // into an accepted closure file without going through hash_file.
+        let meta = regular_file_metadata(p, MAX_HASH_FILE_BYTES)?;
+        let stat = mtime_ns(&meta).map(|mtime| (meta.len(), mtime));
         if let Some(digest) = memo
             .zip(stat)
             .and_then(|(m, stat)| memoized_digest(m, p, stat))

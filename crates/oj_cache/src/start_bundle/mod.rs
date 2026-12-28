@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -51,6 +52,11 @@ const BLOBS_DIR: &str = "blobs";
 const CHUNKS_DIR: &str = "client-chunks";
 const CHUNK_INDEX_FILE: &str = "client-chunks.json";
 const CSS_URLS_FILE: &str = "css-urls.json";
+
+// These are cache inputs, not trusted instructions to read arbitrary amounts
+// of data. Oversized inputs simply make the bundle uncacheable.
+const MAX_CLOSURE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_HASH_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
 pub struct StartBundleStore {
     dir: PathBuf,
@@ -312,7 +318,7 @@ impl StartBundleStore {
     ) -> Result<(RestoreStats, PinnedBundle), Miss> {
         let started = Instant::now();
         let current = read_current(&self.dir).ok_or(Miss::NoPreviousBuild)?;
-        let current_dir = self.dir.join(&current);
+        let current_dir = generation_dir(&self.dir, &current).ok_or(Miss::NoPreviousBuild)?;
         let Some(files) = read_closure(&current_dir.join(CLOSURE_FILE)) else {
             let _ = fs::remove_dir_all(&current_dir);
             return Err(Miss::ClosureUnreadable);
@@ -330,10 +336,9 @@ impl StartBundleStore {
         let memo = read_memo(&current_dir);
         let digests = verified_digests(&files, memo.as_ref());
         let key = self.key_from(&files, &digests.hashes)?;
-        let entry = self.dir.join(&key);
-        if !entry.is_dir() {
+        let Some(entry) = generation_dir(&self.dir, &key) else {
             return Err(Miss::NoEntryForKey(key));
-        }
+        };
         let Some(manifest) = read_manifest(&entry) else {
             let _ = fs::remove_dir_all(&entry);
             return Err(Miss::EntryCorrupt(key));
@@ -467,15 +472,35 @@ fn restore_artifacts(
     Ok(())
 }
 
-/// The trimmed generation key `current` points at.
+/// The canonical BLAKE3 key spelling used for generations and blobs.
+fn is_content_key(key: &str) -> bool {
+    key.len() == 64 && crate::is_lower_hex(key)
+}
+
+/// An existing generation must be a real directory directly in the store,
+/// never a path or directory symlink supplied by a cache writer.
+fn generation_dir(dir: &Path, key: &str) -> Option<PathBuf> {
+    if !is_content_key(key) {
+        return None;
+    }
+    let path = dir.join(key);
+    fs::symlink_metadata(&path)
+        .ok()?
+        .is_dir()
+        .then_some(path)
+}
+
+/// The trimmed, validated generation key `current` points at. Every reader
+/// uses this boundary before deriving a path from cache-controlled text.
 fn read_current(dir: &Path) -> Option<String> {
-    fs::read_to_string(dir.join(CURRENT_FILE))
-        .ok()
-        .map(|s| s.trim().to_string())
+    let bytes = read_regular_file(&dir.join(CURRENT_FILE), 4096)?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let key = text.trim();
+    is_content_key(key).then(|| key.to_string())
 }
 
 fn read_closure(path: &Path) -> Option<Vec<PathBuf>> {
-    let bytes = fs::read(path).ok()?;
+    let bytes = read_regular_file(path, MAX_CLOSURE_BYTES)?;
     let files: Vec<String> = serde_json::from_slice(&bytes).ok()?;
     if files.is_empty() {
         return None;
@@ -489,7 +514,10 @@ fn read_closure(path: &Path) -> Option<Vec<PathBuf>> {
 fn read_manifest(entry: &Path) -> Option<GenerationManifest> {
     let bytes = fs::read(entry.join(MANIFEST_FILE)).ok()?;
     let manifest: GenerationManifest = serde_json::from_slice(&bytes).ok()?;
-    if manifest.format != START_BUNDLE_FORMAT || manifest.files.is_empty() {
+    if manifest.format != START_BUNDLE_FORMAT
+        || manifest.files.is_empty()
+        || manifest.files.values().any(|file| !is_content_key(&file.hash))
+    {
         return None;
     }
     Some(manifest)
@@ -511,8 +539,45 @@ fn read_css_urls(start_dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn regular_file_metadata(path: &Path, limit: u64) -> Option<fs::Metadata> {
+    let meta = fs::metadata(path).ok()?;
+    (meta.is_file() && meta.len() <= limit).then_some(meta)
+}
+
+fn open_regular_file(path: &Path, limit: u64) -> Option<fs::File> {
+    // Check before opening so an ordinary FIFO/device is never opened, and
+    // check the handle too in case the path changed in between.
+    regular_file_metadata(path, limit)?;
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && meta.len() <= limit).then_some(file)
+}
+
+fn read_regular_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_regular_file(path, limit)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
 fn hash_file(p: &Path) -> Option<blake3::Hash> {
-    fs::read(p).ok().map(|bytes| blake3::hash(&bytes))
+    let mut file = open_regular_file(p, MAX_HASH_FILE_BYTES)?.take(MAX_HASH_FILE_BYTES + 1);
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0; 64 * 1024];
+    let mut total = 0;
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            return Some(hasher.finalize());
+        }
+        total += n as u64;
+        if total > MAX_HASH_FILE_BYTES {
+            return None;
+        }
+        hasher.update(&buf[..n]);
+    }
 }
 
 fn mtime_ns(meta: &fs::Metadata) -> Option<u64> {
