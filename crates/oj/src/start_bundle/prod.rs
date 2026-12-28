@@ -1705,8 +1705,15 @@ const MIME = { ".html":"text/html; charset=utf-8", ".js":"text/javascript", ".cs
 // Request bodies stream into the handler and responses stream out (Start
 // streams its dehydrated data into the HTML; binary bodies stay bytes), and
 // every set-cookie header survives, as in the dev runner.
-createServer(async (req, res) => {
-  const url = new URL(req.url, "http://" + (req.headers.host || "localhost"));
+async function handleRequest(req, res) {
+  let url;
+  try {
+    url = new URL(req.url, "http://" + (req.headers.host || "localhost"));
+  } catch {
+    res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+    res.end("Bad Request");
+    return;
+  }
   if (req.method === "GET") {
     const rel = (BASE !== "/" && url.pathname.startsWith(BASE) ? url.pathname.slice(BASE.length) : url.pathname).replace(/^\/+/, "");
     if (!rel.startsWith("_serverFn/")) {
@@ -1714,7 +1721,11 @@ createServer(async (req, res) => {
       if (rel) candidates.push(rel);
       candidates.push((rel ? rel.replace(/\/+$/, "") + "/" : "") + "index.html");
       for (const c of candidates) {
-        try { const bytes = await readFile(join(CLIENT, c)); res.writeHead(200, { "content-type": MIME[extname(c)] || "application/octet-stream" }); res.end(bytes); return; } catch {}
+        let bytes;
+        try { bytes = await readFile(join(CLIENT, c)); } catch { continue; }
+        res.writeHead(200, { "content-type": MIME[extname(c)] || "application/octet-stream" });
+        res.end(bytes);
+        return;
       }
     }
   }
@@ -1726,18 +1737,28 @@ createServer(async (req, res) => {
   const init = { method: req.method, headers };
   if (req.method !== "GET" && req.method !== "HEAD") { init.body = Readable.toWeb(req); init.duplex = "half"; }
   if (url.pathname.endsWith("/index.html")) url.pathname = url.pathname.slice(0, -10);
-  try {
-    const response = await handler.fetch(new Request(url.href, init));
-    const out = {};
-    response.headers.forEach((v, k) => { if (k !== "set-cookie" && k !== "content-length") out[k] = v; });
-    const cookies = response.headers.getSetCookie?.() ?? [];
-    if (cookies.length) out["set-cookie"] = cookies;
-    res.writeHead(response.status, out);
-    if (response.body) await pipeline(Readable.fromWeb(response.body), res); else res.end();
-  } catch (e) {
-    if (!res.headersSent) res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
-    res.end(String((e && e.stack) || e));
-  }
+  const response = await handler.fetch(new Request(url.href, init));
+  const out = {};
+  response.headers.forEach((v, k) => { if (k !== "set-cookie" && k !== "content-length") out[k] = v; });
+  const cookies = response.headers.getSetCookie?.() ?? [];
+  if (cookies.length) out["set-cookie"] = cookies;
+  res.writeHead(response.status, out);
+  if (response.body) await pipeline(Readable.fromWeb(response.body), res); else res.end();
+}
+// Node's request event does not await an async listener. Observe every
+// rejection, including failures while constructing the Web request, and do
+// not try to write a second response after streaming has started.
+createServer((req, res) => {
+  handleRequest(req, res).catch((e) => {
+    if (res.destroyed || res.writableEnded) return;
+    try {
+      if (res.headersSent) { res.destroy(); return; }
+      res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
+      res.end(String((e && e.stack) || e));
+    } catch {
+      res.destroy();
+    }
+  });
 }).listen(PORT, () => console.log("oj tanstack server on http://localhost:" + PORT));
 "#;
 
