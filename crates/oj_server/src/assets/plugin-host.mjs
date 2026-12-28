@@ -6004,11 +6004,15 @@ async function createProxyMiddleware(proxyConfig, appRoot) {
       port: target.port,
       path: base + req.url,
       url: (() => {
-        try {
-          return new URL(`${target.protocol}//${target.host}${base}${req.url}`);
-        } catch {
-          return target;
-        }
+        // The first hop pins hostname/port separately. Its redirect base must
+        // pin them too: a rewritten `@host/path` is not URL authority data.
+        const url = new URL(target.href);
+        const requestPath = base + req.url;
+        const query = requestPath.indexOf("?");
+        url.pathname = query < 0 ? requestPath : requestPath.slice(0, query);
+        url.search = query < 0 ? "" : requestPath.slice(query);
+        url.hash = "";
+        return url;
       })(),
     };
     let redirects = 0;

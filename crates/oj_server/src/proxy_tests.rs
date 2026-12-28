@@ -315,7 +315,7 @@ fn object_rewrites_run_as_the_host_runs_them() {
         let r = route(&format!(
             r#"{{"target":"http://t/","rewrite":{{"from":{from:?},"to":{to:?}}}}}"#
         ));
-        proxy_target(&r, path, query)
+        proxy_target(&r, path, query).unwrap()
     };
     assert_eq!(target("^/api", "", "/api/x", Some("a=1")), "http://t/x?a=1");
     assert_eq!(
@@ -347,8 +347,207 @@ fn object_rewrites_run_as_the_host_runs_them() {
         "a literal dollar"
     );
     assert_eq!(
-        proxy_target(&route(r#""http://t""#), "/p", Some("q")),
+        proxy_target(&route(r#""http://t""#), "/p", Some("q")).unwrap(),
         "http://t/p?q"
+    );
+}
+
+fn rewriting_route(target: &str) -> ProxyRoute {
+    ProxyRoute::new(
+        "/api".into(),
+        serde_json::from_value(serde_json::json!({
+            "target": target,
+            "ws": true,
+            "changeOrigin": true,
+            "headers": { "x-dev-key": "configured" },
+            "rewrite": { "from": "^/api", "to": "" }
+        }))
+        .unwrap(),
+    )
+}
+
+#[test]
+fn rewritten_targets_keep_the_configured_authority() {
+    // This is how the old concatenation is parsed by the HTTP client.
+    let old = reqwest::Url::parse("http://upstream.test@other.test/x").unwrap();
+    assert_eq!(old.host_str(), Some("other.test"));
+
+    for base in [
+        "http://upstream.test:8123",
+        "https://user:password@upstream.test/base/",
+        "ws://[::1]:8123/base/",
+        "wss://upstream.test/",
+    ] {
+        let routes = [rewriting_route(base)];
+        let configured = reqwest::Url::parse(base).unwrap();
+        for suffix in [
+            "@other.test/x",
+            "//other.test/x",
+            "\\\\other.test/x",
+            "/\\other.test/x",
+            "http://other.test/x",
+            "%40other.test/x",
+            "/%2f%2fother.test/x",
+            "?@other.test/x",
+            "#@other.test/x",
+            "",
+            "/normal?q=%2F&next=//other.test",
+        ] {
+            let incoming = format!("/api{suffix}");
+            let selected = select_proxy(&routes, &incoming).unwrap();
+            let built = proxy_target(selected, &incoming, None).unwrap();
+            let parsed = reqwest::Url::parse(&built).unwrap();
+            assert_eq!(parsed.scheme(), configured.scheme(), "{built}");
+            assert_eq!(parsed.host_str(), configured.host_str(), "{built}");
+            assert_eq!(parsed.port(), configured.port(), "{built}");
+            assert_eq!(parsed.username(), configured.username(), "{built}");
+            assert_eq!(parsed.password(), configured.password(), "{built}");
+            assert!(parsed.fragment().is_none(), "{built}");
+            // The WebSocket consumer parses with http::Uri instead of Url.
+            let ws: Uri = ws_target_url(&built).parse().unwrap();
+            let configured_ws: Uri = ws_target_url(configured.as_str()).parse().unwrap();
+            assert_eq!(ws.authority(), configured_ws.authority(), "{built}");
+        }
+    }
+    assert_eq!(
+        proxy_target(
+            &rewriting_route("http://t/base///"),
+            "/api/x%2Fy",
+            Some("q=%2F")
+        )
+        .unwrap(),
+        "http://t/base/x%2Fy?q=%2F"
+    );
+    assert_eq!(
+        proxy_target(&rewriting_route("http://t/base/"), "/api", None).unwrap(),
+        "http://t/base"
+    );
+    assert_eq!(
+        proxy_target(&rewriting_route("http://t"), "/api", Some("q=1")).unwrap(),
+        "http://t/?q=1"
+    );
+    for invalid in [
+        "",
+        "/relative",
+        "//other.test",
+        "http://",
+        "http://t:bad",
+        "file:///tmp/x",
+        "ftp://t/x",
+    ] {
+        assert!(proxy_target(&rewriting_route(invalid), "/api@other.test/x", None).is_err());
+    }
+}
+
+#[tokio::test]
+async fn rewritten_http_requests_reach_only_the_configured_upstream() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let unintended = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = unintended.local_addr().unwrap().port();
+    let app = axum::Router::new().fallback(
+        |method: Method, uri: Uri, h: HeaderMap, body: String| async move {
+            format!(
+                "{method} {uri} {} {} {} {body}",
+                h[header::COOKIE].to_str().unwrap(),
+                h[header::AUTHORIZATION].to_str().unwrap(),
+                h["x-dev-key"].to_str().unwrap()
+            )
+        },
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let r = rewriting_route(&format!("http://127.0.0.1:{port}"));
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, "sid=1".parse().unwrap());
+    headers.insert(header::AUTHORIZATION, "Bearer test".parse().unwrap());
+    set_entry_headers(&mut headers, &r.headers);
+    for suffix in [format!("@127.0.0.1:{other}/x"), "/normal".into()] {
+        let target = proxy_target(&r, &format!("/api{suffix}"), Some("q=1")).unwrap();
+        let response = plugin_mw::browser_hop_client(false)
+            .post(&target)
+            .headers(headers.clone())
+            .body("payload")
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.text().await.unwrap(),
+            format!(
+                "POST /{}?q=1 sid=1 Bearer test configured payload",
+                suffix.trim_start_matches('/')
+            )
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), unintended.accept())
+            .await
+            .is_err()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn rewritten_websockets_reach_only_the_configured_upstream() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let unintended = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = unintended.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut seen = String::new();
+            let mut socket = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |req: &ts::handshake::server::Request, response: ts::handshake::server::Response| {
+                    seen = format!(
+                        "{} {} {} {}",
+                        req.uri(),
+                        req.headers()[header::COOKIE].to_str().unwrap(),
+                        req.headers()[header::AUTHORIZATION].to_str().unwrap(),
+                        req.headers()["x-dev-key"].to_str().unwrap()
+                    );
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+            socket.send(ts::Message::Text(seen.into())).await.unwrap();
+        }
+    });
+    let r = rewriting_route(&format!("http://127.0.0.1:{port}"));
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, "sid=1".parse().unwrap());
+    headers.insert(header::AUTHORIZATION, "Bearer test".parse().unwrap());
+    for suffix in [format!("@127.0.0.1:{other}/x"), "/normal".into()] {
+        let target = proxy_target(&r, &format!("/api{suffix}"), Some("q=1")).unwrap();
+        let request = upstream_ws_request(&ws_target_url(&target), &headers, Some(&r)).unwrap();
+        let (mut socket, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(request),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            message.into_text().unwrap().as_str(),
+            format!(
+                "/{}?q=1 sid=1 Bearer test configured",
+                suffix.trim_start_matches('/')
+            )
+        );
+    }
+    server.await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), unintended.accept())
+            .await
+            .is_err()
     );
 }
 
