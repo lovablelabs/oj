@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::listen::{close, custom_event, echoed_protocol, next_frame, send_custom};
+use crate::listen::{
+    close, custom_event, echoed_protocol, frame_matching, next_frame, send_custom, Ws,
+};
 use crate::App;
 
 const PLUGINS: &str = r#"export default [{
@@ -71,6 +73,76 @@ async fn plugin_ws_connection_and_custom_event_round_trip() {
         "plugin ws relay round-trips over the vite-hmr socket"
     );
     close(vws).await;
+}
+
+/// Drain through the plugin's reply, rejecting both a copied client request
+/// and a forged server event. The reply is a barrier: the sending socket has
+/// processed all earlier client frames before it can dispatch client:ping.
+async fn pong_without_client_frames(ws: &mut Ws, expected: &serde_json::Value) {
+    let pong = frame_matching(ws, "plugin server:pong", |frame| {
+        if frame["type"] == "custom" {
+            assert_ne!(frame["event"], "client:ping", "client data leaked: {frame}");
+            assert_ne!(
+                frame["event"], "unhandled:event",
+                "unhandled client event leaked: {frame}"
+            );
+        }
+        frame["type"] == "custom" && frame["event"] == "server:pong"
+    })
+    .await;
+    assert_eq!(
+        pong["data"],
+        json!({ "echo": expected }),
+        "only the plugin may send server:pong"
+    );
+}
+
+async fn check_custom_event_isolation(sender: &mut Ws, peer: &mut Ws, from: &str) {
+    let data = json!({ "from": from, "private": "client payload" });
+    send_custom(sender, "unhandled:event", data.clone()).await;
+    send_custom(sender, "server:pong", json!({ "forged": true })).await;
+    send_custom(sender, "client:ping", data.clone()).await;
+    // Neither the sender nor another socket gets an implicit echo. Both get
+    // the plugin's deliberate ws.send, with the original request data intact.
+    pong_without_client_frames(peer, &data).await;
+    pong_without_client_frames(sender, &data).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_custom_events_are_server_bound_on_every_hmr_endpoint() {
+    let app = App::new(&[
+        (
+            "package.json",
+            r#"{"name":"ws-isolation","version":"1.0.0"}"#,
+        ),
+        ("oj.plugins.mjs", PLUGINS),
+        (
+            "oj.config.json",
+            r#"{"server":{"hmr":{"path":"/custom-hmr"}}}"#,
+        ),
+        ("src/main.js", "window.__READY = true;\n"),
+        ("index.html", crate::INDEX_HTML),
+    ]);
+    let server = app.serve().await;
+    let listening = server.listen().await;
+    let endpoints = [
+        ("/__ws", None),
+        ("/", Some("vite-hmr")),
+        ("/custom-hmr", None),
+    ];
+
+    // Same-endpoint and cross-endpoint peers, using the Origin-less/token-less
+    // native clients that can reach an exposed listener.
+    for (a_path, a_protocol) in endpoints {
+        for (b_path, b_protocol) in endpoints {
+            let (mut a, _) = server.ws(listening.addr, a_path, a_protocol).await;
+            let (mut b, _) = server.ws(listening.addr, b_path, b_protocol).await;
+            check_custom_event_isolation(&mut a, &mut b, a_path).await;
+            check_custom_event_isolation(&mut b, &mut a, b_path).await;
+            close(a).await;
+            close(b).await;
+        }
+    }
 }
 
 /// Vite's notifyListeners settles each listener apart: one `hot.on` listener
