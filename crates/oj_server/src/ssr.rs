@@ -950,7 +950,7 @@ async fn ssr_svg_component(
         .await
         .map_err(|e| SsrModuleError::Failed(format!("oj: plugin transform error for {id}:\n{e}")))?
         .code;
-    if crate::svgr::is_svg_markup(&code) {
+    if code == source || crate::svgr::is_svg_markup(&code) {
         return Ok(None);
     }
     ssr_compile_source(state, id, code, true, runner).map(Some)
