@@ -1682,10 +1682,15 @@ async fn prerender(
 /// static file, then a prerendered `<path>/index.html`, before the handler;
 /// `.../index.html` folds to `.../` so the router matches the directory route.
 fn node_server(base: &str) -> String {
-    NODE_SERVER_MJS.replace(
-        "__OJ_BASE__",
-        &serde_json::Value::String(base.to_string()).to_string(),
-    )
+    NODE_SERVER_MJS
+        .replace(
+            "__OJ_STATIC_PATH__",
+            include_str!("../assets/static-path.mjs"),
+        )
+        .replace(
+            "__OJ_BASE__",
+            &serde_json::Value::String(base.to_string()).to_string(),
+        )
 }
 
 const NODE_SERVER_MJS: &str = r#"import { createServer } from "node:http";
@@ -1695,6 +1700,7 @@ import { fileURLToPath } from "node:url";
 import { register } from "node:module";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+__OJ_STATIC_PATH__
 register("./cf-loader.mjs", import.meta.url);
 const handler = (await import("./server-bundle.mjs")).default;
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1706,7 +1712,18 @@ const MIME = { ".html":"text/html; charset=utf-8", ".js":"text/javascript", ".cs
 // streams its dehydrated data into the HTML; binary bodies stay bytes), and
 // every set-cookie header survives, as in the dev runner.
 createServer(async (req, res) => {
-  const url = new URL(req.url, "http://" + (req.headers.host || "localhost"));
+  let url;
+  try {
+    // Only origin-form and absolute HTTP(S) targets are application URLs.
+    // Reject raw filesystem separators before the URL parser can normalize them.
+    if (req.url.includes("\\") || req.url.includes("\0") || !(req.url.startsWith("/") || /^https?:\/\//i.test(req.url))) throw new Error("invalid request target");
+    url = new URL(req.url, "http://" + (req.headers.host || "localhost"));
+    if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("invalid request target");
+  } catch {
+    res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+    res.end("Bad Request");
+    return;
+  }
   if (req.method === "GET") {
     const rel = (BASE !== "/" && url.pathname.startsWith(BASE) ? url.pathname.slice(BASE.length) : url.pathname).replace(/^\/+/, "");
     if (!rel.startsWith("_serverFn/")) {
@@ -1714,7 +1731,9 @@ createServer(async (req, res) => {
       if (rel) candidates.push(rel);
       candidates.push((rel ? rel.replace(/\/+$/, "") + "/" : "") + "index.html");
       for (const c of candidates) {
-        try { const bytes = await readFile(join(CLIENT, c)); res.writeHead(200, { "content-type": MIME[extname(c)] || "application/octet-stream" }); res.end(bytes); return; } catch {}
+        const file = staticFilePath(CLIENT, c);
+        if (file === null) continue;
+        try { const bytes = await readFile(file); res.writeHead(200, { "content-type": MIME[extname(c)] || "application/octet-stream" }); res.end(bytes); return; } catch {}
       }
     }
   }
@@ -1763,6 +1782,39 @@ mod tests {
         let server = node_server("/app/");
         assert!(server.contains("const BASE = \"/app/\";"), "{server}");
         assert!(server.contains("register(\"./cf-loader.mjs\", import.meta.url);"));
+        assert!(server.contains("const file = staticFilePath(CLIENT, c);"));
         assert!(!server.contains("__OJ_BASE__"));
+        assert!(!server.contains("__OJ_STATIC_PATH__"));
+    }
+
+    #[test]
+    fn the_node_server_confines_static_reads() {
+        if let Err(error) = std::process::Command::new("node").arg("--version").output() {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                eprintln!("skipping: Node.js is not installed");
+                return;
+            }
+            panic!("cannot run Node.js: {error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root.mjs");
+        let app = dir.path().join("app.mjs");
+        std::fs::write(&root, node_server("/")).unwrap();
+        std::fs::write(&app, node_server("/app/")).unwrap();
+        let output = std::process::Command::new("node")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/start_static_paths.mjs"
+            ))
+            .arg(root)
+            .arg(app)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Node static-path regression tests failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
