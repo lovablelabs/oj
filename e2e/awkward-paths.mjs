@@ -9,6 +9,7 @@
 
 import { spawn, execSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
@@ -26,6 +27,34 @@ const app = fs.mkdtempSync(path.join(os.tmpdir(), "oj-awkward-"));
 const outside = fs.mkdtempSync(path.join(os.tmpdir(), "oj-outside-"));
 const secret = "SECRET-OUTSIDE-THE-APP";
 fs.writeFileSync(path.join(outside, "secret.txt"), secret);
+fs.writeFileSync(path.join(outside, "secret"), secret);
+fs.writeFileSync(path.join(outside, "page.html"), secret);
+fs.writeFileSync(path.join(outside, "index.html"), secret);
+const encodedAbsolute = (file) => `/${encodeURIComponent(file.replaceAll("\\", "/"))}`;
+const rewrites = {
+  "/rewritten-outside": encodedAbsolute(path.join(outside, "secret")),
+  "/rewritten-page": encodedAbsolute(path.join(outside, "page")),
+  "/rewritten-inside": "/src/100%25.txt",
+};
+fs.writeFileSync(path.join(app, "vite.config.mjs"), `
+export default { plugins: [{ name: "path-rewrite", configureServer(server) {
+  const rewrites = ${JSON.stringify(rewrites)};
+  server.middlewares.use((req, _res, next) => {
+    if (Object.hasOwn(rewrites, req.url)) req.url = rewrites[req.url];
+    next();
+  });
+} }] };
+`);
+
+function makeLinks(dir) {
+  // Windows symlink creation may require privileges; the Rust path tests
+  // cover drive/UNC spellings on every platform.
+  if (process.platform === "win32") return;
+  fs.symlinkSync(path.join(outside, "secret"), path.join(dir, "escape"));
+  fs.symlinkSync(path.join(outside, "page.html"), path.join(dir, "escape.html"));
+  fs.symlinkSync(outside, path.join(dir, "nested-escape"));
+}
+makeLinks(app);
 
 fs.mkdirSync(path.join(app, "src"), { recursive: true });
 fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({ name: "awkward-app", version: "1.0.0" }));
@@ -41,9 +70,20 @@ fs.writeFileSync(
   `<!doctype html><html><head><title>t</title></head><body><script type="module" src="/src/main.tsx"></script></body></html>`,
 );
 
-async function get(port, urlPath) {
-  const res = await fetch(`http://127.0.0.1:${port}${urlPath}`, { signal: AbortSignal.timeout(5000) });
-  return { status: res.status, body: await res.text() };
+function get(port, urlPath) {
+  // Send the supplied request target unchanged: URL/fetch normalization can
+  // otherwise remove traversal components before the server sees them.
+  return new Promise((resolve, reject) => {
+    const req = http.get({ hostname: "127.0.0.1", port, path: urlPath }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => { body += chunk; });
+      res.on("end", () => resolve({ status: res.statusCode, body }));
+      res.on("error", reject);
+    });
+    req.setTimeout(5000, () => req.destroy(new Error("request timed out")));
+    req.on("error", reject);
+  });
 }
 
 async function reachable(port) {
@@ -56,6 +96,17 @@ async function reachable(port) {
 // Every spelling of "read a file outside the app" that a browser or a script
 // can put on the wire.
 const traversals = [
+  encodedAbsolute(path.join(outside, "secret")),
+  `${encodedAbsolute(path.join(outside, "secret"))}?raw`,
+  encodedAbsolute(path.join(outside, "page")),
+  `${encodedAbsolute(outside)}/`,
+  "/C%3A/secret",
+  "/C%3Asecret",
+  "/%5C%5Cserver%5Cshare%5Csecret",
+  "/escape",
+  "/escape?raw",
+  "/escape.html",
+  "/nested-escape/",
   "/../../../../etc/passwd",
   "/%2e%2e/%2e%2e/%2e%2e/%2e%2e/etc/passwd",
   "/%2E%2E%2F%2E%2E%2Fetc/passwd",
@@ -84,7 +135,11 @@ try {
       assert.equal(percent.status, 200, "a percent in a filename must be served");
       assert.match(percent.body, /percent-in-the-name/, "percent module body");
 
-      for (const target of traversals) {
+      const rewritten = await get(5486, "/rewritten-inside");
+      assert.equal(rewritten.status, 200, "a legitimate middleware rewrite must work");
+      assert.match(rewritten.body, /percent-in-the-name/);
+
+      for (const target of [...traversals, "/rewritten-outside", "/rewritten-page"]) {
         const res = await get(5486, target);
         assert.ok(!res.body.includes(secret), `dev leaked a file outside the app: ${target}`);
         assert.ok(!res.body.includes("root:"), `dev leaked /etc/passwd: ${target}`);
@@ -99,6 +154,7 @@ try {
   {
     execSync(`${oj} build ${app}`, { stdio: "ignore" });
     fs.writeFileSync(path.join(app, "dist", "Cool Asset.txt"), "spaced-asset-served\n");
+    makeLinks(path.join(app, "dist"));
     const srv = spawn(oj, ["preview", app, "--port", "5487"], { stdio: "ignore" });
     try {
       assert.ok(await reachable(5487), "preview server reachable");

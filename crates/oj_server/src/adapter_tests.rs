@@ -235,6 +235,99 @@ fn locate_rejects_traversal_in_every_spelling_after_decoding() {
 }
 
 #[test]
+fn decoded_relative_paths_reject_roots_and_windows_prefixes() {
+    let base = tmp("rooted-traversal");
+    let root = base.join("root");
+    let public = base.join("public");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&public).unwrap();
+    let secret = base.join("secret");
+    std::fs::write(&secret, "outside").unwrap();
+
+    // This is an existing extensionless file: the old root.join(decoded)
+    // lookup returned it directly when decoding introduced a leading slash.
+    let encoded = secret
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('/', "%2F");
+    let decoded = urldecode(&encoded);
+    assert_eq!(locate(&root, Some(&public), &decoded), None);
+    assert_eq!(preview_rel(&format!("/{encoded}"), "/"), None);
+    assert_eq!(file_in_root(&root, &decoded), None);
+
+    for hostile in [
+        "%2Fetc/passwd",
+        "%2f%2fserver/share/file",
+        "%5Cetc%5Cpasswd",
+        "C%3A/secret",
+        "C%3Asecret",
+        "%5C%5Cserver%5Cshare%5Cfile",
+        "%5C%5C%3F%5CC%3A%5Csecret",
+        "src/%2E%2E/secret",
+        "src%5C..%5Csecret",
+        "src/%00secret",
+    ] {
+        assert!(!is_relative_url_path(&urldecode(hostile)), "{hostile}");
+        assert_eq!(preview_rel(&format!("/{hostile}"), "/"), None);
+        assert_eq!(preview_rel(&format!("/app/{hostile}"), "/app/"), None);
+    }
+    for valid in [
+        "",
+        "./src/x",
+        "src%2Fx",
+        "..dotted",
+        "a+b",
+        "100%25",
+        "%252Fname",
+    ] {
+        assert!(is_relative_url_path(&urldecode(valid)), "{valid}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn confined_files_and_preview_fallback_reject_symlink_escapes() {
+    use std::os::unix::fs::symlink;
+
+    let base = tmp("confined-symlinks");
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(root.join("index.html"), "home").unwrap();
+    std::fs::write(root.join("inside.txt"), "inside").unwrap();
+    std::fs::write(outside.join("secret"), "outside").unwrap();
+    std::fs::write(outside.join("index.html"), "outside").unwrap();
+    symlink(outside.join("secret"), root.join("escape.txt")).unwrap();
+    symlink(outside.join("index.html"), root.join("escape.html")).unwrap();
+    symlink(&outside, root.join("nested")).unwrap();
+    symlink(root.join("inside.txt"), root.join("inside-link.txt")).unwrap();
+    symlink(&root, base.join("root-link")).unwrap();
+
+    assert_eq!(file_in_root(&root, "escape.txt"), None);
+    assert_eq!(preview_html_fallback(&root, "escape", false), None);
+    assert_eq!(preview_html_fallback(&root, "nested/", false), None);
+    assert_eq!(
+        preview_html_fallback(&root, "escape", true),
+        Some(root.join("index.html"))
+    );
+    assert_eq!(
+        file_in_root(&root, "inside-link.txt"),
+        Some(root.join("inside-link.txt"))
+    );
+    assert_eq!(
+        file_in_root(&base.join("root-link"), "inside.txt"),
+        Some(base.join("root-link/inside.txt"))
+    );
+
+    std::fs::remove_file(root.join("index.html")).unwrap();
+    symlink(outside.join("index.html"), root.join("index.html")).unwrap();
+    assert_eq!(preview_html_fallback(&root, "missing", true), None);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn locate_finds_files_whose_names_need_encoding() {
     let base = tmp("encoded-names");
     let root = base.join("root");
@@ -273,6 +366,49 @@ fn preview_rel_decodes_before_guarding_traversal() {
     assert_eq!(preview_rel("/%2E%2E/etc/passwd", "/"), None);
     // Not traversal: `..` inside a segment.
     assert_eq!(preview_rel("/a..b/x.js", "/").as_deref(), Some("a..b/x.js"));
+}
+
+#[tokio::test]
+async fn preview_router_rejects_decoded_absolute_files() {
+    use tower::ServiceExt;
+
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("dist");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("Cool Asset.txt"), "inside").unwrap();
+    let secret = base.path().join("secret");
+    std::fs::write(&secret, "outside").unwrap();
+    let (app, _) = preview_router(&PreviewOptions {
+        dir: root,
+        base: "/app/".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    let encoded = secret
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('/', "%2F")
+        .replace(':', "%3A");
+    for url in [format!("/app/{encoded}"), format!("/app/{encoded}?raw")] {
+        let req = axum::http::Request::builder()
+            .uri(url)
+            .header(header::HOST, "localhost")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+    let req = axum::http::Request::builder()
+        .uri("/app/Cool%20Asset.txt")
+        .header(header::HOST, "localhost")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(resp.into_body(), 1024).await.unwrap(),
+        "inside"
+    );
 }
 
 #[test]

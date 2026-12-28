@@ -173,7 +173,15 @@ pub(crate) fn insert_after_head(html: &str, tags: &str) -> String {
 }
 
 pub(crate) async fn serve_index_html(state: &Arc<ServerState>, original_url: &str) -> Response {
-    match tokio::fs::read(state.root.join("index.html")).await {
+    let file = state.root.join("index.html");
+    let Some(file) = rooted_file_gate(state, &file) else {
+        return if file.is_file() {
+            (StatusCode::FORBIDDEN, "oj: path not allow-listed").into_response()
+        } else {
+            (StatusCode::NOT_FOUND, "oj: index.html not found").into_response()
+        };
+    };
+    match tokio::fs::read(&file).await {
         Ok(bytes) => {
             serve_html(
                 state,

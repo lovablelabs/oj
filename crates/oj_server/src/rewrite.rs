@@ -513,8 +513,10 @@ pub(crate) fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// Lexically safe lookup. Request-serving callers use `locate_served_file`
+/// to apply the canonical filesystem policy before reading the result.
 pub(crate) fn locate(root: &Path, public_dir: Option<&Path>, rel: &str) -> Option<PathBuf> {
-    if rel.split('/').any(|seg| seg == "..") {
+    if !is_relative_url_path(rel) {
         return None;
     }
     let base = root.join(rel);

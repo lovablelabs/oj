@@ -104,24 +104,12 @@ fn crawl_url(import: &str) -> String {
 /// The file behind a crawled url, when it is one the eager crawl compiles.
 fn crawl_file(state: &ServerState, url: &str) -> Option<PathBuf> {
     let url = url.split('?').next().unwrap_or(url);
-    let file = if let Some(abs) = url.strip_prefix("/@fs") {
-        let f = PathBuf::from(abs);
-        let allowed = state
-            .fs_allow
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|r| f.starts_with(r));
-        if !allowed {
-            return None;
-        }
-        f
+    let file = if let Some(abs) = crate::fs_url_path(url) {
+        fs_gate(state, Path::new(urldecode(abs).as_ref()))?
     } else {
-        locate(
-            &state.root,
-            state.public_dir.as_deref(),
-            url.trim_start_matches('/'),
-        )?
+        locate_served_file(state, &urldecode(url.trim_start_matches('/')))
+            .ok()
+            .flatten()?
     };
     let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
     if !(COMPILABLE.contains(&ext) || is_style_ext(ext) || ext == "json") {

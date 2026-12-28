@@ -135,7 +135,7 @@ pub(crate) fn preview_rel(path: &str, base: &str) -> Option<String> {
         .strip_prefix(base.trim_end_matches('/'))
         .unwrap_or(path);
     let rel = urldecode(trimmed.trim_start_matches('/'));
-    if rel.split('/').any(|seg| seg == "..") {
+    if !is_relative_url_path(&rel) {
         return None;
     }
     Some(if rel.is_empty() {
@@ -148,18 +148,23 @@ pub(crate) fn preview_rel(path: &str, base: &str) -> Option<String> {
 /// Extensionless preview fallback: the page's own `index.html`, then
 /// `<path>.html`, then (SPA only) the root index.html; never the wrong page.
 pub(crate) fn preview_html_fallback(dir: &Path, rel: &str, spa: bool) -> Option<PathBuf> {
+    if !is_relative_url_path(rel) {
+        return None;
+    }
     let rel = rel.trim_end_matches('/');
     if !rel.is_empty() {
-        let dir_index = dir.join(rel).join("index.html");
-        if dir_index.is_file() {
+        if let Some(dir_index) = file_in_root(dir, &format!("{rel}/index.html")) {
             return Some(dir_index);
         }
-        let sibling = dir.join(format!("{rel}.html"));
-        if sibling.is_file() {
+        if let Some(sibling) = file_in_root(dir, &format!("{rel}.html")) {
             return Some(sibling);
         }
     }
-    (spa || rel.is_empty() || rel == "index.html").then(|| dir.join("index.html"))
+    if spa || rel.is_empty() || rel == "index.html" {
+        file_in_root(dir, "index.html")
+    } else {
+        None
+    }
 }
 
 pub(crate) async fn preview_serve(State(state): State<Arc<PreviewState>>, uri: Uri) -> Response {
@@ -173,13 +178,12 @@ pub(crate) async fn preview_serve(State(state): State<Arc<PreviewState>>, uri: U
     let Some(rel) = preview_rel(uri.path(), base) else {
         return (StatusCode::FORBIDDEN, "oj: path traversal denied").into_response();
     };
-    let file = dir.join(&rel);
     let ext = Path::new(&rel)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
 
-    let (target, ctype) = if file.is_file() {
+    let (target, ctype) = if let Some(file) = file_in_root(dir, &rel) {
         (file, content_type(ext))
     } else if ext.is_empty() {
         // Vite's htmlFallbackMiddleware: `/x` -> `/x.html` or `/x/index.html`;
