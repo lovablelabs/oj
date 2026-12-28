@@ -260,7 +260,7 @@ fn serve_unclaimed_id(state: &Arc<ServerState>, spec: &str, importer: &str) -> R
     // import" (500 + overlay naming the import site), not a bare 404.
     if is_bare_specifier(spec) && !importer.is_empty() {
         let importer_file = Path::new(importer);
-        let source = std::fs::read_to_string(importer_file).unwrap_or_default();
+        let source = read_diagnostic_source(state, importer_file).unwrap_or_default();
         let err = unresolved_import_error(&state.root, importer_file, &source, spec);
         send_error(state, &err);
         return (StatusCode::INTERNAL_SERVER_ERROR, format!("oj: {err}")).into_response();

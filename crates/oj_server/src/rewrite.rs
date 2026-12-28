@@ -494,9 +494,14 @@ pub(crate) fn unresolved_import_error(
     spec: &str,
 ) -> String {
     let (rel, line, col, frame) = import_site(root, file, source, spec);
-    format!(
-        "compile error:\n{rel}:{line}:{col} {UNRESOLVED_IMPORT_MARK}{spec}\" from \"{rel}\". Does the file exist?\n{line:>4} | {frame}\n"
-    )
+    let mut message = format!(
+        "compile error:\n{rel}:{line}:{col} {UNRESOLVED_IMPORT_MARK}{spec}\" from \"{rel}\". Does the file exist?\n"
+    );
+    // A refused or unavailable diagnostic source has no code frame.
+    if !source.is_empty() {
+        message.push_str(&format!("{line:>4} | {frame}\n"));
+    }
+    message
 }
 
 pub(crate) fn normalize(path: &Path) -> PathBuf {
