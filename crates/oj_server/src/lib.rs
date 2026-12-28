@@ -2157,7 +2157,7 @@ fn build_router(
     // on the files it serves itself, not on a framework's responses.
     let route_hook = RouteHookSlot::default();
     app = app.layer(axum::middleware::from_fn_with_state(
-        Arc::clone(&route_hook),
+        (Arc::clone(&state), Arc::clone(&route_hook)),
         route_hook_middleware,
     ));
     // Uploaded assets go to the preview host before any handler of the app's

@@ -207,13 +207,41 @@ pub(crate) async fn page_navigation_middleware(
     html::serve_fallback(State(state), req).await
 }
 
+/// The absolute file named by a Start asset URL, using the same base and
+/// percent decoding as Start. Both based and unbased dev URLs are served.
+fn start_fs_path(path: &str, base: Option<&str>) -> Option<PathBuf> {
+    let path = base
+        .and_then(|base| strip_base(path, base))
+        .unwrap_or(path);
+    let rest = path.strip_prefix("/@oj-start/fs/")?;
+    Some(PathBuf::from(urldecode(&format!("/{rest}")).into_owned()))
+}
+
 pub(crate) async fn route_hook_middleware(
-    State(slot): State<RouteHookSlot>,
+    State((state, slot)): State<(Arc<ServerState>, RouteHookSlot)>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     match slot.get() {
-        Some(hook) => hook(req, next).await,
+        Some(hook) => {
+            // A framework's absolute-file route must not bypass the live
+            // server.fs policy. Check before the hook can transform CSS or
+            // read bytes; its own workspace containment check is not enough.
+            if let Some(file) = start_fs_path(req.uri().path(), state.base.as_deref()) {
+                let real = match tokio::fs::canonicalize(&file).await {
+                    Ok(real) => real,
+                    Err(e) => {
+                        return (StatusCode::NOT_FOUND, format!("oj start: asset: {e}"))
+                            .into_response()
+                    }
+                };
+                if fs_gate(&state, &real).is_none() {
+                    return (StatusCode::FORBIDDEN, "oj start: asset path not allow-listed")
+                        .into_response();
+                }
+            }
+            hook(req, next).await
+        }
         None => next.run(req).await,
     }
 }
