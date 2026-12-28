@@ -98,10 +98,9 @@ pub struct InputSnapshot {
 pub enum Held {
     /// None moved: the outputs are cached.
     Still,
-    /// One moved, or is new, or is so fresh on a filesystem whose times are
-    /// coarse that it could have moved without its time saying so: the
-    /// outputs are not cached, and a scan made now would see the inputs as
-    /// they are.
+    /// One moved, or is new, or could have moved without its time saying so
+    /// ([`unsettled`]): the outputs are not cached, and a scan made now would
+    /// see the inputs as they are.
     Moved,
     /// One cannot be read: the outputs are not cached, and a scan made now
     /// would meet the same input.
@@ -218,8 +217,8 @@ impl StartCodegenStore {
         Held::Still
     }
 
-    /// The stamps are read ahead of the content: a file that moves between
-    /// the two then differs from the other snapshot in one or the other.
+    /// Stat first, then hash: a write between the two shows in the stamp or
+    /// in the key.
     fn snapshot_scan(&self, inputs: &[PathBuf]) -> Option<(InputSnapshot, InputScan)> {
         let taken_ns = now_ns();
         let stamps = sorted(inputs)
