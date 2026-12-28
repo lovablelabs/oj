@@ -81,6 +81,32 @@ struct InputScan {
     rehashed: usize,
 }
 
+/// The inputs as they stood at one moment: their key, and each file's size
+/// and modification time.
+///
+/// The times tell a file that was deleted and written back with the same
+/// bytes, as a `git rebase` does, from one that never moved.
+pub struct InputSnapshot {
+    taken_ns: u64,
+    key: String,
+    stamps: Vec<(PathBuf, u64, u64)>,
+}
+
+/// How the inputs stood since a snapshot, as
+/// [`StartCodegenStore::persist_unchanged`] found them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// None moved: the outputs are cached.
+    Still,
+    /// One moved, or is new, or could have moved without its time saying so
+    /// ([`unsettled`]): the outputs are not cached, and a scan made now would
+    /// see the inputs as they are.
+    Moved,
+    /// One cannot be read: the outputs are not cached, and a scan made now
+    /// would meet the same input.
+    Unreadable,
+}
+
 impl StartCodegenStore {
     pub fn new(
         root: &Path,
@@ -138,14 +164,82 @@ impl StartCodegenStore {
     pub fn persist(&self, inputs: &[PathBuf], outputs: &[(&str, &Path)]) -> Option<String> {
         let scan = self.scan(inputs);
         let (key, _) = self.key_from(&scan.inputs, &scan.infos).ok()?;
-        let entry = self.dir.join(&key);
+        self.persist_scan(&key, &scan, outputs)?;
+        Some(key)
+    }
+
+    fn persist_scan(&self, key: &str, scan: &InputScan, outputs: &[(&str, &Path)]) -> Option<()> {
+        let entry = self.dir.join(key);
         if !entry.is_dir() {
-            self.publish_entry(&key, &entry, outputs)?;
+            self.publish_entry(key, &entry, outputs)?;
         }
         self.write_memo(&build_memo(&self.root, &scan.inputs, &scan.infos));
         touch(&entry);
         self.prune(DEFAULT_KEEP_ENTRIES);
-        Some(key)
+        Some(())
+    }
+
+    /// The inputs as they stand now, or None when one of them cannot be read.
+    pub fn snapshot(&self, inputs: &[PathBuf]) -> Option<InputSnapshot> {
+        self.snapshot_scan(inputs).map(|(snapshot, _)| snapshot)
+    }
+
+    /// [`Self::persist`] for outputs made since `before` was taken, unless an
+    /// input moved in the meantime (`before` is None when one could not be
+    /// read then, so a readable one now has moved).
+    ///
+    /// Outputs made while a file was missing would otherwise be kept under the
+    /// key of the inputs with that file, and restored on every later start.
+    pub fn persist_unchanged(
+        &self,
+        before: Option<&InputSnapshot>,
+        inputs: &[PathBuf],
+        outputs: &[(&str, &Path)],
+    ) -> Held {
+        let Some((after, scan)) = self.snapshot_scan(inputs) else {
+            return Held::Unreadable;
+        };
+        let held = before.is_some_and(|before| {
+            before.key == after.key
+                && before.stamps == after.stamps
+                && !after
+                    .stamps
+                    .iter()
+                    .any(|(_, _, mtime)| unsettled(*mtime, before.taken_ns))
+        });
+        if !held {
+            // The digests are true whatever moved: the memo keeps the next
+            // scan from reading every file again.
+            self.write_memo(&build_memo(&self.root, &scan.inputs, &scan.infos));
+            return Held::Moved;
+        }
+        self.persist_scan(&after.key, &scan, outputs);
+        Held::Still
+    }
+
+    /// Stat first, then hash: a write between the two shows in the stamp or
+    /// in the key.
+    fn snapshot_scan(&self, inputs: &[PathBuf]) -> Option<(InputSnapshot, InputScan)> {
+        let taken_ns = now_ns();
+        let stamps = sorted(inputs)
+            .into_iter()
+            .map(|path| {
+                let meta = fs::metadata(&path).ok()?;
+                // A time before 1970 is no time to compare, and no reason to
+                // call the file unreadable: its size and digest still count.
+                Some((path, meta.len(), mtime_ns(&meta).unwrap_or(0)))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let scan = self.scan(inputs);
+        let (key, _) = self.key_from(&scan.inputs, &scan.infos).ok()?;
+        Some((
+            InputSnapshot {
+                taken_ns,
+                key,
+                stamps,
+            },
+            scan,
+        ))
     }
 
     /// Stages the outputs plus their manifest in a temp dir, then renames it
@@ -399,6 +493,21 @@ fn build_memo(root: &Path, inputs: &[PathBuf], infos: &[Option<FileInfo>]) -> Me
         written_at_ns,
         files: map,
     }
+}
+
+/// Whether a file with this modification time could have been written again
+/// since the snapshot taken at `since_ns` without its stamp saying so: its
+/// time is a whole number of milliseconds, as a filesystem that keeps
+/// milliseconds or seconds gives (a real nanosecond time all but never is),
+/// and the snapshot was taken within the memo's freshness window of it,
+/// inside which a write a moment later shares the time. A rebase that writes
+/// a file twice in one second is the case. Measured from the snapshot, not
+/// from now: how long the work took after it changes nothing. A time far
+/// ahead of the clock (an archive's) is as settled as one far behind it.
+fn unsettled(mtime_ns: u64, since_ns: u64) -> bool {
+    mtime_ns.is_multiple_of(1_000_000)
+        && mtime_ns.saturating_add(MEMO_FRESHNESS_SLACK_NS) > since_ns
+        && mtime_ns < since_ns.saturating_add(MEMO_FRESHNESS_SLACK_NS)
 }
 
 fn mtime_ns(meta: &fs::Metadata) -> Option<u64> {
@@ -821,5 +930,148 @@ mod tests {
             Err(Miss::EntryCorrupt(_))
         ));
         assert!(!fx.entry_dir("route-tree", &key).exists());
+    }
+
+    #[test]
+    fn persist_unchanged_caches_the_outputs_of_inputs_that_held_still() {
+        let fx = Fixture::new("held-still");
+        fx.settle(&["src/routes/index.tsx", "src/routes/about.tsx"]);
+        let (out, _) = tree_outputs(&fx);
+        let outputs = [("routeTree.gen.ts", out.as_path())];
+        let (store, inputs) = (fx.store(), fx.inputs());
+        let before = store.snapshot(&inputs);
+        assert!(before.is_some());
+        assert_eq!(
+            store.persist_unchanged(before.as_ref(), &inputs, &outputs),
+            Held::Still
+        );
+        assert!(store.restore(&inputs, &outputs).is_ok());
+    }
+
+    // The same bytes written back after the snapshot: the key is the same,
+    // the time is not, and the outputs made in between are not cached.
+    #[test]
+    fn persist_unchanged_leaves_the_outputs_of_a_file_written_back_uncached() {
+        let fx = Fixture::new("written-back");
+        fx.settle(&["src/routes/index.tsx", "src/routes/about.tsx"]);
+        let (out, _) = tree_outputs(&fx);
+        let outputs = [("routeTree.gen.ts", out.as_path())];
+        let (store, inputs) = (fx.store(), fx.inputs());
+        let before = store.snapshot(&inputs);
+        let about = fx.path("src/routes/about.tsx");
+        let bytes = fs::read(&about).unwrap();
+        fs::remove_file(&about).unwrap();
+        fs::write(&about, bytes).unwrap();
+        set_mtime(&about, SystemTime::now() - Duration::from_secs(60));
+        assert_eq!(
+            store.persist_unchanged(before.as_ref(), &inputs, &outputs),
+            Held::Moved
+        );
+        assert!(matches!(
+            store.restore(&inputs, &outputs),
+            Err(Miss::NoEntryForKey(_))
+        ));
+        // Held still since this snapshot: cached.
+        let before = store.snapshot(&inputs);
+        assert_eq!(
+            store.persist_unchanged(before.as_ref(), &inputs, &outputs),
+            Held::Still
+        );
+        assert!(store.restore(&inputs, &outputs).is_ok());
+    }
+
+    // A file away at the snapshot (none can be taken) and back after it has
+    // moved; one that cannot be read either time is reported as such, and a
+    // scan made again would meet it as it is.
+    #[test]
+    fn persist_unchanged_tells_a_file_that_came_back_from_one_that_stays_unreadable() {
+        let fx = Fixture::new("unreadable");
+        fx.settle(&["src/routes/index.tsx", "src/routes/about.tsx"]);
+        let (out, _) = tree_outputs(&fx);
+        let outputs = [("routeTree.gen.ts", out.as_path())];
+        let (store, inputs) = (fx.store(), fx.inputs());
+        let about = fx.path("src/routes/about.tsx");
+        let bytes = fs::read(&about).unwrap();
+        fs::remove_file(&about).unwrap();
+        assert!(store.snapshot(&inputs).is_none());
+        fs::write(&about, &bytes).unwrap();
+        set_mtime(&about, SystemTime::now() - Duration::from_secs(60));
+        assert_eq!(
+            store.persist_unchanged(None, &inputs, &outputs),
+            Held::Moved
+        );
+        assert!(matches!(
+            store.restore(&inputs, &outputs),
+            Err(Miss::NoEntryForKey(_))
+        ));
+        fs::remove_file(&about).unwrap();
+        assert_eq!(
+            store.persist_unchanged(None, &inputs, &outputs),
+            Held::Unreadable
+        );
+        assert!(matches!(
+            store.restore(&inputs, &outputs),
+            Err(Miss::InputUnreadable(_))
+        ));
+    }
+
+    // On a filesystem that keeps whole seconds, a file written twice in one
+    // second has one time for both writes: within the freshness window such
+    // a file counts as moved, and once the window has passed it does not.
+    #[test]
+    fn persist_unchanged_waits_out_a_fresh_file_with_a_coarse_time() {
+        let fx = Fixture::new("coarse-time");
+        fx.settle(&["src/routes/index.tsx", "src/routes/about.tsx"]);
+        let (out, _) = tree_outputs(&fx);
+        let outputs = [("routeTree.gen.ts", out.as_path())];
+        let (store, inputs) = (fx.store(), fx.inputs());
+        let about = fx.path("src/routes/about.tsx");
+        let whole_seconds = |t: SystemTime| {
+            let secs = t.duration_since(UNIX_EPOCH).unwrap().as_secs();
+            UNIX_EPOCH + Duration::from_secs(secs)
+        };
+        set_mtime(&about, whole_seconds(SystemTime::now()));
+        let before = store.snapshot(&inputs);
+        assert_eq!(
+            store.persist_unchanged(before.as_ref(), &inputs, &outputs),
+            Held::Moved
+        );
+        assert!(matches!(
+            store.restore(&inputs, &outputs),
+            Err(Miss::NoEntryForKey(_))
+        ));
+        // The window is measured from the snapshot: a file written three
+        // seconds ago, snapshotted half a second after, then a scan that took
+        // the rest. The write-back could share the time, so still moved.
+        let three_ago = whole_seconds(SystemTime::now() - Duration::from_secs(3));
+        set_mtime(&about, three_ago);
+        let mut before = store.snapshot(&inputs).unwrap();
+        before.taken_ns =
+            three_ago.duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64 + 500_000_000;
+        assert_eq!(
+            store.persist_unchanged(Some(&before), &inputs, &outputs),
+            Held::Moved
+        );
+        set_mtime(
+            &about,
+            whole_seconds(SystemTime::now() - Duration::from_secs(10)),
+        );
+        let before = store.snapshot(&inputs);
+        assert_eq!(
+            store.persist_unchanged(before.as_ref(), &inputs, &outputs),
+            Held::Still
+        );
+        assert!(store.restore(&inputs, &outputs).is_ok());
+        // A whole-second time well ahead of the clock (a file out of an
+        // archive) is settled too: no write now can share it.
+        set_mtime(
+            &about,
+            whole_seconds(SystemTime::now() + Duration::from_secs(3600)),
+        );
+        let before = store.snapshot(&inputs);
+        assert_eq!(
+            store.persist_unchanged(before.as_ref(), &inputs, &outputs),
+            Held::Still
+        );
     }
 }

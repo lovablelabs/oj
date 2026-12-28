@@ -15,6 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::SinkExt;
+use oj_cache::start_codegen::{Held, InputSnapshot};
 use oj_server::needs_css_compile;
 use oj_server::{hmr_ping, send_within, silent_deadline};
 use tokio::sync::broadcast;
@@ -3441,6 +3442,10 @@ struct DevRouteTreeStatus {
     /// app's routes. The one baseline every decision about the tree is
     /// made against, as Start's generator decides against its last crawl.
     generated_from: Option<(RouteFilesState, bool)>,
+    /// The last generation's tree was cached: no route file moved while it
+    /// was made. One made while a file was away (a rebase's) is served as it
+    /// is and made again once a route file moves, as the returning file does.
+    settled: bool,
     /// A generation of this server has made a tree, and with it the client
     /// tree a later failed one leaves in place.
     generated: bool,
@@ -3506,9 +3511,10 @@ impl DevRouteTree {
             .keys()
             .filter(|p| is_route_file(p))
             .eq(now.keys().filter(|p| is_route_file(p)));
+        let moved = || !routes_moved_since(then, *failed, now).is_empty();
         RouteTreeCheck {
             routes_changed,
-            stale: routes_changed || (*failed && then != now),
+            stale: routes_changed || ((*failed || !status.settled) && moved()),
         }
     }
 
@@ -3626,6 +3632,7 @@ fn generate_dev_route_tree(
         .err()
         .and_then(|e| e.downcast_ref::<RouteTreeError>());
     status.generated_from = Some((before, refused.is_some()));
+    status.settled = result.as_ref().is_ok_and(|generation| generation.settled);
     if let Ok(generation) = &result {
         status.generated = true;
         // The tree as this generation (or the cache's restore) left it: a
@@ -4080,6 +4087,9 @@ struct GeneratedTree {
     /// package's generator or the cache's restore wrote the file, before the
     /// other outputs are persisted (`None`: it cannot be read).
     tree_hash: Option<u64>,
+    /// The tree is cached, or there is nothing to cache (a virtual route
+    /// config decides it): no route file moved while it was made.
+    settled: bool,
 }
 
 /// Generates the route tree and the client's. `keep_client_tree`: a failed
@@ -4178,11 +4188,19 @@ fn generate_route_tree(
                 return Ok(GeneratedTree {
                     declined: None,
                     tree_hash: file_hash(dest),
+                    settled: true,
                 });
             }
             Err(miss) => println!("  oj start: route tree cache miss ({miss})"),
         }
     }
+    // The route files as they stand before the generator runs, for
+    // `persist_route_tree` to hold the tree against.
+    let before = if routes.virtual_tree() {
+        None
+    } else {
+        store.snapshot(&inputs)
+    };
     // A crawl that fails writes no client tree: none is left from an
     // earlier run for the client to load.
     if !keep_client_tree {
@@ -4210,12 +4228,12 @@ fn generate_route_tree(
     let declined = match cached_native_route_tree_config(root, routes) {
         Ok(config) => match write_native_route_tree(root, &config, &client, &manifest) {
             Ok(tree_hash) => {
-                if !routes.virtual_tree() {
-                    store.persist(&inputs, &outputs);
-                }
+                let settled = routes.virtual_tree()
+                    || persist_route_tree(&store, before.as_ref(), &routes.dir, &outputs);
                 return Ok(GeneratedTree {
                     declined: None,
                     tree_hash: Some(tree_hash),
+                    settled,
                 });
             }
             Err(e) => match e.downcast_ref::<oj_route_tree::Error>() {
@@ -4242,13 +4260,43 @@ fn generate_route_tree(
     // route file): the window for an edit to be taken as the generated text
     // is the script's exit alone.
     let tree_hash = file_hash(dest);
-    if !routes.virtual_tree() {
-        store.persist(&inputs, &outputs);
-    }
+    let settled =
+        routes.virtual_tree() || persist_route_tree(&store, before.as_ref(), &routes.dir, &outputs);
     Ok(GeneratedTree {
         declined: Some(declined),
         tree_hash,
+        settled,
     })
+}
+
+/// Caches the tree just generated under the route files as they stand now,
+/// unless one moved since `before` was taken (None when one could not be
+/// read then). A route file away while the generator crawled, as a `git
+/// rebase` leaves one for a moment, would otherwise leave a tree without its
+/// route under the key of the files with it, restored on every later start;
+/// a file that appeared for good during the crawl would miss the key. A file
+/// the generator rewrote itself (a `createFileRoute` path it corrected) has
+/// moved too. Such a tree serves uncached, and the worker, told it is not
+/// settled, generates again once a route file moves (the returning file
+/// counts); that one is cached. Answers whether the tree was cached.
+fn persist_route_tree(
+    store: &oj_cache::start_codegen::StartCodegenStore,
+    before: Option<&InputSnapshot>,
+    routes_dir: &Path,
+    outputs: &[(&str, &Path)],
+) -> bool {
+    let inputs: Vec<PathBuf> = list_route_files(routes_dir).into_iter().collect();
+    match store.persist_unchanged(before, &inputs, outputs) {
+        Held::Still => true,
+        Held::Moved => {
+            println!("  oj start: route tree not cached (a route file moved while it was made)");
+            false
+        }
+        Held::Unreadable => {
+            println!("  oj start: route tree not cached (a route file cannot be read)");
+            false
+        }
+    }
 }
 
 /// Dev and build resolvers differ (`dev` adds Start's dev ids), so each is
@@ -4268,6 +4316,18 @@ fn generate_server_fn_resolver(root: &Path, cache: &Path, dev: bool) -> anyhow::
 /// [`generate_server_fn_resolver`], answering whether the resolver came from
 /// the cache.
 fn server_fn_resolver(root: &Path, cache: &Path, dev: bool) -> anyhow::Result<bool> {
+    server_fn_resolver_with(root, cache, dev, || {
+        crate::start_bundle::write_server_fn_resolver(root, cache, dev)
+    })
+}
+
+/// [`server_fn_resolver`] with the scan that writes the resolver given.
+fn server_fn_resolver_with(
+    root: &Path,
+    cache: &Path,
+    dev: bool,
+    mut write: impl FnMut() -> std::io::Result<usize>,
+) -> anyhow::Result<bool> {
     let kind = if dev { "server-fn" } else { "server-fn-build" };
     let store = codegen_store(root, cache, kind, None, None, &[]);
     let file = crate::start_bundle::server_fn_resolver_file(dev);
@@ -4297,14 +4357,27 @@ fn server_fn_resolver(root: &Path, cache: &Path, dev: bool) -> anyhow::Result<bo
         }
         Err(miss) => println!("  oj start: server-fn resolver cache miss ({miss})"),
     }
-    let count = crate::start_bundle::write_server_fn_resolver(root, cache, dev)
-        .map_err(|e| anyhow::anyhow!("server-fn resolver: {e}"))?;
+    let before = store.snapshot(&server_fn_inputs(root, &reads_dest));
+    let count = write().map_err(|e| anyhow::anyhow!("server-fn resolver: {e}"))?;
     eprintln!(
         "{}: server-fn resolver ({count} function(s))",
         oj_server::oj_brand()
     );
-    // The scan just written names the modules this resolver depends on.
-    store.persist(&server_fn_inputs(root, &reads_dest), &outputs);
+    // The scan just written names the modules this resolver depends on, so
+    // the inputs are listed again. A resolver made while a source moved, or
+    // that read a module outside `src/` for the first time, serves uncached:
+    // the generation the watcher runs for the returning file (or the next
+    // start) caches. One scan, as Start's own dev server makes none.
+    let inputs = server_fn_inputs(root, &reads_dest);
+    match store.persist_unchanged(before.as_ref(), &inputs, &outputs) {
+        Held::Still => {}
+        Held::Moved => {
+            println!("  oj start: server-fn resolver not cached (a source moved while it was made)")
+        }
+        Held::Unreadable => {
+            println!("  oj start: server-fn resolver not cached (a source cannot be read)")
+        }
+    }
     Ok(false)
 }
 
@@ -9785,8 +9858,59 @@ mod tests {
     /// A dev tree whose last generation started from `routes` as it is now.
     fn tree_generated_from(routes: &Path, failed: bool) -> DevRouteTree {
         let dev = DevRouteTree::default();
-        dev.status.lock().unwrap().generated_from = Some((route_files_state(routes), failed));
+        let mut status = dev.status.lock().unwrap();
+        status.generated_from = Some((route_files_state(routes), failed));
+        status.settled = true;
+        drop(status);
         dev
+    }
+
+    fn save(path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        // A tick later than the last write, whatever the kernel's tick.
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
+            .unwrap();
+    }
+
+    // A tree made while a route file moved (a rebase took one away during the
+    // crawl) is not cached and the worker knows: a route file moving since (the
+    // file coming back) makes the tree again, a file of another kind does not,
+    // and a settled tree is made again only for what always remade it.
+    #[test]
+    fn an_unsettled_route_tree_is_made_again_once_a_route_file_moves() {
+        let root = tmp("routes-unsettled");
+        let routes = root.join("src").join("routes");
+        std::fs::create_dir_all(&routes).unwrap();
+        std::fs::write(routes.join("__root.tsx"), "root").unwrap();
+        std::fs::write(routes.join("index.tsx"), "index").unwrap();
+        std::fs::write(routes.join("notes.md"), "notes").unwrap();
+        let dev = tree_generated_from(&routes, false);
+        dev.status.lock().unwrap().settled = false;
+        assert!(
+            !dev.check(&route_files_state(&routes)).stale,
+            "nothing moved"
+        );
+        save(&routes.join("notes.md"), "notes, longer");
+        assert!(
+            !dev.check(&route_files_state(&routes)).stale,
+            "no route file moved"
+        );
+        save(&routes.join("index.tsx"), "index");
+        let check = dev.check(&route_files_state(&routes));
+        assert!(check.stale, "a route file moved under an unsettled tree");
+        assert!(!check.routes_changed, "the route files are the same");
+
+        let dev = tree_generated_from(&routes, false);
+        save(&routes.join("index.tsx"), "index");
+        assert!(
+            !dev.check(&route_files_state(&routes)).stale,
+            "a settled tree stands through a save"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn names(paths: &[PathBuf]) -> Vec<String> {
@@ -9989,6 +10113,146 @@ mod tests {
             .contains(&id)
     }
 
+    // A file that is away while the scan runs and back right after it, as a
+    // `git rebase` leaves one: the resolver without its functions was cached
+    // under the key of the sources with it, and every later start restored
+    // it, so the functions answered 500 until some source file was edited.
+    // Now it is served and not cached, and the next generation (the one the
+    // file's return triggers) has the function and is cached.
+    #[test]
+    fn a_resolver_made_while_a_file_was_away_is_not_cached_and_the_next_one_is() {
+        for there_before in [false, true] {
+            let (root, cache) = aliased_builder_app(&format!("resolver-race-{there_before}"));
+            let fns = root.join("src/lib/aliased.functions.ts");
+            let code = std::fs::read(&fns).unwrap();
+            if !there_before {
+                std::fs::remove_file(&fns).unwrap();
+            }
+            let mut scans = 0;
+            let restored = server_fn_resolver_with(&root, &cache, true, || {
+                scans += 1;
+                let _ = std::fs::remove_file(&fns);
+                let count = crate::start_bundle::write_server_fn_resolver(&root, &cache, true);
+                std::fs::write(&fns, &code).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&fns)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
+                    .unwrap();
+                count
+            })
+            .unwrap();
+            assert!(!restored);
+            assert_eq!(scans, 1);
+            assert!(!resolver_maps(&cache, "first"), "{there_before}");
+            assert!(!server_fn_resolver(&root, &cache, true).unwrap());
+            assert!(resolver_maps(&cache, "first"), "{there_before}");
+            assert!(server_fn_resolver(&root, &cache, true).unwrap());
+            assert!(resolver_maps(&cache, "first"), "{there_before}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    // A source that moves under the scan leaves a resolver that is served and
+    // not cached: the next generation scans again, and is cached.
+    #[test]
+    fn a_resolver_whose_sources_moved_under_the_scan_is_not_cached() {
+        let (root, cache) = aliased_builder_app("resolver-restless");
+        let plain = root.join("src/lib/plain.ts");
+        let mut scans = 0;
+        server_fn_resolver_with(&root, &cache, true, || {
+            scans += 1;
+            let count = crate::start_bundle::write_server_fn_resolver(&root, &cache, true);
+            std::fs::write(&plain, format!("export const plain = {scans}00;\n")).unwrap();
+            count
+        })
+        .unwrap();
+        assert_eq!(scans, 1);
+        assert!(!server_fn_resolver(&root, &cache, true).unwrap());
+        assert!(server_fn_resolver(&root, &cache, true).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // A source that cannot be read (a dangling symlink under `src/`) leaves
+    // the resolver uncached, as it did before the guard; it serves all the
+    // same.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_that_cannot_be_read_leaves_the_resolver_uncached() {
+        let (root, cache) = aliased_builder_app("resolver-unreadable");
+        std::os::unix::fs::symlink("nowhere.ts", root.join("src/lib/gone.ts")).unwrap();
+        let mut scans = 0;
+        let restored = server_fn_resolver_with(&root, &cache, true, || {
+            scans += 1;
+            crate::start_bundle::write_server_fn_resolver(&root, &cache, true)
+        })
+        .unwrap();
+        assert!(!restored);
+        assert_eq!(scans, 1);
+        assert!(resolver_maps(&cache, "first"));
+        assert!(!server_fn_resolver(&root, &cache, true).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // A route file away while the generator ran and back after it, as a
+    // rebase leaves one: the tree made without it is served and not cached.
+    // One made over files that held still is, and a file that appeared
+    // during the crawl keeps the tree out of the cache too.
+    #[test]
+    fn a_route_tree_made_while_a_route_file_moved_is_not_cached() {
+        let root = tmp("route-tree-moved");
+        let cache = root.join(".oj-cache");
+        let routes_dir = root.join("src/routes");
+        std::fs::create_dir_all(&routes_dir).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let about = routes_dir.join("about.tsx");
+        std::fs::write(routes_dir.join("index.tsx"), "export const Route = 1;\n").unwrap();
+        std::fs::write(&about, "export const Route = 2;\n").unwrap();
+        let tree = root.join("src/routeTree.gen.ts");
+        let outputs = [("routeTree.gen.ts", tree.as_path())];
+        let store = codegen_store(&root, &cache, "route-tree", None, None, &[]);
+        let inputs: Vec<PathBuf> = list_route_files(&routes_dir).into_iter().collect();
+        let cached = |before: &Option<InputSnapshot>| {
+            persist_route_tree(&store, before.as_ref(), &routes_dir, &outputs)
+        };
+
+        let before = store.snapshot(&inputs);
+        let code = std::fs::read(&about).unwrap();
+        std::fs::remove_file(&about).unwrap();
+        std::fs::write(&tree, "// a tree without /about\n").unwrap();
+        std::fs::write(&about, &code).unwrap();
+        // As a rebase's write-back lands, a tick later than the first write:
+        // a kernel without fine timestamps stamps two writes in one tick
+        // alike, and the test is not about the tick.
+        std::fs::File::options()
+            .write(true)
+            .open(&about)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(!cached(&before));
+        assert!(store.restore(&inputs, &outputs).is_err());
+
+        let before = store.snapshot(&inputs);
+        std::fs::write(&tree, "// a tree with /about\n").unwrap();
+        assert!(cached(&before));
+        std::fs::write(&tree, "// edited by hand\n").unwrap();
+        assert!(store.restore(&inputs, &outputs).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(&tree).unwrap(),
+            "// a tree with /about\n"
+        );
+
+        let before = store.snapshot(&inputs);
+        std::fs::write(routes_dir.join("new.tsx"), "export const Route = 3;\n").unwrap();
+        std::fs::write(&tree, "// a tree without /new\n").unwrap();
+        assert!(!cached(&before));
+        let now: Vec<PathBuf> = list_route_files(&routes_dir).into_iter().collect();
+        assert!(store.restore(&now, &outputs).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     // The resolver cached for an app is not restored once a file that keys it
     // changed, whether or not the file names `createServerFn`: a second
     // function added to a file whose builder is imported, the module
@@ -10097,6 +10361,10 @@ mod tests {
         );
         assert!(!server_fn_resolver(&root, &cache, true).unwrap());
         assert!(resolver_text(&cache).contains(&id));
+        // The first scan read the builder's module and the extended tsconfig
+        // for the first time, so the inputs grew under it and that resolver
+        // was not cached; the next generation's is.
+        assert!(!server_fn_resolver(&root, &cache, true).unwrap());
         assert!(server_fn_resolver(&root, &cache, true).unwrap());
         let changed = |rel: &str| server_fn_inputs_changed(&root, &cache, &[root.join(rel)]);
         assert!(changed("shared/authed.js"));
