@@ -10162,6 +10162,15 @@ mod tests {
         std::fs::remove_file(&about).unwrap();
         std::fs::write(&tree, "// a tree without /about\n").unwrap();
         std::fs::write(&about, &code).unwrap();
+        // As a rebase's write-back lands, a tick later than the first write:
+        // a kernel without fine timestamps stamps two writes in one tick
+        // alike, and the test is not about the tick.
+        std::fs::File::options()
+            .write(true)
+            .open(&about)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
+            .unwrap();
         assert!(!cached(&before));
         assert!(store.restore(&inputs, &outputs).is_err());
 

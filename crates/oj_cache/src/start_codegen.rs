@@ -86,8 +86,8 @@ struct InputScan {
 ///
 /// The times tell a file that was deleted and written back with the same
 /// bytes, as a `git rebase` does, from one that never moved.
-#[derive(PartialEq, Eq)]
 pub struct InputSnapshot {
+    taken_ns: u64,
     key: String,
     stamps: Vec<(PathBuf, u64, u64)>,
 }
@@ -200,7 +200,18 @@ impl StartCodegenStore {
         let Some((after, scan)) = self.snapshot_scan(inputs) else {
             return Held::Unreadable;
         };
-        if before != Some(&after) || after.stamps.iter().any(|(_, _, mtime)| unsettled(*mtime)) {
+        let held = before.is_some_and(|before| {
+            before.key == after.key
+                && before.stamps == after.stamps
+                && !after
+                    .stamps
+                    .iter()
+                    .any(|(_, _, mtime)| unsettled(*mtime, before.taken_ns))
+        });
+        if !held {
+            // The digests are true whatever moved: the memo keeps the next
+            // scan from reading every file again.
+            self.write_memo(&build_memo(&self.root, &scan.inputs, &scan.infos));
             return Held::Moved;
         }
         self.persist_scan(&after.key, &scan, outputs);
@@ -210,6 +221,7 @@ impl StartCodegenStore {
     /// The stamps are read ahead of the content: a file that moves between
     /// the two then differs from the other snapshot in one or the other.
     fn snapshot_scan(&self, inputs: &[PathBuf]) -> Option<(InputSnapshot, InputScan)> {
+        let taken_ns = now_ns();
         let stamps = sorted(inputs)
             .into_iter()
             .map(|path| {
@@ -220,7 +232,14 @@ impl StartCodegenStore {
             .collect::<Option<Vec<_>>>()?;
         let scan = self.scan(inputs);
         let (key, _) = self.key_from(&scan.inputs, &scan.infos).ok()?;
-        Some((InputSnapshot { key, stamps }, scan))
+        Some((
+            InputSnapshot {
+                taken_ns,
+                key,
+                stamps,
+            },
+            scan,
+        ))
     }
 
     /// Stages the outputs plus their manifest in a temp dir, then renames it
@@ -477,13 +496,15 @@ fn build_memo(root: &Path, inputs: &[PathBuf], infos: &[Option<FileInfo>]) -> Me
 }
 
 /// Whether a file with this modification time could have been written again
-/// since a snapshot without its stamp saying so: its time is a whole number
-/// of milliseconds, as a filesystem that keeps milliseconds or seconds gives
-/// (a real nanosecond time all but never is), and it is within the memo's
-/// freshness window, inside which such a time is shared with a write a moment
-/// before. A rebase that writes a file twice in one second is the case.
-fn unsettled(mtime_ns: u64) -> bool {
-    mtime_ns % 1_000_000 == 0 && mtime_ns.saturating_add(MEMO_FRESHNESS_SLACK_NS) > now_ns()
+/// since the snapshot taken at `since_ns` without its stamp saying so: its
+/// time is a whole number of milliseconds, as a filesystem that keeps
+/// milliseconds or seconds gives (a real nanosecond time all but never is),
+/// and the snapshot was taken within the memo's freshness window of it,
+/// inside which a write a moment later shares the time. A rebase that writes
+/// a file twice in one second is the case. Measured from the snapshot, not
+/// from now: how long the work took after it changes nothing.
+fn unsettled(mtime_ns: u64, since_ns: u64) -> bool {
+    mtime_ns % 1_000_000 == 0 && mtime_ns.saturating_add(MEMO_FRESHNESS_SLACK_NS) > since_ns
 }
 
 fn mtime_ns(meta: &fs::Metadata) -> Option<u64> {
@@ -1016,6 +1037,18 @@ mod tests {
             store.restore(&inputs, &outputs),
             Err(Miss::NoEntryForKey(_))
         ));
+        // The window is measured from the snapshot: a file written three
+        // seconds ago, snapshotted half a second after, then a scan that took
+        // the rest. The write-back could share the time, so still moved.
+        let three_ago = whole_seconds(SystemTime::now() - Duration::from_secs(3));
+        set_mtime(&about, three_ago);
+        let mut before = store.snapshot(&inputs).unwrap();
+        before.taken_ns =
+            three_ago.duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64 + 500_000_000;
+        assert_eq!(
+            store.persist_unchanged(Some(&before), &inputs, &outputs),
+            Held::Moved
+        );
         set_mtime(
             &about,
             whole_seconds(SystemTime::now() - Duration::from_secs(10)),
