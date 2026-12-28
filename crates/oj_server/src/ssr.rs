@@ -133,6 +133,13 @@ impl SsrBridge {
         ssr_resolve_inner(&self.state, importer, spec).await
     }
 
+    /// The server-only bearer credential for `/@ssr-resolve`. Prefer
+    /// [`Self::resolve`] in-process; hand this only to a trusted HTTP consumer,
+    /// never to browser code. Resolution can disclose paths outside fs.allow.
+    pub fn http_resolve_token(&self) -> &str {
+        &self.state.ssr_resolve_token
+    }
+
     /// The module's transformed code (plugins + dev-ssr compile), with its
     /// source map inline.
     pub async fn load_module(&self, id: &str) -> Result<String, SsrModuleError> {
@@ -680,6 +687,38 @@ pub(crate) async fn ssr_resolve_inner(
         }
         RawResolution::Bare => SsrResolution::External(spec.to_string()),
     })
+}
+
+/// A credential separate from the publicly served HMR token. Failure to get
+/// OS randomness must fail startup, not create a predictable credential.
+pub(crate) fn new_ssr_resolve_token() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("cannot generate SSR resolution credential: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Authenticate before query extraction, resolution, or resolveId hooks. The
+/// resolver intentionally is not confined to fs.allow; only trusted callers
+/// may receive its paths and diagnostics.
+pub(crate) async fn authorize_ssr_resolve(
+    State(state): State<Arc<ServerState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if token != Some(state.ssr_resolve_token.as_str()) {
+        return (
+            StatusCode::FORBIDDEN,
+            "oj: SSR resolution requires authorization",
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 pub(crate) async fn ssr_resolve(

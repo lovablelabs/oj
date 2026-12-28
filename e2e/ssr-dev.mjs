@@ -200,17 +200,30 @@ try {
 
   {
     const entryAbs = path.join(repo, "playground", "src", "entry-server.tsx");
-    const resolved = await (
-      await fetch(`${base}/@ssr-resolve?importer=${encodeURIComponent(entryAbs)}&spec=virtual:plugin-greeting`)
-    ).json();
-    if (resolved.external || !resolved.id || !resolved.id.includes("virtual:plugin-greeting")) {
-      throw new Error("ssr resolveId did not resolve the plugin virtual module: " + JSON.stringify(resolved));
+    const denied = await fetch(
+      `${base}/@ssr-resolve?importer=${encodeURIComponent(entryAbs)}&spec=virtual:plugin-greeting`,
+    );
+    if (denied.status !== 403 || (await denied.text()) !== "oj: SSR resolution requires authorization") {
+      throw new Error("ssr resolver must not be public");
     }
-    const mod = await (await fetch(`${base}/@ssr-module?id=${encodeURIComponent(resolved.id)}`)).text();
-    if (!mod.includes("hello from plugin")) {
-      throw new Error("ssr load did not return the plugin virtual module source: " + mod);
+    // Exercise resolveId + load through the trusted in-process runner. The
+    // first render already imports this virtual module in entry-server.tsx.
+    const probe = path.join(repo, "playground", "src", "ssr-plugin-probe.server.ts");
+    fs.writeFileSync(probe, `import { info } from "virtual:plugin-greeting";\nexport function greeting() { return info; }\n`);
+    try {
+      const response = await fetch(`${base}/__oj_fn`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ module: "/src/ssr-plugin-probe.server.ts", name: "greeting", args: [] }),
+      });
+      const greeting = await response.json();
+      if (!response.ok || greeting !== "hello from plugin") {
+        throw new Error("ssr resolveId/load failed: " + JSON.stringify(greeting));
+      }
+    } finally {
+      fs.rmSync(probe, { force: true });
     }
-    console.log("ssr-dev: plugin resolveId + load ok (virtual module resolves/loads server-side)");
+    console.log("ssr-dev: private resolver + in-process plugin resolveId/load ok");
   }
 
   {

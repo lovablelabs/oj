@@ -419,6 +419,9 @@ struct ServerState {
     /// `require()` specifiers of a directly-served CommonJS dep (Vite's getConditions).
     require_resolver: Arc<OjResolver>,
     ssr_resolver: Arc<OjResolver>,
+    /// Server-only credential for the unrestricted SSR resolution HTTP adapter.
+    /// Unlike the HMR token, this is never included in a browser module.
+    ssr_resolve_token: String,
     /// How Vite's module runner resolves a bare import it externalizes.
     ssr_external_resolver: Arc<OjResolver>,
     /// The ssr environment's aliases: Vite never externalizes an aliased import.
@@ -2088,7 +2091,13 @@ fn build_router(
                 "/@oj/lingui-macro-shim.js",
                 get(|| async { js(LINGUI_MACRO_SHIM_JS) }),
             )
-            .route("/@ssr-resolve", get(ssr_resolve))
+            .route(
+                "/@ssr-resolve",
+                get(ssr_resolve).layer(axum::middleware::from_fn_with_state(
+                    Arc::clone(&state),
+                    authorize_ssr_resolve,
+                )),
+            )
             .route("/@ssr-module", get(ssr_module))
             .route(HMR_WS_PATH, get(ws_upgrade))
             .route(HMR_FLUSH_PATH, post(hmr_flush))
@@ -2756,6 +2765,7 @@ impl DevServer {
             require_resolver: Arc::new(client_resolver.require_variant()),
             resolver: client_resolver,
             ssr_resolver,
+            ssr_resolve_token: new_ssr_resolve_token()?,
             ssr_external_resolver: Arc::new(ssr_external_resolver(&root, &config)),
             ssr_aliases: oj_config::resolve_alias(&config, "ssr"),
             memory: Mutex::new(MemoryCache::new(memory_cache_budget())),

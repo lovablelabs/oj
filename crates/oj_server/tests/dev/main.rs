@@ -117,6 +117,7 @@ mod source_tags;
 mod spa_socket_keepalive;
 mod spa_socket_reconnect;
 mod ssr_externalize;
+mod ssr_resolve_auth;
 mod stylex;
 mod svelte;
 mod svg_import_mark;
@@ -345,8 +346,18 @@ pub struct Response {
 
 impl Server {
     pub async fn get(&self, path: &str) -> Response {
-        self.request(Request::get(path).body(Body::empty()).unwrap())
-            .await
+        let mut req = Request::get(path).body(Body::empty()).unwrap();
+        // Existing resolver tests are trusted HTTP consumers. Security tests
+        // use request() directly to exercise the unauthenticated boundary.
+        if req.uri().path() == "/@ssr-resolve" {
+            req.headers_mut().insert(
+                "authorization",
+                format!("Bearer {}", self.built.ssr.http_resolve_token())
+                    .parse()
+                    .unwrap(),
+            );
+        }
+        self.request(req).await
     }
 
     /// Sends `req` with `Host: localhost` unless it carries its own.
