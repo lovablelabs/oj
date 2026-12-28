@@ -11,8 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- TanStack Start dev: a server function no longer answers 500 (`Server function info not found`) for good after a `git rebase` or a branch switch under a running dev server. A source file that was away while oj scanned for server functions and back when it cached the result left a resolver without that file's functions under the key of the sources with it, so every later start restored it, until some file under `src/` was edited. The resolver is now cached only when no source file moved during the scan, and scanned again when one did. A resolver an earlier version cached this way is not restored: the version is part of the key.
-- TanStack Start: the route tree is cached only when no route file moved while the generator ran, for the same reason: a route file away during the crawl, or one that appeared during it, left a tree without its route under the key of the files with it. On a filesystem that keeps whole seconds, a file written in the last two seconds counts as moved, since a second write in the same second leaves its time as it was.
+- TanStack Start dev: a server function no longer answers 500 (`Server function info not found`) for good after a `git rebase` or a branch switch under a running dev server. A source file that was away while oj scanned for server functions and back when it cached the result left a resolver without that file's functions under the key of the sources with it, so every later start restored it, until some file under `src/` was edited. The resolver is now cached only when no source file moved during the scan; the generation the returning file triggers scans again and caches. A resolver an earlier version cached this way is not restored: the version is part of the key.
+- TanStack Start: the route tree is cached only when no route file moved while the generator ran, for the same reason. On a filesystem that keeps whole seconds, a file written in the last two seconds counts as moved, since a second write in the same second leaves its time as it was.
 
 ## [0.5.20] - 2026-12-18
 

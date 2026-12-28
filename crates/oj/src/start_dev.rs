@@ -4310,11 +4310,6 @@ fn server_fn_resolver(root: &Path, cache: &Path, dev: bool) -> anyhow::Result<bo
     })
 }
 
-/// How many scans for server functions one generation makes at most, each
-/// but the first because a file moved under the one before it. When one moved
-/// under the last too, its resolver is served and not cached.
-const SERVER_FN_SCANS: usize = 3;
-
 /// [`server_fn_resolver`] with the scan that writes the resolver given.
 fn server_fn_resolver_with(
     root: &Path,
@@ -4351,24 +4346,28 @@ fn server_fn_resolver_with(
         }
         Err(miss) => println!("  oj start: server-fn resolver cache miss ({miss})"),
     }
-    let mut before = store.snapshot(&server_fn_inputs(root, &reads_dest));
-    for _ in 0..SERVER_FN_SCANS {
-        let count = write().map_err(|e| anyhow::anyhow!("server-fn resolver: {e}"))?;
-        eprintln!(
-            "{}: server-fn resolver ({count} function(s))",
-            oj_server::oj_brand()
-        );
-        // The scan just written names the modules this resolver depends on:
-        // one it read for the first time counts as moved, and the next scan
-        // starts from it. An input that could be read neither before the
-        // scan nor after it (a dangling symlink under `src/`) is met by
-        // every scan alike: this one serves, uncached, as it always did.
-        let inputs = server_fn_inputs(root, &reads_dest);
-        let held = store.persist_unchanged(before.as_ref(), &inputs, &outputs);
-        if held == Held::Still || (held == Held::Unreadable && before.is_none()) {
-            break;
+    let before = store.snapshot(&server_fn_inputs(root, &reads_dest));
+    let count = write().map_err(|e| anyhow::anyhow!("server-fn resolver: {e}"))?;
+    eprintln!(
+        "{}: server-fn resolver ({count} function(s))",
+        oj_server::oj_brand()
+    );
+    // The scan just written names the modules this resolver depends on, so
+    // the inputs are listed again. A resolver made while a source moved (a
+    // `git rebase` deletes a file and writes it back) serves and is not
+    // cached: the file's return is a change the watcher sees, and the
+    // generation it triggers scans again and caches. So does one that read a
+    // module outside `src/` for the first time. One scan here, as Start's
+    // own dev server makes none.
+    let inputs = server_fn_inputs(root, &reads_dest);
+    match store.persist_unchanged(before.as_ref(), &inputs, &outputs) {
+        Held::Still => {}
+        Held::Moved => {
+            println!("  oj start: server-fn resolver not cached (a source moved while it was made)")
         }
-        before = store.snapshot(&inputs);
+        Held::Unreadable => {
+            println!("  oj start: server-fn resolver not cached (a source cannot be read)")
+        }
     }
     Ok(false)
 }
@@ -10058,8 +10057,10 @@ mod tests {
     // `git rebase` leaves one: the resolver without its functions was cached
     // under the key of the sources with it, and every later start restored
     // it, so the functions answered 500 until some source file was edited.
+    // Now it is served and not cached, and the next generation (the one the
+    // file's return triggers) has the function and is cached.
     #[test]
-    fn a_file_that_returns_during_the_scan_is_in_the_resolver_and_in_its_cache() {
+    fn a_resolver_made_while_a_file_was_away_is_not_cached_and_the_next_one_is() {
         for there_before in [false, true] {
             let (root, cache) = aliased_builder_app(&format!("resolver-race-{there_before}"));
             let fns = root.join("src/lib/aliased.functions.ts");
@@ -10070,9 +10071,6 @@ mod tests {
             let mut scans = 0;
             let restored = server_fn_resolver_with(&root, &cache, true, || {
                 scans += 1;
-                if scans > 1 {
-                    return crate::start_bundle::write_server_fn_resolver(&root, &cache, true);
-                }
                 let _ = std::fs::remove_file(&fns);
                 let count = crate::start_bundle::write_server_fn_resolver(&root, &cache, true);
                 std::fs::write(&fns, &code).unwrap();
@@ -10086,6 +10084,9 @@ mod tests {
             })
             .unwrap();
             assert!(!restored);
+            assert_eq!(scans, 1);
+            assert!(!resolver_maps(&cache, "first"), "{there_before}");
+            assert!(!server_fn_resolver(&root, &cache, true).unwrap());
             assert!(resolver_maps(&cache, "first"), "{there_before}");
             assert!(server_fn_resolver(&root, &cache, true).unwrap());
             assert!(resolver_maps(&cache, "first"), "{there_before}");
@@ -10093,10 +10094,10 @@ mod tests {
         }
     }
 
-    // Sources that move under every scan leave a resolver that is served and
-    // not cached: the next start scans again.
+    // A source that moves under the scan leaves a resolver that is served and
+    // not cached: the next generation scans again, and is cached.
     #[test]
-    fn a_resolver_whose_sources_never_held_still_is_not_cached() {
+    fn a_resolver_whose_sources_moved_under_the_scan_is_not_cached() {
         let (root, cache) = aliased_builder_app("resolver-restless");
         let plain = root.join("src/lib/plain.ts");
         let mut scans = 0;
@@ -10107,15 +10108,15 @@ mod tests {
             count
         })
         .unwrap();
-        assert_eq!(scans, SERVER_FN_SCANS);
+        assert_eq!(scans, 1);
         assert!(!server_fn_resolver(&root, &cache, true).unwrap());
         assert!(server_fn_resolver(&root, &cache, true).unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // A source that cannot be read (a dangling symlink under `src/`) is met
-    // by every scan alike: one scan serves the resolver, uncached, as before
-    // the guard, and the next generation scans again.
+    // A source that cannot be read (a dangling symlink under `src/`) leaves
+    // the resolver uncached, as it did before the guard; it serves all the
+    // same.
     #[cfg(unix)]
     #[test]
     fn a_source_that_cannot_be_read_is_scanned_once() {
@@ -10152,28 +10153,21 @@ mod tests {
         let outputs = [("routeTree.gen.ts", tree.as_path())];
         let store = codegen_store(&root, &cache, "route-tree", None, None, &[]);
         let inputs: Vec<PathBuf> = list_route_files(&routes_dir).into_iter().collect();
+        let cached = |before: &Option<InputSnapshot>| {
+            persist_route_tree(&store, before.as_ref(), &routes_dir, &outputs)
+        };
 
         let before = store.snapshot(&inputs);
         let code = std::fs::read(&about).unwrap();
         std::fs::remove_file(&about).unwrap();
         std::fs::write(&tree, "// a tree without /about\n").unwrap();
         std::fs::write(&about, &code).unwrap();
-        assert!(!persist_route_tree(
-            &store,
-            before.as_ref(),
-            &routes_dir,
-            &outputs
-        ));
+        assert!(!cached(&before));
         assert!(store.restore(&inputs, &outputs).is_err());
 
         let before = store.snapshot(&inputs);
         std::fs::write(&tree, "// a tree with /about\n").unwrap();
-        assert!(persist_route_tree(
-            &store,
-            before.as_ref(),
-            &routes_dir,
-            &outputs
-        ));
+        assert!(cached(&before));
         std::fs::write(&tree, "// edited by hand\n").unwrap();
         assert!(store.restore(&inputs, &outputs).is_ok());
         assert_eq!(
@@ -10184,12 +10178,7 @@ mod tests {
         let before = store.snapshot(&inputs);
         std::fs::write(routes_dir.join("new.tsx"), "export const Route = 3;\n").unwrap();
         std::fs::write(&tree, "// a tree without /new\n").unwrap();
-        assert!(!persist_route_tree(
-            &store,
-            before.as_ref(),
-            &routes_dir,
-            &outputs
-        ));
+        assert!(!cached(&before));
         let now: Vec<PathBuf> = list_route_files(&routes_dir).into_iter().collect();
         assert!(store.restore(&now, &outputs).is_err());
         let _ = std::fs::remove_dir_all(&root);
@@ -10303,6 +10292,10 @@ mod tests {
         );
         assert!(!server_fn_resolver(&root, &cache, true).unwrap());
         assert!(resolver_text(&cache).contains(&id));
+        // The first scan read the builder's module and the extended tsconfig
+        // for the first time, so the inputs grew under it and that resolver
+        // was not cached; the next generation's is.
+        assert!(!server_fn_resolver(&root, &cache, true).unwrap());
         assert!(server_fn_resolver(&root, &cache, true).unwrap());
         let changed = |rel: &str| server_fn_inputs_changed(&root, &cache, &[root.join(rel)]);
         assert!(changed("shared/authed.js"));

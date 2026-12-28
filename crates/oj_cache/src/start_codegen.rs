@@ -92,7 +92,8 @@ pub struct InputSnapshot {
     stamps: Vec<(PathBuf, u64, u64)>,
 }
 
-/// How the inputs stood since a snapshot, as [`StartCodegenStore::persist_unchanged`] found them.
+/// How the inputs stood since a snapshot, as
+/// [`StartCodegenStore::persist_unchanged`] found them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Held {
     /// None moved: the outputs are cached.
