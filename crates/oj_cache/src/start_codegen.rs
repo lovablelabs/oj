@@ -226,8 +226,9 @@ impl StartCodegenStore {
             .into_iter()
             .map(|path| {
                 let meta = fs::metadata(&path).ok()?;
-                let mtime = mtime_ns(&meta)?;
-                Some((path, meta.len(), mtime))
+                // A time before 1970 is no time to compare, and no reason to
+                // call the file unreadable: its size and digest still count.
+                Some((path, meta.len(), mtime_ns(&meta).unwrap_or(0)))
             })
             .collect::<Option<Vec<_>>>()?;
         let scan = self.scan(inputs);
@@ -502,9 +503,12 @@ fn build_memo(root: &Path, inputs: &[PathBuf], infos: &[Option<FileInfo>]) -> Me
 /// and the snapshot was taken within the memo's freshness window of it,
 /// inside which a write a moment later shares the time. A rebase that writes
 /// a file twice in one second is the case. Measured from the snapshot, not
-/// from now: how long the work took after it changes nothing.
+/// from now: how long the work took after it changes nothing. A time far
+/// ahead of the clock (an archive's) is as settled as one far behind it.
 fn unsettled(mtime_ns: u64, since_ns: u64) -> bool {
-    mtime_ns % 1_000_000 == 0 && mtime_ns.saturating_add(MEMO_FRESHNESS_SLACK_NS) > since_ns
+    mtime_ns.is_multiple_of(1_000_000)
+        && mtime_ns.saturating_add(MEMO_FRESHNESS_SLACK_NS) > since_ns
+        && mtime_ns < since_ns.saturating_add(MEMO_FRESHNESS_SLACK_NS)
 }
 
 fn mtime_ns(meta: &fs::Metadata) -> Option<u64> {
@@ -1059,5 +1063,16 @@ mod tests {
             Held::Still
         );
         assert!(store.restore(&inputs, &outputs).is_ok());
+        // A whole-second time well ahead of the clock (a file out of an
+        // archive) is settled too: no write now can share it.
+        set_mtime(
+            &about,
+            whole_seconds(SystemTime::now() + Duration::from_secs(3600)),
+        );
+        let before = store.snapshot(&inputs);
+        assert_eq!(
+            store.persist_unchanged(before.as_ref(), &inputs, &outputs),
+            Held::Still
+        );
     }
 }
