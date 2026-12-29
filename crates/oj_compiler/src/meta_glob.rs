@@ -1163,7 +1163,7 @@ pub fn apply_import_meta_urls(code: &str, sites: &[MetaUrl], targets: &[MetaUrlT
     }
 }
 
-fn split_postfix(url: &str) -> (&str, &str) {
+pub(crate) fn split_postfix(url: &str) -> (&str, &str) {
     match url.find(['?', '#']) {
         Some(i) => (&url[..i], &url[i..]),
         None => (url, ""),
@@ -1171,7 +1171,7 @@ fn split_postfix(url: &str) -> (&str, &str) {
 }
 
 /// Vite's injectQuery: the new query first, then the URL's own.
-fn inject_query(file: &str, postfix: &str, query: &str) -> String {
+pub(crate) fn inject_query(file: &str, postfix: &str, query: &str) -> String {
     match postfix.strip_prefix('?') {
         Some(own) => format!("{file}?{query}&{own}"),
         None => format!("{file}?{query}{postfix}"),
