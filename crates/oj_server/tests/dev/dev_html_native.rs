@@ -153,6 +153,98 @@ fn write_png(app: &App) {
     std::fs::write(app.root.join("src/pic.png"), b"\x89PNG\r\n\x1a\n").unwrap();
 }
 
+async fn root_page_for(server: &crate::Server, user_agent: &str) -> String {
+    let req = axum::http::Request::get("/")
+        .header("user-agent", user_agent)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let res = server.request(req).await;
+    assert_eq!(res.status, 200, "{user_agent}:\n{}", res.body);
+    res.body
+}
+
+/// WebKit runs a preloaded module from its memory cache without asking the
+/// server, `no-store` or not: Safari ran the code from before an edit, whose
+/// imports named pre-bundled deps under a version a restart had retired. Its
+/// page preloads the versioned deps, whose content never changes, and no
+/// source module or bare dep chunk. Chromium, which asks, keeps the whole list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webkit_page_preloads_no_url_whose_content_can_change() {
+    crate::require_fixture!("vite");
+    let dep = |name: &str| {
+        [
+            (
+                format!("node_modules/{name}/package.json"),
+                format!(
+                    r#"{{"name":"{name}","version":"1.0.0","type":"module","main":"index.js"}}"#
+                ),
+            ),
+            (
+                format!("node_modules/{name}/index.js"),
+                "import { shared } from \"shared-esm\";\nexport const dep = shared;\n".to_string(),
+            ),
+        ]
+    };
+    let mut files = vec![
+        (
+            "package.json".to_string(),
+            r#"{"name":"webkit-preloads","private":true,"type":"module"}"#.to_string(),
+        ),
+        ("vite.config.js".into(), "export default {};\n".into()),
+        ("index.html".into(), crate::INDEX_HTML.into()),
+        (
+            "src/main.js".into(),
+            "import { dep as a } from \"a-esm\";\nimport { app } from \"./app.js\";\nwindow.__R = [a, app];\n".into(),
+        ),
+        (
+            "src/app.js".into(),
+            "import { dep as b } from \"b-esm\";\nexport const app = b;\n".into(),
+        ),
+    ];
+    files.extend(dep("a-esm"));
+    files.extend(dep("b-esm"));
+    let shared = dep("shared-esm");
+    files.push(shared[0].clone());
+    files.push((
+        "node_modules/shared-esm/index.js".into(),
+        "export const shared = () => 1;\n".into(),
+    ));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, body)| (path.as_str(), body.as_str()))
+        .collect();
+    let app = App::new(&files);
+    app.link_fixture("vite");
+    let server = app.serve().await;
+    if !crate::crawled(&app.root).await {
+        return;
+    }
+
+    let chrome = preloads(
+        &root_page_for(
+            &server,
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/161.0.0.0 Safari/537.36",
+        )
+        .await,
+    );
+    let (versioned, changing): (Vec<String>, Vec<String>) = chrome
+        .into_iter()
+        .partition(|url| url.starts_with("/@oj-deps/") && url.contains("?v="));
+    assert_eq!(versioned.len(), 2, "{versioned:?}");
+    assert!(
+        changing.iter().any(|url| url == "/src/app.js"),
+        "{changing:?}"
+    );
+
+    for user_agent in [
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/161.0.0.0 Mobile/15E148 Safari/604.1",
+    ] {
+        let html = root_page_for(&server, user_agent).await;
+        assert_eq!(preloads(&html), versioned, "{user_agent}:\n{html}");
+    }
+}
+
 /// Once the crawl has walked the graph, a page preloads what its module
 /// script imports statically, under the URL each import names (a sheet's
 /// `?import`, an image's `?url`), and every link serves as the module it

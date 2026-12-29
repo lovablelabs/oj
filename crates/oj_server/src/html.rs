@@ -13,6 +13,7 @@ pub(crate) async fn serve_html(
     url: &str,
     original_url: &str,
     file: &Path,
+    headers: &HeaderMap,
 ) -> Response {
     let raw = String::from_utf8_lossy(&bytes).into_owned();
     let html_env = state.html_env_now();
@@ -43,7 +44,7 @@ pub(crate) async fn serve_html(
     };
     match transformed {
         Ok(out) => {
-            let out = inject_module_preloads(out, state, file);
+            let out = inject_module_preloads(out, state, file, is_webkit(headers));
             ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], out).into_response()
         }
         Err(e) => {
@@ -172,7 +173,11 @@ pub(crate) fn insert_after_head(html: &str, tags: &str) -> String {
     }
 }
 
-pub(crate) async fn serve_index_html(state: &Arc<ServerState>, original_url: &str) -> Response {
+pub(crate) async fn serve_index_html(
+    state: &Arc<ServerState>,
+    original_url: &str,
+    headers: &HeaderMap,
+) -> Response {
     match tokio::fs::read(state.root.join("index.html")).await {
         Ok(bytes) => {
             serve_html(
@@ -181,6 +186,7 @@ pub(crate) async fn serve_index_html(state: &Arc<ServerState>, original_url: &st
                 "/index.html",
                 original_url,
                 &state.root.join("index.html"),
+                headers,
             )
             .await
         }
@@ -417,7 +423,19 @@ pub(crate) fn preload_link(href: &str, nonce: &str) -> String {
 /// has walked it, else, for the app's own `index.html`, what the last
 /// session's crawl found for it. A `cspNonce` page's links carry the nonce,
 /// as its own do.
-pub(crate) fn inject_module_preloads(html: String, state: &ServerState, file: &Path) -> String {
+///
+/// WebKit answers a preloaded module from its memory cache without asking the
+/// server, whatever the copy's `Cache-Control` says (`no-store` too), for as
+/// long as pages keep preloading it. After an edit or a restart it ran the old
+/// module, which imported pre-bundled deps under a `?v=` the server no longer
+/// has (a 504 on each, and a blank page). So a `webkit` page preloads only urls
+/// whose content never changes, and finds the rest as under Vite.
+pub(crate) fn inject_module_preloads(
+    html: String,
+    state: &ServerState,
+    file: &Path,
+    webkit: bool,
+) -> String {
     let base = state.base.as_deref().unwrap_or("/");
     let paths = if *state.crawl_done.borrow() {
         let entries = page_module_entries(&html, base);
@@ -443,21 +461,37 @@ pub(crate) fn inject_module_preloads(html: String, state: &ServerState, file: &P
     let links: String = paths
         .iter()
         .map(|p| {
-            preload_link(
-                &preload_href(
-                    &state.root,
-                    p,
-                    &entries,
-                    state.svg_url_may_be_componentized(p),
-                ),
-                &nonce,
+            preload_href(
+                &state.root,
+                p,
+                &entries,
+                state.svg_url_may_be_componentized(p),
             )
         })
+        .filter(|href| !webkit || is_versioned_dep_url(href))
+        .map(|href| preload_link(&href, &nonce))
         .collect();
     match html.find("</head>") {
         Some(idx) => format!("{}{links}{}", &html[..idx], &html[idx..]),
         None => format!("{html}\n{links}"),
     }
+}
+
+/// A pre-bundled dep under its version, served `immutable`. A bare dep chunk is
+/// not one: the entry urls in it move with each session.
+fn is_versioned_dep_url(href: &str) -> bool {
+    href.split_once('?').is_some_and(|(path, query)| {
+        path.starts_with("/@oj-deps/") && crate::deps::has_version_query(Some(query))
+    })
+}
+
+/// Whether the browser runs on WebKit: Safari, and every browser on iOS.
+/// Chromium's user agent says `AppleWebKit` too, next to `Chrome/`.
+fn is_webkit(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ua| ua.contains("AppleWebKit/") && !ua.contains("Chrome/"))
 }
 
 pub fn html_entry_src(src: &str) -> Option<String> {
