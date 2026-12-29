@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Dev: `new URL("./sprite.svg#star", import.meta.url)` keeps its hash and `new URL("./sprite.svg?v=2", import.meta.url)` its query, as `oj build` and Vite do. Both came back as the bare file address, so an SVG sprite's `<use>` drew nothing in dev.
+
 ## [0.5.21] - 2026-12-27
 
 ### Fixed

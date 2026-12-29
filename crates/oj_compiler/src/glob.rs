@@ -12,6 +12,8 @@ use oxc_ast_visit::{walk, walk_mut, Visit, VisitMut};
 use oxc_parser::Parser;
 use oxc_span::{SourceType, Span};
 
+use crate::meta_glob::{inject_query, split_postfix};
+
 /// The app's `resolve.alias` as a glob pattern reaches it: Vite's
 /// toAbsoluteGlob hands a pattern that is not `/`, `./`, `../` or `**`-led to
 /// resolveId, where the alias plugin rewrites it. The rewritten pattern, or
@@ -1413,8 +1415,26 @@ impl<'a> NewUrlAsset<'a, '_, '_> {
     fn asset_replacement(&mut self, spec: UrlSpec) -> Option<String> {
         match spec {
             UrlSpec::Literal(spec) => {
-                let ident = self.hoist_import("__oj_url", format!("{spec}?url"));
-                Some(format!("new URL({ident}, import.meta.url)"))
+                // The url's own query goes after `url` and its hash back on the
+                // result, so neither gets lost in the asset lookup. A query
+                // that names a kind (`?raw`) must not win over `url`.
+                let (url, hash) = spec.split_at(spec.find('#').unwrap_or(spec.len()));
+                let (file, query) = split_postfix(url);
+                let import = if has_special_query_param(query) {
+                    format!("{url}?url")
+                } else if !hash.is_empty() && file.ends_with(".svg") && !query.contains("inline") {
+                    // Vite's shouldInlineByDefault: an svg with a hash stays a
+                    // file, since `<use>` draws nothing from a data url.
+                    inject_query(file, query, "url&no-inline")
+                } else {
+                    inject_query(file, query, "url")
+                };
+                let ident = self.hoist_import("__oj_url", import);
+                Some(if hash.is_empty() {
+                    format!("new URL({ident}, import.meta.url)")
+                } else {
+                    format!("new URL({ident} + {hash:?}, import.meta.url)")
+                })
             }
             UrlSpec::Template { pattern, arg } => {
                 let matches = template_matches(self.dir, &pattern);
@@ -2292,6 +2312,39 @@ mod tests {
             "{none}"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn literal_new_url_keeps_its_query_and_hash() {
+        for (spec, import, href) in [
+            ("./s.svg", "./s.svg?url", "__oj_url_0"),
+            (
+                "./s.svg#star",
+                "./s.svg?url&no-inline",
+                "__oj_url_0 + \"#star\"",
+            ),
+            ("./s.svg?v=2", "./s.svg?url&v=2", "__oj_url_0"),
+            (
+                "./s.svg?v=2#star",
+                "./s.svg?url&no-inline&v=2",
+                "__oj_url_0 + \"#star\"",
+            ),
+            // `?url&raw` would serve the file's text, not its address.
+            ("./s.svg?raw", "./s.svg?raw?url", "__oj_url_0"),
+            // A `?` after the hash belongs to the hash.
+            ("./s.png#a?b", "./s.png?url", "__oj_url_0 + \"#a?b\""),
+        ] {
+            let src = format!("export const u = new URL({spec:?}, import.meta.url);\n");
+            let out = expand_new_url_asset_source(&src, Path::new("/app/main.js"));
+            assert!(
+                out.contains(&format!("import __oj_url_0 from {import:?}")),
+                "{spec}: {out}"
+            );
+            assert!(
+                out.contains(&format!("new URL({href}, import.meta.url)")),
+                "{spec}: {out}"
+            );
+        }
     }
 
     #[test]
