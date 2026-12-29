@@ -358,7 +358,15 @@ async fn serve_fallback(
         {
             return match tokio::fs::read(&page).await {
                 Ok(bytes) => {
-                    serve_html(state, bytes, &format!("/{rel}"), &original_url(uri), &page).await
+                    serve_html(
+                        state,
+                        bytes,
+                        &format!("/{rel}"),
+                        &original_url(uri),
+                        &page,
+                        headers,
+                    )
+                    .await
                 }
                 Err(_) => {
                     (StatusCode::NOT_FOUND, format!("oj: no such file: /{rel}")).into_response()
@@ -367,7 +375,7 @@ async fn serve_fallback(
         }
     }
     if page && state.app_type == "spa" && is_spa_navigation(rel, headers) {
-        return serve_index_html(state, &original_url(uri)).await;
+        return serve_index_html(state, &original_url(uri), headers).await;
     }
     (StatusCode::NOT_FOUND, format!("oj: no such file: /{rel}")).into_response()
 }
@@ -636,7 +644,7 @@ async fn serve_raw_file(
     match ext {
         "html" => {
             let url = url_of(&state.root, file);
-            serve_html(state, bytes, &url, &url, file).await
+            serve_html(state, bytes, &url, &url, file, headers).await
         }
         "css" => {
             let source = String::from_utf8_lossy(&bytes).into_owned();

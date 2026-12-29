@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Dev server: Safari, and every browser on iOS, no longer runs old code after an edit or a dev server restart. WebKit answers a module named by a `<link rel="modulepreload">` from its memory cache without asking the server, even under `no-store`, so a reload ran the modules of an earlier load; after a restart those imported pre-bundled deps under a `?v=` the server had retired, each a 504, and the page stayed blank. A page served to WebKit now preloads only the versioned pre-bundled deps, and finds its other modules import by import, as under Vite. Other browsers keep the full list.
+
 ## [0.5.21] - 2026-12-27
 
 ### Fixed
