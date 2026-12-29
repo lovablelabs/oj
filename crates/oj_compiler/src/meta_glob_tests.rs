@@ -993,6 +993,36 @@ fn a_glob_inside_a_string_or_comment_is_left_alone() {
     assert_eq!(out.split('\n').count(), code.split('\n').count(), "{out}");
 }
 
+// A quote or a bracket in a comment inside the call is text: it opens no
+// string and closes no call.
+#[test]
+fn a_comment_inside_the_call_does_not_hide_its_end() {
+    let dir = fixture();
+    let r = root(&dir);
+    let file = r.join("main.ts");
+    for call in [
+        "import.meta.glob([\n  // we don't ship drafts\n  './content/*.md',\n])",
+        "import.meta.glob(/* we don't ship drafts */ './content/*.md')",
+        "import.meta.glob('./content/*.md', // 5\" screens\n)",
+        "import.meta.glob('./content/*.md' /* a ` */)",
+        "import.meta.glob(\n  // a) skip drafts\n  './content/*.md',\n)",
+        "import.meta.glob(\n  // (skip drafts\n  './content/*.md',\n)",
+        "import.meta.glob(/* l'été, 日本語 */ './content/*.md')",
+        "import.meta.glob/* don't */('./content/*.md')",
+        "import.meta.glob<string /* don't > */>('./content/*.md')",
+    ] {
+        let code = format!("const a = {call};\nconst b = import.meta.glob('./content/*.json');\n");
+        let out = glob(&code, &file, &r);
+        assert!(!out.contains("import.meta.glob"), "{call}:\n{out}");
+        assert!(out.contains("\"./content/a.md\": () => import("), "{out}");
+        assert!(
+            out.contains("\"./content/index.json\": () => import("),
+            "{out}"
+        );
+        assert_eq!(out.split('\n').count(), code.split('\n').count(), "{out}");
+    }
+}
+
 // Start's client and server bundles expand an aliased glob through the app's
 // `resolve.alias` too (Vite's toAbsoluteGlob -> resolveId), not as a path
 // under the importer's directory.
