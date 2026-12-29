@@ -74,7 +74,9 @@ pub fn transform_glob_as(
         return Ok(code.to_string());
     }
     // Call sites are found on the literal-stripped code, so a call spelled
-    // inside a string or a comment is none (Vite finds them in the AST).
+    // inside a string or a comment is none (Vite finds them in the AST). A
+    // call's parentheses are matched on it too: a comment between them can
+    // hold a lone quote or bracket.
     let clean = strip_literals(code);
     // A virtual module's patterns resolve from the root, and its entries
     // import root-relative paths (the native plugin's `is_virtual_module`).
@@ -112,10 +114,10 @@ pub fn transform_glob_as(
         {
             continue;
         }
-        let Some(args_start) = call_args_start(code, after) else {
+        let Some(args_start) = call_args_start(&clean, after) else {
             continue;
         };
-        let Some(args_end) = matching_paren(code, args_start) else {
+        let Some(args_end) = matching_paren(&clean, args_start) else {
             continue;
         };
         let Some(args) = glob_args(&code[args_start..args_end], source_type) else {

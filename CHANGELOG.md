@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `import.meta.glob`: a call with a lone quote or bracket in a comment inside it (`// we don't ship drafts`) is expanded, as Vite does. `oj build` used to leave the call as written, and it threw in the browser.
+
 ## [0.5.21] - 2026-12-27
 
 ### Fixed
