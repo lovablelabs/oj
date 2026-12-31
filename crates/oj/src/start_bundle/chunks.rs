@@ -269,8 +269,8 @@ impl Guard {
         }
         self.host_failures
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        eprintln!(
-            "oj: codeSplitting group {} {what} could not run under dev and steps aside for this bundle: {error}",
+        oj_server::log_error!(
+            "start", "codeSplitting group {} {what} could not run under dev and steps aside for this bundle: {error}",
             self.label
         );
         Ok(vec![None; ids])
@@ -280,7 +280,7 @@ impl Guard {
         let mut warned = self.warned.lock().unwrap();
         if !*warned {
             *warned = true;
-            eprintln!("oj: codeSplitting group {} {why}", self.label);
+            oj_server::log_warn!("start", "codeSplitting group {} {why}", self.label);
         }
     }
 }

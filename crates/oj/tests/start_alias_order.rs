@@ -393,7 +393,7 @@ async fn the_plugins_paths_order_holds_with_no_plugin_host() {
         dev.output()
     );
     assert!(
-        dev.logs("(none active; served natively)"),
+        dev.logs("; served natively"),
         "a plugin host ran:\n{}",
         dev.output()
     );

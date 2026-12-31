@@ -6457,6 +6457,7 @@ dependencies = [
  "lightningcss",
  "md-5",
  "md4",
+ "oj_env",
  "oj_resolver",
  "oxc_resolver",
  "parcel_sourcemap",
@@ -6609,6 +6610,7 @@ dependencies = [
 name = "oj_env"
 version = "0.5.21"
 dependencies = [
+ "libc",
  "proptest",
  "serde_json",
  "tempfile",

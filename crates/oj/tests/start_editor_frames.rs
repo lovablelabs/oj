@@ -150,7 +150,7 @@ async fn an_edit_the_page_takes_in_place_is_an_update_on_the_editors_socket() {
     write_held(&dev, &root, &original, "jsxeditor:").await;
     // Built behind the gate: the pages have nothing yet, nor does the editor.
     let deadline = tokio::time::Instant::now() + WAIT;
-    while !dev.logs("oj start: hot updated") {
+    while !dev.logs("(start) hot updated") {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the edit was not a hot update\n{}",
@@ -340,7 +340,7 @@ async fn an_edit_to_a_sheet_linked_by_its_url_restyles_the_page_in_place() {
         dev.output()
     );
     assert!(
-        !dev.logs("oj start: rebuilt"),
+        !dev.logs("(start) rebuilt"),
         "the bundle was rebuilt for a sheet it only names\n{}",
         dev.output()
     );
@@ -373,7 +373,7 @@ async fn an_edit_to_a_sheet_linked_by_its_url_restyles_the_page_in_place() {
         dev.output()
     );
     assert!(
-        !dev.logs("oj start: rebuilt"),
+        !dev.logs("(start) rebuilt"),
         "the bundle was rebuilt for a partial of a sheet it only names\n{}",
         dev.output()
     );

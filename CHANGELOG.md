@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Terminal output: every line the dev server prints has one shape, `HH:MM:SS [oj] (scope) message`, Vite's line with the scope (`start`, `plugins`, `hmr`, `deps`, `graph`, `config`, `css`, `watch`, `server`, …) where Vite names the environment; the time dim, `[oj]` in oj's blue, yellow for a warning and red for an error (those two on stderr), the scope dim. Before, the same boot mixed `  oj start: …`, `oj plugin host: …` with an inverse `oj` cell, `oj: …` and bare `  plugins: vite.config` lines, with the cell followed by one space on some lines and two on others. The banner is Vite's as well: the `oj` cell, the version, the mode (`tanstack start`, `ssr + module runner`, `preview`), `ready in` measured from the process start, then `➜  Local:` and the other facts (`Root`, `Proxy`, `Entry`, `Client`, `Serving`) aligned under the arrow. The plugin host names the environment its plugins are active in (`28 active in client`) and cuts the list at 500 characters with `and N more`, as Vite cuts its file lists, instead of one line per environment with every name. The text is the same when the stream is not a terminal or `NO_COLOR` is set; only the escapes go. A test that read `oj start: hot updated` now reads `(start) hot updated`.
+
 ## [0.5.21] - 2026-12-27
 
 ### Fixed

@@ -2121,7 +2121,7 @@ impl PluginHost {
         // default in place to be retried on the next call.
         if let Some(v) = self.call_json("getBuildHookPlan").await {
             if super::hook_gate_debug() {
-                eprintln!("oj: hook plan: {v}");
+                crate::log_warn!("plugins", "hook plan: {v}");
             }
             let plan = BuildHookPlan {
                 transform: HookFilterPlan::from_json(v.get("transform")),
@@ -3271,8 +3271,8 @@ impl HostCore {
             .find(|p| !revive.pending_before.contains(*p))
         {
             revive.last = Some(std::time::Instant::now());
-            eprintln!(
-                "oj: not respawning the plugin host: native addon {} was torn down with it and re-registering can crash (napi-rs before 3.10); restart the dev server to recover",
+            crate::log_warn!(
+                "plugins", "not respawning the plugin host: native addon {} was torn down with it and re-registering can crash (napi-rs before 3.10); restart the dev server to recover",
                 addon.display()
             );
             oj_diag::emit(
@@ -3291,8 +3291,9 @@ impl HostCore {
         revive.last = Some(std::time::Instant::now());
         revive.generation += 1;
         revive.reported = false;
-        eprintln!(
-            "oj: respawning the plugin host (attempt {} of {PLUGIN_HOST_RESPAWN_LIMIT})",
+        crate::log_warn!(
+            "plugins",
+            "respawning the plugin host (attempt {} of {PLUGIN_HOST_RESPAWN_LIMIT})",
             revive.attempts
         );
         oj_diag::emit(
@@ -3321,7 +3322,7 @@ impl HostCore {
                 true
             }
             Err(e) => {
-                eprintln!("oj: plugin host respawn failed: {e}");
+                crate::log_error!("plugins", "plugin host respawn failed: {e}");
                 oj_diag::emit(
                     oj_diag::Event::new(
                         oj_diag::Kind::HostRespawn,
@@ -3498,7 +3499,7 @@ impl HostCore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if last.elapsed().as_secs() >= 29 {
             *last = std::time::Instant::now();
-            eprintln!("oj: plugin host still initializing ({elapsed}s)…");
+            crate::log_warn!("plugins", "plugin host still initializing ({elapsed}s)…");
         }
     }
 
@@ -3566,7 +3567,7 @@ impl HostCore {
                             // check in time: the one lead on what wedged it.
                             if fresh {
                                 if let Some(stack) = engine.dump_stack(std::time::Duration::from_secs(3)) {
-                                    eprintln!("oj: the plugin host's JS stack:\n{stack}");
+                                    crate::log_warn!("plugins", "the plugin host's JS stack:\n{stack}");
                                 }
                             }
                             self.declare_gone(&msg, generation);
@@ -3677,7 +3678,7 @@ impl HostCore {
         let rss = process_rss_mb()
             .map(|m| format!(" (process rss {m}MB)"))
             .unwrap_or_default();
-        eprintln!("oj: {why}; treating the plugin host as gone{rss}");
+        crate::log_warn!("plugins", "{why}; treating the plugin host as gone{rss}");
         oj_diag::emit(
             oj_diag::Event::new(
                 oj_diag::Kind::HostGone,
@@ -3707,8 +3708,8 @@ impl HostCore {
         tokio::spawn(async move {
             let _guard = guard;
             if let Err(e) = keep_addons_alive(&root, &addons, registry).await {
-                eprintln!(
-                    "oj: native-addon keeper unavailable ({e}); a plugin host respawn that would re-register an orphaned addon will be refused"
+                crate::log_warn!(
+                    "plugins", "native-addon keeper unavailable ({e}); a plugin host respawn that would re-register an orphaned addon will be refused"
                 );
             }
         });

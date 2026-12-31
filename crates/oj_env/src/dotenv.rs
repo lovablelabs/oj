@@ -331,8 +331,9 @@ fn expand_value(
             _ => default,
         };
         if result.len() + replacement.len() > EXPANSION_CAP {
-            eprintln!(
-                "oj: warning: a .env value grew past {}KB through $ references and was truncated",
+            crate::log_warn!(
+                "env",
+                "a .env value grew past {}KB through $ references and was truncated",
                 EXPANSION_CAP / 1024
             );
             break;

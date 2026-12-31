@@ -535,6 +535,7 @@ fn default_root() -> PathBuf {
 }
 
 fn main() -> anyhow::Result<()> {
+    oj_server::boot_started();
     raise_fd_limit();
     // `oj typecheck` takes tsc's command line, which clap cannot parse: every
     // argument goes to the tsc driver as it is (`oj typecheck --help` is tsc's).
@@ -690,7 +691,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             if let Some(entry) = ssr {
                 if runtime_env.is_some() {
-                    eprintln!("oj: OJ_RUNTIME_ENV_KEYS is not applied by `oj dev --ssr` yet; the keys keep their literals");
+                    oj_server::log_warn!("", "OJ_RUNTIME_ENV_KEYS is not applied by `oj dev --ssr` yet; the keys keep their literals");
                 }
                 ssr_dev::ssr_dev(
                     root,
@@ -706,7 +707,7 @@ async fn run(cli: Cli, rolldown: tokio::runtime::Handle) -> anyhow::Result<()> {
                 .await
             } else if oj_server::is_tanstack_start_app(&root) {
                 if runtime_env.is_some() {
-                    eprintln!("oj: OJ_RUNTIME_ENV_KEYS is not applied to a TanStack Start app yet; the keys keep their literals");
+                    oj_server::log_warn!("", "OJ_RUNTIME_ENV_KEYS is not applied to a TanStack Start app yet; the keys keep their literals");
                 }
                 start_dev::start_dev(
                     root,

@@ -132,7 +132,7 @@ async fn shows(page: &Page, dev: &Server, text: &str) {
 /// Waits for the next "hot updated" line past `before` of them.
 async fn hot_updated(dev: &Server, before: usize) {
     let deadline = tokio::time::Instant::now() + WAIT;
-    while dev.output().matches("oj start: hot updated").count() <= before {
+    while dev.output().matches("(start) hot updated").count() <= before {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the edit was not a hot update\n{}",
@@ -143,7 +143,7 @@ async fn hot_updated(dev: &Server, before: usize) {
 }
 
 fn hot_updates(dev: &Server) -> usize {
-    dev.output().matches("oj start: hot updated").count()
+    dev.output().matches("(start) hot updated").count()
 }
 
 /// A hot-updated component's dynamic import of a module the page never

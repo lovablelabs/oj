@@ -496,7 +496,7 @@ fn routes_that_break_while_the_server_runs_are_reported_with_no_plugin_host() {
     let dev = Server::oj_dev(root);
     assert!(renders(&dev, "/about", "about-marker"), "{}", dev.output());
     assert!(
-        dev.logs("(none active; served natively)"),
+        dev.logs("; served natively"),
         "a plugin host ran:\n{}",
         dev.output()
     );

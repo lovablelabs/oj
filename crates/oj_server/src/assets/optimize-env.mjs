@@ -41,8 +41,30 @@ import {
 import { appViteEntry, asNode } from "./vite-config-node.mjs";
 
 const _ojTTY = process.stderr.isTTY && !process.env.NO_COLOR;
-const OJ = _ojTTY ? "\x1b[48;2;255;255;255m\x1b[1;38;2;42;51;212m oj \x1b[0m" : "oj:";
-const warn = (msg) => process.stderr.write(`${OJ} ${msg}\n`);
+// One line shape with the Rust side (crates/oj_server/src/ui.rs):
+// `HH:MM:SS [oj] (scope) message`, the tag yellow for a warning and red for
+// an error, the same text when stderr is not a terminal.
+const OJ_TAG_COLOR = { info: "\x1b[1;38;2;42;51;212m", warn: "\x1b[1;33m", error: "\x1b[1;31m" };
+function ojLine(level, scope, msg) {
+  const d = new Date();
+  const time = [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
+  const tag = _ojTTY ? `\x1b[2m${time}\x1b[0m ${OJ_TAG_COLOR[level]}[oj]\x1b[0m` : `${time} [oj]`;
+  if (!scope) return `${tag} ${msg}\n`;
+  return _ojTTY ? `${tag} \x1b[2m(${scope})\x1b[0m ${msg}\n` : `${tag} (${scope}) ${msg}\n`;
+}
+const ojLog = (scope, msg) => process.stderr.write(ojLine("info", scope, msg));
+const ojWarn = (scope, msg) => process.stderr.write(ojLine("warn", scope, msg));
+const ojError = (scope, msg) => process.stderr.write(ojLine("error", scope, msg));
+// A list no longer than Vite's file lists (500 characters), the rest counted.
+function ojList(items) {
+  let out = "";
+  for (let i = 0; i < items.length; i++) {
+    if (out && out.length + items[i].length + 2 > 500) return `${out} and ${items.length - i} more`;
+    out += (out ? ", " : "") + items[i];
+  }
+  return out;
+}
+const warn = (msg) => ojWarn("deps", msg);
 
 // Runs on oj's embedded engine (`oj start-script`): the values that used to be
 // spawn env arrive as `env`; `node <script>` still works for tests.

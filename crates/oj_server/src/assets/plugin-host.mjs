@@ -216,7 +216,7 @@ if (ojEngineBoot) {
       // The host still boots (the shadow anchors cwd() readers), but relative
       // fs stays wherever the process was; say so instead of failing quietly.
       try {
-        process.stderr.write(`${OJ} plugin host: could not chdir to ${configRoot}: ${e?.message ?? e}\n`);
+        ojError("plugins", `could not chdir to ${configRoot}: ${e?.message ?? e}`);
       } catch {}
     }
   }
@@ -233,7 +233,7 @@ if (ojEngineBoot) {
     const realExit = process.exit.bind(process);
     process.exit = (code) => {
       try {
-        process.stderr.write(`${OJ} plugin host: a plugin called process.exit(${code ?? 0}); exiting\n`);
+        ojWarn("plugins", `a plugin called process.exit(${code ?? 0}); exiting`);
       } catch {}
       realExit(code ?? 0);
     };
@@ -440,7 +440,29 @@ function startLeavesOut(name) {
 }
 
 const _ojTTY = process.stderr.isTTY && !process.env.NO_COLOR;
-const OJ = _ojTTY ? "\x1b[48;2;255;255;255m\x1b[1;38;2;42;51;212m oj \x1b[0m" : "oj";
+// One line shape with the Rust side (crates/oj_server/src/ui.rs):
+// `HH:MM:SS [oj] (scope) message`, the tag yellow for a warning and red for
+// an error, the same text when stderr is not a terminal.
+const OJ_TAG_COLOR = { info: "\x1b[1;38;2;42;51;212m", warn: "\x1b[1;33m", error: "\x1b[1;31m" };
+function ojLine(level, scope, msg) {
+  const d = new Date();
+  const time = [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
+  const tag = _ojTTY ? `\x1b[2m${time}\x1b[0m ${OJ_TAG_COLOR[level]}[oj]\x1b[0m` : `${time} [oj]`;
+  if (!scope) return `${tag} ${msg}\n`;
+  return _ojTTY ? `${tag} \x1b[2m(${scope})\x1b[0m ${msg}\n` : `${tag} (${scope}) ${msg}\n`;
+}
+const ojLog = (scope, msg) => process.stderr.write(ojLine("info", scope, msg));
+const ojWarn = (scope, msg) => process.stderr.write(ojLine("warn", scope, msg));
+const ojError = (scope, msg) => process.stderr.write(ojLine("error", scope, msg));
+// A list no longer than Vite's file lists (500 characters), the rest counted.
+function ojList(items) {
+  let out = "";
+  for (let i = 0; i < items.length; i++) {
+    if (out && out.length + items[i].length + 2 > 500) return `${out} and ${items.length - i} more`;
+    out += (out ? ", " : "") + items[i];
+  }
+  return out;
+}
 // What Start's router generator plugins leave on globalThis for its build
 // plugins (the start-manifest plugin reads TSS_ROUTES_MANIFEST, a prerender
 // TSS_PRERENDABLE_PATHS): oj's own generator run wrote them to a file
@@ -451,7 +473,7 @@ if (ojStartMode && command === "build" && typeof initial.ojRoutesManifest === "s
     if (routes) globalThis.TSS_ROUTES_MANIFEST = routes;
     if (Array.isArray(prerenderable)) globalThis.TSS_PRERENDABLE_PATHS = prerenderable;
   } catch (e) {
-    process.stderr.write(`${OJ} plugin host: the routes manifest could not be read: ${(e && e.message) || e}\n`);
+    ojError("plugins", `the routes manifest could not be read: ${(e && e.message) || e}`);
   }
 }
 
@@ -485,9 +507,7 @@ function coerceBundledDevOff(cfg) {
   }
   if (flipped && !_bundledDevWarned) {
     _bundledDevWarned = true;
-    process.stderr.write(
-      `${OJ}: experimental.bundledDev is not supported; using the standard dev client entry instead\n`,
-    );
+    ojWarn("config", "experimental.bundledDev is not supported; using the standard dev client entry instead");
   }
   return flipped;
 }
@@ -1446,9 +1466,7 @@ async function viteResolve(vite, base, plugins) {
     rc.inlineConfig = { root: appRoot, configFile: pluginsPath, mode: env.mode, logLevel: "silent" };
     return rc;
   } catch (e) {
-    process.stderr.write(
-      `${OJ} plugin host: vite.resolveConfig failed, using synthesized config: ${(e && e.message) || e}\n`,
-    );
+    ojError("plugins", `vite.resolveConfig failed, using synthesized config: ${(e && e.message) || e}`);
     return null;
   } finally {
     // A throwing resolveConfig may leave the unset behind; the fallback paths
@@ -1795,8 +1813,9 @@ function externalizeDepsPlugin() {
           if (!warned.has(id)) {
             warned.add(id);
             const detail = resolved?.errors?.[0]?.text ? ` (${resolved.errors[0].text})` : "";
-            process.stderr.write(
-              `oj: vite.config: could not resolve "${id}" imported from ${importer}${detail}; kept as a bare import that must resolve when the bundled config loads\n`,
+            ojWarn(
+              "config",
+              `could not resolve "${id}" imported from ${importer}${detail}; kept as a bare import that must resolve when the bundled config loads`,
             );
           }
           return { path: id, external: true };
@@ -1896,8 +1915,9 @@ function externalizeDepsRolldownPlugin() {
           // twin: it may still resolve at import time), saying so once.
           if (!warned.has(id)) {
             warned.add(id);
-            process.stderr.write(
-              `oj: vite.config: could not resolve "${id}" imported from ${importer}; kept as a bare import that must resolve when the bundled config loads\n`,
+            ojWarn(
+              "config",
+              `could not resolve "${id}" imported from ${importer}; kept as a bare import that must resolve when the bundled config loads`,
             );
           }
           return { id, external: true };
@@ -2080,7 +2100,7 @@ function takeKeptRun() {
 const START_CORE_CONFIG = "tanstack-start-core:config";
 const START_LOAD_ENV = "tanstack-start-core:load-env";
 async function standInForStartPackage(run) {
-  const decline = (why) => process.stderr.write(`${OJ} plugin host: ${why}; the Start plugin package's plugins run\n`);
+  const decline = (why) => ojWarn("plugins", `${why}; the Start plugin package's plugins run`);
   const plugins = run.config?.plugins;
   const all = Array.isArray(plugins) ? await flattenPlugins(plugins) : [];
   const nameOf = (p) => (typeof p?.name === "string" ? p.name : "");
@@ -2199,7 +2219,7 @@ async function loadViteConfig(configPath) {
   try {
     vite = await import(appViteEntry(appRoot));
   } catch (e) {
-    process.stderr.write(`${OJ}${_ojTTY ? "" : ":"} vite unavailable (${e}); bundling config directly\n`);
+    ojWarn("plugins", `vite unavailable (${e}); bundling config directly`);
   }
   if (vite && typeof vite.loadConfigFromFile === "function") {
     // From here on a throw is the config's OWN failure: vite bundled the file
@@ -2299,9 +2319,7 @@ function hostedPlugins(list, userConfig, c = main) {
     if (OJ_UNSUPPORTED_PLUGIN_NAMES.has(p && p.name)) {
       if (unsupportedReported.has(p.name)) return false;
       unsupportedReported.add(p.name);
-      process.stderr.write(
-        `${OJ} plugin host: skipping unsupported plugin "${p.name}" (dev-only tooling oj does not host; your app's output is unaffected)\n`,
-      );
+      ojWarn("plugins", `skipping unsupported plugin "${p.name}" (dev-only tooling oj does not host; your app's output is unaffected)`);
       return false;
     }
     return true;
@@ -2530,7 +2548,7 @@ try {
   noteStartCompilerPosition(allPlugins);
   main.plugins = hostedPlugins(allPlugins, userConfig);
 } catch (e) {
-  process.stderr.write(`${OJ} plugin host: failed to load ${pluginsPath}: ${(e && e.stack) || e}\n`);
+  ojError("plugins", `failed to load ${pluginsPath}: ${(e && e.stack) || e}`);
 }
 initStage("plugins-loaded");
 
@@ -2717,9 +2735,10 @@ try {
     // An app Vite too old to export transformWithOxc: the vite:oxc-slot strip
     // cannot run, so normal/post plugins will see raw TS/JSX, exactly as
     // before the strip existed. Say so once instead of silently degrading.
-    process.stderr.write(
-      `oj plugin host: the app's vite (${_vite.version ?? "unknown"}) does not export transformWithOxc; ` +
-        `normal/post transform plugins will receive raw TS/JSX.\n`,
+    ojWarn(
+      "plugins",
+      `the app's vite (${_vite.version ?? "unknown"}) does not export transformWithOxc; ` +
+        `normal/post transform plugins will receive raw TS/JSX`,
     );
   }
 } catch {}
@@ -2731,7 +2750,7 @@ function pluginLogMessage(level, raw, plugin) {
   const log = typeof raw === "function" ? raw() : raw;
   const msg = typeof log === "string" ? log : (log && log.message) || String(log);
   const name = (plugin && plugin.name) || (log && typeof log === "object" && log.plugin) || null;
-  return `${OJ} ${level}: ${msg}${name ? `\n  Plugin: ${name}` : ""}\n`;
+  return ojLine(level === "error" ? "error" : level === "warn" || level === "warning" ? "warn" : "info", name || "plugin", msg);
 }
 
 // Rollup's ModuleInfo shape (the fields Vite's pluginContainer exposes), so
@@ -3142,7 +3161,7 @@ async function runConfigHook(
     } catch (e) {
       if (!ojStartMode) throw e;
       container.configHookSkipped = true;
-      process.stderr.write(`${OJ} plugin host: config(${p.name ?? "?"}) skipped: ${(e && e.message) || e}\n`);
+      ojWarn("plugins", `config(${p.name ?? "?"}) skipped: ${(e && e.message) || e}`);
     }
     if (keepPlugins) config.plugins = keepPlugins;
   }
@@ -3163,7 +3182,7 @@ async function runConfigResolved(list, resolved, container = main) {
       if (!ojStartMode) throw e;
       if (isImportProtection(p)) disableImportProtection(list, e);
       container.configHookSkipped = true;
-      process.stderr.write(`${OJ} plugin host: configResolved(${p.name ?? "?"}) skipped: ${(e && e.message) || e}\n`);
+      ojWarn("plugins", `configResolved(${p.name ?? "?"}) skipped: ${(e && e.message) || e}`);
     }
   }
 }
@@ -3192,7 +3211,7 @@ async function fillStartConfigContext(list, resolved, ctx) {
     await hook.call(ctx, plainCopy(resolved), { command, mode: env.mode, isSsrBuild: false, isPreview: false });
   } catch (e) {
     // Import protection's configResolved then fails too, and says so.
-    process.stderr.write(`${OJ} plugin host: Start's config hook failed: ${(e && e.message) || e}\n`);
+    ojError("plugins", `Start's config hook failed: ${(e && e.message) || e}`);
   }
 }
 // Start's code splitters split the routes its router generator found: the
@@ -3274,7 +3293,7 @@ function disableImportProtection(list, e) {
   const reason = (e && e.message) || e;
   if (command === "build") throw new Error(`Start import protection could not read its config: ${reason}`);
   for (const p of list) if (isImportProtection(p)) p.applyToEnvironment = () => false;
-  process.stderr.write(`${OJ} plugin host: Start import protection is off, its config did not resolve: ${reason}\n`);
+  ojWarn("plugins", `Start import protection is off, its config did not resolve: ${reason}`);
 }
 // Vite's resolveConfig over `rc` (the app's Vite resolve, or null) for the
 // plugins of `list`: their config hooks, then every environment's
@@ -3387,9 +3406,7 @@ async function hostConfig(rc, list, { replay = false, container = main } = {}) {
         } catch (e) {
           if (!ojStartMode) throw e;
           container.configHookSkipped = true;
-          process.stderr.write(
-            `${OJ} plugin host: configEnvironment(${p.name ?? "?"}) skipped: ${(e && e.message) || e}\n`,
-          );
+          ojWarn("plugins", `configEnvironment(${p.name ?? "?"}) skipped: ${(e && e.message) || e}`);
         }
       }
     }
@@ -3552,9 +3569,7 @@ async function environmentPlugins(environment, candidates, c = main) {
       // with it createServer. Start mode tolerates a framework config's
       // lifecycle hooks per plugin, keeping the plugin active.
       if (!ojStartMode) throw decoratePluginError(e, p);
-      process.stderr.write(
-        `${OJ} plugin host: applyToEnvironment(${p.name ?? "?"}) threw; keeping the plugin active: ${(e && e.message) || e}\n`,
-      );
+      ojError("plugins", `applyToEnvironment(${p.name ?? "?"}) threw; keeping the plugin active: ${(e && e.message) || e}`);
       next.push(p);
       continue;
     }
@@ -3570,9 +3585,7 @@ async function environmentPlugins(environment, candidates, c = main) {
     for (const ap of returned) {
       const ignored = ignoredEnvironmentPluginHooks.filter((hook) => ap[hook]);
       if (ignored.length > 0) {
-        process.stderr.write(
-          `${OJ} plugin host: Plugin "${ap.name}" defines Vite-specific hooks (${ignored.join(", ")}) in a plugin returned from applyToEnvironment. These hooks will be ignored.\n`,
-        );
+        ojWarn("plugins", `Plugin "${ap.name}" defines Vite-specific hooks (${ignored.join(", ")}) in a plugin returned from applyToEnvironment. These hooks will be ignored.`);
       }
     }
     next.push(...returned);
@@ -3580,11 +3593,13 @@ async function environmentPlugins(environment, candidates, c = main) {
   return next;
 }
 await resolveEnvironment(main, hostEnvName);
-logActivePlugins(main.plugins);
-function logActivePlugins(list) {
-  process.stderr.write(
-    `${OJ} plugin host: ${list.length} plugin(s) active for ${env.command}: ${list.map((p) => `${p.name}[${enforceOf(p) ?? "-"}]`).join(",")}\n`,
-  );
+logActivePlugins(main.plugins, hostEnvName);
+function logActivePlugins(list, environment) {
+  const names = list.map((p) => {
+    const enforce = enforceOf(p);
+    return enforce ? `${p.name} [${enforce}]` : p.name;
+  });
+  ojLog("plugins", `${list.length} active in ${environment} (${env.command}): ${ojList(names)}`);
 }
 
 // Another environment on the host's plugin instances, as Vite's createServer
@@ -3625,7 +3640,7 @@ async function openEnvironmentContainer(spec) {
     if (command === "serve") c.startAfter = main;
   }
   containers.set(id, c);
-  logActivePlugins(c.plugins);
+  logActivePlugins(c.plugins, spec.name);
   return id;
 }
 for (const spec of ojEngineBoot?.containers ?? []) await openEnvironmentContainer(spec);
@@ -3815,7 +3830,7 @@ function wsConnection() {
     try {
       cb(socket, req);
     } catch (e) {
-      process.stderr.write(`${OJ} ws.on(connection) handler failed: ${(e && e.stack) || e}\n`);
+      ojError("plugins", `ws.on(connection) handler failed: ${(e && e.stack) || e}`);
     }
   }
   return null;
@@ -3876,7 +3891,7 @@ async function ojEmitListening(server) {
     server.resolvedUrls = ojResolveServerUrls();
   } catch (e) {
     // A null resolvedUrls at listening breaks Vite's guarantee: say why.
-    process.stderr.write(`${OJ} plugin host: resolvedUrls failed: ${(e && e.message) || e}\n`);
+    ojError("plugins", `resolvedUrls failed: ${(e && e.message) || e}`);
   }
   server.httpServer.emit("listening");
 }
@@ -3954,7 +3969,7 @@ async function loadAppVite() {
       (main.resolvedConfig && main.resolvedConfig.root) || (initial.config && initial.config.root) || process.cwd();
     appVite = await import(appViteEntry(root));
   } catch (e) {
-    process.stderr.write(`${OJ} plugin host: could not load app vite: ${(e && e.message) || e}\n`);
+    ojError("plugins", `could not load app vite: ${(e && e.message) || e}`);
   }
   return appVite;
 }
@@ -3995,7 +4010,7 @@ async function buildEnvironments(server) {
     // optimizer hashes, or the preseed child's metadata cannot validate.
     foldIncludeSnapshot(rc, initial.preseedIncludePath);
   } catch (e) {
-    process.stderr.write(`${OJ} plugin host: the environments' config failed: ${(e && e.message) || e}\n`);
+    ojError("plugins", `the environments' config failed: ${(e && e.message) || e}`);
     return undefined;
   }
   server.config = rc;
@@ -4041,7 +4056,7 @@ async function buildEnvironments(server) {
         hostPhase(`cf: createEnvironment(${name}) done`);
         initStage(`cf:createEnvironment:${name}`);
       } catch (e) {
-        process.stderr.write(`${OJ} plugin host: createEnvironment(${name}) failed: ${(e && e.message) || e}\n`);
+        ojError("plugins", `createEnvironment(${name}) failed: ${(e && e.message) || e}`);
         return;
       }
       environments[name] = ei;
@@ -4055,7 +4070,7 @@ async function buildEnvironments(server) {
           initStage(`cf:init:${name}`);
         }
       } catch (e) {
-        process.stderr.write(`${OJ} plugin host: env.init(${name}) failed: ${(e && e.message) || e}\n`);
+        ojError("plugins", `env.init(${name}) failed: ${(e && e.message) || e}`);
       }
     }),
   );
@@ -4207,9 +4222,7 @@ function installNativeRunnerTransform(env) {
     // its options object, the one `env.config.dev` reads: back on, since
     // nothing here rewrites what this environment serves.
     if (env?.config?.dev) env.config.dev.moduleRunnerTransform = true;
-    process.stderr.write(
-      `${OJ} plugin host: ${env?.name ?? "an environment"} has no transformRequest; Vite's module runner transform kept\n`,
-    );
+    ojWarn("plugins", `${env?.name ?? "an environment"} has no transformRequest; Vite's module runner transform kept`);
     return;
   }
   const transformRequest = env.transformRequest.bind(env);
@@ -4364,7 +4377,7 @@ function deferBootRegistrations(environments) {
           })
           .then(() => seedBootRegistrations(environments, current.deps))
           // A failed batch is logged; it never holds the ones after it.
-          .catch((e) => process.stderr.write(`${OJ} plugin host: boot deps batch failed: ${(e && e.message) || e}\n`));
+          .catch((e) => ojError("plugins", `boot deps batch failed: ${(e && e.message) || e}`));
         bootRegistrationBatches.push(current.done);
       }
       const deps = (batch.deps[name] ??= {});
@@ -4420,7 +4433,7 @@ async function bootPreseedDone() {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
   } catch (e) {
-    process.stderr.write(`${OJ} plugin host: deps pre-seed wait failed: ${(e && e.message) || e}\n`);
+    ojError("plugins", `deps pre-seed wait failed: ${(e && e.message) || e}`);
   }
   hostPhase("deps pre-seed over");
 }
@@ -4444,7 +4457,7 @@ async function seedBootRegistrations(environments, deps) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   } catch (e) {
-    process.stderr.write(`${OJ} plugin host: boot deps pre-optimization failed: ${(e && e.message) || e}\n`);
+    ojError("plugins", `boot deps pre-optimization failed: ${(e && e.message) || e}`);
   }
   for (const [name, byId] of Object.entries(deps)) {
     const optimizer = environments[name]?.depsOptimizer;
@@ -4452,7 +4465,7 @@ async function seedBootRegistrations(environments, deps) {
     try {
       if (seeded && reloadOptimizerMetadata(environments[name], optimizer, Object.keys(byId))) continue;
     } catch (e) {
-      process.stderr.write(`${OJ} plugin host: the pre-seeded deps metadata is unreadable: ${(e && e.message) || e}\n`);
+      ojError("plugins", `the pre-seeded deps metadata is unreadable: ${(e && e.message) || e}`);
     }
     // Left to this process's optimizer: the stand-ins make way for its own.
     const metadata = optimizer.metadata;
@@ -4463,7 +4476,7 @@ async function seedBootRegistrations(environments, deps) {
       try {
         optimizer.registerMissingImport.ojRegister(dep.id, dep.src);
       } catch (e) {
-        process.stderr.write(`${OJ} plugin host: optimizing ${dep.id} failed: ${(e && e.message) || e}\n`);
+        ojError("plugins", `optimizing ${dep.id} failed: ${(e && e.message) || e}`);
       }
     }
   }
@@ -4904,8 +4917,9 @@ function installStylexHost() {
     failed(e) {
       if (failed) return;
       failed = true;
-      process.stderr.write(
-        `${OJ} @stylexjs/unplugin could not be loaded from node_modules, so oj compiles StyleX natively: ${(e && e.stack) || e}\n`,
+      ojWarn(
+        "plugins",
+        `@stylexjs/unplugin could not be loaded from node_modules, so oj compiles StyleX natively: ${(e && e.stack) || e}`,
       );
     },
     async transform(real, options, code, id) {
@@ -5259,7 +5273,7 @@ async function invalidateChange(environments, watcher, file, type) {
       if (!hit && real) hit = await hotUpdateEnvironment(env, real, timestamp, type);
       if (hit) matched = true;
     } catch (e) {
-      process.stderr.write(`${OJ} plugin host: hot update failed (${env.name}): ${(e && e.stack) || e}\n`);
+      ojError("plugins", `hot update failed (${env.name}): ${(e && e.stack) || e}`);
       hotSend(env, { type: "error", err: prepareErrorPayload(e) });
     }
   }
@@ -5270,7 +5284,7 @@ async function invalidateChange(environments, watcher, file, type) {
   // instead of silently serving old modules.
   if (type !== "delete" && !matched && !unmatchedChangeLogged.has(file)) {
     unmatchedChangeLogged.add(file);
-    process.stderr.write(`${OJ} plugin host: change to ${file} matched no module in any runner environment\n`);
+    ojWarn("plugins", `change to ${file} matched no module in any runner environment`);
   }
   return matched;
 }
@@ -5293,7 +5307,7 @@ function hotSend(env, payload) {
   try {
     if (env.hot && typeof env.hot.send === "function") env.hot.send(payload);
   } catch (e) {
-    process.stderr.write(`${OJ} plugin host: hot.send failed (${env.name}): ${(e && e.message) || e}\n`);
+    ojError("plugins", `hot.send failed (${env.name}): ${(e && e.message) || e}`);
   }
 }
 
@@ -5819,9 +5833,7 @@ async function createProxyMiddleware(proxyConfig, appRoot) {
       try {
         re = new RegExp(opts.rewrite.from);
       } catch (e) {
-        process.stderr.write(
-          `${OJ} plugin host: server.proxy["${context}"].rewrite.from is not a valid regex: ${(e && e.message) || e}\n`,
-        );
+        ojWarn("plugins", `server.proxy["${context}"].rewrite.from is not a valid regex: ${(e && e.message) || e}`);
       }
       if (re) rewriteFn = (url) => url.replace(re, to);
     }
@@ -5872,9 +5884,7 @@ async function createProxyMiddleware(proxyConfig, appRoot) {
         try {
           opts.configure(proxy, opts);
         } catch (e) {
-          process.stderr.write(
-            `${OJ} plugin host: server.proxy["${context}"].configure threw: ${(e && e.message) || e}\n`,
-          );
+          ojError("plugins", `server.proxy["${context}"].configure threw: ${(e && e.message) || e}`);
         }
       }
       // Strip oj's internal signal headers from the target's response so a
@@ -5888,7 +5898,7 @@ async function createProxyMiddleware(proxyConfig, appRoot) {
       // Vite dist node.js:19167-19187: distinguish a web response (`"req" in
       // res`) — 502 + end when nothing was sent yet — from a ws socket (end).
       proxy.on("error", (err, _req, res) => {
-        process.stderr.write(`${OJ} plugin host: http proxy error: ${(err && (err.stack || err.message)) || err}\n`);
+        ojError("plugins", `http proxy error: ${(err && (err.stack || err.message)) || err}`);
         if (res && "req" in res) {
           if (!res.headersSent && !res.writableEnded) {
             try {
@@ -5901,7 +5911,7 @@ async function createProxyMiddleware(proxyConfig, appRoot) {
       });
       proxies.set(context, proxy);
     }
-    process.stderr.write(`${OJ} plugin host: server.proxy active (${contexts.length} route(s), via http-proxy)\n`);
+    ojWarn("plugins", `server.proxy active (${contexts.length} route(s), via http-proxy)`);
   } else {
     // The node pipe honours the common options faithfully (target,
     // changeOrigin, secure, rewrite, header + body streaming). Be HONEST about
@@ -5911,12 +5921,10 @@ async function createProxyMiddleware(proxyConfig, appRoot) {
     for (const [context, opts] of contexts) {
       const present = PIPE_UNSUPPORTED.filter((k) => opts[k] != null && opts[k] !== false);
       if (present.length) {
-        process.stderr.write(
-          `${OJ} plugin host: server.proxy["${context}"] ${present.join(", ")} need http-proxy (bundled into Vite, not resolvable here); the built-in proxy does not apply them\n`,
-        );
+        ojWarn("plugins", `server.proxy["${context}"] ${present.join(", ")} need http-proxy (bundled into Vite, not resolvable here); the built-in proxy does not apply them`);
       }
     }
-    process.stderr.write(`${OJ} plugin host: server.proxy active (${contexts.length} route(s))\n`);
+    ojWarn("plugins", `server.proxy active (${contexts.length} route(s))`);
   }
 
   // Faithful node http/https pipe (used when http-proxy is not resolvable).
@@ -6154,7 +6162,7 @@ async function loadAppModuleRunner() {
     const entry = appViteEntry(root);
     appModuleRunner = await import(pathResolve(dirname(entry), "module-runner.js"));
   } catch (e) {
-    process.stderr.write(`${OJ} plugin host: could not load the app vite's module runner: ${(e && e.message) || e}\n`);
+    ojError("plugins", `could not load the app vite's module runner: ${(e && e.message) || e}`);
     appModuleRunner = null;
   }
   return appModuleRunner;
@@ -6634,9 +6642,7 @@ async function setupConfigureServer() {
       ? "host declaration check (extraction said no)"
       : "host declaration check";
   if (runnerDeclared && ownsServer) {
-    process.stderr.write(
-      `${OJ} plugin host: a custom dev environment is declared (decided by ${runnerBackedSource})\n`,
-    );
+    ojWarn("plugins", `a custom dev environment is declared (decided by ${runnerBackedSource})`);
     try {
       const built = await buildEnvironments(server);
       // Every createEnvironment/init can fail individually (workerd refused to
@@ -6647,13 +6653,14 @@ async function setupConfigureServer() {
         server.environments = built;
         runnerEnvironmentsBuilt = true;
         if (initial.ojNativeImportProtection === true) {
-          process.stderr.write(
-            `${OJ} warning: a custom dev environment came up that config extraction did not report; Start's import protection does not check its imports\n`,
+          ojWarn(
+            "plugins",
+            "a custom dev environment came up that config extraction did not report; Start's import protection does not check its imports",
           );
         }
       }
     } catch (e) {
-      process.stderr.write(`${OJ} plugin host: buildEnvironments failed: ${(e && e.message) || e}\n`);
+      ojError("plugins", `buildEnvironments failed: ${(e && e.message) || e}`);
     }
   }
   // Hoisted out of the gate block: whenever detection said true and no
@@ -6687,7 +6694,7 @@ async function setupConfigureServer() {
       r = await fn.call(ctxFor(main, p), server);
     } catch (e) {
       if (!ojStartMode) throw e;
-      process.stderr.write(`${OJ} plugin host: configureServer(${p.name ?? "?"}) skipped: ${(e && e.message) || e}\n`);
+      ojWarn("plugins", `configureServer(${p.name ?? "?"}) skipped: ${(e && e.message) || e}`);
       continue;
     }
     if (typeof r === "function") post.push(r);
@@ -6709,7 +6716,7 @@ async function setupConfigureServer() {
       const proxyMw = await createProxyMiddleware(proxyConfig, initial.config?.root ?? process.cwd());
       if (proxyMw) middlewares.use(proxyMw);
     } catch (e) {
-      process.stderr.write(`${OJ} plugin host: failed to set up server.proxy: ${(e && e.stack) || e}\n`);
+      ojError("plugins", `failed to set up server.proxy: ${(e && e.stack) || e}`);
     }
   }
   // Vite's baseMiddleware sits here, after the proxy and before the POST
@@ -6777,7 +6784,7 @@ async function setupConfigureServer() {
       await fn();
     } catch (e) {
       if (!ojStartMode) throw e;
-      process.stderr.write(`${OJ} plugin host: post configureServer skipped: ${(e && e.message) || e}\n`);
+      ojWarn("plugins", `post configureServer skipped: ${(e && e.message) || e}`);
     }
   }
   // Setup is over: later registrations are the session's own discoveries.
@@ -6974,7 +6981,7 @@ async function ensureConfigureServerMiddleware() {
   server.httpServer._upgradeTarget = srv;
   await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
   middlewarePort = srv.address().port;
-  process.stderr.write(`${OJ} plugin host: configureServer middleware on :${middlewarePort}\n`);
+  ojWarn("plugins", `configureServer middleware on :${middlewarePort}`);
   // A late creation (post-boot listening callback) must reach Rust: the boot
   // push already went out without this port.
   if (env.command !== "build") ojPushServeInfo();
@@ -7358,7 +7365,7 @@ async function openWorkerContainer(parent, bundleChain) {
   if (parent.ojConfig) c.ojConfig = { ...workerConfig, ...parent.ojConfig, isWorker: true, bundleChain };
   await resolveEnvironment(c, "client");
   containers.set(c.id, c);
-  logActivePlugins(c.plugins);
+  logActivePlugins(c.plugins, "worker");
   return c.id;
 }
 
@@ -7432,9 +7439,7 @@ async function buildApp(builtJson) {
       await fn.call(context, builder);
     } catch (e) {
       if (!main.configHookSkipped) throw decoratePluginError(e, p);
-      process.stderr.write(
-        `${OJ} plugin host: buildApp(${p.name ?? "?"}) failed (skipped): ${(e && e.message) || e}\n`,
-      );
+      ojError("plugins", `buildApp(${p.name ?? "?"}) failed (skipped): ${(e && e.message) || e}`);
     }
   }
   if (!ran) await buildEnvironments();
@@ -8684,7 +8689,7 @@ async function gateOnBuildStart(c) {
   } catch (e) {
     if (!c.buildStartFailureLogged) {
       c.buildStartFailureLogged = true;
-      process.stderr.write(`${OJ} plugin host: buildStart failed: ${(e && e.message) || e}\n`);
+      ojError("plugins", `buildStart failed: ${(e && e.message) || e}`);
     }
   }
 }

@@ -470,8 +470,8 @@ impl Builtin {
                         match js_regex(source, flags) {
                             Ok(re) => Some(Builtin::Pattern(re)),
                             Err(e) => {
-                                eprintln!(
-                                    "oj: resolve.builtins /{source}/{flags} is not supported and is skipped: {e}"
+                                crate::log_warn!(
+                                    "ssr", "resolve.builtins /{source}/{flags} is not supported and is skipped: {e}"
                                 );
                                 None
                             }
@@ -1072,7 +1072,7 @@ pub(crate) async fn ssr_transform_source_tagged(
         }
         Some(_) => {
             if plugins::hook_gate_debug() {
-                eprintln!("oj: hook gate skipped ssr transform for {id}");
+                crate::log_warn!("ssr", "hook gate skipped ssr transform for {id}");
             }
             source
         }

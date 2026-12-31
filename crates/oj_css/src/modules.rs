@@ -795,7 +795,7 @@ fn collect_values(
             let aliases = PARENS.replace(&m[1], "$1");
             for alias in COMMA.split(&aliases) {
                 let Some(a) = VALUE_ALIAS.captures(alias) else {
-                    eprintln!("oj: css module {url}: @value import \"{alias}\" is invalid");
+                    oj_env::log_warn!("css", "module {url}: @value import \"{alias}\" is invalid");
                     continue;
                 };
                 let theirs = &a[1];
@@ -805,7 +805,10 @@ fn collect_values(
                     .as_ref()
                     .and_then(|module| module.exports.get(theirs).cloned());
                 let value = value.unwrap_or_else(|| {
-                    eprintln!("oj: css module {url}: cannot resolve `@value {theirs} from {path}`");
+                    oj_env::log_error!(
+                        "css",
+                        "module {url}: cannot resolve `@value {theirs} from {path}`"
+                    );
                     let placeholder =
                         mine.replace(|c: char| !(c.is_ascii_alphanumeric() || c == '_'), "_");
                     format!("i__const_{placeholder}_{imports}")
@@ -821,7 +824,7 @@ fn collect_values(
         let (key, value) = (&m[1], &m[2]);
         let normalized = COMMENT.replace_all(value, "");
         if normalized.is_empty() {
-            eprintln!("oj: css module {url}: invalid value definition: {params}");
+            oj_env::log_error!("css", "module {url}: invalid value definition: {params}");
             return true;
         }
         let value = if normalized.trim().is_empty() {
@@ -1408,8 +1411,9 @@ impl<'a> Composer<'a> {
                     match exports.and_then(|module| module.exports.get(name)) {
                         Some(v) => v.clone(),
                         None => {
-                            eprintln!(
-                                "oj: css module {}: cannot resolve `composes: {name} from {specifier:?}`",
+                            oj_env::log_error!(
+                                "css",
+                                "module {}: cannot resolve `composes: {name} from {specifier:?}`",
                                 self.url
                             );
                             continue;

@@ -102,14 +102,16 @@ pub async fn preview(opts: PreviewOptions) -> anyhow::Result<()> {
         opts.strict_port,
     )
     .await?;
-    println!("  {} preview", oj_brand());
-    println!("  serving: {}", dir.display());
     let url = format!(
         "{}://localhost:{port}{}",
         tls::url_scheme(opts.https.as_ref()),
         opts.base
     );
-    println!("  {}", link(&url, &cell(&url)));
+    banner(
+        Some("preview"),
+        None,
+        &[local_url(&url), ("Serving", dir.display().to_string())],
+    );
     if let Some(path) = &opts.open {
         let target = if path.starts_with("http://") || path.starts_with("https://") {
             path.clone()

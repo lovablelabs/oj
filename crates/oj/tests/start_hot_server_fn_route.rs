@@ -169,7 +169,7 @@ async fn an_edit_to_a_route_with_a_server_function_is_a_hot_update() {
         dev.output()
     );
     assert!(
-        dev.logs("oj start: hot updated"),
+        dev.logs("(start) hot updated"),
         "the edit was not a hot update\n{}",
         dev.output()
     );
@@ -182,10 +182,10 @@ async fn an_edit_to_a_route_with_a_server_function_is_a_hot_update() {
 
     // An edit to the handler alone, which the client's copy of the module
     // does not hold: still a hot update, and the server runs it.
-    let hot_before = dev.output().matches("oj start: hot updated").count();
+    let hot_before = dev.output().matches("(start) hot updated").count();
     std::fs::write(root.join("src/routes/index.tsx"), index_route(3, 2)).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(40);
-    while dev.output().matches("oj start: hot updated").count() == hot_before {
+    while dev.output().matches("(start) hot updated").count() == hot_before {
         assert!(
             std::time::Instant::now() < deadline,
             "the handler's edit was not a hot update\n{}",

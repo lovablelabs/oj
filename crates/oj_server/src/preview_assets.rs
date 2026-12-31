@@ -41,8 +41,8 @@ impl PreviewAssets {
             .ok()
             .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
         let Some(origin) = origin else {
-            eprintln!(
-                "oj: warning: the assets origin {value:?} is not an http(s) URL; uploaded assets are not forwarded"
+            crate::log_warn!(
+                "preview", "the assets origin {value:?} is not an http(s) URL; uploaded assets are not forwarded"
             );
             return None;
         };
@@ -245,8 +245,9 @@ async fn forward(
         }
         return response;
     }
-    eprintln!(
-        "oj: warning: preview asset {path} -> {} failed: {last_error}",
+    crate::log_error!(
+        "preview",
+        "preview asset {path} -> {} failed: {last_error}",
         url.host_str().unwrap_or("?")
     );
     StatusCode::BAD_GATEWAY.into_response()
@@ -278,7 +279,7 @@ fn idle_limited(
     what: String,
 ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send + 'static {
     let broke_off = move |why: String| {
-        eprintln!("oj: warning: preview asset {what} broke off: {why}");
+        crate::log_warn!("preview", "preview asset {what} broke off: {why}");
         std::io::Error::other(why)
     };
     futures_util::stream::unfold(Some(Box::pin(stream)), move |stream| {

@@ -91,7 +91,7 @@ try {
   must((await page.evaluate(() => window.__hotProbe)) === "kept", "the hot update reloaded the page");
   // The server's own pass over the edit (its render reloads the module).
   must(
-    await settles(() => log.includes("oj start: hot updated"), { timeoutMs: 30000, pollMs: 50 }),
+    await settles(() => log.includes("(start) hot updated"), { timeoutMs: 30000, pollMs: 50 }),
     "the dev server did not report a hot update",
   );
 
@@ -104,7 +104,7 @@ try {
   // up before its removal, expand the glob over it and fail to load it: the
   // rebundle then waits for the engine's update over the removal (pinned by
   // `a_member_that_came_and_went_inside_a_batch_leaves_its_edit_hot`).
-  const hotCount = () => log.split("oj start: hot updated").length - 1;
+  const hotCount = () => log.split("(start) hot updated").length - 1;
   for (const [label, create, scans] of [
     ["a create no glob pattern matches", () => fs.writeFileSync(draft, "draft")],
     [
@@ -157,7 +157,7 @@ try {
     after?.();
     await page.waitForSelector(`[data-testid="glob-jsx"]:has-text("${text}")`, { timeout: 30000 });
     must(
-      await settles(() => hotCount() > before || /oj start: (rebuilt|updated)/.test(log.slice(mark)), {
+      await settles(() => hotCount() > before || /\(start\) (rebuilt|updated)/.test(log.slice(mark)), {
         timeoutMs: 30000,
         pollMs: 50,
       }),
@@ -165,7 +165,7 @@ try {
     );
     must(hotCount() > before, `${label} turned the edit into a rebuild:\n${log.slice(mark)}`);
     must(
-      !scans || log.slice(mark).includes("oj start: server-fn resolver"),
+      !scans || log.slice(mark).includes("(start) server-fn resolver"),
       `${label}: the batch never reached the server-fn resolver:\n${log.slice(mark)}`,
     );
     must((await page.evaluate(() => window.__hotProbe)) === "kept", `${label} reloaded the page`);
@@ -247,7 +247,7 @@ try {
     `an unrelated file event reloaded the page:\n${log.slice(strayMark)}`,
   );
   must(
-    !/oj start: (rebuilt|updated|hot updated)/.test(log.slice(strayMark)),
+    !/\(start\) (rebuilt|updated|hot updated)/.test(log.slice(strayMark)),
     `an unrelated file event rebundled or updated the pages:\n${log.slice(strayMark)}`,
   );
 

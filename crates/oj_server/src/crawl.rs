@@ -23,7 +23,7 @@ pub(crate) fn spawn_crawl(state: Arc<ServerState>, done_tx: tokio::sync::watch::
                         Ok((_, module)) if module.kind == "css" => Vec::new(),
                         Ok((_, module)) => module.imports.clone(),
                         Err(err) => {
-                            eprintln!("oj: crawl: {err}");
+                            crate::log_warn!("graph", "crawl: {err}");
                             Vec::new()
                         }
                     }
@@ -46,11 +46,11 @@ pub(crate) fn spawn_crawl(state: Arc<ServerState>, done_tx: tokio::sync::watch::
         }
 
         let paths = served_module_paths(&state);
-        println!(
-            "{} eager graph ready: {} modules in {:?}",
-            oj_tag(),
+        crate::log_info!(
+            "graph",
+            "eager graph ready: {} modules in {}",
             paths.len(),
-            started.elapsed()
+            crate::took(started.elapsed())
         );
         // What the app's page preloads next boot, before this crawl is done.
         let preloads = {

@@ -831,8 +831,9 @@ impl OptimizedDeps {
                             // No pre-bundle at all (the run failed):
                             // discovery off, deps serve per-file.
                             rerun.dead.store(true, std::sync::atomic::Ordering::Release);
-                            eprintln!(
-                                "oj: dep pre-bundling unavailable; serving dependencies per-file"
+                            crate::log_warn!(
+                                "deps",
+                                "dep pre-bundling unavailable; serving dependencies per-file"
                             );
                         }
                         let ok = bundled.is_some();
@@ -1028,7 +1029,10 @@ async fn rerun_once(
         // Park the batch as failed (importers recompile onto the per-file
         // path) instead of Vite's reset-and-retry, which can reload-loop a
         // persistently failing dep.
-        eprintln!("oj: re-optimizing newly discovered dependencies failed; serving them per-file");
+        crate::log_error!(
+            "deps",
+            "re-optimizing newly discovered dependencies failed; serving them per-file"
+        );
         oj_diag::emit(oj_diag::Event::new(
             oj_diag::Kind::OptimizeError,
             format!(
@@ -1047,8 +1051,9 @@ async fn rerun_once(
         .cloned()
         .collect();
     if !skipped.is_empty() {
-        eprintln!(
-            "oj: {} could not be pre-bundled; serving per-file",
+        crate::log_error!(
+            "deps",
+            "{} could not be pre-bundled; serving per-file",
             skipped.join(", ")
         );
         fail_pending(rerun, &skipped);
@@ -1155,7 +1160,7 @@ async fn rerun_once(
             cb(&newly);
         }
     } else if !newly.is_empty() {
-        println!("oj: new dependencies optimized: {}", newly.join(", "));
+        crate::log_info!("deps", "new dependencies optimized: {}", newly.join(", "));
     }
 }
 
@@ -1549,7 +1554,7 @@ async fn run_optimizer(
     match prebundle.bundle(&prebundle.plan(&scanned, true)).await {
         Ok(built) => Some(dep_map(built, browser_version)),
         Err(e) => {
-            eprintln!("oj: optimizer failed: {e}");
+            crate::log_error!("deps", "optimizer failed: {e}");
             oj_diag::emit(oj_diag::Event::new(
                 oj_diag::Kind::OptimizeError,
                 format!("optimizer failed: {e}"),

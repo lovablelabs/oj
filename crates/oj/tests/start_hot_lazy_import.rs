@@ -221,7 +221,7 @@ async fn hot_ready(page: &Page) {
 /// How many changes the dev server has taken in: hot updates and rebuilds.
 fn taken_in(dev: &Server) -> usize {
     let out = dev.output();
-    out.matches("oj start: hot updated").count() + out.matches("oj start: rebuilt").count()
+    out.matches("(start) hot updated").count() + out.matches("(start) rebuilt").count()
 }
 
 /// Waits until the bundler took in a change made after `before` was read.
@@ -616,7 +616,7 @@ async fn load_note(page: &Page) {
 }
 
 fn hot_updates(dev: &Server) -> usize {
-    dev.output().matches("oj start: hot updated").count()
+    dev.output().matches("(start) hot updated").count()
 }
 
 /// Waits for a "hot updated" line past `before` of them: the edit went to
@@ -2409,7 +2409,7 @@ fn a_rebundle_ends_while_pages_keep_importing() {
     );
     let deadline = std::time::Instant::now() + WAIT;
     let rebuilt = loop {
-        if dev.output().contains("oj start: rebuilt") {
+        if dev.output().contains("(start) rebuilt") {
             break true;
         }
         if std::time::Instant::now() >= deadline {

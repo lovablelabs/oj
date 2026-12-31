@@ -346,7 +346,7 @@ async fn a_route_visited_during_a_hold_runs_a_module_the_held_edit_newly_imports
     .await;
     // The hold's patch is made (and parked) before the click.
     let deadline = tokio::time::Instant::now() + WAIT;
-    while !dev.output().contains("oj start: hot updated") {
+    while !dev.output().contains("(start) hot updated") {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the bundler never took the held edit in\n{}",
@@ -465,8 +465,8 @@ async fn a_route_visited_while_the_first_edit_after_a_restored_boot_is_held_rend
     held(&dev, &root, &[("src/routes/__root.tsx", ROOT_WITH_BUTTON)]).await;
     // The bundler the edit started has built before the click.
     let deadline = tokio::time::Instant::now() + WAIT;
-    while !(dev.output().contains("oj start: rebuilt")
-        || dev.output().contains("oj start: hot updated"))
+    while !(dev.output().contains("(start) rebuilt")
+        || dev.output().contains("(start) hot updated"))
     {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -540,7 +540,7 @@ fn the_first_edit_after_a_restored_boot_renames_only_the_chunks_it_changed() {
 
     write(&root, INDEX, &index("", "home edited"));
     let deadline = std::time::Instant::now() + WAIT;
-    while !dev.output().contains("oj start: rebuilt") {
+    while !dev.output().contains("(start) rebuilt") {
         assert!(
             std::time::Instant::now() < deadline,
             "the edit never rebuilt the bundle\n{}",

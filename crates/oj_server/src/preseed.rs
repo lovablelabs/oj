@@ -283,8 +283,8 @@ pub(crate) async fn preseed_server_deps(root: &Path, mode: &str) {
             crate::boot_phase("deps preseed done");
         }
         Err(e) => {
-            eprintln!(
-                "oj: deps pre-optimization incomplete ({e}); the plugin host optimizes in-process this session"
+            crate::log_error!(
+                "deps", "deps pre-optimization incomplete ({e}); the plugin host optimizes in-process this session"
             );
             crate::boot_phase("deps preseed failed");
         }
@@ -319,7 +319,7 @@ pub(crate) async fn seed_registered(root: &Path, mode: &str, registered: &str) -
             true
         }
         Err(e) => {
-            eprintln!("oj: deps pre-optimization of the setup's dependencies incomplete ({e}); the plugin host optimizes them in-process");
+            crate::log_error!("deps", "deps pre-optimization of the setup's dependencies incomplete ({e}); the plugin host optimizes them in-process");
             false
         }
     }

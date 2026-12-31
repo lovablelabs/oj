@@ -39,7 +39,7 @@ fn assert_no_host(server: &Server) {
         "the config was not read in Rust:\n{out}"
     );
     assert!(
-        out.contains("plugins: vite.config (none active; served natively)"),
+        out.contains("(plugins) none active in vite.config; served natively"),
         "a plugin was left to a host:\n{out}"
     );
     // A host lists its plugins by name, enforce and environment.

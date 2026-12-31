@@ -783,8 +783,9 @@ impl StartHost {
     fn stub_specifier(&self, spec: &str) -> String {
         let scheme = spec.split(':').next().unwrap_or("").to_string();
         if self.warned_schemes.lock().unwrap().insert(scheme.clone()) {
-            eprintln!(
-                "oj: no SSR module for the '{scheme}:' scheme (e.g. {spec}); serving an empty module"
+            oj_server::log_warn!(
+                "start",
+                "no SSR module for the '{scheme}:' scheme (e.g. {spec}); serving an empty module"
             );
         }
         self.graph.specifier_for(&format!("{STUB_PREFIX}{spec}"))
@@ -1367,7 +1368,7 @@ impl StartHost {
             Some(host) if host.hook_wants_load(&clean) => host.load(&clean).await.ok().flatten(),
             Some(_) => {
                 if oj_server::plugins::hook_gate_debug() {
-                    eprintln!("oj: hook gate skipped start load for {clean}");
+                    oj_server::log_warn!("start", "hook gate skipped start load for {clean}");
                 }
                 None
             }
@@ -2021,13 +2022,16 @@ impl StartEngine {
             Ok(fresh) => {
                 *engine = EngineSlot::new(fresh);
                 self.host.graph().reset_after_respawn();
-                eprintln!("oj start: engine respawned to reclaim stale module instances");
+                oj_server::log_warn!(
+                    "start",
+                    "engine respawned to reclaim stale module instances"
+                );
                 // The old isolate is gone (its thread joined on the drop
                 // above) unless a body still streams from it: what it
                 // freed goes back to the OS, off this task.
                 tokio::task::spawn_blocking(oj_server::rolldown_runtime::release_freed_heap);
             }
-            Err(e) => eprintln!("oj start: engine respawn failed: {e}"),
+            Err(e) => oj_server::log_error!("start", "engine respawn failed: {e}"),
         }
     }
 }
