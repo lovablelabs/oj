@@ -147,9 +147,9 @@ try {
   assert.match(hmrFail.message, /accept callback threw/);
 
   // The browser lines reached the terminal too.
-  assert.match(stderr, /\[browser\] Unhandled error ReferenceError: x is not defined/);
-  assert.match(stderr, /\[browser console\.error\] forwarded error line/);
-  assert.match(stderr, /\[browser console\.info\] forwarded info line/);
+  assert.match(stderr, /\(browser\) Unhandled error ReferenceError: x is not defined/);
+  assert.match(stderr, /\(browser\) console\.error: forwarded error line/);
+  assert.match(stderr, /\(browser\) console\.info: forwarded info line/);
 
   // The injection attempt was flattened onto one line: no stderr line is the
   // forged NDJSON object, and the escape byte is gone.
