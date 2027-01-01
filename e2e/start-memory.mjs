@@ -51,7 +51,7 @@ const srv = spawn(oj, ["dev", app, "--port", String(PORT)], {
 let log = "";
 srv.stdout.on("data", (d) => (log += d));
 srv.stderr.on("data", (d) => (log += d));
-const rebuilds = () => (log.match(/oj start: rebuilt, /g) || []).length;
+const rebuilds = () => (log.match(/\(start\) rebuilt, /g) || []).length;
 const rssMb = () => Number(execSync(`ps -o rss= -p ${srv.pid}`).toString().trim()) / 1024;
 
 try {

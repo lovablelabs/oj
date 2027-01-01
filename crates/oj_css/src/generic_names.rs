@@ -200,7 +200,7 @@ fn hash_digest(
         }
         other => {
             if other != "xxhash64" {
-                eprintln!("oj: css.modules.generateScopedName hash {other:?} is not supported; using xxhash64");
+                oj_env::log_error!("css", "css.modules.generateScopedName hash {other:?} is not supported; using xxhash64");
             }
             xxhash_rust::xxh64::xxh64(content, 0).to_be_bytes().to_vec()
         }

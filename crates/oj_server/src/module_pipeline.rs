@@ -282,7 +282,7 @@ pub(crate) async fn ensure_module_as(
     let mut transformed = if stylex_in_compile.is_some() {
         // The chain's own log for a module its gate passes over.
         if state.plugins.is_some() && state.plugins_have_transform && plugins::hook_gate_debug() {
-            eprintln!("oj: hook gate skipped transform for {transform_id}");
+            crate::log_warn!("", "hook gate skipped transform for {transform_id}");
         }
         Transformed::untouched(source)
     } else {
@@ -691,7 +691,7 @@ async fn plugin_load(
     };
     if !host.hook_wants_load(load_id) {
         if plugins::hook_gate_debug() {
-            eprintln!("oj: hook gate skipped load for {load_id}");
+            crate::log_warn!("", "hook gate skipped load for {load_id}");
         }
         return Ok(None);
     }
@@ -993,7 +993,7 @@ pub(crate) async fn plugin_transform_phase(
     };
     if !host.hook_wants_transform(transform_id, &source) {
         if plugins::hook_gate_debug() {
-            eprintln!("oj: hook gate skipped transform for {transform_id}");
+            crate::log_warn!("", "hook gate skipped transform for {transform_id}");
         }
         return Ok(Transformed::untouched(source));
     }
@@ -1124,7 +1124,7 @@ async fn css_prepass(
                 out
             }
             Err(e) => {
-                eprintln!("oj: postcss failed for {url}: {e}");
+                crate::log_error!("", "postcss failed for {url}: {e}");
                 source.into_owned()
             }
         }
@@ -1325,7 +1325,7 @@ pub(crate) async fn pre_resolve_bare(
             let answer = match host.resolve_id_pre(&spec, importer, Some(&aliased)).await {
                 Ok(answer) => answer,
                 Err(e) => {
-                    eprintln!("oj: pre resolveId of {spec} from {importer} failed: {e}");
+                    crate::log_error!("", "pre resolveId of {spec} from {importer} failed: {e}");
                     None
                 }
             };
@@ -2368,7 +2368,7 @@ pub(crate) fn register_in_graph(state: &ServerState, url: &str, module: &CachedM
         // callbacks, stamped so a re-import re-runs them (Vite's handlePrunedModules).
         graph.stamp_pruned(&pruned, crate::hmr::hmr_now());
         let paths: Vec<String> = pruned.iter().map(|p| p.display().to_string()).collect();
-        println!("oj: prune {paths:?}");
+        crate::log_info!("", "prune {paths:?}");
         let _ = state
             .reload_tx
             .send(serde_json::json!({ "type": "prune", "paths": paths }).to_string());
@@ -2631,7 +2631,7 @@ pub(crate) fn warn_interop_once(msg: String) {
         std::sync::OnceLock::new();
     let seen = SEEN.get_or_init(Default::default);
     if seen.lock().unwrap().insert(msg.clone()) {
-        eprintln!("oj: warning: {msg}");
+        crate::log_warn!("", "{msg}");
     }
 }
 

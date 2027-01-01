@@ -426,8 +426,8 @@ fn read_entry_outputs<'a>(
         match integrity::verified_read(&entry.join(name), expected, VerifyMode::Full) {
             Ok(bytes) => restored.push((*dest, bytes)),
             Err(e) => {
-                eprintln!(
-                    "oj: cache integrity: {{\"store\":\"start-codegen\",\"entry\":\"{}\",\"file\":{name:?},\"error\":{:?}}}",
+                oj_env::log_warn!(
+                    "cache", "integrity: {{\"store\":\"start-codegen\",\"entry\":\"{}\",\"file\":{name:?},\"error\":{:?}}}",
                     key.get(..8).unwrap_or(key),
                     e.to_string()
                 );

@@ -292,7 +292,7 @@ impl Worker {
                     *slot = Some(w);
                 }
                 Err(e) => {
-                    eprintln!("oj: typecheck: cannot start the worker: {e}");
+                    crate::log_error!("typecheck", "typecheck: cannot start the worker: {e}");
                     return None;
                 }
             }
@@ -717,7 +717,7 @@ mod imp {
             self.pending.clear();
             if let Some(checker) = self.checker.take() {
                 if catch_unwind(AssertUnwindSafe(|| drop(checker))).is_err() {
-                    eprintln!("oj: typecheck: dropping a failed checker panicked");
+                    crate::log_error!("typecheck", "typecheck: dropping a failed checker panicked");
                 }
             }
         }

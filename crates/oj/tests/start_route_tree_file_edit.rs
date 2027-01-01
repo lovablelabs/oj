@@ -138,7 +138,7 @@ fn a_tree_edit_is_regenerated(name: &str, edit: impl Fn(&str) -> String) {
     let dev = Server::oj_dev(root);
     assert!(renders(&dev, "/about", "about-marker"), "{}", dev.output());
     assert!(
-        dev.logs("(none active; served natively)"),
+        dev.logs("; served natively"),
         "a plugin host ran:\n{}",
         dev.output()
     );
@@ -201,7 +201,7 @@ fn an_unparsable_edit_of_the_generated_tree_recovers() {
 
 /// How many batches the server rebuilt for, as its console counts them.
 fn rebuilds(output: &str) -> usize {
-    output.matches("oj start: rebuilding for").count()
+    output.matches("(start) rebuilding for").count()
 }
 
 /// The server's output once it has not grown for three seconds.

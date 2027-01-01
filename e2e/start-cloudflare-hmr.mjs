@@ -173,7 +173,7 @@ function makeApp() {
 }
 
 // The Start watcher's verdict on a batch: its last line per run.
-const VERDICT = /oj start: (hot updated|change outside[^\n]*|rebuilt[^\n]*|updated[^\n]*|client updates[^\n]*)/g;
+const VERDICT = /\(start\) (hot updated|change outside[^\n]*|rebuilt[^\n]*|updated[^\n]*|client updates[^\n]*)/g;
 
 // Boots `oj dev` on the app, waits for `/` to answer with `marker`, runs
 // `phase(base, log, browser)`, and tears the server down. With

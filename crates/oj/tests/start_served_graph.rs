@@ -88,7 +88,7 @@ async fn went_out(dev: &Server, before: usize) {
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
         let since = dev.output()[before..].to_string();
-        if since.contains("oj start: hot updated") || since.contains("oj start: rebuilt,") {
+        if since.contains("(start) hot updated") || since.contains("(start) rebuilt,") {
             return;
         }
         assert!(
@@ -171,7 +171,7 @@ async fn a_module_a_hot_update_brought_in_is_an_input_of_the_next_edit() {
     let before = dev.output().len();
     let _: bool = page.eval("(window.__served_graph_marker = 1, true)").await;
     std::fs::write(root.join(IMPORTER), imported).unwrap();
-    logged(&dev, before, "oj start: hot updated", WAIT).await;
+    logged(&dev, before, "(start) hot updated", WAIT).await;
     shows(&page, "fresh-widget:v1", WAIT, &dev).await;
     let kept: bool = page.eval("window.__served_graph_marker === 1").await;
     assert!(

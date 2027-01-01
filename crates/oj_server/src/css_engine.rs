@@ -258,13 +258,16 @@ impl CssEngine {
                     ),
                     _ => "shut down".to_string(),
                 };
-                eprintln!(
-                    "oj: the {} engine {cause} and was replaced ({attempts}/{})",
+                crate::log_warn!(
+                    "css",
+                    "the {} engine {cause} and was replaced ({attempts}/{})",
                     self.kind,
                     crate::plugins::PLUGIN_HOST_RESPAWN_LIMIT
                 );
             }
-            Err(e) => eprintln!("oj: the {} engine could not be replaced: {e}", self.kind),
+            Err(e) => {
+                crate::log_error!("css", "the {} engine could not be replaced: {e}", self.kind)
+            }
         }
     }
 

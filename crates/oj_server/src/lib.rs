@@ -798,8 +798,9 @@ fn spawn_late_plugin_serve(plugin_serve: Arc<PluginServe>, host: Arc<PluginHost>
                 applied = key;
                 plugin_serve.set(&info);
                 if let Some(p) = plugin_serve.mw_port() {
-                    println!(
-                        "  plugin middleware: forwarding unmatched requests to :{p} (host came up after boot)"
+                    crate::log_info!(
+                        "plugins",
+                        "middleware forwarding unmatched requests to :{p} (host came up after boot)"
                     );
                     catch_up_resync(&host, p).await;
                 }
@@ -812,7 +813,7 @@ fn spawn_late_plugin_serve(plugin_serve: Arc<PluginServe>, host: Arc<PluginHost>
                 } else {
                     "the plugin host exited with no respawns left; plugin-served routes are down until the dev server restarts"
                 };
-                eprintln!("oj: warning: {why}");
+                crate::log_warn!("plugins", "{why}");
                 oj_diag::emit(
                     oj_diag::Event::new(oj_diag::Kind::HostExhausted, why)
                         .source(oj_diag::Source::Host),
@@ -834,8 +835,8 @@ fn spawn_late_plugin_serve(plugin_serve: Arc<PluginServe>, host: Arc<PluginHost>
                 _ = recheck.tick() => {}
                 _ = tokio::time::sleep_until(host.init_warn_at()), if await_init => {
                     if !host.is_initialized() {
-                        eprintln!(
-                            "oj: warning: the plugin host has not finished initializing after {}s; plugin-served routes are inactive until it does",
+                        crate::log_warn!(
+                            "server", "the plugin host has not finished initializing after {}s; plugin-served routes are inactive until it does",
                             plugins::INIT_WARN.as_secs()
                         );
                     }
@@ -853,20 +854,22 @@ async fn catch_up_resync(host: &Arc<PluginHost>, p: u16) {
     let mut done = host.resync_done_updates();
     let baseline = *done.borrow_and_update();
     if !resync_plugin_mw_with_retry(p).await {
-        eprintln!(
-            "oj: warning: the worker environment resync was not acknowledged; edits made while the plugin middleware was down may be stale until the next edit or a restart"
+        crate::log_warn!(
+            "plugins",
+            "the worker environment resync was not acknowledged; edits made while the plugin middleware was down may be stale until the next edit or a restart"
         );
         return;
     }
-    println!("  plugin middleware: worker environment resync enqueued");
+    crate::log_info!("plugins", "worker environment resync enqueued");
     let bound = plugins::PROBE_WINDOW;
     let enqueued_at = std::time::Instant::now();
     if await_resync_completion(&mut done, baseline, bound).await {
-        println!("  plugin middleware: worker environments resynced (full reload)");
+        crate::log_info!("plugins", "worker environments resynced (full reload)");
         return;
     }
-    eprintln!(
-        "oj: warning: the worker environment resync was enqueued but did not complete within {}s (invalidate queue stuck?); edits made while the plugin middleware was down may be stale until the next edit or a restart",
+    crate::log_warn!(
+        "plugins",
+        "the worker environment resync was enqueued but did not complete within {}s (invalidate queue stuck?); edits made while the plugin middleware was down may be stale until the next edit or a restart",
         bound.as_secs()
     );
     // Keep the receiver alive so a LATE drain is reported with its
@@ -875,8 +878,9 @@ async fn catch_up_resync(host: &Arc<PluginHost>, p: u16) {
     tokio::spawn(async move {
         loop {
             if *done.borrow_and_update() > baseline {
-                println!(
-                    "  plugin middleware: worker environments resynced late, {}s after the enqueue (full reload)",
+                crate::log_info!(
+                    "plugins",
+                    "worker environments resynced late, {}s after the enqueue (full reload)",
                     enqueued_at.elapsed().as_secs()
                 );
                 return;
@@ -1131,7 +1135,7 @@ async fn bind_dev_socket(
                 if strict {
                     return Err(anyhow::anyhow!("Port {port} is already in use"));
                 }
-                eprintln!("Port {port} is in use, trying another one...");
+                crate::log_warn!("server", "port {port} is in use, trying another one");
             }
             Err(e) => return Err(e).with_context(|| format!("cannot bind {addr}")),
         }
@@ -1478,14 +1482,17 @@ async fn spawn_plugin_host(
     // natively and the host goes, unless it hosts `server.proxy`.
     if count == 0 && host.top_level_plugin_count().await == 0 {
         if keep_for_proxy {
-            println!("  plugins: {label} (none active; host kept for server.proxy or build.assetsInlineLimit)");
+            crate::log_info!(
+                "plugins",
+                "none active in {label}; host kept for server.proxy or build.assetsInlineLimit"
+            );
             return Ok(Some(host));
         }
         host.shutdown();
-        println!("  plugins: {label} (none active; served natively)");
+        crate::log_info!("plugins", "none active in {label}; served natively");
         return Ok(None);
     }
-    println!("  plugins: {label}");
+    crate::log_info!("plugins", "hosted from {label}");
     Ok(Some(host))
 }
 
@@ -1570,8 +1577,9 @@ fn hmr_gate_of(server_cfg: &oj_config::ServerConfig) -> Option<Arc<HmrGate>> {
         return None;
     }
     let full_reload = knobs.hmr_full_reload;
-    println!(
-        "  hmr gate: on ({})",
+    crate::log_info!(
+        "hmr",
+        "gate on ({})",
         if full_reload {
             "full-reload"
         } else {
@@ -1606,7 +1614,7 @@ fn hmr_setup(
         .map(|h| !h.is_disabled())
         .unwrap_or(true);
     if !enabled {
-        println!("  hmr: disabled (server.hmr: false)");
+        crate::log_info!("hmr", "disabled (server.hmr: false)");
     }
     let options = match &server_cfg.hmr {
         Some(oj_config::HmrConfig::Options(o)) => Some(o.clone()),
@@ -1616,8 +1624,9 @@ fn hmr_setup(
         .as_ref()
         .is_some_and(|o| o.port.is_some() && o.client_port.is_none())
     {
-        println!(
-            "  hmr.port is not applied (the socket shares the dev server port); set hmr.clientPort for the port the browser dials"
+        crate::log_warn!(
+            "hmr",
+            "hmr.port is not applied (the socket shares the dev server port); set hmr.clientPort for the port the browser dials"
         );
     }
     let ws_path = hmr_socket_path(options.as_ref());
@@ -2009,7 +2018,7 @@ fn spawn_warmup(state: &Arc<ServerState>, config: &oj_config::OjConfig) {
         for file in warmup_paths(&state.root, &client_files) {
             let url = url_of(&state.root, &file);
             if let Err(error) = ensure_module(&state, &file, &url).await {
-                eprintln!("oj: warmup {url}: {error}");
+                crate::log_error!("server", "warmup {url}: {error}");
             }
         }
         // SSR dev compiles are not cached (each /@ssr-module re-transforms); the
@@ -2207,18 +2216,16 @@ impl DevServer {
         tokio::spawn(close_plugins_on_shutdown(host_slot.clone()));
         let built = self.build_app().await?;
         let (listener, port) = built.bind_listener().await?;
-        println!("  {} dev server", oj_brand());
-        println!("  root: {}", built.root.display());
         let url = format!(
             "{}://localhost:{}/",
             tls::url_scheme(built.https.as_ref()),
             port
         );
-        println!("  {}", link(&url, &cell(&url)));
+        let mut facts = vec![local_url(&url), ("Root", built.root.display().to_string())];
         if !built.proxy_prefixes.is_empty() {
-            println!("  proxy: {}", built.proxy_prefixes.join(", "));
+            facts.push(("Proxy", built.proxy_prefixes.join(", ")));
         }
-        println!("  ready in {:?}", built.started.elapsed());
+        banner(None, Some(boot_started().elapsed()), &facts);
         if let Some(host) = built.plugin_host.clone() {
             let _ = host_slot.set(host);
         }
@@ -2341,7 +2348,7 @@ impl DevServer {
                     && !inline_limit_fn
                     && (!is_start || import_protection.is_some()) =>
             {
-                println!("  plugins: {} (none active; served natively)", f.label);
+                crate::log_info!("plugins", "none active in {}; served natively", f.label);
                 (None, None)
             }
             other => (other, prewarm),
@@ -2539,7 +2546,10 @@ impl DevServer {
         };
         let plugin_serve = Arc::new(PluginServe::from_info(&serve_info));
         if let Some(p) = plugin_serve.mw_port() {
-            println!("  plugin middleware: forwarding unmatched requests to :{p}");
+            crate::log_info!(
+                "plugins",
+                "middleware forwarding unmatched requests to :{p}"
+            );
         } else if let Some(host) = &plugin_host {
             // No middleware port yet: the host's init may outlive the boot deadlines.
             // Activate on its late serve-info push; never degrade silently.
@@ -2581,7 +2591,7 @@ impl DevServer {
             if let Some(carried) = &oj_env::get().knobs.runtime_env_set {
                 env.restore_set(carried);
             }
-            println!("  {}", env.banner());
+            crate::log_info!("config", "{}", env.banner());
         }
         let ssr_defines =
             oj_env::fold_env_keys_into_object(oj_config::environment_defines(&config, "ssr"));
@@ -2673,11 +2683,14 @@ impl DevServer {
         };
         let app_type = config.app_type.clone().unwrap_or_else(|| "spa".to_string());
         if app_type != "spa" {
-            println!("  appType: {app_type}");
+            crate::log_info!("config", "appType {app_type}");
         }
         let fs_strict = server_cfg.fs.as_ref().and_then(|f| f.strict) != Some(false);
         if !fs_strict {
-            println!("  server.fs.strict: false (files outside the allow list are served)");
+            crate::log_info!(
+                "config",
+                "server.fs.strict false (files outside the allow list are served)"
+            );
         }
         let watch_ignored = watch_ignored_patterns(
             &root,
@@ -2970,10 +2983,11 @@ impl DevServer {
                 state.mtime_keys.lock().unwrap().clear();
                 state.memory.lock().unwrap().clear();
                 if newly.is_empty() {
-                    println!("oj: optimized dependencies changed; reloading");
+                    crate::log_info!("server", "optimized dependencies changed; reloading");
                 } else {
-                    println!(
-                        "oj: new dependencies optimized: {}; reloading",
+                    crate::log_info!(
+                        "server",
+                        "new dependencies optimized: {}; reloading",
                         newly.join(", ")
                     );
                 }
@@ -3124,7 +3138,10 @@ pub async fn close_plugins_on_shutdown(host: Arc<std::sync::OnceLock<Arc<PluginH
             .await
             .is_err()
         {
-            eprintln!("oj: plugin close on shutdown timed out after 5s; killing plugin children");
+            crate::log_warn!(
+                "server",
+                "plugin close on shutdown timed out after 5s; killing plugin children"
+            );
         }
     }
     // Own-group children no longer sit in the terminal's foreground group, so
@@ -3138,7 +3155,7 @@ pub async fn close_plugins_on_shutdown(host: Arc<std::sync::OnceLock<Arc<PluginH
 /// buildEnd and closeBundle. Failures are reported, never fatal.
 pub async fn close_plugins(host: &PluginHost) {
     if let Err(e) = host.close_dev_server().await {
-        eprintln!("oj: dev server close on shutdown failed: {e}");
+        crate::log_error!("server", "dev server close on shutdown failed: {e}");
     }
     // Vite closes every environment's container at once (allSettled):
     // buildEnd by buildStart's rule (the ssr one only for the plugins that
@@ -3153,7 +3170,7 @@ pub async fn close_plugins(host: &PluginHost) {
 async fn close_environment(env: &str, container: Option<&PluginHost>) {
     if let Some(container) = container {
         if let Err(e) = container.close_environment().await {
-            eprintln!("oj: plugin close ({env}) failed: {e}");
+            crate::log_error!("server", "plugin close ({env}) failed: {e}");
         }
     }
 }

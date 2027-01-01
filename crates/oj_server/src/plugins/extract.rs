@@ -541,8 +541,9 @@ pub(crate) fn run_engine_job_subprocess(
             Ok(None) => {
                 let now = std::time::Instant::now();
                 if kill_at.is_none() && now >= next_log {
-                    eprintln!(
-                        "oj: the {export} engine job is still running ({}s)…",
+                    crate::log_warn!(
+                        "plugins",
+                        "the {export} engine job is still running ({}s)…",
                         started.elapsed().as_secs()
                     );
                     next_log += std::time::Duration::from_secs(30);
@@ -993,21 +994,23 @@ fn run_extraction(
     let json = match ran {
         Ok(json) => json,
         Err(oj_js::EngineError::Deadline) => {
-            eprintln!(
-                "oj: extracting {}: the config evaluation hit its bound and was killed",
+            crate::log_error!(
+                "plugins",
+                "extracting {}: the config evaluation hit its bound and was killed",
                 vite.display(),
             );
             return Err(ExtractionError::Failed);
         }
         Err(oj_js::EngineError::Interrupted(why)) => {
-            eprintln!(
-                "oj: extracting {}: the config evaluation was interrupted: {why}",
+            crate::log_warn!(
+                "plugins",
+                "extracting {}: the config evaluation was interrupted: {why}",
                 vite.display(),
             );
             return Err(ExtractionError::Interrupted(why));
         }
         Err(e) => {
-            eprintln!("oj: extracting {}: {e}", vite.display());
+            crate::log_warn!("plugins", "extracting {}: {e}", vite.display());
             return Err(ExtractionError::Failed);
         }
     };
@@ -1136,8 +1139,8 @@ fn store_extraction(
     if extraction_deps_truncated(json) {
         // Read recorder hit its cap: `__deps` is incomplete, so serve the
         // result but never cache it.
-        eprintln!(
-            "oj: extracting {}: the config evaluation read more config-shaped files than the recorder tracks; result not cached",
+        crate::log_warn!(
+            "plugins", "extracting {}: the config evaluation read more config-shaped files than the recorder tracks; result not cached",
             vite.display()
         );
         return;
@@ -1985,8 +1988,8 @@ fn merge_ssr_block(config: &mut oj_config::OjConfig, vssr: Option<serde_json::Va
     };
     if !existing.is_object() {
         // Nothing to merge per-key into; adopt the extractor block (keeps runnerBacked).
-        eprintln!(
-            "oj: config: the ssr block in oj's config is not an object; the vite.config ssr block is used"
+        crate::log_warn!(
+            "plugins", "config: the ssr block in oj's config is not an object; the vite.config ssr block is used"
         );
         *existing = vssr;
         return;
@@ -2010,8 +2013,8 @@ fn merge_ssr_block(config: &mut oj_config::OjConfig, vssr: Option<serde_json::Va
             } else {
                 // Nothing to merge into: adopt the extractor block
                 // over dropping the sugar's conditions.
-                eprintln!(
-                    "oj: config: ssr.resolve in oj's config is not an object; the vite.config ssr.resolve block is used"
+                crate::log_warn!(
+                    "plugins", "config: ssr.resolve in oj's config is not an object; the vite.config ssr.resolve block is used"
                 );
                 obj.insert(k.clone(), val.clone());
             }

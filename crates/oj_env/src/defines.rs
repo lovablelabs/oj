@@ -57,8 +57,8 @@ pub fn resolve_node_env_from(shell: Option<&str>, file: Option<&str>, default: &
         // The dev server recomputes its defines after the plugin host boots; warn once.
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!(
-                "oj: NODE_ENV={v} is not supported in the .env file. Only NODE_ENV=development is supported to create a development build of your project."
+            crate::log_error!(
+                "env", "NODE_ENV={v} is not supported in the .env file. Only NODE_ENV=development is supported to create a development build of your project."
             );
         }
     }

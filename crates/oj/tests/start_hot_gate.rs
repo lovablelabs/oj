@@ -142,7 +142,7 @@ async fn a_socket_behind_a_hot_change_is_told_to_reload() {
     page.wait_for(&format!("{SHOWN}.includes('jsxbehind:')"), WAIT)
         .await;
     assert!(
-        dev.logs("oj start: hot updated"),
+        dev.logs("(start) hot updated"),
         "the edit was not a hot update\n{}",
         dev.output()
     );

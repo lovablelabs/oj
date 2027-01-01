@@ -46,10 +46,10 @@ fn the_host_stands_in_for_the_start_plugin_package_and_the_app_serves() {
     // The host's plugin list is the package's by name: the compiler of the
     // client environment, the router generator, the dev server plugin.
     for name in [
-        "tanstack-start-core::server-fn:client[pre]",
-        "tanstack:router-generator[pre]",
-        "tanstack-start-core:dev-server[-]",
-        "@tanstack/devtools:config[pre]",
+        "tanstack-start-core::server-fn:client [pre]",
+        "tanstack:router-generator [pre]",
+        "tanstack-start-core:dev-server",
+        "@tanstack/devtools:config [pre]",
     ] {
         assert!(output.contains(name), "{name} listed:\n{output}");
     }
@@ -69,7 +69,7 @@ fn the_host_stands_in_for_the_start_plugin_package_and_the_app_serves() {
 fn active_plugins_line(output: &str) -> String {
     output
         .lines()
-        .find(|line| line.contains("plugin(s) active for serve:"))
+        .find(|line| line.contains("(serve): "))
         .unwrap_or_else(|| panic!("the host listed its plugins:\n{output}"))
         .to_string()
 }
@@ -429,15 +429,13 @@ fn the_host_stands_in_for_a_start_plugin_package_spread_into_the_plugins_list() 
     // (an environment container leaves them out by name).
     let listed = output
         .lines()
-        .find(|l| {
-            l.contains("plugin(s) active for serve:") && l.contains("tanstack-start-core:config")
-        })
+        .find(|l| l.contains("(serve): ") && l.contains("tanstack-start-core:config"))
         .unwrap_or_else(|| panic!("the host listed its plugins:\n{output}"));
     for name in [
-        "tanstack-react-start:config[-]",
-        "tanstack-start-core::server-fn:client[pre]",
-        "tanstack-start-core:dev-server[-]",
-        "fixture-build-info[-]",
+        "tanstack-react-start:config",
+        "tanstack-start-core::server-fn:client [pre]",
+        "tanstack-start-core:dev-server",
+        "fixture-build-info",
     ] {
         assert!(listed.contains(name), "{name} listed: {listed}");
     }

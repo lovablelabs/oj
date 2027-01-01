@@ -313,7 +313,7 @@ async fn a_page_behind_a_held_hot_change_is_sent_what_the_change_made_part_of_th
 
     write(&dir, ROOT, &root(true));
     until(&dev, "the held edit never made a hot update", || {
-        dev.output().contains("oj start: hot updated")
+        dev.output().contains("(start) hot updated")
     });
     let (after_stamp, after) = document(&dev);
     assert_eq!(after_stamp, stamp, "a hot update owes the pages no reload");
@@ -425,7 +425,7 @@ async fn a_page_the_bundler_takes_to_hold_nothing_is_sent_each_module_once_and_p
     // reload from here on.
     write(&dir, ROOT, &root(true));
     until(&dev, "the edit never rebuilt the bundle", || {
-        dev.output().contains("oj start: rebuilt")
+        dev.output().contains("(start) rebuilt")
     });
     until_the_newest_output_has_the_button(&dev, &proxy, &tag);
     let (_, has) = document(&dev);

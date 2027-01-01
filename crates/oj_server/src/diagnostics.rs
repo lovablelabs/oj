@@ -108,7 +108,7 @@ pub(crate) fn ingest_forward_console(
                 .lines()
                 .map(|l| format!("\n    {}", l.trim()))
                 .collect();
-            eprintln!("oj: [browser] {label} {name}: {message}{indented}");
+            crate::log_warn!("browser", "{label} {name}: {message}{indented}");
             oj_diag::emit(
                 oj_diag::Event::new(
                     oj_diag::Kind::RuntimeError,
@@ -125,7 +125,7 @@ pub(crate) fn ingest_forward_console(
                 data["data"]["message"].as_str().unwrap_or_default(),
                 CLIENT_FIELD_CAP,
             );
-            eprintln!("oj: [browser console.{level}] {message}");
+            crate::log_warn!("browser", "console.{level}: {message}");
             if level == "error" || level == "warn" {
                 let mut event = oj_diag::Event::new(
                     oj_diag::Kind::ConsoleError,
@@ -150,7 +150,10 @@ pub(crate) fn ingest_hmr_result(data: &serde_json::Value) {
     }
     let path = client_text(data["path"].as_str().unwrap_or("?"), 1024);
     let error = client_text(data["error"].as_str().unwrap_or_default(), CLIENT_FIELD_CAP);
-    eprintln!("oj: hmr update failed to apply in the browser for {path}: {error}");
+    crate::log_error!(
+        "browser",
+        "hmr update failed to apply in the browser for {path}: {error}"
+    );
     oj_diag::emit(
         oj_diag::Event::new(
             oj_diag::Kind::HmrApplyFailed,
@@ -299,8 +302,9 @@ impl ForwardConsoleLog {
         let written = self.file.lock().unwrap().write_all(line.as_bytes());
         if let Err(e) = written {
             if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                eprintln!(
-                    "oj: forward-console log {} cannot be written: {e}",
+                crate::log_error!(
+                    "browser",
+                    "forward-console log {} cannot be written: {e}",
                     self.path.display()
                 );
             }

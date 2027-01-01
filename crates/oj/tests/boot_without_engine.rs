@@ -91,7 +91,7 @@ fn a_plain_react_app_boots_with_no_engine_and_no_plugin_host() {
         assert!(!out.contains(engine), "{engine}:\n{out}");
     }
     assert!(
-        out.contains("plugins: vite.config (none active; served natively)"),
+        out.contains("(plugins) none active in vite.config; served natively"),
         "a plugin was left to host:\n{out}"
     );
 
@@ -155,7 +155,7 @@ fn a_config_beyond_the_reader_still_evaluates_on_the_engine() {
     );
     assert!(out.contains("cache miss (engine ran)"), "{out}");
     assert!(
-        out.contains("plugins: vite.config (none active; served natively)"),
+        out.contains("(plugins) none active in vite.config; served natively"),
         "{out}"
     );
     let (status, module) = server.request("GET", "/src/App.tsx", &[]);

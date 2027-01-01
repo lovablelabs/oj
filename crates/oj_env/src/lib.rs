@@ -11,6 +11,7 @@ mod defines;
 mod dotenv;
 mod html;
 mod knobs;
+pub mod log;
 mod runtime;
 mod session;
 mod snapshot;

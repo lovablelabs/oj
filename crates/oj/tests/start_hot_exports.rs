@@ -187,7 +187,7 @@ async fn a_new_export_read_by_its_edited_importer_reaches_an_open_page() {
     .await;
     shows(&page, &dev, "exporthot:a1:B1").await;
     assert!(
-        dev.logs("oj start: hot updated"),
+        dev.logs("(start) hot updated"),
         "the change was not a hot update\n{}",
         dev.output()
     );

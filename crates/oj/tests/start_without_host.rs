@@ -39,14 +39,14 @@ fn assert_no_host(server: &Server) {
         "the config was not read in Rust:\n{out}"
     );
     assert!(
-        out.contains("plugins: vite.config (none active; served natively)"),
+        out.contains("(plugins) none active in vite.config; served natively"),
         "a plugin was left to a host:\n{out}"
     );
     // A host lists its plugins by name, enforce and environment.
     for host in [
         "plugin host stands in for the Start plugin package",
-        "tanstack-start-core::server-fn:client[pre]",
-        "@tanstack/devtools:config[pre]",
+        "tanstack-start-core::server-fn:client [pre]",
+        "@tanstack/devtools:config [pre]",
     ] {
         assert!(!out.contains(host), "a host ran ({host:?}):\n{out}");
     }

@@ -115,7 +115,7 @@ async function run(label, gated, check) {
 await run("gated", true, async (listener, log, touch) => {
   await settles(() => log().includes("reload held"), { touch });
   must(
-    log().includes("oj start: rebuilt, reload held"),
+    log().includes("(start) rebuilt, reload held"),
     `gated: the watcher should rebuild and hold the reload:\n${log().slice(-1200)}`,
   );
   // Quiesce: a retouch issued just before the hold was seen may still be
@@ -184,7 +184,7 @@ await run("flush-during-rebuild", true, async (listener, log) => {
     await sleep(50);
   }
   must(
-    !log().includes("oj start: rebuilt"),
+    !log().includes("(start) rebuilt"),
     "race: the rebuild finished before the flush could land mid-rebuild; timing assumption broken",
   );
   // The edit landed while the server was still warming its engine (a slow
@@ -193,9 +193,9 @@ await run("flush-during-rebuild", true, async (listener, log) => {
   must(listener.reloads.length === 0, `race: a reload reached the page before the flush (${listener.reloads.length})`);
   const flushed = await (await fetch(`http://localhost:${PORT}/__hmr_flush`, { method: "POST" })).json();
   must(flushed.reload === true, `race: the mid-rebuild flush must consume the hold, got ${JSON.stringify(flushed)}`);
-  await settles(() => log().includes("oj start: rebuilt"), { timeoutMs: 60000 });
+  await settles(() => log().includes("(start) rebuilt"), { timeoutMs: 60000 });
   must(
-    log().includes("oj start: rebuilt, reloading"),
+    log().includes("(start) rebuilt, reloading"),
     `race: the rebuild after a consumed flush must reload, not hold:\n${log().slice(-1200)}`,
   );
   const reloadBy = Date.now() + 10000;
@@ -229,21 +229,21 @@ await run("held-then-flush-during-rebuild", true, async (listener, log, touch) =
     listener.reloads.length === 0,
     `held-then-flush: a reload reached the page before the flush (${listener.reloads.length})`,
   );
-  const rebuilds = log().split("oj start: rebuilding for").length;
-  const rebuilt = log().split("oj start: rebuilt").length;
+  const rebuilds = log().split("(start) rebuilding for").length;
+  const rebuilt = log().split("(start) rebuilt").length;
   fs.writeFileSync(aboutFile, original + "\n// gate probe held-then-flush 2\n");
   const until = Date.now() + 30000;
-  while (log().split("oj start: rebuilding for").length === rebuilds) {
+  while (log().split("(start) rebuilding for").length === rebuilds) {
     must(Date.now() < until, "held-then-flush: the second edit never started a rebuild");
     await sleep(50);
   }
   must(
-    log().split("oj start: rebuilt").length === rebuilt,
+    log().split("(start) rebuilt").length === rebuilt,
     "held-then-flush: the second rebuild finished before the flush could land mid-rebuild; timing assumption broken",
   );
   const flushed = await (await fetch(`http://localhost:${PORT}/__hmr_flush`, { method: "POST" })).json();
   must(flushed.reload === true, `held-then-flush: the flush must consume the hold, got ${JSON.stringify(flushed)}`);
-  await settles(() => log().split("oj start: rebuilt").length > rebuilt, { timeoutMs: 60000 });
+  await settles(() => log().split("(start) rebuilt").length > rebuilt, { timeoutMs: 60000 });
   const reloadBy = Date.now() + 10000;
   while (Date.now() < reloadBy && listener.reloads.length === 0) await sleep(100);
   must(listener.reloads.length >= 1, "held-then-flush: no reload reached the page after the flushed rebuild");

@@ -608,10 +608,7 @@ impl Plugin for StartHostPlugin {
             .import_protection_changed(&[path.to_string()])
             .await
         {
-            eprintln!(
-                "{}: import protection did not take the change: {e}",
-                oj_server::oj_brand()
-            );
+            oj_server::log_warn!("start", "import protection did not take the change: {e}");
         }
         Ok(())
     }

@@ -495,7 +495,7 @@ fn a_file_the_hot_engine_reloads_after_its_output_is_not_cached_as_built() {
             }),
         );
         std::fs::write(root.join("src/late.ts"), "export const late = 2;\n").unwrap();
-        assert!(logged(&dev, "oj start: rebuilt", 1), "{}", dev.output());
+        assert!(logged(&dev, "(start) rebuilt", 1), "{}", dev.output());
     }
     let source = std::fs::read_to_string(root.join("src/text.ts")).unwrap();
     assert!(
@@ -597,14 +597,14 @@ fn a_component_deleted_in_a_session_leaves_later_bundles_cached() {
         )
         .unwrap();
         std::fs::remove_file(root.join("src/gone.ts")).unwrap();
-        assert!(logged(&dev, "oj start: rebuilt", 1), "{}", dev.output());
+        assert!(logged(&dev, "(start) rebuilt", 1), "{}", dev.output());
         std::thread::sleep(std::time::Duration::from_millis(500));
         std::fs::write(
             root.join("src/text.ts"),
             text_module("edited-after-the-deletion", "late"),
         )
         .unwrap();
-        assert!(logged(&dev, "oj start: rebuilt", 2), "{}", dev.output());
+        assert!(logged(&dev, "(start) rebuilt", 2), "{}", dev.output());
         let bundle = client_bundle(&dev);
         let log = dev.output();
         assert!(

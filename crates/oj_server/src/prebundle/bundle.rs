@@ -632,7 +632,10 @@ impl Prebundle {
         match job.await {
             Ok(Ok(v)) => serde_json::from_value(v).unwrap_or_default(),
             Ok(Err(e)) => {
-                eprintln!("oj: reading the named exports of the CommonJS React deps failed: {e}");
+                crate::log_error!(
+                    "deps",
+                    "reading the named exports of the CommonJS React deps failed: {e}"
+                );
                 BTreeMap::new()
             }
             Err(_) => BTreeMap::new(),

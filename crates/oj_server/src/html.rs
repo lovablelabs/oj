@@ -47,7 +47,7 @@ pub(crate) async fn serve_html(
             ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], out).into_response()
         }
         Err(e) => {
-            eprintln!("oj: transformIndexHtml failed for {url}: {e}");
+            crate::log_error!("html", "transformIndexHtml failed for {url}: {e}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],

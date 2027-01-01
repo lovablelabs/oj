@@ -81,7 +81,7 @@ const browser = await chromium.launch();
 let failed = false;
 try {
   await waitUp(`${base}/`, { proc: srv });
-  must(log.includes("hmr gate: on (granular)"), `the gate did not come up granular:\n${log}`);
+  must(log.includes("(hmr) gate on (granular)"), `the gate did not come up granular:\n${log}`);
   const page = await browser.newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
@@ -102,13 +102,13 @@ try {
       .then((t) => t?.includes(text));
 
   // 1. A held edit: hot-updated at once, shown only after the flush.
-  const hotCount = () => log.split("oj start: hot updated").length - 1;
+  const hotCount = () => log.split("(start) hot updated").length - 1;
   const before = hotCount();
   const mark = log.length;
   fs.writeFileSync(widget, withText("jsxheld:"));
   must(await gateHolds(), "the gate never listed the edited file as pending");
   must(
-    await settles(() => hotCount() > before || /oj start: (rebuilt|updated)/.test(log.slice(mark)), {
+    await settles(() => hotCount() > before || /\(start\) (rebuilt|updated)/.test(log.slice(mark)), {
       timeoutMs: 30000,
       pollMs: 50,
     }),

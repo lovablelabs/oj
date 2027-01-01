@@ -72,10 +72,10 @@ try {
   // Load the graph so color.js has a boundary.
   for (const p of ["/", "/src/main.js", "/src/color.js"]) await (await fetch(base + p)).text();
   await sleep(500);
-  must(/plugin host: .*keep-host/.test(log), `the plugin host did not come up:\n${log}`);
-  must(!/plugin host: .*\bhmr-gate\b/.test(log), `the hmr-gate plugin was hosted:\n${log}`);
+  must(/\(plugins\) .*keep-host/.test(log), `the plugin host did not come up:\n${log}`);
+  must(!/\(plugins\) .*\bhmr-gate\b/.test(log), `the hmr-gate plugin was hosted:\n${log}`);
   must(!log.includes("hmr-gate plugin hosted"), `the hmr-gate plugin ran:\n${log}`);
-  must(log.includes("hmr gate: on (granular)"), `the hmr-gate plugin did not turn oj's gate on:\n${log}`);
+  must(log.includes("(hmr) gate on (granular)"), `the hmr-gate plugin did not turn oj's gate on:\n${log}`);
 
   const flush = async () => (await fetch(`${base}/__hmr_flush`, { method: "POST" })).json();
   const pending = async () => (await (await fetch(`${base}/__hmr_gate`)).json()).count;

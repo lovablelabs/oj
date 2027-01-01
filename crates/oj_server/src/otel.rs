@@ -110,7 +110,7 @@ pub fn init() {
         runtime_version: env!("CARGO_PKG_VERSION").into(),
     };
     if let Err(e) = oj_js::deno_telemetry::init(&sys_traits::impls::RealSys, runtime, config) {
-        eprintln!("oj: OpenTelemetry export disabled: {e}");
+        crate::log_warn!("", "OpenTelemetry export disabled: {e}");
         return;
     }
     let Some(globals) = OTEL_GLOBALS.get() else {

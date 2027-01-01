@@ -217,7 +217,10 @@ pub(crate) mod child_groups {
         }
         let reaped = sweep_stale(dir);
         if reaped > 0 {
-            eprintln!("oj: reaped {reaped} orphaned child process(es) from a previous run");
+            crate::log_warn!(
+                "watch",
+                "reaped {reaped} orphaned child process(es) from a previous run"
+            );
         }
         let _ = REGISTRY.set(dir.join(format!("{}.json", std::process::id())));
         persist(&CHILDREN.lock().unwrap());
@@ -418,9 +421,9 @@ pub(crate) fn evaluate_with_retries<T>(
                 let Some(delay) = delays.next() else {
                     return Err(plugins::ExtractionError::Interrupted(why));
                 };
-                eprintln!(
-                    "{} the config evaluation was interrupted ({why}); evaluating again in {}s",
-                    oj_brand(),
+                crate::log_warn!(
+                    "config",
+                    "the config evaluation was interrupted ({why}); evaluating again in {}s",
                     delay.as_secs()
                 );
                 sleep(*delay);
@@ -584,15 +587,15 @@ impl Restarter {
                 // The shutdown sweep killed the check's engine job: the
                 // server is stopping, so there is no restart to fail.
                 Some(error) if shutting_down() => {
-                    eprintln!(
-                        "{} restart not checked, the dev server is stopping ({error})",
-                        oj_brand()
+                    crate::log_warn!(
+                        "server",
+                        "restart not checked, the dev server is stopping ({error})"
                     );
                 }
                 Some(error) => {
                     this.failed.store(true, std::sync::atomic::Ordering::SeqCst);
-                    eprintln!("{} {error}", oj_brand());
-                    eprintln!("{} server restart failed", oj_brand());
+                    crate::log_error!("server", "{error}");
+                    crate::log_error!("server", "server restart failed");
                     oj_diag::emit(
                         oj_diag::Event::new(
                             oj_diag::Kind::Restart,
@@ -663,7 +666,7 @@ pub fn restart_process(root: &Path, reason: &str) -> ! {
     if let Some(hook) = RESTART_HOOK.get() {
         hook(root, reason);
     }
-    eprintln!("{} {reason} — restarting dev server", oj_brand());
+    crate::log_info!("server", "{reason}; restarting dev server");
     oj_diag::emit(
         oj_diag::Event::new(
             oj_diag::Kind::Restart,
@@ -673,7 +676,7 @@ pub fn restart_process(root: &Path, reason: &str) -> ! {
     );
     let killed = child_groups::kill_all();
     if killed > 0 {
-        eprintln!("oj: restart killed {killed} child process(es)");
+        crate::log_error!("watch", "restart killed {killed} child process(es)");
     }
     crate::otel::shutdown();
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("oj"));
@@ -702,7 +705,7 @@ pub fn restart_process(root: &Path, reason: &str) -> ! {
             cmd.current_dir(dir);
         }
         let err = cmd.exec();
-        eprintln!("oj: restart failed: {err}");
+        crate::log_error!("watch", "restart failed: {err}");
         std::process::exit(1);
     }
     #[cfg(not(unix))]
@@ -1641,13 +1644,13 @@ pub(crate) fn spawn_watcher(
         let mut watchers = match Watchers::new(sink, &state.root) {
             Ok(watchers) => watchers,
             Err(err) => {
-                eprintln!("oj: file watcher failed to start: {err}");
+                crate::log_error!("watch", "file watcher failed to start: {err}");
                 return;
             }
         };
         let mut served_dirs: std::collections::HashSet<PathBuf> = Default::default();
         if let Err(err) = watch_root(watchers.root.as_mut(), &state.root, &cache_base) {
-            eprintln!("oj: cannot watch {}: {err}", state.root.display());
+            crate::log_error!("watch", "cannot watch {}: {err}", state.root.display());
             return;
         }
         let _ = ready.send(true);
@@ -1804,18 +1807,23 @@ fn rescan(
     let reason = batch.rescan_reason.take();
     for r in &roots {
         match &reason {
-            Some(why) => eprintln!(
-                "oj: file watcher lost events ({why}), rescanning {}",
+            Some(why) => crate::log_warn!(
+                "watch",
+                "file watcher lost events ({why}), rescanning {}",
                 r.display()
             ),
-            None => eprintln!("oj: file watcher lost events, rescanning {}", r.display()),
+            None => crate::log_warn!(
+                "watch",
+                "file watcher lost events, rescanning {}",
+                r.display()
+            ),
         }
     }
     let mut found = rescan_changes(&roots, &state.watch_ignored, &state.root, cache_base, known);
     if cfg!(target_os = "linux") {
         for d in &found.new_dirs {
             if let Err(err) = watchers.watch(d, notify::RecursiveMode::Recursive) {
-                eprintln!("oj: cannot watch {}: {err}", d.display());
+                crate::log_error!("watch", "cannot watch {}: {err}", d.display());
             }
             let mut late = Vec::new();
             scan_files(d, &mut late);

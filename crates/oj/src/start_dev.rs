@@ -480,9 +480,10 @@ pub async fn start_dev(
     match route_tree.await? {
         Ok(()) => oj_server::boot_phase("route tree ready"),
         Err(e) if e.is::<RouteTreeError>() => {
-            eprintln!(
-                "{}: {e}\n{0}: serving with the route tree as it is on disk until the route files change",
-                oj_server::oj_brand()
+            oj_server::log_warn!("start", "{e}");
+            oj_server::log_warn!(
+                "start",
+                "serving with the route tree as it is on disk until the route files change"
             );
             oj_server::boot_phase("route tree stale");
         }
@@ -569,7 +570,10 @@ pub async fn start_dev(
         Ok(None) => (oj_cache::start_bundle::PinnedBundle::empty(), None),
         Err(e) => match client_error_frame(&cache) {
             Some(frame) => {
-                eprintln!("  oj start: client bundle failed, serving the error overlay: {e:#}");
+                oj_server::log_error!(
+                    "start",
+                    "client bundle failed, serving the error overlay: {e:#}"
+                );
                 (oj_cache::start_bundle::PinnedBundle::empty(), Some(frame))
             }
             None => return Err(e),
@@ -1045,13 +1049,16 @@ pub async fn start_dev(
     if let Some(host) = built.plugin_host.clone() {
         let _ = host_slot.set(host);
     }
-    println!("  {} dev (tanstack start)", oj_server::oj_brand());
     let url = format!(
         "{}://localhost:{}/",
         oj_server::tls::url_scheme(built.https.as_ref()),
         port
     );
-    println!("  {}", oj_server::link(&url, &oj_server::cell(&url)));
+    oj_server::banner(
+        Some("tanstack start"),
+        Some(oj_server::boot_started().elapsed()),
+        &[oj_server::local_url(&url)],
+    );
     // Outermost, around this server's own routes too.
     let app = oj_server::otel::traced(
         app,
@@ -2138,7 +2145,7 @@ fn spawn_start_watcher(
             };
             for importer in &globbed {
                 let shown = importer.strip_prefix(&watch_root).unwrap_or(importer);
-                println!("  oj start: glob importer {} re-expanded", shown.display());
+                oj_server::log_info!("start", "glob importer {} re-expanded", shown.display());
             }
             // Invalidate the plugin's worker DevEnvironments so a Cloudflare
             // app re-renders with the changed modules (not stale SSR). Spawned
@@ -2359,11 +2366,14 @@ async fn rebundle_worker(
                     // generation serves until the route files change.
                     if let Err(e) = generate_dev_route_tree(&dev_tree, &r, &routes, &c, &env, None)
                     {
-                        let brand = oj_server::oj_brand();
                         if e.is::<RouteTreeError>() {
-                            eprintln!("{brand}: {e}\n{brand}: serving with the route tree of the last generation until the route files change");
+                            oj_server::log_warn!("start", "{e}");
+                            oj_server::log_warn!(
+                                "start",
+                                "serving with the route tree of the last generation until the route files change"
+                            );
                         } else {
-                            eprintln!("{brand}: route tree generation failed: {e:#}");
+                            oj_server::log_error!("start", "route tree generation failed: {e:#}");
                         }
                     }
                 }
@@ -2420,9 +2430,9 @@ async fn rebundle_worker(
                         .join(", ");
                     let more = named.len().saturating_sub(3);
                     if more > 0 {
-                        println!("  oj start: rebuilding for {shown} (+{more} more)");
+                        oj_server::log_info!("start", "rebuilding for {shown} (+{more} more)");
                     } else {
-                        println!("  oj start: rebuilding for {shown}");
+                        oj_server::log_info!("start", "rebuilding for {shown}");
                     }
                 }
                 let outcome = match bundling.then(|| bundler.bundle(&inputs, false)) {
@@ -2527,8 +2537,9 @@ async fn rebundle_worker(
                     .iter()
                     .filter_map(|(p, _)| Path::new(p).file_name()?.to_str())
                     .collect();
-                println!(
-                    "  oj start: regen outputs changed ({}), invalidating worker",
+                oj_server::log_info!(
+                    "start",
+                    "regen outputs changed ({}), invalidating worker",
                     names.join(", ")
                 );
                 let _ = oj_server::notify_plugin_mw_invalidate(port, &regen_changed).await;
@@ -2658,23 +2669,34 @@ async fn rebundle_worker(
             let _ = done.send(());
         }
         if let Some(reason) = &failure {
-            eprintln!("  oj start: client bundle failed, the pages keep the last bundle: {reason}");
+            oj_server::log_error!(
+                "start",
+                "client bundle failed, the pages keep the last bundle: {reason}"
+            );
         } else if hot && !reload {
-            println!("  oj start: hot updated");
+            oj_server::log_info!("start", "hot updated");
         } else if restyled {
-            println!("  oj start: stylesheets re-linked, no rebundle");
+            oj_server::log_info!("start", "stylesheets re-linked, no rebundle");
         } else if unbundled && !reload {
-            println!("  oj start: client updates left to the page's module graph, no rebundle");
+            oj_server::log_info!(
+                "start",
+                "client updates left to the page's module graph, no rebundle"
+            );
         } else if !reload {
-            println!("  oj start: change outside every served graph, no rebundle, no reload");
+            oj_server::log_info!(
+                "start",
+                "change outside every served graph, no rebundle, no reload"
+            );
         } else if held {
-            println!(
-                "  oj start: {}, reload held for the editor's flush",
+            oj_server::log_info!(
+                "start",
+                "{}, reload held for the editor's flush",
                 if bundled { "rebuilt" } else { "updated" }
             );
         } else {
-            println!(
-                "  oj start: {}, reloading",
+            oj_server::log_info!(
+                "start",
+                "{}, reloading",
                 if bundled { "rebuilt" } else { "updated" }
             );
         }
@@ -2947,7 +2969,7 @@ async fn refresh_worker(root: PathBuf, cache: PathBuf, state: Arc<StartState>) {
             Ok(pinned) => install_bundle(&state, &cache, pinned),
             // The rebundle that fixes it reports the error to the pages;
             // documents stop waiting either way.
-            Err(e) => println!("  oj start: client output refresh failed: {e}"),
+            Err(e) => oj_server::log_info!("start", "client output refresh failed: {e}"),
         }
         state.bundler.hot.served_output_of(generation);
         let wanted = state
@@ -4066,13 +4088,13 @@ fn write_native_route_tree(
     if skipped > 0 {
         let routes_dir = Path::new(&config.routes_directory);
         let routes_dir = routes_dir.strip_prefix(root).unwrap_or(routes_dir);
-        eprintln!(
-            "{}: route tree generated ({skipped} file(s) under {} export no Route, skipped)",
-            oj_server::oj_brand(),
+        oj_server::log_info!(
+            "start",
+            "route tree generated ({skipped} file(s) under {} export no Route, skipped)",
             routes_dir.display()
         );
     } else {
-        eprintln!("{}: route tree generated", oj_server::oj_brand());
+        oj_server::log_info!("start", "route tree generated");
     }
     Ok(tree_hash)
 }
@@ -4174,12 +4196,16 @@ fn generate_route_tree(
     // persisted below is keyed by this list, so such a file misses it.
     let inputs: Vec<PathBuf> = list_route_files(&routes.dir).into_iter().collect();
     if routes.virtual_tree() {
-        println!("  oj start: route tree not cached (a virtual route config decides it)");
+        oj_server::log_info!(
+            "start",
+            "route tree not cached (a virtual route config decides it)"
+        );
     } else {
         match store.restore(&inputs, &outputs) {
             Ok(stats) => {
-                println!(
-                    "  oj start: route tree restored from cache (key {}…, {} route file(s) verified in {}ms)",
+                oj_server::log_info!(
+                    "start",
+                    "route tree restored from cache (key {}…, {} route file(s) verified in {}ms)",
                     stats.key.get(..8).unwrap_or(&stats.key),
                     stats.keyed_files,
                     stats.elapsed_ms
@@ -4191,7 +4217,7 @@ fn generate_route_tree(
                     settled: true,
                 });
             }
-            Err(miss) => println!("  oj start: route tree cache miss ({miss})"),
+            Err(miss) => oj_server::log_info!("start", "route tree cache miss ({miss})"),
         }
     }
     // The route files as they stand before the generator runs, for
@@ -4216,8 +4242,9 @@ fn generate_route_tree(
             if error.exists() {
                 return Err(e);
             }
-            eprintln!(
-                "  oj start: {what} on the host engine failed ({e:#}); running it in a child"
+            oj_server::log_error!(
+                "start",
+                "{what} on the host engine failed ({e:#}); running it in a child"
             );
             run_script_process(root, &script, script_env, what)
         }),
@@ -4289,11 +4316,17 @@ fn persist_route_tree(
     match store.persist_unchanged(before, &inputs, outputs) {
         Held::Still => true,
         Held::Moved => {
-            println!("  oj start: route tree not cached (a route file moved while it was made)");
+            oj_server::log_info!(
+                "start",
+                "route tree not cached (a route file moved while it was made)"
+            );
             false
         }
         Held::Unreadable => {
-            println!("  oj start: route tree not cached (a route file cannot be read)");
+            oj_server::log_info!(
+                "start",
+                "route tree not cached (a route file cannot be read)"
+            );
             false
         }
     }
@@ -4338,8 +4371,8 @@ fn server_fn_resolver_with(
     let inputs = server_fn_inputs(root, &reads_dest);
     match store.restore(&inputs, &outputs) {
         Ok(stats) => {
-            println!(
-                "  oj start: server-fn resolver restored from cache (key {}…, {} source file(s), {} of {} rehashed, {}ms)",
+            oj_server::log_info!(
+                "start", "server-fn resolver restored from cache (key {}…, {} source file(s), {} of {} rehashed, {}ms)",
                 stats.key.get(..8).unwrap_or(&stats.key),
                 stats.keyed_files,
                 stats.rehashed,
@@ -4353,16 +4386,16 @@ fn server_fn_resolver_with(
             if same_files(&inputs, &server_fn_inputs(root, &reads_dest)) {
                 return Ok(true);
             }
-            println!("  oj start: server-fn resolver cache miss (a module it read changed)");
+            oj_server::log_info!(
+                "start",
+                "server-fn resolver cache miss (a module it read changed)"
+            );
         }
-        Err(miss) => println!("  oj start: server-fn resolver cache miss ({miss})"),
+        Err(miss) => oj_server::log_info!("start", "server-fn resolver cache miss ({miss})"),
     }
     let before = store.snapshot(&server_fn_inputs(root, &reads_dest));
     let count = write().map_err(|e| anyhow::anyhow!("server-fn resolver: {e}"))?;
-    eprintln!(
-        "{}: server-fn resolver ({count} function(s))",
-        oj_server::oj_brand()
-    );
+    oj_server::log_info!("start", "server-fn resolver ({count} function(s))");
     // The scan just written names the modules this resolver depends on, so
     // the inputs are listed again. A resolver made while a source moved, or
     // that read a module outside `src/` for the first time, serves uncached:
@@ -4372,10 +4405,16 @@ fn server_fn_resolver_with(
     match store.persist_unchanged(before.as_ref(), &inputs, &outputs) {
         Held::Still => {}
         Held::Moved => {
-            println!("  oj start: server-fn resolver not cached (a source moved while it was made)")
+            oj_server::log_info!(
+                "start",
+                "server-fn resolver not cached (a source moved while it was made)"
+            )
         }
         Held::Unreadable => {
-            println!("  oj start: server-fn resolver not cached (a source cannot be read)")
+            oj_server::log_info!(
+                "start",
+                "server-fn resolver not cached (a source cannot be read)"
+            )
         }
     }
     Ok(false)
@@ -5090,7 +5129,10 @@ fn persist_as_built(
         as_built
     });
     if !as_built {
-        println!("  oj start: client bundle not cached (a source file changed since the bundler read it)");
+        oj_server::log_info!(
+            "start",
+            "client bundle not cached (a source file changed since the bundler read it)"
+        );
     }
     stored
 }
@@ -5111,10 +5153,14 @@ fn bundle_client_entry_cached(
             if stylex
                 .is_some_and(|p| !crate::stylex_plugin::restore_rules(p, cache, &stats.key)) =>
         {
-            println!("  oj start: client bundle cache miss (no StyleX rules saved for it)")
+            oj_server::log_info!(
+                "start",
+                "client bundle cache miss (no StyleX rules saved for it)"
+            )
         }
-        Ok((stats, _)) if has_generated_sheets(cache, &stats.key) => println!(
-            "  oj start: client bundle cache miss (a plugin generates a stylesheet from its modules)"
+        Ok((stats, _)) if has_generated_sheets(cache, &stats.key) => oj_server::log_info!(
+            "start",
+            "client bundle cache miss (a plugin generates a stylesheet from its modules)"
         ),
         Ok((stats, pinned)) => {
             bundler.note_restored(&stats.inputs);
@@ -5122,8 +5168,8 @@ fn bundle_client_entry_cached(
                 0 => String::new(),
                 n => format!(", {n} re-hashed"),
             };
-            println!(
-                "  oj start: client bundle restored from cache (key {}…, {} chunks, {} files verified in {}ms{rehashed})",
+            oj_server::log_info!(
+                "start", "client bundle restored from cache (key {}…, {} chunks, {} files verified in {}ms{rehashed})",
                 stats.key.get(..8).unwrap_or(&stats.key),
                 stats.chunks,
                 stats.files,
@@ -5131,16 +5177,20 @@ fn bundle_client_entry_cached(
             );
             return Ok(pinned);
         }
-        Err(miss) => println!("  oj start: client bundle cache miss ({miss})"),
+        Err(miss) => oj_server::log_info!("start", "client bundle cache miss ({miss})"),
     }
     bundler.bundle(&[], false)?;
     if !bundler.cacheable() {
-        println!("  oj start: client bundle not cached (built without the app's plugin host)");
+        oj_server::log_info!(
+            "start",
+            "client bundle not cached (built without the app's plugin host)"
+        );
     } else if let Some((key, pinned)) = persist_as_built(bundler, &store, cache) {
         save_stylex_rules(bundler, cache, &key);
         save_generated_sheets(bundler, cache, &key);
-        println!(
-            "  oj start: client bundle cached (key {}…, {} chunks)",
+        oj_server::log_info!(
+            "start",
+            "client bundle cached (key {}…, {} chunks)",
             key.get(..8).unwrap_or(&key),
             pinned.len()
         );
@@ -5758,7 +5808,7 @@ async fn start_hmr_socket(
                     // The page's end is gone: say why, but never wait on a dead
                     // connection to take it (engine.io tears its transport
                     // down the same way).
-                    println!("  oj start: a page stopped answering pings; closed its socket");
+                    oj_server::log_info!("start", "a page stopped answering pings; closed its socket");
                     let close = Message::Close(Some(axum::extract::ws::CloseFrame {
                         code: axum::extract::ws::close_code::NORMAL,
                         reason: PING_TIMEOUT_REASON.into(),
@@ -6206,7 +6256,10 @@ async fn serve_client_chunk(
                     .into_response())
             }
             Ok(Err(e)) => {
-                eprintln!("oj start: chunk {what} failed verification ({e}); refusing to serve");
+                oj_server::log_error!(
+                    "start",
+                    "chunk {what} failed verification ({e}); refusing to serve"
+                );
                 Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("oj start: chunk {what}: {e}"),

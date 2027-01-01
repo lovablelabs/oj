@@ -1,13 +1,25 @@
-/// Styled output only on a terminal, and never with `NO_COLOR` set.
-fn styled() -> bool {
-    use std::io::IsTerminal;
-    !oj_env::get().knobs.no_color && std::io::stdout().is_terminal()
-}
+//! The dev server's terminal output: one banner shape and one line shape.
+//!
+//! Every line a running server prints is `HH:MM:SS [oj] (scope) message`,
+//! Vite's line with the scope where Vite names the environment: the time
+//! dim, `[oj]` bold in oj's blue, yellow for a warning and red for an error,
+//! the scope dim. The text is the same when stdout is not a terminal or
+//! `NO_COLOR` is set; only the escapes go. The banner is Vite's too: the
+//! `oj` cell, the version, the mode, `ready in`, then the `➜  Local:` block.
+
+use oj_env::log::styled_stdout as styled;
+pub use oj_env::log::{emit, line_text, took, Level};
+pub use oj_env::{log_error, log_info, log_warn};
+
+const BLUE: &str = "\x1b[1;38;2;42;51;212m";
+const DIM: &str = "\x1b[2m";
+const BOLD: &str = "\x1b[1m";
+const RESET: &str = "\x1b[0m";
 
 #[inline]
 pub fn cobalt(s: &str) -> String {
     if styled() {
-        format!("\x1b[1;38;2;42;51;212m{s}\x1b[0m")
+        format!("{BLUE}{s}{RESET}")
     } else {
         s.to_string()
     }
@@ -16,7 +28,7 @@ pub fn cobalt(s: &str) -> String {
 #[inline]
 pub fn cell(s: &str) -> String {
     if styled() {
-        format!("\x1b[48;2;255;255;255m\x1b[1;38;2;42;51;212m {s} \x1b[0m")
+        format!("\x1b[48;2;255;255;255m{BLUE} {s} {RESET}")
     } else {
         s.to_string()
     }
@@ -35,14 +47,46 @@ pub fn link(url: &str, text: &str) -> String {
     }
 }
 
-pub(crate) fn oj_tag() -> String {
-    if styled() {
-        format!("{} ", oj_brand())
-    } else {
-        "oj:".to_string()
+/// The banner once a server listens: a blank line, `oj v<version>`, the mode
+/// (`tanstack start`, `preview`), `ready in`, a blank line, then the URL and
+/// the other facts aligned under Vite's arrow.
+pub fn banner(mode: Option<&str>, ready_in: Option<std::time::Duration>, facts: &[(&str, String)]) {
+    let version = env!("CARGO_PKG_VERSION");
+    let mut head = format!("  {} v{version}", oj_brand());
+    if let Some(mode) = mode {
+        head.push_str(&format!("  {mode}"));
+    }
+    if let Some(d) = ready_in {
+        let took = took(d);
+        if styled() {
+            head.push_str(&format!("  {DIM}ready in{RESET} {BOLD}{took}{RESET}"));
+        } else {
+            head.push_str(&format!("  ready in {took}"));
+        }
+    }
+    println!();
+    println!("{head}");
+    println!();
+    for (label, value) in facts {
+        let label = format!("{label}:");
+        if styled() {
+            println!("  \x1b[32m➜{RESET}  {BOLD}{label:<9}{RESET}{value}");
+        } else {
+            println!("  ➜  {label:<9}{value}");
+        }
     }
 }
 
+/// The `Local:` fact of a banner: the URL, a link and in oj's color on a terminal.
+pub fn local_url(url: &str) -> (&'static str, String) {
+    ("Local", link(url, &cobalt(url)))
+}
+
+/// When this process started, for the banner's `ready in`.
+pub fn boot_started() -> std::time::Instant {
+    static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(std::time::Instant::now)
+}
 pub fn boot_phase(label: &str) {
     if !oj_env::get().knobs.boot_phases {
         return;
@@ -79,7 +123,7 @@ pub fn open_browser(url: &str) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     if let Err(err) = cmd.spawn() {
-        eprintln!("oj: could not open the browser: {err}");
+        crate::log_error!("", "could not open the browser: {err}");
     }
 }
 

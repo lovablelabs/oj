@@ -443,8 +443,9 @@ fn parse_statements<'a>(css: &'a str, chain: &[Cond]) -> (Vec<Stmt<'a>>, &'a str
         let statement = match kind {
             Some("charset") => {
                 if !is_first {
-                    eprintln!(
-                        "oj: css warning: @charset must precede all other statements; `{}` dropped",
+                    oj_env::log_warn!(
+                        "css",
+                        "@charset must precede all other statements; `{}` dropped",
                         node.text
                     );
                     continue;
@@ -453,8 +454,8 @@ fn parse_statements<'a>(css: &'a str, chain: &[Cond]) -> (Vec<Stmt<'a>>, &'a str
             }
             Some("import") => {
                 if blocked {
-                    eprintln!(
-                        "oj: css warning: @import statements must precede all other statements (besides @charset or empty @layer) and be consecutive; `{}` dropped",
+                    oj_env::log_warn!(
+                        "css", "@import statements must precede all other statements (besides @charset or empty @layer) and be consecutive; `{}` dropped",
                         node.text
                     );
                     continue;
@@ -607,8 +608,9 @@ impl Inliner<'_, '_> {
                                 && import.processable
                                 && (import.spec.starts_with("./") || import.spec.starts_with("../"))
                             {
-                                eprintln!(
-                                    "oj: css warning in {}: cannot resolve @import \"{}\"",
+                                oj_env::log_error!(
+                                    "css",
+                                    "{}: cannot resolve @import \"{}\"",
                                     file.display(),
                                     import.spec
                                 );
@@ -675,8 +677,9 @@ impl Inliner<'_, '_> {
                         .map_err(|e| format!("@import {}: {e}", import.spec))?;
                     }
                     if child.trim().is_empty() {
-                        eprintln!(
-                            "oj: css warning in {}: {} is empty",
+                        oj_env::log_warn!(
+                            "css",
+                            "{}: {} is empty",
                             file.display(),
                             target.display()
                         );

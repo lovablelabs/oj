@@ -94,8 +94,9 @@ const reaped = (pid) => settles(() => gone(pid), { timeoutMs: 15000 });
 let failed = false;
 let stderr = "";
 let srv2;
-const srv = spawn(oj, ["dev", app, "--port", String(PORT)], { stdio: ["ignore", "ignore", "pipe"] });
+const srv = spawn(oj, ["dev", app, "--port", String(PORT)], { stdio: ["ignore", "pipe", "pipe"] });
 srv.stderr.on("data", (d) => (stderr += d));
+srv.stdout.on("data", (d) => (stderr += d));
 try {
   await waitUp(`http://localhost:${PORT}/`, { proc: srv });
 

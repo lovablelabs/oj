@@ -43,7 +43,7 @@ export async function settles(cond, { timeoutMs = 45000, pollMs = 100, touch, to
 // after a restart is seen: the old process keeps answering while it reaps its
 // children before the exec, and parts of the new boot (a restored bundle)
 // report before its watcher is armed, so an edit made then is never seen.
-export async function restartedBoot(log, from, { banner = "oj dev (", timeoutMs = 60000 } = {}) {
+export async function restartedBoot(log, from, { banner = "ready in", timeoutMs = 60000 } = {}) {
   if (!(await settles(() => log().slice(from).includes(banner), { timeoutMs }))) {
     throw new Error(`the restarted server never finished booting; log tail:\n${log().slice(-3000)}`);
   }

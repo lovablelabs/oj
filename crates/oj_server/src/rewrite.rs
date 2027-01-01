@@ -212,7 +212,7 @@ fn rewrite_specifier_inner(
                 || plugin_virtual
                 || is_node_builtin(spec))
             {
-                eprintln!("oj: cannot resolve '{spec}': {err}");
+                crate::log_error!("", "cannot resolve '{spec}': {err}");
                 oj_diag::emit(
                     oj_diag::Event::new(
                         oj_diag::Kind::ResolveError,

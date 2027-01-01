@@ -77,7 +77,7 @@ pub async fn ssr_dev(
                     }
                     let dropped = host.invalidate();
                     if dropped > 0 {
-                        eprintln!("oj ssr: hmr push -> invalidated {dropped} module(s)");
+                        oj_server::log_warn!("ssr", "hmr push -> invalidated {dropped} module(s)");
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -107,18 +107,24 @@ pub async fn ssr_dev(
     if let Some(host) = built.plugin_host.clone() {
         let _ = host_slot.set(host);
     }
-    println!("  {} dev (ssr + module runner)", oj_server::oj_brand());
-    println!("  entry:  {entry}");
-    match &client_url {
-        Some(u) => println!("  client: {u} (hydration + hmr on)"),
-        None => println!("  client: none (SSR only; add a *-client entry to hydrate)"),
-    }
+    let client = match &client_url {
+        Some(u) => format!("{u} (hydration + hmr on)"),
+        None => "none (SSR only; add a *-client entry to hydrate)".to_string(),
+    };
     let url = format!(
         "{}://localhost:{}/",
         oj_server::tls::url_scheme(built.https.as_ref()),
         port
     );
-    println!("  {}", oj_server::link(&url, &oj_server::cell(&url)));
+    oj_server::banner(
+        Some("ssr + module runner"),
+        Some(oj_server::boot_started().elapsed()),
+        &[
+            oj_server::local_url(&url),
+            ("Entry", entry.to_string()),
+            ("Client", client),
+        ],
+    );
     // Outermost, around this server's own routes too.
     let app = oj_server::otel::traced(
         app,

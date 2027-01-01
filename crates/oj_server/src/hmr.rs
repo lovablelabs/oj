@@ -294,7 +294,7 @@ pub(crate) async fn handle_plugin_server_event(state: &Arc<ServerState>, ev: &se
     }
     match ev.get("action").and_then(|a| a.as_str()) {
         Some("restart") => {
-            println!("oj: plugin requested server.restart()");
+            crate::log_info!("hmr", "plugin requested server.restart()");
             state.restarter.request("plugin requested server.restart()");
         }
         // A plugin's `server.watcher.add`: chokidar watches the file.
@@ -378,7 +378,7 @@ pub(crate) fn handle_client_message(state: &Arc<ServerState>, text: &str, viewer
                 // Only a self-accepting module an update touched, once per update
                 // (Vite's lastHMRInvalidationReceived); importers are stamped too.
                 let Some((timestamp, dirty)) = graph.accept_invalidation(Path::new(path)) else {
-                    println!("oj: invalidate {path} ignored (no pending update)");
+                    crate::log_info!("hmr", "invalidate {path} ignored (no pending update)");
                     return;
                 };
                 (
@@ -406,13 +406,13 @@ pub(crate) fn handle_client_message(state: &Arc<ServerState>, text: &str, viewer
                     }) =>
                 {
                     let reason = "circular import invalidate";
-                    println!("oj: invalidate {path} -> full-reload ({reason})");
+                    crate::log_info!("hmr", "invalidate {path} -> full-reload ({reason})");
                     full_reload_frame(reason, None, None)
                 }
                 Ok(targets) => {
                     let boundaries: Vec<&Path> =
                         targets.iter().map(|t| t.boundary.as_path()).collect();
-                    println!("oj: invalidate {path} -> update {boundaries:?}");
+                    crate::log_info!("hmr", "invalidate {path} -> update {boundaries:?}");
                     let first = first_invalidated_by.unwrap_or(path);
                     let updates: Vec<_> = targets
                         .iter()
@@ -421,7 +421,7 @@ pub(crate) fn handle_client_message(state: &Arc<ServerState>, text: &str, viewer
                     update_frame(updates)
                 }
                 Err(reason) => {
-                    println!("oj: invalidate {path} -> full-reload ({reason})");
+                    crate::log_info!("hmr", "invalidate {path} -> full-reload ({reason})");
                     full_reload_frame(&reason, None, None)
                 }
             }
@@ -655,7 +655,7 @@ pub(crate) fn send_or_buffer(state: &ServerState, frame: String) {
 /// Also the terminal line (Vite's "Internal server error") and diagnostics
 /// record for every served compile/transform failure.
 pub(crate) fn send_error(state: &ServerState, message: &str) {
-    eprintln!("oj: internal server error: {message}");
+    crate::log_error!("hmr", "internal server error: {message}");
     oj_diag::emit(
         oj_diag::Event::new(oj_diag::Kind::CompileError, message)
             .module(loc_captures(message).map(|c| c[1].to_string())),
@@ -1302,7 +1302,7 @@ pub(crate) async fn decide(
     let mut paths: Cow<'_, [PathBuf]> = Cow::Borrowed(paths);
     retry_failed_resolves(state, &mut paths);
     for importer in glob_importers_hit(state, &paths) {
-        println!("oj: glob importer {importer} re-expanded");
+        crate::log_info!("hmr", "glob importer {importer} re-expanded");
         state.mtime_keys.lock().unwrap().remove(&importer);
         state.memory.lock().unwrap().remove(&importer);
         let file = state.root.join(importer.trim_start_matches('/'));
@@ -1592,7 +1592,7 @@ pub(crate) async fn run_watcher_events(
         return;
     }
     if let Err(e) = host.watcher_events(&changes).await {
-        eprintln!("oj: the plugin host's watcher listeners failed: {e}");
+        crate::log_error!("hmr", "the plugin host's watcher listeners failed: {e}");
     }
 }
 
@@ -1636,7 +1636,7 @@ pub(crate) async fn run_watch_change(
                     } else {
                         format!("watchChange ({env})")
                     };
-                    eprintln!("oj: {hook} failed for {file}: {e}");
+                    crate::log_error!("hmr", "{hook} failed for {file}: {e}");
                     emit_hook_failure(&hook, &file, &e);
                 }
             }
@@ -1681,7 +1681,7 @@ async fn run_plugin_hooks(
             )
             .await
         {
-            eprintln!("oj: hotUpdate (ssr) failed for {file}: {e}");
+            crate::log_error!("hmr", "hotUpdate (ssr) failed for {file}: {e}");
             emit_hook_failure("hotUpdate (ssr)", &file, &e);
         }
     }
@@ -1689,7 +1689,7 @@ async fn run_plugin_hooks(
         // Vite (hmr.ts): a throwing hotUpdate is logged, sent as an
         // error payload, and no update is dispatched for that file.
         Err(e) => {
-            eprintln!("oj: hotUpdate failed for {file}: {e}");
+            crate::log_error!("hmr", "hotUpdate failed for {file}: {e}");
             emit_hook_failure("hotUpdate", &file, &e);
             messages.push(error_frame(&e));
             Flow::Done
@@ -1699,11 +1699,11 @@ async fn run_plugin_hooks(
         // updated"), which the default decision does.
         Ok(Some(d)) if d == "skip" && path.extension().is_some_and(|e| e == "html") => Flow::Next,
         Ok(Some(d)) if d == "skip" => {
-            println!("oj: change {file} -> HMR suppressed by plugin");
+            crate::log_info!("hmr", "change {file} -> HMR suppressed by plugin");
             Flow::Done
         }
         Ok(Some(d)) if d == "full-reload" => {
-            println!("oj: change {file} -> full-reload (plugin)");
+            crate::log_info!("hmr", "change {file} -> full-reload (plugin)");
             Flow::Reload(full_reload_frame("plugin", None, Some(path)))
         }
         Ok(Some(d)) => match parse_hmr_filter(&d) {
@@ -1796,7 +1796,10 @@ fn plugin_filtered_update(
             targets.sort();
             targets.dedup();
             let boundaries: Vec<&Path> = targets.iter().map(|t| t.boundary.as_path()).collect();
-            println!("oj: change {file} -> plugin-filtered update {boundaries:?}");
+            crate::log_info!(
+                "hmr",
+                "change {file} -> plugin-filtered update {boundaries:?}"
+            );
             stamp_chains(state, &seed_refs, timestamp);
             // A `<link>`-loaded sheet swaps its link, as on the default
             // path (Vite types each entry by its boundary, `css-update` for
@@ -1812,7 +1815,7 @@ fn plugin_filtered_update(
             Flow::Done
         }
         Err(reason) => {
-            println!("oj: change {file} -> full-reload ({reason})");
+            crate::log_info!("hmr", "change {file} -> full-reload ({reason})");
             Flow::Reload(full_reload_frame(&reason, None, Some(path)))
         }
     }
@@ -1843,7 +1846,7 @@ fn decide_file(
             g.contains(Path::new(&url)) || g.contains(Path::new(&format!("{url}?inline")))
         };
         if served && link_loaded(state, &url) {
-            println!("oj: change {url} -> css-update");
+            crate::log_info!("hmr", "change {url} -> css-update");
             updates.push(update_entry("css-update", &url, timestamp));
             return Flow::Done;
         }
@@ -1852,7 +1855,7 @@ fn decide_file(
         // Vite names the edited page so only the tab showing it reloads; the
         // reason keeps the absolute path oj's own tooling reads.
         let page = url_of(&state.root, path);
-        println!("oj: change {} -> full-reload", path.display());
+        crate::log_info!("hmr", "change {} -> full-reload", path.display());
         return Flow::Reload(full_reload_frame(
             &path.display().to_string(),
             Some(&page),
@@ -1906,12 +1909,15 @@ fn decide_file(
     match graph_update_targets(state, &url, is_style_ext(ext)) {
         Ok(targets) => {
             let boundaries: Vec<&Path> = targets.iter().map(|t| t.boundary.as_path()).collect();
-            println!("oj: change {url} -> update {boundaries:?}");
+            crate::log_info!("hmr", "change {url} -> update {boundaries:?}");
             let mut seeds = vec![Path::new(&url)];
             seeds.extend(inline.as_deref().map(Path::new));
             stamp_chains(state, &seeds, timestamp);
             if targets.is_empty() {
-                println!("oj: change {url} -> no update (nothing loaded imports it)");
+                crate::log_info!(
+                    "hmr",
+                    "change {url} -> no update (nothing loaded imports it)"
+                );
             }
             // A dep of a `<link>`-loaded sheet (its `url()` asset, an
             // `@import`) swaps the link, as Vite's css-analysis updates it.
@@ -1936,7 +1942,7 @@ fn decide_file(
             let mut seeds = vec![Path::new(&url)];
             seeds.extend(inline.as_deref().map(Path::new));
             stamp_chains(state, &seeds, timestamp);
-            println!("oj: change {url} -> full-reload ({reason})");
+            crate::log_info!("hmr", "change {url} -> full-reload ({reason})");
             Flow::Reload(full_reload_frame(&reason, None, Some(path)))
         }
     }
@@ -1971,8 +1977,9 @@ fn watchers_update(
     match targets {
         Ok(targets) => {
             let boundaries: Vec<&Path> = targets.iter().map(|t| t.boundary.as_path()).collect();
-            println!(
-                "oj: change {} -> update {boundaries:?} (watched by)",
+            crate::log_info!(
+                "hmr",
+                "change {} -> update {boundaries:?} (watched by)",
                 path.display()
             );
             for t in &targets {
@@ -1990,7 +1997,7 @@ fn watchers_update(
             Flow::Next
         }
         Err(reason) => {
-            println!("oj: change {} -> full-reload ({reason})", path.display());
+            crate::log_info!("hmr", "change {} -> full-reload ({reason})", path.display());
             Flow::Reload(full_reload_frame(&reason, None, Some(path)))
         }
     }

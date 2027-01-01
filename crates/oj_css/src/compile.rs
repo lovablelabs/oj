@@ -310,10 +310,10 @@ fn report_warnings(name: &str, warnings: &RwLock<Vec<CssError<ParserError<'_>>>>
         return;
     };
     for w in list.iter().take(SHOWN) {
-        eprintln!("oj: css warning in {name}: {w}");
+        oj_env::log_warn!("css", "{name}: {w}");
     }
     if list.len() > SHOWN {
-        eprintln!("oj: css warning in {name}: {} more", list.len() - SHOWN);
+        oj_env::log_warn!("css", "{name}: {} more", list.len() - SHOWN);
     }
 }
 

@@ -110,7 +110,7 @@ try {
 
   // NDJSON is the machine copy: the person reading the terminal still gets
   // Vite's "Internal server error" line, so a supervisor can drop the JSON.
-  const human = await settles(() => /^oj: internal server error: compile error:\n.*main\.tsx/m.test(stderr));
+  const human = await settles(() => /\[oj\] \(hmr\) internal server error: compile error:\n.*main\.tsx/m.test(stderr));
   assert.ok(human, `stderr carries the human compile error line, got:\n${stderr}`);
 
   console.log("PASS diagnostics");

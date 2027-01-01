@@ -219,8 +219,9 @@ impl Prebundle {
                     hooks,
                 })),
                 Ok(None) => {}
-                Err(e) => eprintln!(
-                    "oj: optimizeDeps.rolldownOptions.plugins unavailable to the scan ({e})"
+                Err(e) => crate::log_warn!(
+                    "deps",
+                    "optimizeDeps.rolldownOptions.plugins unavailable to the scan ({e})"
                 ),
             }
         }
@@ -253,7 +254,7 @@ impl Prebundle {
             out
         };
         if let Err(e) = crate::rolldown_runtime::on_rolldown(&self.rolldown, run).await {
-            eprintln!("oj: dependency scan stopped early ({e})");
+            crate::log_error!("deps", "dependency scan stopped early ({e})");
         }
         let found = state
             .found

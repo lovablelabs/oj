@@ -53,7 +53,7 @@ let failed = false;
 let ws;
 try {
   await waitUp(`${base}/`, { proc: srv });
-  must(log.includes("hmr gate: on (full-reload)"), `the gate did not come up in full-reload mode:\n${log}`);
+  must(log.includes("(hmr) gate on (full-reload)"), `the gate did not come up in full-reload mode:\n${log}`);
   const frames = [];
   ws = new WebSocket(`ws://localhost:${PORT}/__ws`, "vite-hmr");
   ws.addEventListener("message", (e) => frames.push(JSON.parse(e.data)));

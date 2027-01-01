@@ -127,7 +127,7 @@ async fn json_imports_added_and_edited_reach_an_open_page_as_hot_updates() {
     std::fs::write(root.join(WIDGET), widget_with_json(&original)).unwrap();
     shows(&page, &dev, "jsonhot:photo-v1:2:Photo One").await;
     assert!(
-        dev.logs("oj start: hot updated"),
+        dev.logs("(start) hot updated"),
         "the edit was not a hot update\n{}",
         dev.output()
     );

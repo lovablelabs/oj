@@ -157,8 +157,9 @@ impl ConfigExtractStore {
         let payload = match integrity::read_self_verified(&path) {
             Ok(p) => p,
             Err(e) => {
-                eprintln!(
-                    "oj: cache integrity: {{\"store\":\"config-extract\",\"entry\":{:?},\"error\":{:?}}}",
+                oj_env::log_warn!(
+                    "cache",
+                    "integrity: {{\"store\":\"config-extract\",\"entry\":{:?},\"error\":{:?}}}",
                     path.file_name().unwrap_or_default(),
                     e.to_string()
                 );
