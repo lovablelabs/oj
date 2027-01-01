@@ -961,7 +961,10 @@ fn preview_options(config: &oj_config::OjConfig, out_dir: PathBuf) -> oj_server:
     let preview = config.preview.clone().unwrap_or_default();
     let server = config.server.clone().unwrap_or_default();
     if preview.proxy.as_ref().is_some_and(|p| !p.is_null()) || server.proxy.is_some() {
-        eprintln!("oj preview: (!) preview.proxy / server.proxy is not applied by the preview server yet.");
+        oj_server::log_warn!(
+            "preview",
+            "preview.proxy / server.proxy is not applied by the preview server yet"
+        );
     }
     let open = match preview.open.as_ref() {
         Some(serde_json::Value::Bool(true)) => Some("/".to_string()),

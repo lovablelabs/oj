@@ -26,10 +26,10 @@ const STAND_IN: &str = "plugin host stands in for the Start plugin package";
 const BOOT_DEBUG: &[(&str, &str)] = &[("DEBUG", "oj:boot")];
 /// Start's router generator and splitter plugins, as the host lists them.
 const HOSTED_SPLITTER: [&str; 4] = [
-    "tanstack:router-generator[pre]",
-    "tanstack-router:code-splitter:compile-reference-file[pre]",
-    "tanstack-router:code-splitter:compile-virtual-file[pre]",
-    "tanstack-router:code-splitter:compile-shared-file[pre]",
+    "tanstack:router-generator [pre]",
+    "tanstack-router:code-splitter:compile-reference-file [pre]",
+    "tanstack-router:code-splitter:compile-virtual-file [pre]",
+    "tanstack-router:code-splitter:compile-shared-file [pre]",
 ];
 
 /// The plugin lists of the host's leave-out containers (every one but the
@@ -38,9 +38,7 @@ const HOSTED_SPLITTER: [&str; 4] = [
 fn leave_out_lines(out: &str) -> Vec<&str> {
     let lines: Vec<&str> = out
         .lines()
-        .filter(|l| {
-            l.contains("plugin(s) active for serve:") && !l.contains("tanstack-start-core:config")
-        })
+        .filter(|l| l.contains("(serve): ") && !l.contains("tanstack-start-core:config"))
         .collect();
     assert!(
         !lines.is_empty(),

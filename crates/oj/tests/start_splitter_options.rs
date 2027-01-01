@@ -212,10 +212,10 @@ fn the_dev_server_runs_starts_splitter_on_the_host_for_the_options_only_it_runs(
     );
     // The host lists the splitter trio and the generator among its plugins.
     for plugin in [
-        "tanstack:router-generator[pre]",
-        "tanstack-router:code-splitter:compile-reference-file[pre]",
-        "tanstack-router:code-splitter:compile-virtual-file[pre]",
-        "tanstack-router:code-splitter:compile-shared-file[pre]",
+        "tanstack:router-generator [pre]",
+        "tanstack-router:code-splitter:compile-reference-file [pre]",
+        "tanstack-router:code-splitter:compile-virtual-file [pre]",
+        "tanstack-router:code-splitter:compile-shared-file [pre]",
     ] {
         assert!(out.contains(plugin), "{plugin} is not hosted:\n{out}");
     }
@@ -225,9 +225,7 @@ fn the_dev_server_runs_starts_splitter_on_the_host_for_the_options_only_it_runs(
     // lists every plugin, as under Vite.)
     let leave_out: Vec<&str> = out
         .lines()
-        .filter(|l| {
-            l.contains("plugin(s) active for serve:") && !l.contains("tanstack-start-core:config")
-        })
+        .filter(|l| l.contains("(serve): ") && !l.contains("tanstack-start-core:config"))
         .collect();
     assert!(
         !leave_out.is_empty(),
@@ -235,8 +233,8 @@ fn the_dev_server_runs_starts_splitter_on_the_host_for_the_options_only_it_runs(
     );
     for line in leave_out {
         assert!(
-            line.contains("tanstack:router-generator[pre]")
-                && line.contains("tanstack-router:code-splitter:compile-shared-file[pre]")
+            line.contains("tanstack:router-generator [pre]")
+                && line.contains("tanstack-router:code-splitter:compile-shared-file [pre]")
                 && !line.contains("tanstack-start:route-tree-client-plugin"),
             "{line}"
         );

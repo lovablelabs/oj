@@ -45,8 +45,8 @@ fn assert_no_host(server: &Server) {
     // A host lists its plugins by name, enforce and environment.
     for host in [
         "plugin host stands in for the Start plugin package",
-        "tanstack-start-core::server-fn:client[pre]",
-        "@tanstack/devtools:config[pre]",
+        "tanstack-start-core::server-fn:client [pre]",
+        "@tanstack/devtools:config [pre]",
     ] {
         assert!(!out.contains(host), "a host ran ({host:?}):\n{out}");
     }

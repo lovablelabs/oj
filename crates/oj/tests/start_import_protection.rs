@@ -2242,8 +2242,10 @@ const ERRORS: &str = "importProtection: { behavior: \"error\" }";
 /// mock.
 const MOCKS: &str = "importProtection: { behavior: \"mock\" }";
 
-/// Start's import protection among the plugins the plugin host lists.
-const STARTS_PLUGIN: &str = "tanstack-start-core:import-protection[";
+/// Start's import protection among the plugins the plugin host lists: the
+/// name after the list's separator, not the `[plugin:…]` tag of a violation
+/// message, which the stand-in prints as the package does.
+const STARTS_PLUGIN: &str = " tanstack-start-core:import-protection";
 
 /// The same behavior with an `onViolation` callback, which only Start's own
 /// plugin can call: the plugin host runs it. The callback denies nothing.
@@ -2396,7 +2398,7 @@ async fn dev_checking_imports_itself_passes_a_handler_only_server_import() {
     );
     assert!(
         !dev.output()
-            .contains("tanstack-start-core:import-protection["),
+            .contains(" tanstack-start-core:import-protection"),
         "the plugin host ran Start's import protection:\n{}",
         dev.output()
     );
@@ -2610,7 +2612,7 @@ fn dev_leaves_import_protection_to_starts_plugin_where_a_worker_renders_the_docu
     );
     assert!(
         dev.output()
-            .contains("tanstack-start-core:import-protection["),
+            .contains(" tanstack-start-core:import-protection"),
         "the plugin host left Start's import protection out:\n{}",
         dev.output()
     );

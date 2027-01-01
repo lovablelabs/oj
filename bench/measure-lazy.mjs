@@ -35,7 +35,7 @@ async function coldOnce(app, browser) {
   await sleep(400); // let the background crawl finish + log
   let crawl = "?";
   try {
-    crawl = (readFileSync(log, "utf8").match(/eager graph ready: (\d+) modules in ([\d.]+\w+)/) || [])
+    crawl = (readFileSync(log, "utf8").match(/eager graph ready: (\d+) modules in ([\d.]+ ?\w+)/) || [])
       .slice(1)
       .join(" in ");
   } catch {}

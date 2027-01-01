@@ -43,7 +43,7 @@ try {
   assert.equal(body, "BACKEND:/api/hello", `proxy did not forward: ${body}`);
 
   const logText = fs.readFileSync(log, "utf8");
-  assert.match(logText, /proxy: \/api/, "oj did not adopt vite.config server.proxy");
+  assert.match(logText, /Proxy:\s+\/api/, "oj did not adopt vite.config server.proxy");
   assert.match(logText, /esbuild options charset are not applied/, "no warning for ignored config");
   assert.doesNotMatch(logText, /worker config/, "dev warned about worker config, which only a build applies");
 

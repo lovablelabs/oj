@@ -184,7 +184,7 @@ async function boot(env, label, { refresh = true, roundTrip = false } = {}) {
     console.error(
       log
         .split("\n")
-        .filter((l) => !l.includes("plugin(s) active"))
+        .filter((l) => !l.includes(" active in "))
         .join("\n"),
     );
     throw e;

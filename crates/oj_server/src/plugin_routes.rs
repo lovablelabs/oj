@@ -458,8 +458,9 @@ pub(crate) fn importer_format(
 pub(crate) fn warn_lingui_macro_shim_once() {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
-        eprintln!(
-            "oj: @lingui/*/macro is served by a runtime identity shim (i18n renders \
+        crate::log_warn!(
+            "plugins",
+            "@lingui/*/macro is served by a runtime identity shim (i18n renders \
              source strings, no catalog lookup). oj cannot run @lingui/swc-plugin, \
              which is what normally compiles these macros."
         );

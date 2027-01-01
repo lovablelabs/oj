@@ -454,15 +454,6 @@ function ojLine(level, scope, msg) {
 const ojLog = (scope, msg) => process.stderr.write(ojLine("info", scope, msg));
 const ojWarn = (scope, msg) => process.stderr.write(ojLine("warn", scope, msg));
 const ojError = (scope, msg) => process.stderr.write(ojLine("error", scope, msg));
-// A list no longer than Vite's file lists (500 characters), the rest counted.
-function ojList(items) {
-  let out = "";
-  for (let i = 0; i < items.length; i++) {
-    if (out && out.length + items[i].length + 2 > 500) return `${out} and ${items.length - i} more`;
-    out += (out ? ", " : "") + items[i];
-  }
-  return out;
-}
 // What Start's router generator plugins leave on globalThis for its build
 // plugins (the start-manifest plugin reads TSS_ROUTES_MANIFEST, a prerender
 // TSS_PRERENDABLE_PATHS): oj's own generator run wrote them to a file
@@ -2319,7 +2310,10 @@ function hostedPlugins(list, userConfig, c = main) {
     if (OJ_UNSUPPORTED_PLUGIN_NAMES.has(p && p.name)) {
       if (unsupportedReported.has(p.name)) return false;
       unsupportedReported.add(p.name);
-      ojWarn("plugins", `skipping unsupported plugin "${p.name}" (dev-only tooling oj does not host; your app's output is unaffected)`);
+      ojWarn(
+        "plugins",
+        `skipping unsupported plugin "${p.name}" (dev-only tooling oj does not host; your app's output is unaffected)`,
+      );
       return false;
     }
     return true;
@@ -2750,7 +2744,11 @@ function pluginLogMessage(level, raw, plugin) {
   const log = typeof raw === "function" ? raw() : raw;
   const msg = typeof log === "string" ? log : (log && log.message) || String(log);
   const name = (plugin && plugin.name) || (log && typeof log === "object" && log.plugin) || null;
-  return ojLine(level === "error" ? "error" : level === "warn" || level === "warning" ? "warn" : "info", name || "plugin", msg);
+  return ojLine(
+    level === "error" ? "error" : level === "warn" || level === "warning" ? "warn" : "info",
+    name || "plugin",
+    msg,
+  );
 }
 
 // Rollup's ModuleInfo shape (the fields Vite's pluginContainer exposes), so
@@ -3569,7 +3567,10 @@ async function environmentPlugins(environment, candidates, c = main) {
       // with it createServer. Start mode tolerates a framework config's
       // lifecycle hooks per plugin, keeping the plugin active.
       if (!ojStartMode) throw decoratePluginError(e, p);
-      ojError("plugins", `applyToEnvironment(${p.name ?? "?"}) threw; keeping the plugin active: ${(e && e.message) || e}`);
+      ojError(
+        "plugins",
+        `applyToEnvironment(${p.name ?? "?"}) threw; keeping the plugin active: ${(e && e.message) || e}`,
+      );
       next.push(p);
       continue;
     }
@@ -3585,7 +3586,10 @@ async function environmentPlugins(environment, candidates, c = main) {
     for (const ap of returned) {
       const ignored = ignoredEnvironmentPluginHooks.filter((hook) => ap[hook]);
       if (ignored.length > 0) {
-        ojWarn("plugins", `Plugin "${ap.name}" defines Vite-specific hooks (${ignored.join(", ")}) in a plugin returned from applyToEnvironment. These hooks will be ignored.`);
+        ojWarn(
+          "plugins",
+          `Plugin "${ap.name}" defines Vite-specific hooks (${ignored.join(", ")}) in a plugin returned from applyToEnvironment. These hooks will be ignored.`,
+        );
       }
     }
     next.push(...returned);
@@ -3594,12 +3598,15 @@ async function environmentPlugins(environment, candidates, c = main) {
 }
 await resolveEnvironment(main, hostEnvName);
 logActivePlugins(main.plugins, hostEnvName);
+// Every plugin by name and enforce: the tests and a reader asking which plugins
+// the host runs for an environment read this line, so it is never cut.
 function logActivePlugins(list, environment) {
   const names = list.map((p) => {
+    const name = p?.name ?? "?";
     const enforce = enforceOf(p);
-    return enforce ? `${p.name} [${enforce}]` : p.name;
+    return enforce ? `${name} [${enforce}]` : name;
   });
-  ojLog("plugins", `${list.length} active in ${environment} (${env.command}): ${ojList(names)}`);
+  ojLog("plugins", `${list.length} active in ${environment} (${env.command}): ${names.join(", ")}`);
 }
 
 // Another environment on the host's plugin instances, as Vite's createServer
@@ -5921,7 +5928,10 @@ async function createProxyMiddleware(proxyConfig, appRoot) {
     for (const [context, opts] of contexts) {
       const present = PIPE_UNSUPPORTED.filter((k) => opts[k] != null && opts[k] !== false);
       if (present.length) {
-        ojWarn("plugins", `server.proxy["${context}"] ${present.join(", ")} need http-proxy (bundled into Vite, not resolvable here); the built-in proxy does not apply them`);
+        ojWarn(
+          "plugins",
+          `server.proxy["${context}"] ${present.join(", ")} need http-proxy (bundled into Vite, not resolvable here); the built-in proxy does not apply them`,
+        );
       }
     }
     ojWarn("plugins", `server.proxy active (${contexts.length} route(s))`);
@@ -6669,8 +6679,9 @@ async function setupConfigureServer() {
   // degrading to the Node SSR runner silently (the per-failure causes are on
   // stderr above).
   if (runnerDeclared && ownsServer && !runnerEnvironmentsBuilt) {
-    process.stderr.write(
-      `${OJ} warning: a plugin declared a custom dev environment but none came up; documents are served by the Node SSR runner\n`,
+    ojWarn(
+      "plugins",
+      "a plugin declared a custom dev environment but none came up; documents are served by the Node SSR runner",
     );
   }
   // Vite's createServer always exposes `server.environments` with at least
@@ -7331,8 +7342,9 @@ async function openWorkerContainer(parent, bundleChain) {
     create = () => list;
     if (!workerPluginsArrayWarned) {
       workerPluginsArrayWarned = true;
-      process.stderr.write(
-        `${OJ} worker.plugins is now a function that returns an array of plugins. Please update your Vite config accordingly.\n`,
+      ojWarn(
+        "config",
+        "worker.plugins is now a function that returns an array of plugins. Please update your Vite config accordingly.",
       );
     }
   }
@@ -9419,7 +9431,7 @@ async function run(hook, args, c) {
         try {
           cb(data, client);
         } catch (e) {
-          process.stderr.write(`${OJ} ws.on(${event}) handler failed: ${(e && e.stack) || e}\n`);
+          ojError("plugins", `ws.on(${event}) handler failed: ${(e && e.stack) || e}`);
         }
       }
     }

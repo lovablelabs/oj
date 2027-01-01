@@ -51,7 +51,7 @@ const up = async () => {
 let stderr = "";
 const child = spawn(OJ, ["dev", "--port", String(PORT)], { cwd: app });
 child.stderr.on("data", (d) => (stderr += d.toString()));
-child.stdout.on("data", () => {});
+child.stdout.on("data", (d) => (stderr += d.toString()));
 
 let failed = false;
 try {

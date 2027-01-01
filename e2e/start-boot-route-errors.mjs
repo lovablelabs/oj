@@ -361,7 +361,7 @@ async function fixedWhileBooting() {
     pollMs: 10,
   });
   if (!failedAt) throw new Error(`the boot never said the generation failed:\n${tail(server)}`);
-  if (/oj dev \(/.test(server.log))
+  if (/ready in /.test(server.log))
     throw new Error("the server was already up when the generation failed: nothing to check");
   BREAKS.added.mend(app);
   if (!(await renders("/contact", "contact-marker", { timeoutMs: 90000 }))) {

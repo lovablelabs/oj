@@ -8,7 +8,7 @@
 //! `oj` cell, the version, the mode, `ready in`, then the `➜  Local:` block.
 
 use oj_env::log::styled_stdout as styled;
-pub use oj_env::log::{emit, line_text, took, truncated_list, Level};
+pub use oj_env::log::{emit, line_text, took, Level};
 pub use oj_env::{log_error, log_info, log_warn};
 
 const BLUE: &str = "\x1b[1;38;2;42;51;212m";

@@ -135,24 +135,6 @@ pub fn took(d: std::time::Duration) -> String {
     }
 }
 
-/// A list no longer than Vite's file lists (500 characters), the rest counted.
-pub fn truncated_list(items: &[String]) -> String {
-    const LIMIT: usize = 500;
-    let mut out = String::new();
-    for (i, item) in items.iter().enumerate() {
-        if !out.is_empty() && out.len() + item.len() + 2 > LIMIT {
-            let more = items.len() - i;
-            out.push_str(&format!(" and {more} more"));
-            return out;
-        }
-        if !out.is_empty() {
-            out.push_str(", ");
-        }
-        out.push_str(item);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,24 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_list_is_cut_at_vites_width_and_the_rest_counted() {
-        let short = vec!["a".to_string(), "b".to_string()];
-        assert_eq!(truncated_list(&short), "a, b");
-        let long: Vec<String> = (0..100).map(|i| format!("plugin-number-{i:03}")).collect();
-        let text = truncated_list(&long);
-        assert!(text.len() <= 500 + " and 99 more".len(), "{}", text.len());
-        assert!(text.ends_with(" more"), "{text}");
-        let shown = text.split(", ").count();
-        let more: usize = text
-            .rsplit(" and ")
-            .next()
-            .unwrap()
-            .split(' ')
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert_eq!(shown + more, 100);
+    fn the_clock_splits_seconds_since_midnight() {
         assert_eq!(utc_hms(45_296), (12, 34, 56));
     }
 }
